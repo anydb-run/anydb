@@ -3,30 +3,28 @@
 use core::error::Error;
 
 use anydb_kv_compact_spi::{
-  COMPACTIONS_VER, CompactionRange, CompactionsStore, HEADER_LEN, JobTierSpec,
-  SubcompactionPlanSpec, decode_record, encode_record,
+  COMPACTIONS_VER, CompactionRange, CompactionsStore, JobTierSpec, SubcompactionPlanSpec,
+  decode_record, encode_record,
 };
 use anydb_kv_format::FilterKeyDomain;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_compact::{CompactErr, CompactScheduler, CompactionJobState, SstId};
 use anydb_spi_obj::{ObjKey, ObjStore, PutCond};
 use anydb_spi_type::{Epoch, ShardId};
-use crc32c_simd::Crc32cHasher;
+use crc32c_simd::crc32c;
 
 use super::block_on;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-const _: () = assert!(COMPACTIONS_VER == 8);
+const _: () = assert!(COMPACTIONS_VER == 9);
 
-// This fixture has no extended metadata. Its payload layout is unchanged since v7.
+// Legacy frame format with previous version tag and valid AnyFrame v1 header CRC.
 fn legacy_frame(raw: &[u8]) -> Vec<u8> {
   let mut bytes = raw.to_vec();
-  bytes[4..6].copy_from_slice(&7_u16.to_le_bytes());
-  let mut crc = Crc32cHasher::new();
-  crc.update(&bytes[..HEADER_LEN - 4]);
-  crc.update(&bytes[HEADER_LEN..]);
-  bytes[HEADER_LEN - 4..HEADER_LEN].copy_from_slice(&crc.finalize().to_le_bytes());
+  bytes[4..6].copy_from_slice(&(COMPACTIONS_VER - 1).to_le_bytes());
+  let sum = crc32c(&bytes[..20]);
+  bytes[20..24].copy_from_slice(&sum.to_le_bytes());
   bytes
 }
 

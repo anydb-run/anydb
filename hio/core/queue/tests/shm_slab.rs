@@ -540,10 +540,6 @@ fn slab_concurrent_alloc_free_keeps_slot_reachable() {
 /// Slot-state forgery is not expressible here: `ShmHandle` is the only way to
 /// name a slot and it cannot be built from arbitrary bits, so the header is the
 /// reachable untrusted input at this boundary.
-#[expect(
-  clippy::cast_ptr_alignment,
-  reason = "the test region is 128-byte aligned, matching `ShmSlabHdr`"
-)]
 #[test]
 fn slab_header_corruption_is_rejected() {
   let page_cnt = 2u16;
@@ -576,7 +572,7 @@ fn slab_header_corruption_is_rejected() {
     unsafe { ShmPagedSlab::<u64>::init_raw(mem.ptr, mem.layout.size(), page_cnt, slot_per_page) }
       .expect("init slab");
     // SAFETY: the region is 128-byte aligned and starts with the slab header.
-    let hdr = unsafe { &mut *mem.ptr.as_ptr().cast::<ShmSlabHdr>() };
+    let hdr = unsafe { mem.ptr.cast::<ShmSlabHdr>().as_mut() };
     forge(hdr);
     // SAFETY: the region stays mapped; only the header bytes changed.
     let got = unsafe { ShmPagedSlab::<u64>::attach_raw(mem.ptr, mem.layout.size()) }.err();

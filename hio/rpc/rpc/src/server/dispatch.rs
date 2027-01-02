@@ -9,7 +9,7 @@ use std::{
   time::Duration,
 };
 
-use hio_ctrl::{DeadlineNs, ExecClock};
+use hio_ctrl::{DeadlineNs, ExecClock, Guarded, GuardedOut};
 use hio_exec::{Either, select, sleep, spawn_local, timeout};
 use hio_sync::{
   AbortSource, AbortToken, MAX_PERMIT, Notify, Semaphore, SemaphorePermit, acquire_pair,
@@ -21,7 +21,7 @@ use ihash::{HashMap, HashMapExt};
 use super::limits::{ServerLimits, ServerMetrics};
 use crate::{
   conn::RpcStream,
-  ctx::CallCtx,
+  ctx::{CallCtx, duration_ns},
   error::{ERR_CANCELED, ERR_DEADLINE_EXCEEDED, ERR_OVERLOADED, RpcErr, RpcResult},
   frame::{MsgKind, RpcFrame, read_rpc_frame_head, write_rpc_err_parts},
 };
@@ -536,21 +536,19 @@ async fn dispatch_stream<S, H>(
       }
       None => head_timeout,
     };
-    match select(
-      select(
-        timeout(body_timeout, stream.recv_exact(head.payload_len)),
-        cancel_token.aborted(),
-      ),
-      reset_watch.wait(),
-    )
-    .await
-    {
-      Either::Left(Either::Left(Ok(Ok(bytes)))) => bytes,
-      Either::Left(Either::Left(Ok(Err(_)))) => {
+    let body_dl_ns = ExecClock.now_ns().saturating_add(duration_ns(body_timeout));
+    let guarded_read = Guarded::new_ns(
+      stream.recv_exact(head.payload_len),
+      Some(&cancel_token),
+      Some(body_dl_ns),
+    );
+    match select(guarded_read, reset_watch.wait()).await {
+      Either::Left(GuardedOut::Done(Ok(bytes))) => bytes,
+      Either::Left(GuardedOut::Done(Err(_))) => {
         drop(permit);
         return;
       }
-      Either::Left(Either::Left(Err(_))) => {
+      Either::Left(GuardedOut::Expired(())) => {
         drop(permit);
         if deadline.is_expired(ExecClock.now_ns()) {
           state.rejected_expired.set(state.rejected_expired.get() + 1);
@@ -566,7 +564,7 @@ async fn dispatch_stream<S, H>(
         }
         return;
       }
-      Either::Left(Either::Right(())) => {
+      Either::Left(GuardedOut::Aborted) => {
         drop(permit);
         let _ = send_err_with_timeout(
           &mut stream,
@@ -676,30 +674,16 @@ async fn acquire_permit<'a>(
   if state.queued_streams.get() >= state.limits.max_queued_streams {
     return Err(RpcErr::Overloaded);
   }
-  let rem = match deadline.deadline_ns() {
-    Some(_) => {
-      let now = ExecClock.now_ns();
-      if deadline.is_expired(now) {
-        return Err(RpcErr::Timeout);
-      }
-      deadline.remaining(now)
-    }
-    None => None,
-  };
+  if deadline.deadline_ns().is_some() && deadline.is_expired(ExecClock.now_ns()) {
+    return Err(RpcErr::Timeout);
+  }
   let q_guard = QueueGuard::enter(state);
   let wait_fut = acquire_pair(&state.stream_sem, 1, &state.byte_sem, bytes);
-  let res = match rem {
-    Some(dur) => match select(select(wait_fut, sleep(dur)), cancel_token.aborted()).await {
-      Either::Left(Either::Left(Ok((sp, bp)))) => Ok((sp, bp)),
-      Either::Left(Either::Left(Err(_))) => Err(RpcErr::Overloaded),
-      Either::Left(Either::Right(())) => Err(RpcErr::Timeout),
-      Either::Right(()) => Err(RpcErr::Canceled),
-    },
-    None => match select(wait_fut, cancel_token.aborted()).await {
-      Either::Left(Ok((sp, bp))) => Ok((sp, bp)),
-      Either::Left(Err(_)) => Err(RpcErr::Overloaded),
-      Either::Right(()) => Err(RpcErr::Canceled),
-    },
+  let res = match Guarded::new_ns(wait_fut, Some(cancel_token), deadline.deadline_ns()).await {
+    GuardedOut::Done(Ok((sp, bp))) => Ok((sp, bp)),
+    GuardedOut::Done(Err(_)) => Err(RpcErr::Overloaded),
+    GuardedOut::Expired(()) => Err(RpcErr::Timeout),
+    GuardedOut::Aborted => Err(RpcErr::Canceled),
   };
   drop(q_guard);
   let (sp, bp) = res?;

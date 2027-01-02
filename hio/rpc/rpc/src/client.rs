@@ -2,8 +2,9 @@
 
 use std::{net::SocketAddr, time::Duration};
 
-use hio_ctrl::{AbortableBackoff, BackoffErr, DeadlineNs, ExecClock, ExpBackoff};
-use hio_exec::{Either, select, timeout};
+use hio_ctrl::{
+  AbortableBackoff, BackoffErr, DeadlineNs, ExecClock, ExpBackoff, Guarded, GuardedOut,
+};
 use hio_quic_core::recovery::PathTelemetry;
 #[cfg(feature = "quic-plain")]
 use hio_quic_plain::{PlainConn, PlainStream};
@@ -15,7 +16,7 @@ use hio_trait::UdpDriver;
 use crate::{
   codec::{decode_msg, encode_msg},
   conn::{RpcConn, RpcStream},
-  ctx::CallBudget,
+  ctx::{CallBudget, duration_ns},
   error::{ERR_CANCELED, ERR_DEADLINE_EXCEEDED, ERR_OVERLOADED, RpcErr, RpcResult},
   frame::{MsgKind, RpcFrameHead, read_rpc_frame, write_rpc_frame_parts, write_rpc_head_parts},
 };
@@ -230,29 +231,18 @@ impl<C: RpcConn> ConnRpcClient<C> {
       }
     };
 
-    let rem_dur = match opts.budget {
+    let deadline_ns = match opts.budget {
       Some(b) => match b.remaining() {
-        Some(rem) => Some(rem),
+        Some(rem) => Some(ExecClock.now_ns().saturating_add(duration_ns(rem))),
         None => return Err(RpcErr::Timeout),
       },
       None => None,
     };
 
-    let raced = match (rem_dur, opts.cancel) {
-      (Some(rem), Some(token)) => match timeout(rem, select(call_fut, token.aborted())).await {
-        Ok(Either::Left(res)) => res,
-        Ok(Either::Right(())) => Err(RpcErr::Canceled),
-        Err(_) => Err(RpcErr::Timeout),
-      },
-      (Some(rem), None) => match timeout(rem, call_fut).await {
-        Ok(res) => res,
-        Err(_) => Err(RpcErr::Timeout),
-      },
-      (None, Some(token)) => match select(call_fut, token.aborted()).await {
-        Either::Left(res) => res,
-        Either::Right(()) => Err(RpcErr::Canceled),
-      },
-      (None, None) => call_fut.await,
+    let raced = match Guarded::new_ns(call_fut, opts.cancel.as_ref(), deadline_ns).await {
+      GuardedOut::Done(res) => res,
+      GuardedOut::Aborted => Err(RpcErr::Canceled),
+      GuardedOut::Expired(()) => Err(RpcErr::Timeout),
     };
     let final_res = match opts.budget {
       Some(b) if !matches!(raced, Err(RpcErr::Canceled)) => {

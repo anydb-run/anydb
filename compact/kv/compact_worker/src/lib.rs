@@ -24,7 +24,7 @@ pub use runner::{
   release_worker_scope_li, run_worker_and_gc_loop, run_worker_loop, run_worker_loop_with,
 };
 pub use runner_exec::StagingDir;
-pub use sst::{CompactStreamCfg, SST_MAGIC, sst_obj_key, stream_compact_with_tier_and_usage};
+pub use sst::{CompactStreamCfg, sst_obj_key, stream_compact_with_tier_and_usage};
 pub use tier::{TierCompactCfg, TierSstReport, build_sst_builder};
 pub use usage_acc::{
   BottommostSpaceAcc, KeyspacePrefixClassifier, OrdSpaceClassifier, SpaceEntryKind, SpaceKey,

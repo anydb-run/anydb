@@ -10,7 +10,7 @@ use hio_trait::Clock;
 use crate::error::{RpcErr, RpcResult};
 
 #[inline]
-fn duration_ns(dur: Duration) -> u64 {
+pub(crate) fn duration_ns(dur: Duration) -> u64 {
   u64::try_from(dur.as_nanos()).unwrap_or(u64::MAX)
 }
 

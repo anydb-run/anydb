@@ -29,9 +29,8 @@ pub struct ClaimedJob {
 
 /// Coordinates stateless compaction workers using monotonic `.compactions` CAS versions.
 ///
-/// Header fields (`compactor_epoch`, `manifest_ver`, `min_l0_ulid_ms`) are persisted
-/// inside every `.compactions` CAS object and verified on load/commit without an
-/// in-memory `FenceState` cache that could drift from object storage.
+/// Fence fields (`compactor_epoch`, `manifest_ver`, `min_l0_ulid_ms`) are persisted inside
+/// every `.compactions` CAS object and verified on load/commit without an in-memory cache.
 #[derive(Clone)]
 pub struct CompactionsStore<B> {
   store: B,
@@ -142,7 +141,10 @@ impl<B: ObjStore> CompactionsStore<B> {
     Ok((obj_ver, rec))
   }
 
-  async fn load_head(&self, mode: HeadRead) -> CompactResult<(u64, CompactionsRecord, bool)> {
+  pub(crate) async fn load_head(
+    &self,
+    mode: HeadRead,
+  ) -> CompactResult<(u64, CompactionsRecord, bool)> {
     let key = self.head_key()?;
     match self.store.get(&key).await {
       Ok(raw) => {
@@ -168,10 +170,7 @@ impl<B: ObjStore> CompactionsStore<B> {
             job_li: Vec::new(),
             watermark: GcWatermark::default(),
           },
-          protected_sst_li: Vec::new(),
-          next_sst_id: 1,
-          next_group_id: 1,
-          job_ext_li: Vec::new(),
+          ..CompactionsRecord::default()
         },
         false,
       )),
@@ -202,6 +201,7 @@ impl<B: ObjStore> CompactionsStore<B> {
       protected_sst_li: current.protected_sst_li,
       next_group_id: current.next_group_id,
       job_ext_li: current.job_ext_li,
+      output_stats_li: current.output_stats_li,
     };
     Ok(
       self

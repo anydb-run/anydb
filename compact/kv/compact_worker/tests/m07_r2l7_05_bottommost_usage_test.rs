@@ -572,11 +572,11 @@ fn m07_r2l7_05_run_worker_and_gc_loop_emits_ausg_and_sweeps_retired_sst() {
   assert_eq!(res, Ok(()));
 }
 
-/// Re-seals the trailing CRC32C after a deliberate header mutation.
-fn reseal_crc(raw: &mut [u8]) {
-  if let Some(body_end) = raw.len().checked_sub(4) {
-    let sum = crc32c(&raw[..body_end]);
-    raw[body_end..].copy_from_slice(&sum.to_le_bytes());
+/// Re-seals the `AnyFrame v1` header CRC32C after a deliberate header mutation.
+fn reseal_hdr_crc(raw: &mut [u8]) {
+  if raw.len() >= 24 {
+    let sum = crc32c(&raw[..20]);
+    raw[20..24].copy_from_slice(&sum.to_le_bytes());
   }
 }
 
@@ -607,28 +607,32 @@ fn m07_r2l7_05_decode_usage_report_rejects_malformed_payloads() {
     let tail = raw.len() - 1;
     let mut bad_magic = raw.clone();
     bad_magic[0] = b'X';
+    reseal_hdr_crc(&mut bad_magic);
     let mut bad_ver = raw.clone();
     bad_ver[4..6].copy_from_slice(&(USAGE_REPORT_VER + 1).to_le_bytes());
-    reseal_crc(&mut bad_ver);
-    let mut bad_flags = raw.clone();
-    bad_flags[6..8].copy_from_slice(&1_u16.to_le_bytes());
-    reseal_crc(&mut bad_flags);
-    let mut zero_job = raw.clone();
-    zero_job[8..16].copy_from_slice(&0_u64.to_le_bytes());
-    reseal_crc(&mut zero_job);
-    let mut bad_crc = raw.clone();
-    bad_crc[tail] ^= 0xff;
-    let mut bad_cnt = raw.clone();
-    bad_cnt[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+    reseal_hdr_crc(&mut bad_ver);
+    let mut bad_incompat = raw.clone();
+    bad_incompat[10..12].copy_from_slice(&(1_u16 << 14).to_le_bytes());
+    reseal_hdr_crc(&mut bad_incompat);
+    let mut bad_hdr_crc = raw.clone();
+    bad_hdr_crc[21] ^= 0xff;
+    let mut bad_payload_crc = raw.clone();
+    bad_payload_crc[tail] ^= 0xff;
+    let mut bad_len = raw.clone();
+    bad_len[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+    reseal_hdr_crc(&mut bad_len);
+    let mut trailing = raw.clone();
+    trailing.push(0x01);
     for (name, payload) in [
       ("truncated", raw[..tail].to_vec()),
       ("empty payload", Vec::new()),
       ("bad magic", bad_magic),
       ("bad version", bad_ver),
-      ("bad flags", bad_flags),
-      ("zero job id", zero_job),
-      ("corrupted crc32c", bad_crc),
-      ("overflowing entry count", bad_cnt),
+      ("unknown incompat flags", bad_incompat),
+      ("corrupted header crc32c", bad_hdr_crc),
+      ("corrupted payload crc32c", bad_payload_crc),
+      ("overflowing payload_len", bad_len),
+      ("trailing bytes", trailing),
     ] {
       if !matches!(
         decode_bottommost_usage_report(&payload),

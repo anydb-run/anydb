@@ -1,13 +1,15 @@
-//! Acceptance tests for DF1_22: 34B flagless ACMP header, named `icode` wire structs with
-//! Strict schema validation, zero-alloc SST slices, and detailed error diagnostics.
+//! Acceptance tests for DF1_22 + FD2_31: unified 24B AnyFrame v1 ACMP envelope, named
+//! `icode` wire structs with strict `decode_exact`, unknown incompat-bit rejection, and
+//! detailed error diagnostics.
 
 use core::error::Error;
 
 use anydb_kv_compact_spi::{
-  AcmpCorruptKind, COMPACTIONS_MAGIC, COMPACTIONS_VER, CheckpointWire, CompactionRange,
-  CompactionsBodyWire, CompactionsRecord, HEADER_LEN, JobExtMeta, JobExtWire, JobTierSpec, JobWire,
-  KeyRangeWire, LevelSstWire, SubcompactionCheckpoint, TierSpecWire, decode_record,
-  decode_record_detailed, encode_record,
+  ANYFRAME_HDR_LEN, AcmpCorruptKind, COMPACTIONS_MAGIC, COMPACTIONS_VER, CheckpointWire,
+  CompactionRange, CompactionsBodyWire, CompactionsRecord, HEADER_LEN, INCOMPAT_CANONICAL_STRICT,
+  JobExtMeta, JobExtWire, JobTierSpec, JobWire, KeyRangeWire, LevelSstWire, OutputSstStatsMeta,
+  OutputSstStatsWire, SubcompactionCheckpoint, TierSpecWire, decode_record, decode_record_detailed,
+  encode_record,
 };
 use anydb_kv_format::{CodecKind, FilterKeyDomain};
 use anydb_spi_compact::{
@@ -15,42 +17,39 @@ use anydb_spi_compact::{
   GcWatermark, SstId,
 };
 use anydb_spi_type::{Epoch, JobId, ShardId};
-use crc32c_simd::Crc32cHasher;
+use crc32c_simd::crc32c;
 use icode::Encode;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-fn wrap_acmp_frame(epoch: u64, manifest_ver: u64, min_l0_ulid_ms: u64, body: &[u8]) -> Vec<u8> {
-  wrap_acmp_frame_with_ver(COMPACTIONS_VER, epoch, manifest_ver, min_l0_ulid_ms, body)
+fn wrap_acmp_frame(body: &[u8]) -> Vec<u8> {
+  wrap_acmp_frame_with(
+    COMPACTIONS_MAGIC,
+    COMPACTIONS_VER,
+    INCOMPAT_CANONICAL_STRICT,
+    body,
+  )
 }
 
-fn wrap_acmp_frame_with_ver(
-  ver: u16,
-  epoch: u64,
-  manifest_ver: u64,
-  min_l0_ulid_ms: u64,
-  body: &[u8],
-) -> Vec<u8> {
-  let mut prefix = Vec::with_capacity(30);
-  prefix.extend_from_slice(&COMPACTIONS_MAGIC);
-  prefix.extend_from_slice(&ver.to_le_bytes());
-  prefix.extend_from_slice(&epoch.to_le_bytes());
-  prefix.extend_from_slice(&manifest_ver.to_le_bytes());
-  prefix.extend_from_slice(&min_l0_ulid_ms.to_le_bytes());
-  let mut hasher = Crc32cHasher::new();
-  hasher.update(&prefix);
-  hasher.update(body);
-  let crc = hasher.finalize();
-
-  let mut out = Vec::with_capacity(HEADER_LEN + body.len());
-  out.extend_from_slice(&prefix);
-  out.extend_from_slice(&crc.to_le_bytes());
+fn wrap_acmp_frame_with(magic: [u8; 4], ver: u16, incompat_flags: u16, body: &[u8]) -> Vec<u8> {
+  let mut hdr = [0_u8; ANYFRAME_HDR_LEN];
+  hdr[0..4].copy_from_slice(&magic);
+  hdr[4..6].copy_from_slice(&ver.to_le_bytes());
+  hdr[10..12].copy_from_slice(&incompat_flags.to_le_bytes());
+  hdr[12..16].copy_from_slice(&(body.len() as u32).to_le_bytes());
+  hdr[16..20].copy_from_slice(&crc32c(body).to_le_bytes());
+  let hdr_crc = crc32c(&hdr[..20]);
+  hdr[20..24].copy_from_slice(&hdr_crc.to_le_bytes());
+  let mut out = Vec::with_capacity(ANYFRAME_HDR_LEN + body.len());
+  out.extend_from_slice(&hdr);
   out.extend_from_slice(body);
   out
 }
 
+const _: () = assert!(HEADER_LEN == 24);
+
 #[test]
-fn df1_22_header_34_bytes_no_flags_and_full_record_roundtrip() -> TestResult {
+fn df1_22_anyframe_v1_header_and_full_record_roundtrip() -> TestResult {
   let job_id = JobId::new(9).ok_or("invalid job id")?;
   let mut key_start = b"k0".to_vec();
   key_start.resize(key_start.len() + 13, 0);
@@ -109,33 +108,49 @@ fn df1_22_header_34_bytes_no_flags_and_full_record_roundtrip() -> TestResult {
         flushed_byte: 512 * 1024,
       }),
     }],
+    output_stats_li: vec![OutputSstStatsMeta {
+      sst_id: SstId(21),
+      entry_cnt: 4096,
+      tombstone_cnt: 128,
+      mvcc_tombstone_cnt: 64,
+    }],
   };
 
   let raw = encode_record(&rec)?;
   assert_eq!(&raw[0..4], &COMPACTIONS_MAGIC);
   assert_eq!(u16::from_le_bytes([raw[4], raw[5]]), COMPACTIONS_VER);
-  assert_eq!(u64::from_le_bytes(raw[6..14].try_into()?), 4);
-  assert_eq!(u64::from_le_bytes(raw[14..22].try_into()?), 99);
-  assert_eq!(u64::from_le_bytes(raw[22..30].try_into()?), 123_456);
-
-  let mut hasher = Crc32cHasher::new();
-  hasher.update(&raw[..30]);
-  hasher.update(&raw[34..]);
   assert_eq!(
-    u32::from_le_bytes(raw[30..34].try_into()?),
-    hasher.finalize()
+    u16::from_le_bytes([raw[10], raw[11]]),
+    INCOMPAT_CANONICAL_STRICT
+  );
+  assert_eq!(
+    u32::from_le_bytes(raw[12..16].try_into()?),
+    u32::try_from(raw.len() - HEADER_LEN)?
+  );
+  assert_eq!(
+    u32::from_le_bytes(raw[16..20].try_into()?),
+    crc32c(&raw[HEADER_LEN..])
+  );
+  assert_eq!(
+    u32::from_le_bytes(raw[20..24].try_into()?),
+    crc32c(&raw[..20])
   );
 
   let decoded = decode_record_detailed(&raw).map_err(|e| e.to_string())?;
   assert_eq!(decoded, rec);
   assert_eq!(decoded.job_ext_li[0].mvcc_safe_point(Epoch(4)), Some(500));
   assert_eq!(decoded.job_ext_li[0].mvcc_safe_point(Epoch(5)), None);
-  let legacy = wrap_acmp_frame_with_ver(7, 4, 99, 123_456, &raw[HEADER_LEN..]);
+  let legacy = wrap_acmp_frame_with(
+    COMPACTIONS_MAGIC,
+    COMPACTIONS_VER - 1,
+    INCOMPAT_CANONICAL_STRICT,
+    &raw[HEADER_LEN..],
+  );
   assert_eq!(
     decode_record_detailed(&legacy),
     Err(AcmpCorruptKind::UnsupportedVersion {
       expected: COMPACTIONS_VER,
-      actual: 7,
+      actual: COMPACTIONS_VER - 1,
     })
   );
   assert!(matches!(
@@ -147,7 +162,6 @@ fn df1_22_header_34_bytes_no_flags_and_full_record_roundtrip() -> TestResult {
 
 #[test]
 fn df1_22_gv7_70_rejects_truncated_wire_schemas_without_default_fallback() -> TestResult {
-  // Truncated wire schemas missing required tail columns must be rejected instead of defaulting.
   #[derive(Encode)]
   struct KeyRangeWirePrev {
     start_key: Option<Vec<u8>>,
@@ -195,6 +209,9 @@ fn df1_22_gv7_70_rejects_truncated_wire_schemas_without_default_fallback() -> Te
   }
   #[derive(Encode)]
   struct BodyWirePrev {
+    compactor_epoch: u64,
+    manifest_ver: u64,
+    min_l0_ulid_ms: u64,
     version: u64,
     next_job_id: u64,
     next_sst_id: u64,
@@ -206,6 +223,9 @@ fn df1_22_gv7_70_rejects_truncated_wire_schemas_without_default_fallback() -> Te
   }
 
   let prev_body = BodyWirePrev {
+    compactor_epoch: 1,
+    manifest_ver: 22,
+    min_l0_ulid_ms: 0,
     version: 3,
     next_job_id: 2,
     next_sst_id: 9,
@@ -227,17 +247,17 @@ fn df1_22_gv7_70_rejects_truncated_wire_schemas_without_default_fallback() -> Te
       heartbeat_ms: 0,
     }],
   };
-  let prev_frame = wrap_acmp_frame(1, 22, 0, &icode::encode(&prev_body));
+  let prev_frame = wrap_acmp_frame(&icode::encode(&prev_body));
   assert_eq!(
     decode_record_detailed(&prev_frame),
     Err(AcmpCorruptKind::PayloadDecode),
-    "truncated CompactionsBodyWire missing job_ext_li/epoch_pending must fail decode"
+    "truncated CompactionsBodyWire missing tail fields must fail decode"
   );
 
   let prev_range = KeyRangeWirePrev {
     start_key: Some(b"a".to_vec()),
   };
-  assert!(icode::decode::<KeyRangeWire>(&icode::encode(&prev_range)).is_err());
+  assert!(icode::decode_exact::<KeyRangeWire>(&icode::encode(&prev_range)).is_err());
 
   let prev_tier = TierSpecWirePrev {
     block_size_byte: 16 * 1024,
@@ -247,7 +267,7 @@ fn df1_22_gv7_70_rejects_truncated_wire_schemas_without_default_fallback() -> Te
     range_digest_max_len: 16,
     small_sst_omit_filter: false,
   };
-  assert!(icode::decode::<TierSpecWire>(&icode::encode(&prev_tier)).is_err());
+  assert!(icode::decode_exact::<TierSpecWire>(&icode::encode(&prev_tier)).is_err());
 
   let prev_ext = JobExtWirePrev {
     job_id: 1,
@@ -265,14 +285,14 @@ fn df1_22_gv7_70_rejects_truncated_wire_schemas_without_default_fallback() -> Te
       sst_id: 7,
     }],
   };
-  assert!(icode::decode::<JobExtWire>(&icode::encode(&prev_ext)).is_err());
+  assert!(icode::decode_exact::<JobExtWire>(&icode::encode(&prev_ext)).is_err());
 
   let prev_ckpt = CheckpointWirePrev {
     resume_after_key: Some(b"m".to_vec()),
     flushed_output_sst_li: vec![15],
     processed_entry_cnt: 99,
   };
-  assert!(icode::decode::<CheckpointWire>(&icode::encode(&prev_ckpt)).is_err());
+  assert!(icode::decode_exact::<CheckpointWire>(&icode::encode(&prev_ckpt)).is_err());
 
   let prev_job = JobWirePrev {
     id: 1,
@@ -287,10 +307,12 @@ fn df1_22_gv7_70_rejects_truncated_wire_schemas_without_default_fallback() -> Te
     published_manifest_ver: None,
     heartbeat_ms: 0,
   };
-  assert!(icode::decode::<JobWire>(&icode::encode(&prev_job)).is_err());
+  assert!(icode::decode_exact::<JobWire>(&icode::encode(&prev_job)).is_err());
 
-  // Full schema roundtrip and epoch_pending enforcement remain exact.
   let full_body = CompactionsBodyWire {
+    compactor_epoch: 2,
+    manifest_ver: 50,
+    min_l0_ulid_ms: 700,
     version: 8,
     next_job_id: 5,
     next_sst_id: 20,
@@ -323,9 +345,16 @@ fn df1_22_gv7_70_rejects_truncated_wire_schemas_without_default_fallback() -> Te
       checkpoint: None,
       mvcc_gc: None,
     }],
+    output_stats_li: vec![OutputSstStatsWire {
+      sst_id: 9,
+      entry_cnt: 12,
+      tombstone_cnt: 3,
+      mvcc_tombstone_cnt: 2,
+    }],
     epoch_pending: false,
   };
-  let full_frame = wrap_acmp_frame(2, 50, 700, &icode::encode(&full_body));
+  let body_bytes = icode::encode(&full_body);
+  let full_frame = wrap_acmp_frame(&body_bytes);
   let dec = decode_record_detailed(&full_frame).map_err(|e| e.to_string())?;
   assert_eq!(dec.state.version, 8);
   assert_eq!(dec.job_ext_li.len(), 1);
@@ -334,67 +363,43 @@ fn df1_22_gv7_70_rejects_truncated_wire_schemas_without_default_fallback() -> Te
     JobId::new(4).ok_or("invalid job id")?
   );
   assert!(dec.job_ext_li[0].can_drop_tombstones);
+  assert_eq!(dec.output_stats_li.len(), 1);
+
+  // Unknown incompat bit must be rejected strictly.
+  let unknown_incompat = wrap_acmp_frame_with(
+    COMPACTIONS_MAGIC,
+    COMPACTIONS_VER,
+    INCOMPAT_CANONICAL_STRICT | (1 << 15),
+    &body_bytes,
+  );
+  assert_eq!(
+    decode_record_detailed(&unknown_incompat),
+    Err(AcmpCorruptKind::InvalidFrame)
+  );
+
+  // Extra trailing bytes beyond payload_len must be rejected.
+  let mut trailing = full_frame.clone();
+  trailing.push(0xAA);
+  assert_eq!(
+    decode_record_detailed(&trailing),
+    Err(AcmpCorruptKind::InvalidFrame)
+  );
+
+  // Extra trailing bytes inside AnyFrame payload must be rejected by decode_exact.
+  let mut extra_body = body_bytes.clone();
+  extra_body.extend_from_slice(&[0x00, 0x01]);
+  let extra_frame = wrap_acmp_frame(&extra_body);
+  assert_eq!(
+    decode_record_detailed(&extra_frame),
+    Err(AcmpCorruptKind::PayloadDecode)
+  );
 
   let mut reserved_body = full_body;
   reserved_body.epoch_pending = true;
-  let reserved = wrap_acmp_frame(2, 50, 700, &icode::encode(&reserved_body));
+  let reserved = wrap_acmp_frame(&icode::encode(&reserved_body));
   assert_eq!(
     decode_record_detailed(&reserved),
     Err(AcmpCorruptKind::EpochTransition(Epoch(2))),
-  );
-  Ok(())
-}
-
-#[test]
-fn ul1_29_older_v8_body_without_pending_flag_is_rejected() -> TestResult {
-  #[derive(Encode)]
-  struct BodyBeforeHandover {
-    version: u64,
-    next_job_id: u64,
-    next_sst_id: u64,
-    next_group_id: u64,
-    min_wal_seq: u64,
-    min_manifest_ver: u64,
-    protected_sst_li: Vec<u64>,
-    jobs: Vec<JobWire>,
-    job_ext_li: Vec<JobExtWire>,
-  }
-
-  let body = BodyBeforeHandover {
-    version: 8,
-    next_job_id: 5,
-    next_sst_id: 20,
-    next_group_id: 3,
-    min_wal_seq: 0,
-    min_manifest_ver: 0,
-    protected_sst_li: Vec::new(),
-    job_ext_li: vec![JobExtWire {
-      job_id: 4,
-      part_cnt: 1,
-      can_drop_tombstones: true,
-      mvcc_gc: Some((2, 500)),
-      ..JobExtWire::default()
-    }],
-    jobs: vec![JobWire {
-      id: 4,
-      state: CompactionJobState::Submitted as u8,
-      ..JobWire::default()
-    }],
-  };
-  let encoded = icode::encode(&body);
-  let old = wrap_acmp_frame_with_ver(8, 2, 50, 700, &encoded);
-  assert_eq!(
-    decode_record_detailed(&old),
-    Err(AcmpCorruptKind::PayloadDecode),
-    "truncated v8 body missing epoch_pending must be rejected"
-  );
-  let legacy = wrap_acmp_frame_with_ver(7, 2, 50, 700, &encoded);
-  assert_eq!(
-    decode_record_detailed(&legacy),
-    Err(AcmpCorruptKind::UnsupportedVersion {
-      expected: COMPACTIONS_VER,
-      actual: 7,
-    })
   );
   Ok(())
 }
@@ -409,26 +414,43 @@ fn df1_22_detailed_rejection_diagnostics() -> TestResult {
     })
   );
 
-  let mut bad_magic = vec![0_u8; HEADER_LEN];
-  bad_magic[..4].copy_from_slice(b"NOPE");
+  let valid = encode_record(&CompactionsRecord::default())?;
+  let bad_magic = wrap_acmp_frame_with(
+    *b"NOPE",
+    COMPACTIONS_VER,
+    INCOMPAT_CANONICAL_STRICT,
+    &valid[HEADER_LEN..],
+  );
   assert_eq!(
     decode_record_detailed(&bad_magic),
     Err(AcmpCorruptKind::InvalidMagic)
   );
 
-  let valid = encode_record(&CompactionsRecord::default())?;
-  let mut bad_crc = valid.clone();
-  bad_crc[8] ^= 0x40;
+  let mut bad_hdr_crc = valid.clone();
+  bad_hdr_crc[8] ^= 0x40;
   assert!(matches!(
-    decode_record_detailed(&bad_crc),
+    decode_record_detailed(&bad_hdr_crc),
     Err(AcmpCorruptKind::ChecksumMismatch { .. })
   ));
   assert!(matches!(
-    decode_record(&bad_crc),
+    decode_record(&bad_hdr_crc),
     Err(CompactErr::CorruptFormat)
   ));
 
-  let wrong_ver = wrap_acmp_frame_with_ver(COMPACTIONS_VER + 1, 0, 0, 0, &valid[HEADER_LEN..]);
+  let mut bad_body_crc = valid.clone();
+  let last = bad_body_crc.len() - 1;
+  bad_body_crc[last] ^= 0x01;
+  assert!(matches!(
+    decode_record_detailed(&bad_body_crc),
+    Err(AcmpCorruptKind::ChecksumMismatch { .. })
+  ));
+
+  let wrong_ver = wrap_acmp_frame_with(
+    COMPACTIONS_MAGIC,
+    COMPACTIONS_VER + 1,
+    INCOMPAT_CANONICAL_STRICT,
+    &valid[HEADER_LEN..],
+  );
   assert_eq!(
     decode_record_detailed(&wrong_ver),
     Err(AcmpCorruptKind::UnsupportedVersion {
@@ -441,7 +463,7 @@ fn df1_22_detailed_rejection_diagnostics() -> TestResult {
     Err(CompactErr::CorruptFormat)
   ));
 
-  let corrupt_body = wrap_acmp_frame(0, 0, 0, &[0xFF, 0xFF]);
+  let corrupt_body = wrap_acmp_frame(&[0xFF, 0xFF]);
   assert_eq!(
     decode_record_detailed(&corrupt_body),
     Err(AcmpCorruptKind::PayloadDecode)
@@ -454,7 +476,7 @@ fn df1_22_detailed_rejection_diagnostics() -> TestResult {
     }],
     ..CompactionsBodyWire::default()
   };
-  let bad_job_frame = wrap_acmp_frame(0, 0, 0, &icode::encode(&bad_job));
+  let bad_job_frame = wrap_acmp_frame(&icode::encode(&bad_job));
   assert_eq!(
     decode_record_detailed(&bad_job_frame),
     Err(AcmpCorruptKind::InvalidJobId)
@@ -475,7 +497,7 @@ fn df1_22_detailed_rejection_diagnostics() -> TestResult {
     }],
     ..CompactionsBodyWire::default()
   };
-  let bad_range_frame = wrap_acmp_frame(0, 0, 0, &icode::encode(&bad_range));
+  let bad_range_frame = wrap_acmp_frame(&icode::encode(&bad_range));
   assert_eq!(
     decode_record_detailed(&bad_range_frame),
     Err(AcmpCorruptKind::InvalidKeyRange)
@@ -484,5 +506,20 @@ fn df1_22_detailed_rejection_diagnostics() -> TestResult {
     decode_record(&bad_range_frame),
     Err(CompactErr::InvalidInput(_))
   ));
+
+  let bad_stats = CompactionsBodyWire {
+    output_stats_li: vec![OutputSstStatsWire {
+      sst_id: 1,
+      entry_cnt: 5,
+      tombstone_cnt: 6,
+      mvcc_tombstone_cnt: 0,
+    }],
+    ..CompactionsBodyWire::default()
+  };
+  let bad_stats_frame = wrap_acmp_frame(&icode::encode(&bad_stats));
+  assert_eq!(
+    decode_record_detailed(&bad_stats_frame),
+    Err(AcmpCorruptKind::InvalidOutputStats)
+  );
   Ok(())
 }

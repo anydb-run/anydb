@@ -4,23 +4,20 @@
 //! org_id, space_id)` arrive contiguously in the merge stream. Accounting therefore uses constant
 //! `O(1)` stack registers, zero hash maps, and zero extra disk I/O.
 
-use anydb_kv_compact_spi::map_obj_err;
+use anydb_kv_compact_spi::{
+  INCOMPAT_CANONICAL_STRICT, decode_anyframe, encode_anyframe, map_obj_err,
+};
 use anydb_spi_compact::{CompactErr, CompactResult};
 use anydb_spi_obj::ObjKey;
 use anydb_spi_type::JobId;
-use crc32c_simd::{TAG_TRAILER_LEN, seal_tagged_frame, verify_tagged_frame};
+use icode::{Decode, Encode};
 
 const ORD_SPACE_HEADER_LEN: usize = 18;
-/// Magic prefix of one `.ausg` bottommost usage report.
+/// Magic prefix of one `.ausg` bottommost usage report (`AnyFrame v1`).
 pub const USAGE_REPORT_MAGIC: [u8; 4] = *b"AUSG";
-/// Wire version of the `.ausg` bottommost usage report layout.
-pub const USAGE_REPORT_VER: u16 = 1;
-/// Fixed header length: magic, version, flags, job id and entry count.
-const USAGE_REPORT_HEADER_LEN: usize = 20;
-/// Fixed encoded width of one report entry: kind tag plus five `u64` fields.
-const USAGE_REPORT_ENTRY_LEN: usize = 41;
-/// Trailing Castagnoli CRC32C width.
-const USAGE_REPORT_CRC_LEN: usize = TAG_TRAILER_LEN;
+/// `AnyFrame v1` wire version of the `.ausg` bottommost usage report layout.
+pub const USAGE_REPORT_VER: u16 = 2;
+const MAX_USAGE_REPORT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Logical kind discriminator for a tenant space entry (`data` vs `meta`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,99 +255,79 @@ pub fn bottommost_usage_key(scope: &str, job_id: JobId) -> CompactResult<ObjKey>
   .map_err(map_obj_err)
 }
 
-/// Encodes one `.ausg` bottommost usage report, rejecting overflow past `u32::MAX` entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Encode, Decode)]
+struct SpaceUsageDeltaWire {
+  space_kind: u8,
+  org_id: u64,
+  space_id: u64,
+  data_byte: u64,
+  meta_byte: u64,
+  obj_cnt: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
+struct UsageReportWire {
+  job_id: u64,
+  delta_li: Vec<SpaceUsageDeltaWire>,
+}
+
+/// Encodes one `.ausg` bottommost usage report inside an `AnyFrame v1` + `icode` envelope.
 pub fn encode_bottommost_usage_report(
   job_id: JobId,
   deltas: &[SpaceUsageDelta],
 ) -> CompactResult<Vec<u8>> {
-  let cnt = u32::try_from(deltas.len())
+  let _cnt = u32::try_from(deltas.len())
     .map_err(|_| CompactErr::InvalidInput(Box::from("bottommost usage delta count overflow")))?;
-  let mut out = Vec::with_capacity(
-    USAGE_REPORT_HEADER_LEN + (cnt as usize) * USAGE_REPORT_ENTRY_LEN + USAGE_REPORT_CRC_LEN,
-  );
-  out.extend_from_slice(&USAGE_REPORT_MAGIC);
-  out.extend_from_slice(&USAGE_REPORT_VER.to_le_bytes());
-  out.extend_from_slice(&0_u16.to_le_bytes());
-  out.extend_from_slice(&job_id.get().to_le_bytes());
-  out.extend_from_slice(&cnt.to_le_bytes());
-  for d in deltas {
-    out.push(d.space.space_kind);
-    out.extend_from_slice(&d.space.org_id.to_le_bytes());
-    out.extend_from_slice(&d.space.space_id.to_le_bytes());
-    out.extend_from_slice(&d.data_byte.to_le_bytes());
-    out.extend_from_slice(&d.meta_byte.to_le_bytes());
-    out.extend_from_slice(&d.obj_cnt.to_le_bytes());
-  }
-  out.resize(out.len() + USAGE_REPORT_CRC_LEN, 0);
-  let sealed = seal_tagged_frame(&mut out);
-  debug_assert!(sealed);
-  Ok(out)
+  let delta_li = deltas
+    .iter()
+    .map(|d| SpaceUsageDeltaWire {
+      space_kind: d.space.space_kind,
+      org_id: d.space.org_id,
+      space_id: d.space.space_id,
+      data_byte: d.data_byte,
+      meta_byte: d.meta_byte,
+      obj_cnt: d.obj_cnt,
+    })
+    .collect();
+  let body = icode::encode(&UsageReportWire {
+    job_id: job_id.get(),
+    delta_li,
+  });
+  encode_anyframe(USAGE_REPORT_MAGIC, USAGE_REPORT_VER, &body).map_err(CompactErr::from)
 }
 
-/// Reads one little-endian integer of width `N` at `off`.
-pub(crate) fn read_le<const N: usize>(raw: &[u8], off: usize) -> CompactResult<[u8; N]> {
-  let end = off.checked_add(N).ok_or(CompactErr::CorruptFormat)?;
-  let slice = raw.get(off..end).ok_or(CompactErr::CorruptFormat)?;
-  slice.try_into().map_err(|_| CompactErr::CorruptFormat)
-}
-
-fn read_u16_le(raw: &[u8], off: usize) -> CompactResult<u16> {
-  Ok(u16::from_le_bytes(read_le(raw, off)?))
-}
-
-pub(crate) fn read_u32_le(raw: &[u8], off: usize) -> CompactResult<u32> {
-  Ok(u32::from_le_bytes(read_le(raw, off)?))
-}
-
-fn read_u64_le(raw: &[u8], off: usize) -> CompactResult<u64> {
-  Ok(u64::from_le_bytes(read_le(raw, off)?))
-}
-
-/// Decodes one `.ausg` bottommost usage report produced by
+/// Decodes one `AnyFrame v1` `.ausg` bottommost usage report produced by
 /// [`encode_bottommost_usage_report`].
 ///
 /// # Errors
 ///
-/// Returns [`CompactErr::CorruptFormat`] when the magic, version, flags, job identifier,
-/// payload length or trailing CRC32C checksum does not validate.
+/// Returns [`CompactErr::CorruptFormat`] when the `AnyFrame v1` header, unknown `incompat_flags`,
+/// version, job identifier, strict `icode::decode_exact` body, or checksum fails validation.
 pub fn decode_bottommost_usage_report(raw: &[u8]) -> CompactResult<(JobId, Vec<SpaceUsageDelta>)> {
-  if raw.len() < USAGE_REPORT_HEADER_LEN + USAGE_REPORT_CRC_LEN
-    || raw.get(..USAGE_REPORT_MAGIC.len()) != Some(&USAGE_REPORT_MAGIC[..])
-  {
-    return Err(CompactErr::CorruptFormat);
-  }
-  if read_u16_le(raw, 4)? != USAGE_REPORT_VER || read_u16_le(raw, 6)? != 0 {
-    return Err(CompactErr::CorruptFormat);
-  }
-  let job_id = JobId::new(read_u64_le(raw, 8)?).ok_or(CompactErr::CorruptFormat)?;
-  let cnt = read_u32_le(raw, 16)? as usize;
-  let body_end = cnt
-    .checked_mul(USAGE_REPORT_ENTRY_LEN)
-    .and_then(|len| len.checked_add(USAGE_REPORT_HEADER_LEN))
-    .ok_or(CompactErr::CorruptFormat)?;
-  let total_len = body_end
-    .checked_add(USAGE_REPORT_CRC_LEN)
-    .ok_or(CompactErr::CorruptFormat)?;
-  if raw.len() != total_len {
-    return Err(CompactErr::CorruptFormat);
-  }
-  if verify_tagged_frame(raw).is_none() {
-    return Err(CompactErr::CorruptFormat);
-  }
-  let mut out = Vec::with_capacity(cnt);
-  for idx in 0..cnt {
-    let off = USAGE_REPORT_HEADER_LEN + idx * USAGE_REPORT_ENTRY_LEN;
-    let space_kind = *raw.get(off).ok_or(CompactErr::CorruptFormat)?;
-    out.push(SpaceUsageDelta {
+  let frame = decode_anyframe(
+    raw,
+    USAGE_REPORT_MAGIC,
+    USAGE_REPORT_VER,
+    INCOMPAT_CANONICAL_STRICT,
+    MAX_USAGE_REPORT_BYTES,
+  )
+  .map_err(CompactErr::from)?;
+  let wire =
+    icode::decode_exact::<UsageReportWire>(frame.payload).map_err(|_| CompactErr::CorruptFormat)?;
+  let job_id = JobId::new(wire.job_id).ok_or(CompactErr::CorruptFormat)?;
+  let out = wire
+    .delta_li
+    .into_iter()
+    .map(|d| SpaceUsageDelta {
       space: SpaceKey {
-        space_kind,
-        org_id: read_u64_le(raw, off + 1)?,
-        space_id: read_u64_le(raw, off + 9)?,
+        space_kind: d.space_kind,
+        org_id: d.org_id,
+        space_id: d.space_id,
       },
-      data_byte: read_u64_le(raw, off + 17)?,
-      meta_byte: read_u64_le(raw, off + 25)?,
-      obj_cnt: read_u64_le(raw, off + 33)?,
-    });
-  }
+      data_byte: d.data_byte,
+      meta_byte: d.meta_byte,
+      obj_cnt: d.obj_cnt,
+    })
+    .collect();
   Ok((job_id, out))
 }

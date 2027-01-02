@@ -130,9 +130,6 @@ pub struct CompactStreamCfg<'a> {
   pub key_range: Option<&'a CompactionRange>,
 }
 
-/// Four-byte format magic shared with `anydb_kv_format` (`ASST`).
-pub const SST_MAGIC: [u8; 4] = anydb_kv_format::SST_MAGIC;
-
 fn map_fmt_err(err: anydb_kv_format::FormatErr) -> CompactErr {
   CompactErr::Internal(err.to_string().into())
 }

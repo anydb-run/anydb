@@ -16,7 +16,7 @@ use anydb_spi_compact::{
   PublishedManifestProof, SstId,
 };
 use anydb_spi_type::{Epoch, ShardId};
-use crc32c_simd::Crc32cHasher;
+use crc32c_simd::crc32c;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let waker = Waker::noop();
@@ -253,12 +253,12 @@ fn m06_acmp_v6_roundtrip_and_subtask_group_fencing() {
 }
 
 #[test]
-fn sf14_acmp_crc_covers_prefix_bytes_0_to_8_and_rejects_v5() {
+fn sf14_acmp_crc_covers_header_and_rejects_v5() {
   let rec = CompactionsRecord::default();
   let encoded = encode_record(&rec).unwrap();
   assert_eq!(decode_record(&encoded).unwrap(), rec);
 
-  // Flip bit inside raw[6..14] (compactor_epoch in 34B header) without updating CRC: MUST return CorruptFormat.
+  // Flip bit inside AnyFrame v1 header bytes without updating hdr_crc: MUST return CorruptFormat.
   let mut bitflip_hdr = encoded.clone();
   bitflip_hdr[6] ^= 0x01;
   assert!(matches!(
@@ -266,15 +266,12 @@ fn sf14_acmp_crc_covers_prefix_bytes_0_to_8_and_rejects_v5() {
     Err(CompactErr::CorruptFormat)
   ));
 
-  // Rewrite ver = 5 (legacy removed format) and recompute CRC over raw[0..30] + body:
+  // Rewrite ver = 5 (legacy removed format) and recompute AnyFrame v1 hdr_crc over bytes 0..20:
   // decode_record MUST reject v5 cleanly.
   let mut v5 = encoded;
   v5[4..6].copy_from_slice(&5_u16.to_le_bytes());
-  let mut hasher = Crc32cHasher::new();
-  hasher.update(&v5[..30]);
-  hasher.update(&v5[34..]);
-  let sum = hasher.finalize();
-  v5[30..34].copy_from_slice(&sum.to_le_bytes());
+  let sum = crc32c(&v5[..20]);
+  v5[20..24].copy_from_slice(&sum.to_le_bytes());
   assert!(matches!(decode_record(&v5), Err(CompactErr::CorruptFormat)));
 }
 

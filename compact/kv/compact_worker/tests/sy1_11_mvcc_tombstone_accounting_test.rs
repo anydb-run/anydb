@@ -153,7 +153,7 @@ fn worker_and_stream_account_0x00_and_0x02_tombstones_across_blocks() -> TestRes
     assert_eq!(rep1.tombstone_cnt, 42);
     assert_eq!(rep1.mvcc_tombstone_cnt, 41);
 
-    // 2. Non-bottommost via CompactionWorker persists exact stats to compact_spi out_meta.
+    // 2. Non-bottommost via CompactionWorker persists exact stats in compact_spi head.acmp.
     let job2 = store
       .plan_job_at_safe_point(
         PlanJobOpts {

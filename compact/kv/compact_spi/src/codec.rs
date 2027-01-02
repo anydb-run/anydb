@@ -1,11 +1,5 @@
-//! Explicit versioned binary codec for `.compactions` CAS objects (`ACMP`, `COMPACTIONS_VER = 8`)
-//! using `crc32c_simd` and `icode`.
-//!
-//! Header layout (`34` bytes, big-picture wire frame without dead `flags` bytes):
-//! `magic(4) | ver(2) | compactor_epoch(8) | manifest_ver(8) | min_l0_ulid_ms(8) | crc32c(4)`
-//!
-//! Persisting `compactor_epoch`, `manifest_ver`, `min_l0_ulid_ms`, and extended subcompaction
-//! metadata directly inside the Castagnoli CRC32C envelope guarantees atomic CAS consistency.
+//! Unified `AnyFrame v1` + strict `icode::decode_exact` codec for `.compactions` CAS objects
+//! (`ACMP`, `COMPACTIONS_VER = 9`).
 
 use core::{
   fmt::{Display, Formatter, Result as FmtResult},
@@ -19,58 +13,28 @@ use anydb_spi_compact::{
   CompactionManifestFence, GcWatermark, SstId,
 };
 use anydb_spi_type::{Epoch, JobId, ShardId};
-use crc32c_simd::Crc32cHasher;
 use icode::{Decode, Encode};
-use zerocopy::{
-  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
-  byteorder::little_endian::{U16, U32, U64},
-};
 
-use crate::subtask::{CompactionRange, JobExtMeta, JobTierSpec, SubcompactionCheckpoint};
+use crate::{
+  frame::{
+    ANYFRAME_HDR_LEN, FrameError, INCOMPAT_CANONICAL_STRICT, decode_anyframe, encode_anyframe,
+  },
+  subtask::{CompactionRange, JobExtMeta, JobTierSpec, SubcompactionCheckpoint},
+};
 
 /// Four-byte format magic for `.compactions` objects.
 pub const COMPACTIONS_MAGIC: [u8; 4] = *b"ACMP";
-/// Supported binary format version (`crc32c_simd` + `icode` payload with subcompaction metadata).
-pub const COMPACTIONS_VER: u16 = 8;
-/// Fixed `.compactions` CAS header length in bytes (no dead `flags` field).
-pub const HEADER_LEN: usize = 34;
+/// Supported `AnyFrame v1` format version for `.compactions` CAS bodies.
+pub const COMPACTIONS_VER: u16 = 9;
+/// Fixed `AnyFrame v1` header length in bytes.
+pub const HEADER_LEN: usize = ANYFRAME_HDR_LEN;
 
-const HEADER_CRC_COVER: usize = 30;
+const MAX_ACMP_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 const _: () = {
   assert!(size_of::<SstId>() == size_of::<u64>());
   assert!(align_of::<SstId>() == align_of::<u64>());
 };
-
-/// Fixed 34-byte `.compactions` CAS header layout (`magic | ver | epoch | manifest_ver | min_l0_ulid_ms | crc32c`).
-#[derive(
-  Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
-)]
-#[repr(C)]
-struct AcmpHeader {
-  magic: [u8; 4],
-  ver: U16,
-  compactor_epoch: U64,
-  manifest_ver: U64,
-  min_l0_ulid_ms: U64,
-  crc32c: U32,
-}
-
-const _: () = assert!(size_of::<AcmpHeader>() == HEADER_LEN);
-
-impl AcmpHeader {
-  #[inline]
-  const fn new(fence: CompactionManifestFence) -> Self {
-    Self {
-      magic: COMPACTIONS_MAGIC,
-      ver: U16::new(COMPACTIONS_VER),
-      compactor_epoch: U64::new(fence.compactor_epoch.0),
-      manifest_ver: U64::new(fence.manifest_ver),
-      min_l0_ulid_ms: U64::new(fence.min_l0_ulid_ms),
-      crc32c: U32::ZERO,
-    }
-  }
-}
 
 #[inline]
 const fn sst_slice_as_u64(s: &[SstId]) -> &[u64] {
@@ -82,7 +46,7 @@ const fn sst_slice_as_u64(s: &[SstId]) -> &[u64] {
 /// Detailed reason explaining why decoding an `ACMP` CAS frame failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AcmpCorruptKind {
-  /// Input buffer is shorter than [`HEADER_LEN`].
+  /// Input buffer is shorter than [`HEADER_LEN`] or declared `payload_len`.
   TruncatedHeader {
     /// Minimum header size required (`HEADER_LEN`).
     need: usize,
@@ -91,20 +55,22 @@ pub enum AcmpCorruptKind {
   },
   /// Leading four bytes do not match [`COMPACTIONS_MAGIC`].
   InvalidMagic,
-  /// Castagnoli CRC32C check over header prefix and `icode` body failed.
+  /// Castagnoli CRC32C check over header or payload failed.
   ChecksumMismatch {
-    /// Stored checksum in header bytes `30..34`.
+    /// Stored checksum in `AnyFrame v1` header.
     expected: u32,
-    /// Computed checksum over bytes `0..30` concatenated with body.
+    /// Computed CRC32C checksum.
     actual: u32,
   },
   /// Header version field does not match [`COMPACTIONS_VER`].
   UnsupportedVersion {
     /// Expected version ([`COMPACTIONS_VER`]).
     expected: u16,
-    /// Actual version recorded in header bytes `4..6`.
+    /// Actual version recorded in header.
     actual: u16,
   },
+  /// `AnyFrame v1` header invariants, unknown `incompat_flags`, or trailing bytes rejected.
+  InvalidFrame,
   /// `icode` body deserialization failed or exceeded limits.
   PayloadDecode,
   /// The head is reserved for a recoverable handover to this epoch.
@@ -117,6 +83,8 @@ pub enum AcmpCorruptKind {
   InvalidKeyRange,
   /// Decoded tier spec carried an unrecognized compression, filter, or key-domain tag.
   InvalidTierTag,
+  /// Decoded output SST stats carried an invalid `SstId` or inconsistent tombstone counts.
+  InvalidOutputStats,
 }
 
 impl Display for AcmpCorruptKind {
@@ -138,12 +106,14 @@ impl Display for AcmpCorruptKind {
           "unsupported ACMP version: expected {expected}, got {actual}"
         )
       }
+      Self::InvalidFrame => f.write_str("invalid ACMP AnyFrame v1 envelope"),
       Self::EpochTransition(epoch) => write!(f, "ACMP epoch {} transition pending", epoch.0),
       Self::PayloadDecode => f.write_str("corrupt ACMP icode payload"),
       Self::InvalidJobId => f.write_str("invalid zero JobId in ACMP record"),
       Self::InvalidJobState(tag) => write!(f, "invalid job state tag {tag} in ACMP record"),
       Self::InvalidKeyRange => f.write_str("invalid key range in ACMP job extension"),
       Self::InvalidTierTag => f.write_str("invalid tier spec tag in ACMP job extension"),
+      Self::InvalidOutputStats => f.write_str("invalid output SST stats in ACMP record"),
     }
   }
 }
@@ -155,7 +125,9 @@ impl AcmpCorruptKind {
       | Self::InvalidMagic
       | Self::ChecksumMismatch { .. }
       | Self::UnsupportedVersion { .. }
-      | Self::PayloadDecode => CompactErr::CorruptFormat,
+      | Self::InvalidFrame
+      | Self::PayloadDecode
+      | Self::InvalidOutputStats => CompactErr::CorruptFormat,
       Self::EpochTransition(_) => CompactErr::Unavailable(self.to_string().into()),
       Self::InvalidJobId
       | Self::InvalidJobState(_)
@@ -256,6 +228,32 @@ pub struct LevelSstWire {
   pub sst_id: u64,
 }
 
+/// Named `icode` wire representation of persisted output SST entry/tombstone counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Encode, Decode)]
+pub struct OutputSstStatsWire {
+  /// Output SST numeric identifier.
+  pub sst_id: u64,
+  /// Total entries written into the output SST.
+  pub entry_cnt: u64,
+  /// Total physical + logical tombstones in the output SST.
+  pub tombstone_cnt: u64,
+  /// Logical MVCC tombstones (`0x00`/`0x02`) in the output SST.
+  pub mvcc_tombstone_cnt: u64,
+}
+
+/// Persisted output SST entry and tombstone counts embedded in [`CompactionsRecord`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OutputSstStatsMeta {
+  /// Output SST identifier.
+  pub sst_id: SstId,
+  /// Total entries written into the output SST.
+  pub entry_cnt: u64,
+  /// Total physical + logical tombstones in the output SST.
+  pub tombstone_cnt: u64,
+  /// Logical MVCC tombstones (`0x00`/`0x02`) in the output SST.
+  pub mvcc_tombstone_cnt: u64,
+}
+
 /// Named `icode` wire representation of [`JobExtMeta`] requiring full-field decoding.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
 pub struct JobExtWire {
@@ -346,6 +344,12 @@ struct JobWireView<'a> {
 /// Named `icode` root payload for [`COMPACTIONS_VER`] `.compactions` CAS bodies.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
 pub struct CompactionsBodyWire {
+  /// Authoritative compactor epoch bound to this head.
+  pub compactor_epoch: u64,
+  /// Manifest edit sequence fence bound to this head.
+  pub manifest_ver: u64,
+  /// Monotonic L0 ULID millisecond fence bound to this head.
+  pub min_l0_ulid_ms: u64,
   /// Monotonic coordinator CAS state version.
   pub version: u64,
   /// Next job ID sequence counter.
@@ -364,12 +368,17 @@ pub struct CompactionsBodyWire {
   pub jobs: Vec<JobWire>,
   /// Extended subcompaction and tier metadata entries.
   pub job_ext_li: Vec<JobExtWire>,
+  /// In-flight output SST tombstone accounting entries.
+  pub output_stats_li: Vec<OutputSstStatsWire>,
   /// The header epoch is reserved but not yet published to workers.
   pub epoch_pending: bool,
 }
 
 #[derive(Encode)]
 struct CompactionsBodyWireView<'a> {
+  compactor_epoch: u64,
+  manifest_ver: u64,
+  min_l0_ulid_ms: u64,
   version: u64,
   next_job_id: u64,
   next_sst_id: u64,
@@ -379,14 +388,15 @@ struct CompactionsBodyWireView<'a> {
   protected_sst_li: &'a [u64],
   jobs: Vec<JobWireView<'a>>,
   job_ext_li: Vec<JobExtWireView<'a>>,
+  output_stats_li: Vec<OutputSstStatsWire>,
   epoch_pending: bool,
 }
 
 /// Persisted `.compactions` CAS record combining [`CompactState`], SST pins, monotonic IDs, and
-/// subcompaction/tier metadata.
+/// subcompaction/tier/output-stats metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionsRecord {
-  /// Authoritative SPI coordinator state (including header fence fields).
+  /// Authoritative SPI coordinator state (including fence fields).
   pub state: CompactState,
   /// Explicit SST pins protected from garbage collection.
   pub protected_sst_li: Vec<SstId>,
@@ -396,6 +406,8 @@ pub struct CompactionsRecord {
   pub next_group_id: u64,
   /// Per-job extended metadata (range bounds, tier spec, incremental checkpoints).
   pub job_ext_li: Vec<JobExtMeta>,
+  /// Per-output SST entry/tombstone counts pending Manifest publish.
+  pub output_stats_li: Vec<OutputSstStatsMeta>,
 }
 
 impl Default for CompactionsRecord {
@@ -406,11 +418,12 @@ impl Default for CompactionsRecord {
       next_sst_id: 1,
       next_group_id: 1,
       job_ext_li: Vec::new(),
+      output_stats_li: Vec::new(),
     }
   }
 }
 
-/// Encodes `state` into an `ACMP` CAS payload with header fence fields.
+/// Encodes `state` into an `ACMP` CAS payload.
 pub fn encode_state(state: &CompactState) -> CompactResult<Vec<u8>> {
   let rec = CompactionsRecord {
     state: state.clone(),
@@ -419,7 +432,7 @@ pub fn encode_state(state: &CompactState) -> CompactResult<Vec<u8>> {
   encode_record(&rec)
 }
 
-/// Encodes a full [`CompactionsRecord`] into an `ACMP` CAS payload via `icode` and `crc32c_simd`.
+/// Encodes a full [`CompactionsRecord`] into an `ACMP` `AnyFrame v1` envelope via `icode`.
 pub fn encode_record(rec: &CompactionsRecord) -> CompactResult<Vec<u8>> {
   encode_head(rec, false)
 }
@@ -501,7 +514,21 @@ pub(crate) fn encode_head(rec: &CompactionsRecord, epoch_pending: bool) -> Compa
     })
     .collect();
 
+  let output_stats_li: Vec<OutputSstStatsWire> = rec
+    .output_stats_li
+    .iter()
+    .map(|s| OutputSstStatsWire {
+      sst_id: s.sst_id.0,
+      entry_cnt: s.entry_cnt,
+      tombstone_cnt: s.tombstone_cnt,
+      mvcc_tombstone_cnt: s.mvcc_tombstone_cnt,
+    })
+    .collect();
+
   let wire = CompactionsBodyWireView {
+    compactor_epoch: state.manifest_fence.compactor_epoch.0,
+    manifest_ver: state.manifest_fence.manifest_ver,
+    min_l0_ulid_ms: state.manifest_fence.min_l0_ulid_ms,
     version: state.version,
     next_job_id: state.next_job_id,
     next_sst_id: rec.next_sst_id.max(1),
@@ -511,20 +538,11 @@ pub(crate) fn encode_head(rec: &CompactionsRecord, epoch_pending: bool) -> Compa
     protected_sst_li: sst_slice_as_u64(&rec.protected_sst_li),
     jobs,
     job_ext_li,
+    output_stats_li,
     epoch_pending,
   };
   let body = icode::encode(&wire);
-  let mut hdr = AcmpHeader::new(state.manifest_fence);
-
-  let mut hasher = Crc32cHasher::new();
-  hasher.update(&hdr.as_bytes()[..HEADER_CRC_COVER]);
-  hasher.update(&body);
-  hdr.crc32c = U32::new(hasher.finalize());
-
-  let mut out = Vec::with_capacity(HEADER_LEN + body.len());
-  out.extend_from_slice(hdr.as_bytes());
-  out.extend_from_slice(&body);
-  Ok(out)
+  encode_anyframe(COMPACTIONS_MAGIC, COMPACTIONS_VER, &body).map_err(CompactErr::from)
 }
 
 /// Decodes and verifies an `ACMP` CAS payload into [`CompactState`].
@@ -562,46 +580,45 @@ pub fn decode_record_detailed(raw: &[u8]) -> Result<CompactionsRecord, AcmpCorru
   Ok(rec)
 }
 
-fn decode_frame(raw: &[u8]) -> Result<(CompactionsRecord, bool), AcmpCorruptKind> {
-  let Ok((hdr, body)) = AcmpHeader::ref_from_prefix(raw) else {
-    return Err(AcmpCorruptKind::TruncatedHeader {
+fn map_frame_err(raw_len: usize, err: FrameError) -> AcmpCorruptKind {
+  match err {
+    FrameError::Truncated => AcmpCorruptKind::TruncatedHeader {
       need: HEADER_LEN,
-      got: raw.len(),
-    });
-  };
-  if hdr.magic != COMPACTIONS_MAGIC {
-    return Err(AcmpCorruptKind::InvalidMagic);
+      got: raw_len,
+    },
+    FrameError::MagicMismatch => AcmpCorruptKind::InvalidMagic,
+    FrameError::HeaderChecksumMismatch { expected, actual }
+    | FrameError::PayloadChecksumMismatch { expected, actual } => {
+      AcmpCorruptKind::ChecksumMismatch { expected, actual }
+    }
+    FrameError::UnsupportedVersion { expected, actual } => {
+      AcmpCorruptKind::UnsupportedVersion { expected, actual }
+    }
+    FrameError::UnknownIncompatFlags(_)
+    | FrameError::InvalidHeader
+    | FrameError::TrailingBytes
+    | FrameError::PayloadTooLarge => AcmpCorruptKind::InvalidFrame,
   }
-  let expected_crc = hdr.crc32c.get();
+}
 
-  let mut hasher = Crc32cHasher::new();
-  hasher.update(&hdr.as_bytes()[..HEADER_CRC_COVER]);
-  hasher.update(body);
-  let actual_crc = hasher.finalize();
-  if actual_crc != expected_crc {
-    return Err(AcmpCorruptKind::ChecksumMismatch {
-      expected: expected_crc,
-      actual: actual_crc,
-    });
-  }
+fn decode_frame(raw: &[u8]) -> Result<(CompactionsRecord, bool), AcmpCorruptKind> {
+  let frame = decode_anyframe(
+    raw,
+    COMPACTIONS_MAGIC,
+    COMPACTIONS_VER,
+    INCOMPAT_CANONICAL_STRICT,
+    MAX_ACMP_PAYLOAD_BYTES,
+  )
+  .map_err(|err| map_frame_err(raw.len(), err))?;
 
-  let ver = hdr.ver.get();
-  if ver != COMPACTIONS_VER {
-    return Err(AcmpCorruptKind::UnsupportedVersion {
-      expected: COMPACTIONS_VER,
-      actual: ver,
-    });
-  }
-  let compactor_epoch = Epoch(hdr.compactor_epoch.get());
-  let manifest_ver = hdr.manifest_ver.get();
-  let min_l0_ulid_ms = hdr.min_l0_ulid_ms.get();
+  let wire = icode::decode_exact::<CompactionsBodyWire>(frame.payload)
+    .map_err(|_| AcmpCorruptKind::PayloadDecode)?;
 
-  let wire =
-    icode::decode_exact::<CompactionsBodyWire>(body).map_err(|_| AcmpCorruptKind::PayloadDecode)?;
-
+  let compactor_epoch = Epoch(wire.compactor_epoch);
   let protected_sst_li: Vec<SstId> = wire.protected_sst_li.into_iter().map(SstId).collect();
   let job_li = decode_jobs(wire.jobs)?;
   let job_ext_li = decode_ext_li(wire.job_ext_li)?;
+  let output_stats_li = decode_output_stats(wire.output_stats_li)?;
 
   let rec = CompactionsRecord {
     state: CompactState {
@@ -609,8 +626,8 @@ fn decode_frame(raw: &[u8]) -> Result<(CompactionsRecord, bool), AcmpCorruptKind
       epoch: compactor_epoch,
       manifest_fence: CompactionManifestFence {
         compactor_epoch,
-        manifest_ver,
-        min_l0_ulid_ms,
+        manifest_ver: wire.manifest_ver,
+        min_l0_ulid_ms: wire.min_l0_ulid_ms,
       },
       next_job_id: wire.next_job_id,
       job_li,
@@ -623,8 +640,27 @@ fn decode_frame(raw: &[u8]) -> Result<(CompactionsRecord, bool), AcmpCorruptKind
     next_sst_id: wire.next_sst_id.max(1),
     next_group_id: wire.next_group_id.max(1),
     job_ext_li,
+    output_stats_li,
   };
   Ok((rec, wire.epoch_pending))
+}
+
+fn decode_output_stats(
+  raw: Vec<OutputSstStatsWire>,
+) -> Result<Vec<OutputSstStatsMeta>, AcmpCorruptKind> {
+  let mut out = Vec::with_capacity(raw.len());
+  for s in raw {
+    if s.sst_id == 0 || s.tombstone_cnt > s.entry_cnt || s.mvcc_tombstone_cnt > s.tombstone_cnt {
+      return Err(AcmpCorruptKind::InvalidOutputStats);
+    }
+    out.push(OutputSstStatsMeta {
+      sst_id: SstId(s.sst_id),
+      entry_cnt: s.entry_cnt,
+      tombstone_cnt: s.tombstone_cnt,
+      mvcc_tombstone_cnt: s.mvcc_tombstone_cnt,
+    });
+  }
+  Ok(out)
 }
 
 fn decode_jobs(jobs_raw: Vec<JobWire>) -> Result<Vec<CompactionJob>, AcmpCorruptKind> {

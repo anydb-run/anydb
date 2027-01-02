@@ -585,7 +585,8 @@ fn gv6_55_gc_pending_single_pass_bound_and_roundtrip() -> TestResult {
       .await?
       .data;
     assert!(pending_bytes.len() <= 256 * 1024);
-    assert_eq!(pending_bytes.len(), 12 + 16_383 * 16);
+    assert_eq!(&pending_bytes[..4], b"AGCP");
+    assert_eq!(u16::from_le_bytes([pending_bytes[4], pending_bytes[5]]), 1);
 
     // Fresh tracker after simulated restart must hydrate the bounded entries and reclaim them.
     let mut restarted = ScopeGcTracker::new(20_000).with_scope_quota(20_000);
@@ -594,6 +595,33 @@ fn gv6_55_gc_pending_single_pass_bound_and_roundtrip() -> TestResult {
       .await?
       .ok_or("missing round 2 report")?;
     assert!(!rep2.deleted_sst_li.is_empty());
+
+    // Corrupting gc_pending.acmp with an unknown incompat_flags bit or trailing bytes must fail cleanly.
+    let pending_key = ObjKey::parse(&format!("compactions/{scope}/gc_pending.acmp"))?;
+    let mut bad_incompat = pending_bytes.clone();
+    bad_incompat[10..12].copy_from_slice(
+      &(anydb_kv_compact_spi::INCOMPAT_CANONICAL_STRICT | (1 << 11)).to_le_bytes(),
+    );
+    let hdr_crc = crc32c_simd::crc32c(&bad_incompat[..20]);
+    bad_incompat[20..24].copy_from_slice(&hdr_crc.to_le_bytes());
+    obj
+      .put(&pending_key, &bad_incompat, PutCond::overwrite())
+      .await?;
+    let mut bad_tracker = ScopeGcTracker::default();
+    assert!(matches!(
+      gc.sweep_scope_if_manifest(700, 500, &mut bad_tracker).await,
+      Err(anydb_spi_compact::CompactErr::CorruptFormat)
+    ));
+
+    let mut trailing = pending_bytes;
+    trailing.push(0x42);
+    obj
+      .put(&pending_key, &trailing, PutCond::overwrite())
+      .await?;
+    assert!(matches!(
+      gc.sweep_scope_if_manifest(700, 500, &mut bad_tracker).await,
+      Err(anydb_spi_compact::CompactErr::CorruptFormat)
+    ));
     Ok(())
   }))
 }

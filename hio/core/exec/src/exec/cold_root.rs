@@ -422,7 +422,6 @@ impl Drop for RootWake {
 #[cfg(all(feature = "test-support", feature = "std"))]
 #[doc(hidden)]
 pub mod __test_exec {
-  use alloc::sync::Arc;
   use core::{sync::atomic::Ordering, task::Waker};
 
   use hio_trait::RemoteWake;
@@ -465,6 +464,4 @@ pub mod __test_exec {
       super::ESCAPE_RECLAIM_THRESHOLD as usize
     }
   }
-
-  pub fn drop_arc_root<W: RemoteWake>(_w: Arc<W>) {}
 }

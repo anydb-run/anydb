@@ -59,11 +59,10 @@ unsafe impl LinkTarget for Waiter {
   const NODE_OFFSET: usize = offset_of!(Waiter, node);
 }
 
-#[expect(
-  clippy::disallowed_macros,
-  reason = "the example prints its progress to stdout"
-)]
+use std::io::{Write, stdout};
+
 fn main() {
+  let mut out = stdout().lock();
   // Intrusive chain: pinned waiters push at the tail, the guard drains them in
   // FIFO order, and its drop unlinks the sentinel.
   let waiter_li: Vec<Pin<Box<Waiter>>> = (0..3).map(|id| Box::pin(Waiter::new(id))).collect();
@@ -88,7 +87,8 @@ fn main() {
   drop(guard);
   assert_eq!(order_li, [0_u32, 1, 2]);
   assert!(list.borrow().is_empty());
-  println!("drained waiter order: {order_li:?}");
+  // reason: example stdout output
+  let _ = writeln!(out, "drained waiter order: {order_li:?}");
 
   // In-flight slot: the standalone slot shows `arm`; the paged slab hands out a
   // generation-guarded key and reclaims a fully free page.
@@ -110,7 +110,8 @@ fn main() {
     assert_eq!(slot.take_result(), Some((42, 0)));
   }
   assert!(slab.free(key));
-  println!("slab slot: idx={} gen={}", key.idx, key.r#gen);
+  // reason: example stdout output
+  let _ = writeln!(out, "slab slot: idx={} gen={}", key.idx, key.r#gen);
 
   // A dropped future hands over a payload larger than the inline buffer. The
   // slot boxes it and releases it only when the kernel completion arrives.
@@ -128,7 +129,8 @@ fn main() {
   }
   assert!(orphan_dropped.get());
   assert!(slab.free(key));
-  println!("orphan release deferred to completion");
+  // reason: example stdout output
+  let _ = writeln!(out, "orphan release deferred to completion");
 
   let mut key_li = Vec::new();
   for _ in 0..=SLOT_PER_PAGE {
@@ -146,7 +148,9 @@ fn main() {
   let key = slab.alloc(5, 0);
   assert!(key.r#gen >= 2);
   assert!(slab.free(key));
-  println!(
+  // reason: example stdout output
+  let _ = writeln!(
+    out,
     "slab reclaimed {reclaimed} page, gen floor raised to {}",
     slab.gen_floor(),
   );

@@ -174,22 +174,21 @@ fn forged_cursors_stay_within_capacity() {
 }
 
 #[cfg(not(miri))]
-#[expect(
-  clippy::cast_ptr_alignment,
-  reason = "the `cap` field is 4-byte aligned inside the 128-byte aligned region"
-)]
 fn flip_cap_thread(
   base_addr: usize,
   legal: u32,
   amplified: u32,
 ) -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
-  let cap_off = core::mem::offset_of!(ShmRingHdr, cap);
+  const CAP_OFF: usize = core::mem::offset_of!(ShmRingHdr, cap);
+  const _: () = assert!(CAP_OFF.is_multiple_of(core::mem::align_of::<AtomicU32>()));
   let stop = Arc::new(AtomicBool::new(false));
   let handle = {
     let stop = Arc::clone(&stop);
     thread::spawn(move || {
-      // SAFETY: `cap` is a 4-byte `u32` field at `cap_off` inside the live mapping.
-      let cap = unsafe { &*((base_addr as *const u8).add(cap_off).cast::<AtomicU32>()) };
+      // SAFETY: `cap` is a 4-byte `u32` field at `CAP_OFF` inside the 128-byte aligned mapping.
+      let cap = unsafe {
+        &*(base_addr as *const AtomicU32).add(CAP_OFF / core::mem::size_of::<AtomicU32>())
+      };
       let mut amplified_now = false;
       while !stop.load(Ordering::Relaxed) {
         cap.store(

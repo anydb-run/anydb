@@ -2,22 +2,22 @@
 
 use std::{collections::BTreeSet, rc::Rc};
 
-use anydb_kv_compact_spi::map_obj_err;
+use anydb_kv_compact_spi::{
+  ANYFRAME_HDR_LEN, INCOMPAT_CANONICAL_STRICT, decode_anyframe, encode_anyframe, map_obj_err,
+};
 use anydb_spi_compact::{CompactErr, CompactResult, SstId};
 use anydb_spi_obj::{CodecKind, DeleteCond, ObjErr, ObjKey, ObjStore, PutCond};
 use anydb_spi_type::Epoch;
-use crc32c_simd::crc32c;
+use icode::{Decode, Encode};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use crate::usage_acc::{read_le, read_u32_le};
-
 const GC_PENDING_MAGIC: [u8; 4] = *b"AGCP";
+const GC_PENDING_VER: u16 = 1;
 
 const GC_PENDING_MAX_BYTES: usize = 256 * 1024;
-const GC_PENDING_HDR_LEN: usize = 12;
 const GC_PENDING_ENTRY_LEN: usize = 16;
 const GC_PENDING_MAX_ENTRIES: usize =
-  (GC_PENDING_MAX_BYTES - GC_PENDING_HDR_LEN) / GC_PENDING_ENTRY_LEN;
+  (GC_PENDING_MAX_BYTES - ANYFRAME_HDR_LEN) / GC_PENDING_ENTRY_LEN;
 pub(crate) const DEFAULT_GC_MAX_ENTRIES: usize = 65_536;
 pub(crate) const DEFAULT_GC_SCOPE_QUOTA: usize = 4_096;
 
@@ -445,46 +445,74 @@ pub(crate) fn gc_pending_key(scope: &str) -> CompactResult<ObjKey> {
   ObjKey::parse(&format!("compactions/{scope}/gc_pending.acmp")).map_err(map_obj_err)
 }
 
-fn encode_gc_pending_bounded(entries: &[(u64, u64)]) -> Vec<u8> {
-  let take_cnt = entries.len().min(GC_PENDING_MAX_ENTRIES);
-  let body_len = 4 + take_cnt * GC_PENDING_ENTRY_LEN;
-  let mut out = Vec::with_capacity(8 + body_len);
-  out.extend_from_slice(&GC_PENDING_MAGIC);
-  out.extend_from_slice(&0_u32.to_le_bytes());
-  out.extend_from_slice(&(take_cnt as u32).to_le_bytes());
-  for &(id, first_seen_ms) in &entries[..take_cnt] {
-    out.extend_from_slice(&id.to_le_bytes());
-    out.extend_from_slice(&first_seen_ms.to_le_bytes());
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Encode, Decode)]
+struct GcPendingEntryWire {
+  sst_id: u64,
+  first_seen_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
+struct GcPendingWire {
+  entry_li: Vec<GcPendingEntryWire>,
+}
+
+#[derive(Encode)]
+struct GcPendingWireView<'a> {
+  entry_li: &'a [GcPendingEntryWire],
+}
+
+fn encode_gc_pending_slice(entries: &[GcPendingEntryWire]) -> CompactResult<Vec<u8>> {
+  let body = icode::encode(&GcPendingWireView { entry_li: entries });
+  encode_anyframe(GC_PENDING_MAGIC, GC_PENDING_VER, &body).map_err(CompactErr::from)
+}
+
+fn encode_gc_pending_bounded(entries: &[(u64, u64)]) -> CompactResult<Vec<u8>> {
+  let cap = entries.len().min(GC_PENDING_MAX_ENTRIES);
+  let wire_li: Vec<GcPendingEntryWire> = entries[..cap]
+    .iter()
+    .map(|&(sst_id, first_seen_ms)| GcPendingEntryWire {
+      sst_id,
+      first_seen_ms,
+    })
+    .collect();
+  let frame = encode_gc_pending_slice(&wire_li)?;
+  if frame.len() <= GC_PENDING_MAX_BYTES {
+    return Ok(frame);
   }
-  let sum = crc32c(&out[8..]);
-  out[4..8].copy_from_slice(&sum.to_le_bytes());
-  out
+  let mut lo = 0_usize;
+  let mut hi = wire_li.len();
+  let mut best = encode_gc_pending_slice(&[])?;
+  while lo < hi {
+    let mid = lo + (hi - lo).div_ceil(2);
+    let cand = encode_gc_pending_slice(&wire_li[..mid])?;
+    if cand.len() <= GC_PENDING_MAX_BYTES {
+      best = cand;
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  Ok(best)
 }
 
 fn decode_gc_pending(raw: &[u8]) -> CompactResult<Vec<(u64, u64)>> {
-  if raw.len() < GC_PENDING_HDR_LEN || read_le::<4>(raw, 0)? != GC_PENDING_MAGIC {
-    return Err(CompactErr::CorruptFormat);
-  }
-  let expected = read_u32_le(raw, 4)?;
-  if crc32c(&raw[8..]) != expected {
-    return Err(CompactErr::CorruptFormat);
-  }
-  let cnt = read_u32_le(raw, 8)? as usize;
-  let expected_len = cnt
-    .checked_mul(GC_PENDING_ENTRY_LEN)
-    .and_then(|n| n.checked_add(GC_PENDING_HDR_LEN))
-    .ok_or(CompactErr::CorruptFormat)?;
-  if raw.len() != expected_len {
-    return Err(CompactErr::CorruptFormat);
-  }
-  let mut out = Vec::with_capacity(cnt);
-  for idx in 0..cnt {
-    let off = GC_PENDING_HDR_LEN + idx * GC_PENDING_ENTRY_LEN;
-    let id = u64::from_le_bytes(read_le::<8>(raw, off)?);
-    let ts = u64::from_le_bytes(read_le::<8>(raw, off + 8)?);
-    out.push((id, ts));
-  }
-  Ok(out)
+  let frame = decode_anyframe(
+    raw,
+    GC_PENDING_MAGIC,
+    GC_PENDING_VER,
+    INCOMPAT_CANONICAL_STRICT,
+    GC_PENDING_MAX_BYTES,
+  )
+  .map_err(CompactErr::from)?;
+  let wire =
+    icode::decode_exact::<GcPendingWire>(frame.payload).map_err(|_| CompactErr::CorruptFormat)?;
+  Ok(
+    wire
+      .entry_li
+      .into_iter()
+      .map(|e| (e.sst_id, e.first_seen_ms))
+      .collect(),
+  )
 }
 
 pub(crate) async fn load_gc_pending<O: ObjStore>(
@@ -522,7 +550,7 @@ pub(crate) async fn sync_gc_pending<O: ObjStore>(
   if tracker.persisted_gens.get(scope).copied() == Some(dirty_gen) {
     return Ok(());
   }
-  let bytes = encode_gc_pending_bounded(&entries);
+  let bytes = encode_gc_pending_bounded(&entries)?;
   let cond = PutCond::fence(fence_scope, compactor_epoch).with_codec(CodecKind::Raw);
   let _ = obj.put(&key, &bytes, cond).await.map_err(map_obj_err)?;
   tracker.persisted_gens.insert(Rc::from(scope), dirty_gen);

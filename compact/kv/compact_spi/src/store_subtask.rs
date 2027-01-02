@@ -638,6 +638,7 @@ pub(crate) fn prune_terminal_records(
     next_sst_id: rec.next_sst_id,
     next_group_id: rec.next_group_id,
     job_ext_li: evicted_ext,
+    output_stats_li: Vec::new(),
   };
   Some((max_ts_ms, evicted_rec))
 }
