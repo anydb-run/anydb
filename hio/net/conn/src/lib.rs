@@ -48,5 +48,8 @@ pub use self::{
     ProtocolServer, RunOutcome, classify_flush, classify_handled, install_default_share,
   },
   shutdown::Shutdown,
-  stream::{IdleTls, IdleTlsMode, IdleTransport, IoStream, ManagedFrameRead, NetConn, RawConn},
+  stream::{
+    DefaultUserTls, IdleTls, IdleTlsMode, IdleTlsState, IdleTransport, IoStream, ManagedFrameRead,
+    NetConn, RawConn,
+  },
 };

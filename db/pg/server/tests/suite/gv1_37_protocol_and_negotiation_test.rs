@@ -14,7 +14,6 @@ use std::{
 };
 
 use anydb_base::TimeoutBudget;
-use anydb_net::TlsAcceptorSlot;
 use anydb_pg_net::{Error as NetError, NetCfg, PgStream, StreamCfg, TLS_ACCEPT, TLS_REJECT};
 use anydb_pg_proto::{
   BeMessage, FeMessage, GSSENC_REQUEST_CODE, PgResult, ReplFrame, ReplHandlerSpi, ReplOutcome,
@@ -25,7 +24,7 @@ use anydb_spi_tenant::SessionIdentity;
 use hio::{current_net_core, tcp::connect, tls::TlsConnector};
 use hio_buf::{ReadRentExt, WriteRentExt};
 use hio_cert::client::client_config_builder;
-use hio_conn::{IoStream, TlsSource};
+use hio_conn::{IoStream, TlsAcceptorSlot, TlsSource};
 use hio_exec::timeout;
 use hio_sync::{AbortSource, AbortToken};
 use rcgen::{CertifiedKey, generate_simple_self_signed};

@@ -179,7 +179,7 @@ fn parked_db_terminate_covers_every_matching_session() -> TestResult {
         .register_local_abort_hook(0, LocalAbortHook::new(CancelRegistry::new()?, idle.clone()));
       assert_eq!(engine.local_db_session_cnt(org, db), 2);
       assert_eq!(engine.terminate_local_db_sessions(org, db), 2);
-      let mut aborted: Vec<u64> = fx.pool.sweep().resumed_ids().collect();
+      let mut aborted: Vec<u64> = fx.pool.sweep().resumed_li.iter().map(|c| c.id).collect();
       aborted.sort_unstable();
       assert_eq!(aborted, vec![301, 302]);
       assert!(fx.slots.contains_pid(303) && fx.slots.contains_pid(304));
@@ -244,7 +244,15 @@ fn parked_activity_lists_complete_fields() -> TestResult {
       )
       .await?;
       assert_eq!(result.as_deref(), Some("t"));
-      assert_eq!(fx.pool.sweep().resumed_ids().collect::<Vec<_>>(), [401]);
+      assert_eq!(
+        fx.pool
+          .sweep()
+          .resumed_li
+          .iter()
+          .map(|c| c.id)
+          .collect::<Vec<_>>(),
+        [401]
+      );
       Ok::<(), Box<dyn error::Error>>(())
     }))
     .map_err(|err| err.to_string())?;

@@ -3,50 +3,10 @@
 use core::convert::Infallible;
 
 use anydb_spi_type::{DeadlineMs, TenantId};
+pub use hio_conn::{DehydratedOverlay, IdleTls, IdleTlsMode};
 use hio_sync::AbortToken;
 
 use crate::error::NetResult;
-
-/// Record protection mode of a parked transport.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IdleTlsMode {
-  /// Plaintext transport.
-  Plain,
-  /// Kernel TLS; no userspace record state is retained.
-  Ktls,
-  /// Userspace TLS; handshake state is parked beside the transport.
-  UserTls,
-}
-
-/// Record protection state carried alongside a parked transport.
-#[derive(Debug, PartialEq, Eq)]
-pub enum IdleTls<U = Infallible> {
-  /// Plaintext transport.
-  Plain,
-  /// Kernel TLS; no userspace record state is retained.
-  Ktls,
-  /// Userspace TLS handshake state parked beside the transport.
-  UserTls(U),
-}
-
-impl<U> IdleTls<U> {
-  /// Returns the transport protection mode without consuming the userspace state.
-  #[inline]
-  pub fn mode(&self) -> IdleTlsMode {
-    match self {
-      Self::Plain => IdleTlsMode::Plain,
-      Self::Ktls => IdleTlsMode::Ktls,
-      Self::UserTls(_) => IdleTlsMode::UserTls,
-    }
-  }
-}
-
-/// Exact-capacity serialized cold session state held while a socket rests idle.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DehydratedOverlay {
-  /// Serialized cold session payload (GUCs, selected DB, prepared handle state).
-  pub payload: Box<[u8]>,
-}
 
 /// Opt-in dehydration lifecycle implemented by idle-parkable protocol sessions.
 pub trait IdleSessionSpi {

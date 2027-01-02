@@ -23,7 +23,6 @@ anydb_spi_rel.workspace = true
 anydb_spi_tenant.workspace = true
 anydb_spi_type.workspace = true
 anydb_tenant.workspace = true
-anydb_net.workspace = true
 aws_sigv4.workspace = true
 byte_b64.workspace = true
 chunk_aead.workspace = true
@@ -34,6 +33,7 @@ icode.workspace = true
 ihash.workspace = true
 byte_hex.workspace = true
 hio = { workspace = true, default-features = false, features = ["fs", "srv", "sync"] }
+hio_conn = { workspace = true, default-features = false }
 hio_exec.workspace = true
 hio_http_base.workspace = true
 hio_trait.workspace = true
@@ -47,6 +47,7 @@ wsieve = { version = "0.1.1", path = "../../../alg/cache/wsieve" }
 [dev-dependencies]
 anydb_mock_kv.workspace = true
 anydb_mock_obj.workspace = true
+anydb_net.workspace = true
 anydb_store.workspace = true
 hio = { workspace = true, features = ["mock", "sync"] }
 hmac.workspace = true

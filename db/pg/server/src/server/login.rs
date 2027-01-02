@@ -503,7 +503,7 @@ where
   /// pid lease instead of leaving a quota slot behind.
   pub(super) async fn resume_session<O>(
     &self,
-    resumed: NetResumedConn<PgIdleSession>,
+    resumed: NetResumedConn<PlatDriver, PgIdleSession>,
     abort: AbortToken,
     open: &O,
     stream: StreamCfg,

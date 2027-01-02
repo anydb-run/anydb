@@ -17,9 +17,6 @@ use anydb_base::TimeoutCeiling;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_mock_net::conformance::check_protocol_server_spi;
 use anydb_mock_proto::conformance::check_server_module_set;
-use anydb_net::{
-  CoreHook, CoreServer, Error as NetError, NetListener, NetTcpStream, NetUdsStream, Shutdown,
-};
 use anydb_pg_engine::{AnyDbConfig, EngineCtx, PgModule, PgOrgAuth, cdc_feed::BackgroundCdcFeed};
 use anydb_pg_net::NetCfg;
 use anydb_pg_proto::{
@@ -27,14 +24,17 @@ use anydb_pg_proto::{
   TransactionStatus,
 };
 use anydb_pg_server::ServerCfg;
-use anydb_spi_net::{ProtocolServerSpi, RawConn as SpiRawConn};
+use anydb_spi_net::RawConn as SpiRawConn;
 use anydb_spi_proto::{ServerModule, ServerModuleSet};
 use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq};
 use anydb_spi_type::EngineId;
 use anydb_tenant::TenantPlane;
-use hio::{current_net_core, net::NetCore, spawn_local, tcp::TcpStream};
+use hio::{PlatDriver, current_net_core, net::NetCore, spawn_local, tcp::TcpStream};
 use hio_buf::{ReadRentExt, WriteRentExt};
-use hio_conn::{CoreCfg, ListenerCfg, NetListener as HioNetListener, RawConn as HioRawConn};
+use hio_conn::{
+  ConnDriver, CoreCfg, CoreHook, CoreServer, Error as NetError, ListenerCfg, NetListener,
+  ProtocolServer, RawConn as HioRawConn, Result as HioNetResult, Shutdown,
+};
 use hio_exec::timeout;
 use hio_sync::AbortSource;
 use hio_trait::IoError;
@@ -489,7 +489,7 @@ fn pg_server_module_set_passes_proto_conformance() {
 #[hio::test]
 async fn pg_protocol_server_spi_executes_check_and_listener_smoke() -> Result<(), Box<str>> {
   let core = current_net_core();
-  let listener = HioNetListener::bind_tcp(
+  let listener = NetListener::bind_tcp(
     core.clone(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -506,8 +506,8 @@ async fn pg_protocol_server_spi_executes_check_and_listener_smoke() -> Result<()
     .map_err(|_| Box::<str>::from("accept timed out"))?
     .map_err(|err| Box::<str>::from(err.to_string()))?;
   let raw = match accepted {
-    HioRawConn::Tcp(stream, peer) => SpiRawConn::Tcp(NetTcpStream::new(stream), peer),
-    HioRawConn::Uds(stream) => SpiRawConn::Uds(NetUdsStream::new(stream)),
+    HioRawConn::Tcp(stream, peer) => SpiRawConn::Tcp(stream, peer),
+    HioRawConn::Uds(stream) => SpiRawConn::Uds(stream),
   };
 
   check_protocol_server_spi(&server, raw, async move {
@@ -528,8 +528,10 @@ async fn pg_protocol_server_spi_executes_check_and_listener_smoke() -> Result<()
     gate: Rc<GateState>,
     stop: Shutdown,
   }
-  impl<H: ProtocolServerSpi> CoreHook<H> for GateHook {
-    fn conn_accept(&self, _id: u64) -> anydb_net::Result<()> {
+  impl<D: ConnDriver, H: ProtocolServer<D>> CoreHook<D, H> for GateHook {
+    type Lease = ();
+
+    fn conn_accept(&self, _id: u64) -> HioNetResult<Self::Lease> {
       if self.gate.draining.get() {
         return Err(NetError::Io(IoError::from(io::Error::new(
           io::ErrorKind::BrokenPipe,
@@ -551,7 +553,7 @@ async fn pg_protocol_server_spi_executes_check_and_listener_smoke() -> Result<()
     }
   }
 
-  let net_listener = NetListener::bind_tcp(
+  let net_listener = NetListener::<PlatDriver>::bind_tcp(
     core.clone(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),

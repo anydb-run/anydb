@@ -2,13 +2,12 @@
 
 use std::{net::Ipv4Addr, time::Duration};
 
-use anydb_net::{Shutdown, TlsAcceptorSlot};
 use anydb_pg_net::NetCfg;
 use anydb_pg_proto::FeMessage;
 use anydb_pg_server::{Listener, Server, ServerCfg};
 use hio::{current_net_core, tcp::TcpStream};
 use hio_cert::client::client_config_builder;
-use hio_conn::{TlsMode, TlsSource};
+use hio_conn::{Shutdown, TlsAcceptorSlot, TlsMode, TlsSource};
 use hio_exec::sleep;
 use hio_tls::TlsConnector;
 use rcgen::{CertifiedKey, generate_simple_self_signed};

@@ -6,7 +6,7 @@ use std::{
   rc::Rc,
 };
 
-use anydb_net::{CancelRegistry, PID_NODE_MASK, Shutdown, TlsAcceptorSlot};
+use anydb_net::{CancelRegistry, PID_NODE_MASK, Shutdown};
 use anydb_pg_engine::{
   EngineCtx, PgOrgAuth,
   cdc_feed::{CdcFeedSpi, CdcOpen},
@@ -20,9 +20,9 @@ use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_spi_type::EngineId;
 use anydb_tenant::TenantPlane;
-use hio::current_net_core;
+use hio::{current_driver, current_net_core};
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
-use hio_conn::{CoreStat as ServerStat, TlsMode, TlsSource};
+use hio_conn::{CoreStat as ServerStat, TlsAcceptorSlot, TlsMode, TlsSource};
 use hio_exec::{JoinHandle, cold_pin, timeout, try_spawn_local_in};
 #[cfg(feature = "worker_workerd")]
 use hio_sync::Notify;
@@ -700,16 +700,20 @@ fn tls_policy<'a>(
   if let Some(tls) = section {
     return (tls.mode, tls.cert.as_ref(), tls.key.as_ref());
   }
-  let (mode, cert) = (cfg.engine.tls_mode, cfg.engine.shared.tls_cert.as_ref());
-  let key = cfg.engine.shared.tls_key.as_ref();
-  (mode, cert, key)
+  let sh = &cfg.engine.shared;
+  (
+    cfg.engine.tls_mode,
+    sh.tls_cert.as_ref(),
+    sh.tls_key.as_ref(),
+  )
 }
 
 /// Builds a reload-armed TLS acceptor from one certificate and key pair.
 fn tls_slot(cert: &Path, key: &Path, alpn_li: Vec<Vec<u8>>) -> Result<TlsAcceptorSlot> {
   let source = TlsSource::pem(cert.display().to_string(), key.display().to_string());
-  let slot = TlsAcceptorSlot::with_alpn(source, alpn_li).map_err(Error::Net)?;
-  if let Err(err) = slot.arm_reload() {
+  let slot = TlsAcceptorSlot::with_pool_alpn(source, current_net_core().shared_pool(), alpn_li)
+    .map_err(Error::Net)?;
+  if let Err(err) = slot.arm_reload_on(current_driver()) {
     log::warn!("anydbd: TLS certificate hot reload is unavailable: {err}");
   }
   Ok(slot)
@@ -745,22 +749,18 @@ pub(super) fn tls_listener_cfg(
 ) -> Result<Option<(NetCfg, ServerCfg)>> {
   if cfg
     .engine_cfg(EngineId::PG)
-    .and_then(|cfg| cfg.tls_listen)
-    .is_none()
+    .is_none_or(|c| c.tls_listen.is_none())
   {
     return Ok(None);
   }
-  let Some(slot) = net.tls.clone() else {
-    return Err(Error::Server(String::from(
-      "tls_listen requires tls_cert and tls_key",
-    )));
-  };
+  if net.tls.is_none() {
+    return Err(Error::Server(
+      "tls_listen requires tls_cert and tls_key".into(),
+    ));
+  }
   let mut tls_net = net.clone();
   tls_net.tls_mode = TlsMode::Require;
-  tls_net.tls = Some(slot);
-  let server = ServerCfg {
-    tls_mode: TlsMode::Require,
-    ..server_cfg(cfg, node_id)
-  };
-  Ok(Some((tls_net, server)))
+  let mut srv = server_cfg(cfg, node_id);
+  srv.tls_mode = TlsMode::Require;
+  Ok(Some((tls_net, srv)))
 }

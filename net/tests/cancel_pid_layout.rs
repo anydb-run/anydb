@@ -1,10 +1,11 @@
 //! Frozen wire pid layout: node/core/sequence round trips and capacity.
 
 use anydb_net::{
-  CancelHub, Error, PID_CORE_BITS, PID_CORE_CNT, PID_CORE_MASK, PID_NODE_BITS, PID_NODE_MASK,
+  CancelHub, PID_CORE_BITS, PID_CORE_CNT, PID_CORE_MASK, PID_NODE_BITS, PID_NODE_MASK,
   PID_SEQ_BITS, PID_SEQ_MASK, encode_pid, is_local_pid, is_valid_session_pid, pid_core,
   pid_is_broadcast, pid_node_id,
 };
+use hio_conn::Error;
 
 #[test]
 fn one_core_outgrows_the_legacy_sequence_field() {

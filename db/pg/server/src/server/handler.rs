@@ -4,24 +4,29 @@ use core::{result::Result as StdResult, time::Duration};
 use std::rc::Rc;
 
 use anydb_base::Error as BaseError;
-use anydb_net::{
-  CancelReq, CoreHook, Error as NetError, IdleTls, NetTcpStream, NetUdsStream, RawConn,
-  Result as NetLayerResult, ResumedConn as NetResumedConn,
-};
+use anydb_net::CancelReq;
 use anydb_pg_net::NetCfg;
 use anydb_pg_proto::{AuthLookup, ReplHandlerSpi, SqlSessionSpi};
 use anydb_spi_net::{
-  HandshakeOutcome, IdleTls as SpiIdleTls, InlineOutcome, NetErr,
-  ProtocolServerSpi as SpiProtocolServer, RawConn as SpiRawConn, RunOutcome as SpiRunOutcome,
-  SpiResumedConn, SpiRunOutcome as SpiServerRunOutcome,
+  HandshakeOutcome, InlineOutcome, NetErr, ProtocolServerSpi as SpiProtocolServer,
+  RawConn as SpiRawConn, RunOutcome as SpiRunOutcome, SpiResumedConn,
+  SpiRunOutcome as SpiServerRunOutcome,
 };
 use anydb_spi_tenant::EngineAuthSpi;
-use hio::{Either, select, tls::TlsState};
+use anydb_spi_type::{DeadlineMs, TenantId};
+use hio::{Either, PlatDriver, select, tcp::TcpStream, tls::TlsState, uds::UnixStream};
+use hio_conn::{
+  CoreHook, Error as HioError, HandshakeOutcome as HioHandshakeOutcome,
+  IdleParkReq as HioIdleParkReq, InlineOutcome as HioInlineOutcome,
+  ProtocolServer as HioProtocolServer, RawConn as HioRawConn, Result as HioResult,
+  ResumedConn as HioResumedConn, RunOutcome as HioRunOutcome,
+};
 use hio_exec::{sleep, timeout};
 use hio_sync::AbortToken;
+use hio_trait::IoError;
 
 use super::*;
-use crate::{Incoming, cancel::CancelMatch, negotiate, session::seed::pinned};
+use crate::{Incoming, cancel::CancelMatch, listener::RawConn, negotiate, session::seed::pinned};
 
 /// Grace period a draining core still grants an in-flight startup packet so the
 /// peer receives a `57P03` diagnostic instead of a silent close.
@@ -147,7 +152,7 @@ where
 
   async fn resume_inner(
     &self,
-    idle: NetResumedConn<PgIdleSession>,
+    idle: HioResumedConn<PlatDriver, PgIdleSession>,
     abort: AbortToken,
   ) -> StdResult<PgConn<S, R>, BaseError> {
     pinned(|| {
@@ -228,6 +233,13 @@ fn base_to_net_err(err: BaseError) -> NetErr {
   }
 }
 
+fn base_to_hio_err(err: BaseError) -> HioError {
+  match err {
+    BaseError::Io(io_err) => HioError::Io(IoError::from(io_err)),
+    other => HioError::Protocol(other.to_string().into()),
+  }
+}
+
 impl<S, R, A, H, O> SpiProtocolServer for PgHandler<S, R, A, H, O>
 where
   S: SqlSessionSpi + 'static,
@@ -236,8 +248,8 @@ where
   H: ClusterHookSpi + 'static,
   O: SessionOpenSpi<Session = S, Repl = R> + 'static,
 {
-  type TcpStream = NetTcpStream;
-  type UdsStream = NetUdsStream;
+  type TcpStream = TcpStream;
+  type UdsStream = UnixStream;
   type Conn = PgConn<S, R>;
   type Session = PgIdleSession;
   type UserTls = Box<TlsState>;
@@ -248,8 +260,8 @@ where
     abort: AbortToken,
   ) -> StdResult<HandshakeOutcome<Self::Conn>, NetErr> {
     let raw = match raw {
-      SpiRawConn::Tcp(stream, peer) => RawConn::Tcp(stream.into_inner(), peer),
-      SpiRawConn::Uds(stream) => RawConn::Uds(stream.into_inner()),
+      SpiRawConn::Tcp(stream, peer) => RawConn::Tcp(stream, peer),
+      SpiRawConn::Uds(stream) => RawConn::Uds(stream),
     };
     self
       .handshake_inner(raw, abort)
@@ -271,15 +283,10 @@ where
     idle: SpiResumedConn<Self>,
     abort: AbortToken,
   ) -> StdResult<Self::Conn, NetErr> {
-    let tls = match idle.tls {
-      SpiIdleTls::Plain => IdleTls::Plain,
-      SpiIdleTls::Ktls => IdleTls::Ktls,
-      SpiIdleTls::UserTls(state) => IdleTls::UserTls(state),
-    };
-    let net_idle = NetResumedConn {
+    let net_idle = HioResumedConn {
       id: idle.id,
-      io: idle.io.into_inner(),
-      tls,
+      io: idle.io,
+      tls: idle.tls,
       abort: idle.abort,
       rx_prefix: idle.rx_prefix,
       session: idle.session,
@@ -297,6 +304,85 @@ where
     tx_buf: &mut Vec<u8>,
   ) -> InlineOutcome {
     self.try_inline_idle_inner(rx_buf, tx_buf)
+  }
+
+  fn handle_cancel(&self, id: u64, secret: &[u8]) -> bool {
+    self.handle_cancel_inner(id, secret)
+  }
+}
+
+impl<S, R, A, H, O> HioProtocolServer<PlatDriver> for PgHandler<S, R, A, H, O>
+where
+  S: SqlSessionSpi + 'static,
+  R: ReplHandlerSpi + 'static,
+  A: EngineAuthSpi<Lookup = AuthLookup> + 'static,
+  H: ClusterHookSpi + 'static,
+  O: SessionOpenSpi<Session = S, Repl = R> + 'static,
+{
+  type Conn = PgConn<S, R>;
+  type Idle = PgIdleSession;
+
+  async fn handshake(
+    &self,
+    raw: HioRawConn<PlatDriver>,
+    abort: AbortToken,
+  ) -> HioResult<HioHandshakeOutcome<Self::Conn>> {
+    match self
+      .handshake_inner(raw, abort)
+      .await
+      .map_err(base_to_hio_err)?
+    {
+      HandshakeOutcome::Conn(conn) => Ok(HioHandshakeOutcome::Conn(conn)),
+      HandshakeOutcome::Cancel => Ok(HioHandshakeOutcome::Cancel),
+    }
+  }
+
+  async fn run_active(
+    &self,
+    conn: Self::Conn,
+    abort: AbortToken,
+    idle_park_delay: Duration,
+  ) -> HioRunOutcome<PlatDriver, Self::Idle> {
+    match self.run_active_inner(conn, abort, idle_park_delay).await {
+      SpiRunOutcome::Closed => HioRunOutcome::Closed,
+      SpiRunOutcome::Idle(req) => {
+        let req = *req;
+        HioRunOutcome::Idle(Box::new(HioIdleParkReq {
+          io: req.io,
+          tls: req.tls,
+          abort: req.abort,
+          session: req.session,
+          idle_timeout_ms: req.idle_timeout_ms,
+          deep_delay_ms: req.deep_delay_ms,
+          tenant_id: req.tenant_id.map(TenantId::nonzero),
+          deadline_ms: req.deadline_ms.map(DeadlineMs::get),
+        }))
+      }
+    }
+  }
+
+  async fn resume(
+    &self,
+    idle: HioResumedConn<PlatDriver, Self::Idle>,
+    abort: AbortToken,
+  ) -> HioResult<Self::Conn> {
+    self
+      .resume_inner(idle, abort)
+      .await
+      .map_err(base_to_hio_err)
+  }
+
+  fn try_inline_idle(
+    &self,
+    _slot: &mut Self::Idle,
+    rx_buf: &[u8],
+    tx_buf: &mut Vec<u8>,
+  ) -> HioInlineOutcome {
+    match self.try_inline_idle_inner(rx_buf, tx_buf) {
+      InlineOutcome::Handled { consumed } => HioInlineOutcome::Handled { consumed },
+      InlineOutcome::Unpark => HioInlineOutcome::Unpark,
+      InlineOutcome::Close => HioInlineOutcome::Close,
+    }
   }
 
   fn handle_cancel(&self, id: u64, secret: &[u8]) -> bool {
@@ -342,7 +428,7 @@ pub(super) struct PgHook<S, R, A, H> {
   pub(super) server: Rc<Server<S, R, A, H>>,
 }
 
-impl<S, R, A, H, O> CoreHook<PgHandler<S, R, A, H, O>> for PgHook<S, R, A, H>
+impl<S, R, A, H, O> CoreHook<PlatDriver, PgHandler<S, R, A, H, O>> for PgHook<S, R, A, H>
 where
   S: SqlSessionSpi + 'static,
   R: ReplHandlerSpi + 'static,
@@ -350,9 +436,11 @@ where
   H: ClusterHookSpi + 'static,
   O: SessionOpenSpi<Session = S, Repl = R> + 'static,
 {
-  fn conn_accept(&self, _id: u64) -> NetLayerResult<()> {
+  type Lease = ();
+
+  fn conn_accept(&self, _id: u64) -> HioResult<Self::Lease> {
     if self.server.shutting_down.get() {
-      return Err(NetError::State("shutting down"));
+      return Err(HioError::State("shutting down"));
     }
     Ok(())
   }
@@ -374,14 +462,14 @@ where
     self.server.shutting_down.set(true);
   }
 
-  async fn shutdown_idle(&self, conn: NetResumedConn<PgIdleSession>) {
+  async fn shutdown_idle(&self, conn: HioResumedConn<PlatDriver, PgIdleSession>) {
     self
       .server
       .terminate_idle(conn, self.server.stream.get())
       .await;
   }
 
-  async fn idle_timeout(&self, conn: NetResumedConn<PgIdleSession>) {
+  async fn idle_timeout(&self, conn: HioResumedConn<PlatDriver, PgIdleSession>) {
     self
       .server
       .timeout_idle(conn, self.server.stream.get())

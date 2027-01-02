@@ -1,8 +1,7 @@
 //! End-to-end verification tests for `IdleParkReq.{idle_timeout_ms, tenant_id, deadline_ms}`
-//! through both `anydb_net::IdleConnPool` (`to_hio_park_req`) and `anydb_net::CoreServer`
-//! (`ProtocolServerBridge::run_active`).
+//! through both `hio_conn::IdleConnPool` and `hio_conn::CoreServer`.
 
-use core::{cell::Cell, convert::Infallible, time::Duration};
+use core::{cell::Cell, time::Duration};
 use std::{
   cell::RefCell,
   io,
@@ -10,19 +9,16 @@ use std::{
   rc::Rc,
 };
 
-use anydb_net::{
-  CoreHook, CoreServer, IdleConnPool, IdleParkReq as NetIdleParkReq, IdleTls, NetListener,
-  NetTcpStream, NetUdsStream, ResumedConn, Shutdown,
-};
-use anydb_spi_net::{
-  DehydratedOverlay, HandshakeOutcome, IdleParkReq as SpiIdleParkReq, IdleSessionSpi,
-  IdleTls as SpiIdleTls, NetErr, NetResult, ProtocolServerSpi, RawConn, RunOutcome, SpiResumedConn,
-  SpiRunOutcome,
-};
+use anydb_net::IdleSlotHandle;
+use anydb_spi_net::{DehydratedOverlay, IdleSessionSpi, NetResult};
 use anydb_spi_type::{DeadlineMs, TenantId};
-use hio::{Either, current_net_core, select, spawn_local, tcp::TcpStream};
+use hio::{Either, PlatDriver, current_net_core, select, spawn_local, tcp::TcpStream};
 use hio_buf::WriteRentExt;
-use hio_conn::{CoreCfg, ListenerCfg};
+use hio_conn::{
+  CoreCfg, CoreHook, CoreServer, Error, HandshakeOutcome, IdleConnPool, IdleParkReq, IdleSession,
+  IdleTls, ListenerCfg, NetListener, ProtocolServer, RawConn, Result as HioResult, ResumedConn,
+  RunOutcome, Shutdown,
+};
 use hio_exec::{sleep, timeout, try_now_ms};
 use hio_sync::AbortSource;
 use hio_trait::{AsyncReadRent, AsyncWriteRent};
@@ -56,9 +52,23 @@ impl IdleSessionSpi for ReqDrivenSession {
   }
 }
 
+impl IdleSession for ReqDrivenSession {
+  fn idle_timeout_ms(&self) -> u64 {
+    0
+  }
+
+  fn dehydrate_overlay(&mut self) -> Option<DehydratedOverlay> {
+    None
+  }
+
+  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> HioResult<()> {
+    Ok(())
+  }
+}
+
 #[hio::test]
 async fn idle_pool_forwards_timeout_deadline_and_tenant() -> io::Result<()> {
-  let listener = NetListener::bind_tcp(
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -67,8 +77,8 @@ async fn idle_pool_forwards_timeout_deadline_and_tenant() -> io::Result<()> {
   let addr = listener.tcp_addr().map_err(io::Error::other)?;
 
   let server = async move {
-    let mut pool = IdleConnPool::new(16).map_err(io::Error::other)?;
-    let slots = pool.slot_handle();
+    let mut pool = IdleConnPool::new(current_net_core(), 16).map_err(io::Error::other)?;
+    let slots = IdleSlotHandle::from_hio(pool.slot_handle());
     let t1 = TenantId::new(11).expect("tenant 11");
     let t2 = TenantId::new(22).expect("tenant 22");
 
@@ -86,14 +96,14 @@ async fn idle_pool_forwards_timeout_deadline_and_tenant() -> io::Result<()> {
     let k1 = pool
       .park_keyed(
         1,
-        NetIdleParkReq {
+        IdleParkReq {
           io: c1.into_idle_transport().map_err(io::Error::other)?.io,
           tls: IdleTls::Plain,
           abort: abort.token(),
           session: ReqDrivenSession { pid: 1001 },
           idle_timeout_ms: 20,
           deep_delay_ms: 0,
-          tenant_id: Some(t1),
+          tenant_id: Some(t1.nonzero()),
           deadline_ms: None,
         },
       )
@@ -104,15 +114,15 @@ async fn idle_pool_forwards_timeout_deadline_and_tenant() -> io::Result<()> {
     let k2 = pool
       .park_settled_keyed(
         2,
-        NetIdleParkReq {
+        IdleParkReq {
           io: c2.into_idle_transport().map_err(io::Error::other)?.io,
           tls: IdleTls::Plain,
           abort: abort.token(),
           session: ReqDrivenSession { pid: 1002 },
           idle_timeout_ms: 60_000,
           deep_delay_ms: 0,
-          tenant_id: Some(t2),
-          deadline_ms: Some(DeadlineMs::new(exec_now.saturating_add(20))),
+          tenant_id: Some(t2.nonzero()),
+          deadline_ms: Some(exec_now.saturating_add(20)),
         },
       )
       .await
@@ -122,14 +132,14 @@ async fn idle_pool_forwards_timeout_deadline_and_tenant() -> io::Result<()> {
     let k3 = pool
       .park_keyed(
         3,
-        NetIdleParkReq {
+        IdleParkReq {
           io: c3.into_idle_transport().map_err(io::Error::other)?.io,
           tls: IdleTls::Plain,
           abort: abort.token(),
           session: ReqDrivenSession { pid: 1003 },
           idle_timeout_ms: 0,
           deep_delay_ms: 0,
-          tenant_id: Some(t1),
+          tenant_id: Some(t1.nonzero()),
           deadline_ms: None,
         },
       )
@@ -137,33 +147,39 @@ async fn idle_pool_forwards_timeout_deadline_and_tenant() -> io::Result<()> {
     let k4 = pool
       .park_keyed(
         4,
-        NetIdleParkReq {
+        IdleParkReq {
           io: c4.into_idle_transport().map_err(io::Error::other)?.io,
           tls: IdleTls::Plain,
           abort: abort.token(),
           session: ReqDrivenSession { pid: 1004 },
           idle_timeout_ms: 0,
           deep_delay_ms: 0,
-          tenant_id: Some(t2),
+          tenant_id: Some(t2.nonzero()),
           deadline_ms: None,
         },
       )
       .map_err(io::Error::other)?;
 
-    assert_eq!(pool.slot_tenant(k1), Some(t1));
-    assert_eq!(pool.slot_tenant(k2), Some(t2));
+    assert_eq!(
+      pool.with_slot(k1, |s| s.tenant_id()),
+      Some(Some(t1.nonzero()))
+    );
+    assert_eq!(
+      pool.with_slot(k2, |s| s.tenant_id()),
+      Some(Some(t2.nonzero()))
+    );
     assert_eq!(slots.slot_tenant(1001), Some(t1));
     assert_eq!(slots.slot_tenant(1002), Some(t2));
-    assert!(pool.slot_idle_deadline_ms(k1).unwrap_or(0) > 0);
-    assert!(pool.slot_idle_deadline_ms(k2).unwrap_or(0) > 0);
-    assert_eq!(pool.slot_idle_deadline_ms(k3), Some(0));
+    assert!(pool.with_slot(k1, |s| s.idle_deadline_ms()).unwrap_or(0) > 0);
+    assert!(pool.with_slot(k2, |s| s.idle_deadline_ms()).unwrap_or(0) > 0);
+    assert_eq!(pool.with_slot(k3, |s| s.idle_deadline_ms()), Some(0));
     assert_eq!(slots.count_tenant(t1), 2);
     assert_eq!(slots.count_tenant(t2), 2);
 
     sleep(Duration::from_millis(35)).await;
     let sweep = pool.sweep();
     assert!(sweep.first_err.is_none());
-    let mut expired_li: Vec<u64> = sweep.expired_ids().collect();
+    let mut expired_li: Vec<u64> = sweep.expired_li.iter().map(|c| c.id).collect();
     expired_li.sort_unstable();
     assert_eq!(expired_li, vec![1, 2]);
     assert_eq!(pool.len(), 2);
@@ -171,11 +187,21 @@ async fn idle_pool_forwards_timeout_deadline_and_tenant() -> io::Result<()> {
     // Abort only tenant `t1` (Conn 3); `t2` (Conn 4) stays parked.
     assert_eq!(slots.abort_tenant(t1), 1);
     let tenant_sweep = pool.sweep();
-    assert_eq!(tenant_sweep.resumed_len(), 1);
-    assert_eq!(tenant_sweep.resumed_ids().collect::<Vec<_>>(), vec![3]);
+    assert_eq!(tenant_sweep.resumed_li.len(), 1);
+    assert_eq!(
+      tenant_sweep
+        .resumed_li
+        .iter()
+        .map(|c| c.id)
+        .collect::<Vec<_>>(),
+      vec![3]
+    );
     assert_eq!(slots.count_tenant(t1), 0);
     assert_eq!(slots.count_tenant(t2), 1);
-    assert_eq!(pool.slot_tenant(k4), Some(t2));
+    assert_eq!(
+      pool.with_slot(k4, |s| s.tenant_id()),
+      Some(Some(t2.nonzero()))
+    );
     Ok(())
   };
 
@@ -211,21 +237,18 @@ struct BridgeProto {
   resume_cnt: Rc<Cell<usize>>,
 }
 
-impl ProtocolServerSpi for BridgeProto {
-  type TcpStream = NetTcpStream;
-  type UdsStream = NetUdsStream;
-  type Conn = NetTcpStream;
-  type Session = ReqDrivenSession;
-  type UserTls = Infallible;
+impl ProtocolServer<PlatDriver> for BridgeProto {
+  type Conn = TcpStream;
+  type Idle = ReqDrivenSession;
 
   async fn handshake(
     &self,
-    raw: RawConn<Self::TcpStream, Self::UdsStream>,
+    raw: RawConn<PlatDriver>,
     _abort: hio_sync::AbortToken,
-  ) -> NetResult<HandshakeOutcome<Self::Conn>> {
+  ) -> HioResult<HandshakeOutcome<Self::Conn>> {
     match raw {
       RawConn::Tcp(io, _) => Ok(HandshakeOutcome::Conn(io)),
-      RawConn::Uds(_) => Err(NetErr::Protocol("tcp only".into())),
+      RawConn::Uds(_) => Err(Error::Protocol("tcp only".into())),
     }
   }
 
@@ -234,7 +257,7 @@ impl ProtocolServerSpi for BridgeProto {
     mut conn: Self::Conn,
     abort: hio_sync::AbortToken,
     _idle_park_delay: Duration,
-  ) -> SpiRunOutcome<Self> {
+  ) -> RunOutcome<PlatDriver, Self::Idle> {
     if abort.is_aborted() {
       return RunOutcome::Closed;
     }
@@ -256,23 +279,23 @@ impl ProtocolServerSpi for BridgeProto {
         .ok()
         .map(|now| DeadlineMs::new(now.saturating_add(rel)))
     });
-    RunOutcome::Idle(Box::new(SpiIdleParkReq {
+    RunOutcome::Idle(Box::new(IdleParkReq {
       io: conn,
-      tls: SpiIdleTls::Plain,
+      tls: IdleTls::Plain,
       abort,
       session: ReqDrivenSession { pid: cfg.pid },
       idle_timeout_ms: cfg.idle_timeout_ms,
       deep_delay_ms: 0,
-      tenant_id: cfg.tenant_id,
-      deadline_ms,
+      tenant_id: cfg.tenant_id.map(TenantId::nonzero),
+      deadline_ms: deadline_ms.map(DeadlineMs::get),
     }))
   }
 
   async fn resume(
     &self,
-    idle: SpiResumedConn<Self>,
+    idle: ResumedConn<PlatDriver, Self::Idle>,
     _abort: hio_sync::AbortToken,
-  ) -> NetResult<Self::Conn> {
+  ) -> HioResult<Self::Conn> {
     self.resume_cnt.set(self.resume_cnt.get() + 1);
     Ok(idle.io)
   }
@@ -283,14 +306,20 @@ struct BridgeHook {
   closed_cnt: Rc<Cell<usize>>,
 }
 
-impl CoreHook<BridgeProto> for BridgeHook {
-  fn conn_started(&self, _id: u64, _conn: &mut NetTcpStream) {}
+impl CoreHook<PlatDriver, BridgeProto> for BridgeHook {
+  type Lease = ();
+
+  fn conn_accept(&self, _id: u64) -> HioResult<Self::Lease> {
+    Ok(())
+  }
+
+  fn conn_started(&self, _id: u64, _conn: &mut TcpStream) {}
 
   async fn conn_closed(&self, _id: u64) {
     self.closed_cnt.set(self.closed_cnt.get() + 1);
   }
 
-  async fn idle_timeout(&self, conn: ResumedConn<ReqDrivenSession>) {
+  async fn idle_timeout(&self, conn: ResumedConn<PlatDriver, ReqDrivenSession>) {
     self.timeout_pid_li.borrow_mut().push(conn.session.pid);
   }
 }
@@ -307,7 +336,7 @@ async fn send_echo(addr: SocketAddr) -> io::Result<TcpStream> {
 #[hio::test]
 async fn core_server_bridge_forwards_idle_timeout_tenant_and_deadline() -> io::Result<()> {
   let stop = Shutdown::new();
-  let listener = NetListener::bind_tcp(
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -368,7 +397,7 @@ async fn core_server_bridge_forwards_idle_timeout_tenant_and_deadline() -> io::R
   let server =
     CoreServer::build(listener, proto, hook, cfg, stop.clone()).map_err(io::Error::other)?;
   let stat = server.stat();
-  let slots = server.idle_slot_handle();
+  let slots = IdleSlotHandle::from_hio(server.idle_slot_handle());
   let waker = server.idle_sweep_waker();
   let server_task = spawn_local(async move { server.run().await.map_err(io::Error::other) });
 

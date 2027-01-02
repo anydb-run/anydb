@@ -6,11 +6,12 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_net::{Error, IdleConnPool, IdleParkReq, IdleTake, IdleTls, NetListener};
-use anydb_spi_net::{DehydratedOverlay, IdleSessionSpi, NetResult};
-use hio::{current_net_core, tcp::TcpStream};
+use hio::{PlatDriver, current_net_core, tcp::TcpStream};
 use hio_buf::WriteRentExt;
-use hio_conn::{IdleWake, IoStream, ListenerCfg};
+use hio_conn::{
+  DehydratedOverlay, Error, IdleConnPool, IdleParkReq, IdleSession, IdleTake, IdleTls, IdleWake,
+  IoStream, ListenerCfg, NetListener, Result as HioResult,
+};
 use hio_exec::{sleep, timeout};
 use hio_sync::AbortSource;
 use hio_trait::AsyncReadManaged;
@@ -34,7 +35,7 @@ impl MockSession {
   }
 }
 
-impl IdleSessionSpi for MockSession {
+impl IdleSession for MockSession {
   fn idle_timeout_ms(&self) -> u64 {
     0
   }
@@ -43,7 +44,7 @@ impl IdleSessionSpi for MockSession {
     self.overlay.take()
   }
 
-  fn rehydrate_overlay(&mut self, payload: &[u8]) -> NetResult<()> {
+  fn rehydrate_overlay(&mut self, payload: &[u8]) -> HioResult<()> {
     self.rehydrated = Some(DehydratedOverlay {
       payload: payload.to_vec().into_boxed_slice(),
     });
@@ -51,8 +52,8 @@ impl IdleSessionSpi for MockSession {
   }
 }
 
-fn bind() -> io::Result<(NetListener, SocketAddr)> {
-  let listener = NetListener::bind_tcp(
+fn bind() -> io::Result<(NetListener<PlatDriver>, SocketAddr)> {
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -73,7 +74,7 @@ async fn park_settled_parks_a_session_without_cold_overlay_on_the_first_probe() 
     };
     // A clean session with no cold state still parks: a `None` overlay means
     // empty state, not a refusal, so the first probe must succeed.
-    let mut pool = IdleConnPool::new(16).map_err(io::Error::other)?;
+    let mut pool = IdleConnPool::new(current_net_core(), 16).map_err(io::Error::other)?;
     let abort = AbortSource::new();
     let start = Instant::now();
     pool
@@ -127,7 +128,7 @@ async fn park_settled_reports_buffered_bytes_without_a_sleep_loop() -> io::Resul
     // the settled park reports that at once instead of sleeping between probes.
     io.fill_buf().await.map_err(io::Error::other)?;
     assert!(io.has_buffered_read());
-    let mut pool = IdleConnPool::new(16).map_err(io::Error::other)?;
+    let mut pool = IdleConnPool::new(current_net_core(), 16).map_err(io::Error::other)?;
     let abort = AbortSource::new();
     let start = Instant::now();
     let err = pool
@@ -179,7 +180,7 @@ async fn park_settled_stores_slot_and_resumes_intact() -> io::Result<()> {
   let server = async move {
     let conn = listener.accept_plain().await.map_err(io::Error::other)?;
     let transport = conn.into_idle_transport().map_err(io::Error::other)?;
-    let mut pool = IdleConnPool::new(16).map_err(io::Error::other)?;
+    let mut pool = IdleConnPool::new(current_net_core(), 16).map_err(io::Error::other)?;
     let abort = AbortSource::new();
     pool
       .park_settled(

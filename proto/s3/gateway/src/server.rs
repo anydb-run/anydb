@@ -6,7 +6,6 @@ mod serve;
 use core::{cell::Cell, net::SocketAddr, time::Duration};
 use std::{net::TcpListener as StdTcpListener, rc::Rc};
 
-use anydb_net::Shutdown;
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use hio::{
@@ -15,6 +14,7 @@ use hio::{
   tcp::TcpListener,
   time::timeout,
 };
+use hio_conn::Shutdown;
 use hio_exec::{cold::debug_cold_pin, cold_pin};
 use hio_trait::IoResult;
 

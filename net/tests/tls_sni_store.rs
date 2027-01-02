@@ -7,8 +7,8 @@ use std::{
   time::Duration,
 };
 
-use anydb_net::{Error, NetListener, TlsAcceptorSlot};
 use hio::{
+  PlatDriver,
   cert::{CertChain, CertLoader, CertScope, CertStoreCfg, PrivateKey},
   current_net_core,
   tcp::TcpStream,
@@ -16,7 +16,7 @@ use hio::{
 };
 use hio_buf::WriteRentExt;
 use hio_cert::client::client_config_builder;
-use hio_conn::{ListenerCfg, TlsSource, TlsSourceTable};
+use hio_conn::{Error, ListenerCfg, NetListener, TlsAcceptorSlot, TlsSource, TlsSourceTable};
 use hio_exec::{sleep, timeout};
 use hio_trait::{AsyncReadRent, AsyncWriteRent};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
@@ -59,8 +59,8 @@ impl CertMaterial {
   }
 }
 
-fn listen() -> io::Result<(NetListener, SocketAddr)> {
-  let listener = NetListener::bind_tcp(
+fn listen() -> io::Result<(NetListener<PlatDriver>, SocketAddr)> {
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -83,7 +83,9 @@ async fn exact_host_selects_its_own_certificate() -> io::Result<()> {
   table.insert("B.Org.Local", mat_b.source());
   table.insert("c.org.local", mat_c.source());
   let cfg = CertStoreCfg::new().with_idle_ttl(Duration::ZERO);
-  let slot = TlsAcceptorSlot::with_table(table, Vec::new(), cfg).map_err(io::Error::other)?;
+  let slot =
+    TlsAcceptorSlot::with_pool_table(table, current_net_core().shared_pool(), Vec::new(), cfg)
+      .map_err(io::Error::other)?;
   let hosts = [
     "unknown.example",
     "a.org.local",
@@ -153,7 +155,13 @@ async fn exact_host_selects_its_own_certificate() -> io::Result<()> {
 async fn wildcard_bundle_answers_every_child_once() -> io::Result<()> {
   let mat = CertMaterial::new("*.org.local")?;
   let source_li = vec![("*.org.local".to_owned().into(), mat.source())];
-  let slot = TlsAcceptorSlot::with_sni(source_li, Vec::new()).map_err(io::Error::other)?;
+  let slot = TlsAcceptorSlot::with_pool_sni_cfg(
+    source_li,
+    current_net_core().shared_pool(),
+    Vec::new(),
+    CertStoreCfg::new(),
+  )
+  .map_err(io::Error::other)?;
   let (listener, addr) = listen()?;
 
   let server_slot = slot.clone();
@@ -249,8 +257,13 @@ async fn check_negative(registration: Option<&'static str>) -> io::Result<()> {
   };
   let cfg = CertStoreCfg::new().with_neg_ttl(neg_ttl);
   let table = TlsSourceTable::new();
-  let slot =
-    TlsAcceptorSlot::with_table(table.clone(), Vec::new(), cfg).map_err(io::Error::other)?;
+  let slot = TlsAcceptorSlot::with_pool_table(
+    table.clone(),
+    current_net_core().shared_pool(),
+    Vec::new(),
+    cfg,
+  )
+  .map_err(io::Error::other)?;
   let (listener, addr) = listen()?;
 
   let server_slot = slot.clone();
@@ -336,7 +349,8 @@ async fn check_negative(registration: Option<&'static str>) -> io::Result<()> {
 #[hio::test]
 async fn single_slot_reports_no_store_state() -> io::Result<()> {
   let mat = CertMaterial::new("solo.org.local")?;
-  let slot = TlsAcceptorSlot::new(mat.source()).map_err(io::Error::other)?;
+  let slot = TlsAcceptorSlot::with_pool(mat.source(), current_net_core().shared_pool())
+    .map_err(io::Error::other)?;
   assert_eq!(slot.neg_cnt(), None);
   assert_eq!(slot.load_cnt(), None);
   assert!(matches!(
@@ -386,8 +400,13 @@ async fn handshake_without_sni_serves_the_default_certificate() -> io::Result<()
   let mat = CertMaterial::new("127.0.0.1")?;
   let table = TlsSourceTable::new();
   table.set_default(mat.source());
-  let slot = TlsAcceptorSlot::with_table(table, Vec::new(), CertStoreCfg::new())
-    .map_err(io::Error::other)?;
+  let slot = TlsAcceptorSlot::with_pool_table(
+    table,
+    current_net_core().shared_pool(),
+    Vec::new(),
+    CertStoreCfg::new(),
+  )
+  .map_err(io::Error::other)?;
   let (listener, addr) = listen()?;
 
   let server_slot = slot.clone();

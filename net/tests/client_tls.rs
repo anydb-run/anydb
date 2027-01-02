@@ -12,14 +12,13 @@ use std::{
   time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anydb_net::{Error, NetListener, Result as NetResult, TlsAcceptorSlot};
-use hio::{current_net_core, tcp::TcpStream};
+use hio::{PlatDriver, current_net_core, tcp::TcpStream};
 use hio_buf::BufPool;
 use hio_cert::{
   CertError,
   client::{ClientVerifyMode, tls_connector},
 };
-use hio_conn::{ListenerCfg, TlsSource};
+use hio_conn::{Error, ListenerCfg, NetListener, Result as NetResult, TlsAcceptorSlot, TlsSource};
 use hio_exec::timeout;
 use rcgen::{
   BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
@@ -179,8 +178,12 @@ fn pem_encode(der: &[u8]) -> String {
 
 /// Runs one handshake against a loopback server presenting `leaf`.
 async fn handshake(mode: ClientVerifyMode, leaf: Leaf, host: &'static str) -> NetResult<()> {
-  let slot = TlsAcceptorSlot::with_alpn(TlsSource::der(leaf.0, leaf.1), Vec::new())?;
-  let listener = NetListener::bind_tcp(
+  let slot = TlsAcceptorSlot::with_pool_alpn(
+    TlsSource::der(leaf.0, leaf.1),
+    current_net_core().shared_pool(),
+    Vec::new(),
+  )?;
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),

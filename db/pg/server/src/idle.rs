@@ -7,10 +7,10 @@ use core::{
 use std::{net::SocketAddr, rc::Rc};
 
 use anydb_base::{Oid, Tso};
-use anydb_net::{OverlayReader, OverlayWriter};
 use anydb_pg_proto::{GucDelta, GucSetting};
 use anydb_spi_net::{DehydratedOverlay, IdleSessionSpi, NetErr, NetResult};
 use anydb_spi_tenant::SessionIdentity;
+use hio_conn::{Error as HioConnError, IdleSession, OverlayReader, OverlayWriter};
 use hipstr::LocalHipStr;
 
 use crate::{
@@ -52,7 +52,7 @@ pub struct PendingOverlay {
   pub prep: Option<Box<PrepTable>>,
 }
 
-/// PostgreSQL session state parked inside [`anydb_net::IdleConnPool`].
+/// PostgreSQL session state parked inside [`hio_conn::IdleConnPool`].
 pub struct PgIdleSession {
   /// Backend process id.
   pub pid: u32,
@@ -132,6 +132,24 @@ impl IdleSessionSpi for PgIdleSession {
 
   fn verify_cancel(&self, secret: &[u8]) -> bool {
     self.secret.verify(secret)
+  }
+}
+
+impl IdleSession for PgIdleSession {
+  #[inline]
+  fn idle_timeout_ms(&self) -> u64 {
+    IdleSessionSpi::idle_timeout_ms(self)
+  }
+
+  #[inline]
+  fn dehydrate_overlay(&mut self) -> Option<DehydratedOverlay> {
+    IdleSessionSpi::dehydrate_overlay(self)
+  }
+
+  #[inline]
+  fn rehydrate_overlay(&mut self, payload: &[u8]) -> hio_conn::Result<()> {
+    IdleSessionSpi::rehydrate_overlay(self, payload)
+      .map_err(|err| HioConnError::Protocol(err.to_string().into_boxed_str()))
   }
 }
 

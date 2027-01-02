@@ -72,7 +72,10 @@ fn suspended_org_terminates_only_its_sessions_even_when_resumed_in_same_batch() 
       engine.apply_invalidation(event);
     }
     let swept = fx.pool.sweep();
-    assert_eq!(swept.resumed_ids().collect::<Vec<_>>(), vec![41]);
+    assert_eq!(
+      swept.resumed_li.iter().map(|c| c.id).collect::<Vec<_>>(),
+      vec![41]
+    );
     assert!(!fx.slots.contains_pid(41) && fx.slots.contains_pid(42));
     assert!(first.is_terminated() && second.is_terminated());
     assert!(!peer.is_terminated());

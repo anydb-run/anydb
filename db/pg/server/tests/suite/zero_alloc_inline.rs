@@ -1,16 +1,15 @@
 //! Inline-idle transmit scratch buffer reuse verification.
 
-use core::{cell::RefCell, convert::Infallible, time::Duration};
+use core::{cell::RefCell, time::Duration};
 use std::{io, net::Ipv4Addr, rc::Rc};
 
-use anydb_net::{CoreHook, CoreServer, NetListener, NetTcpStream, NetUdsStream, Shutdown};
-use anydb_spi_net::{
-  DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTls, InlineOutcome, NetErr,
-  NetResult, ProtocolServerSpi, RawConn, RunOutcome, SpiResumedConn, SpiRunOutcome,
-};
-use hio::{current_net_core, select, tcp::TcpStream, try_join};
+use hio::{PlatDriver, current_net_core, select, tcp::TcpStream, try_join};
 use hio_buf::WriteRentExt;
-use hio_conn::{CoreCfg, ListenerCfg};
+use hio_conn::{
+  ConnDriver, CoreCfg, CoreHook, CoreServer, DehydratedOverlay, HandshakeOutcome, IdleParkReq,
+  IdleSession, IdleTls, InlineOutcome, ListenerCfg, NetListener, ProtocolServer, RawConn,
+  Result as HioNetResult, ResumedConn, RunOutcome, Shutdown,
+};
 use hio_exec::{sleep, timeout};
 use hio_sync::AbortToken;
 use hio_trait::AsyncReadRent;
@@ -18,7 +17,7 @@ use hio_trait::AsyncReadRent;
 /// Parked protocol state of the inline mock.
 struct InlineIdle;
 
-impl IdleSessionSpi for InlineIdle {
+impl IdleSession for InlineIdle {
   fn idle_timeout_ms(&self) -> u64 {
     0
   }
@@ -27,7 +26,7 @@ impl IdleSessionSpi for InlineIdle {
     None
   }
 
-  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> NetResult<()> {
+  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> HioNetResult<()> {
     Ok(())
   }
 }
@@ -43,7 +42,12 @@ struct InlineConn {
 /// Hook that ignores every lifecycle event.
 struct NoopHook;
 
-impl<H: ProtocolServerSpi> CoreHook<H> for NoopHook {
+impl<D: ConnDriver, H: ProtocolServer<D>> CoreHook<D, H> for NoopHook {
+  type Lease = ();
+
+  fn conn_accept(&self, _id: u64) -> HioNetResult<Self::Lease> {
+    Ok(())
+  }
   fn conn_started(&self, _id: u64, _conn: &mut H::Conn) {}
   async fn conn_closed(&self, _id: u64) {}
 }
@@ -56,24 +60,23 @@ struct InlineHandler {
   cap_li: Rc<RefCell<Vec<usize>>>,
 }
 
-impl ProtocolServerSpi for InlineHandler {
-  type TcpStream = NetTcpStream;
-  type UdsStream = NetUdsStream;
+impl ProtocolServer<PlatDriver> for InlineHandler {
   type Conn = InlineConn;
-  type Session = InlineIdle;
-  type UserTls = Infallible;
+  type Idle = InlineIdle;
 
   async fn handshake(
     &self,
-    raw: RawConn<Self::TcpStream, Self::UdsStream>,
+    raw: RawConn<PlatDriver>,
     _abort: AbortToken,
-  ) -> Result<HandshakeOutcome<Self::Conn>, NetErr> {
+  ) -> HioNetResult<HandshakeOutcome<Self::Conn>> {
     match raw {
       RawConn::Tcp(io, _peer) => Ok(HandshakeOutcome::Conn(InlineConn {
-        io: io.into_inner(),
+        io,
         prefix: Vec::new(),
       })),
-      RawConn::Uds(_) => Err(NetErr::Protocol("inline mock accepts TCP only".into())),
+      RawConn::Uds(_) => Err(hio_conn::Error::Protocol(
+        "inline mock accepts TCP only".into(),
+      )),
     }
   }
 
@@ -82,7 +85,7 @@ impl ProtocolServerSpi for InlineHandler {
     mut conn: Self::Conn,
     abort: AbortToken,
     idle_park_delay: Duration,
-  ) -> SpiRunOutcome<Self> {
+  ) -> RunOutcome<PlatDriver, Self::Idle> {
     let mut got = conn.prefix;
     while got.is_empty() {
       let (res, buf) = conn.io.read(vec![0_u8; 1]).await;
@@ -101,7 +104,7 @@ impl ProtocolServerSpi for InlineHandler {
       return RunOutcome::Closed;
     }
     RunOutcome::Idle(Box::new(IdleParkReq {
-      io: NetTcpStream::new(conn.io),
+      io: conn.io,
       tls: IdleTls::Plain,
       abort,
       session: InlineIdle,
@@ -114,18 +117,18 @@ impl ProtocolServerSpi for InlineHandler {
 
   async fn resume(
     &self,
-    idle: SpiResumedConn<Self>,
+    idle: ResumedConn<PlatDriver, Self::Idle>,
     _abort: AbortToken,
-  ) -> Result<Self::Conn, NetErr> {
+  ) -> HioNetResult<Self::Conn> {
     Ok(InlineConn {
-      io: idle.io.into_inner(),
+      io: idle.io,
       prefix: idle.rx_prefix,
     })
   }
 
   fn try_inline_idle(
     &self,
-    _slot: &mut Self::Session,
+    _slot: &mut Self::Idle,
     rx_buf: &[u8],
     tx_buf: &mut Vec<u8>,
   ) -> InlineOutcome {
@@ -142,7 +145,7 @@ impl ProtocolServerSpi for InlineHandler {
 
 #[hio::test]
 async fn core_server_inline_reuses_the_transmit_scratch() -> io::Result<()> {
-  let listener = NetListener::bind_tcp(
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),

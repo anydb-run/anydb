@@ -8,7 +8,7 @@
 
 mod support;
 
-use core::{convert::Infallible, num::NonZeroU64};
+use core::num::NonZeroU64;
 use std::{
   error,
   net::{Ipv4Addr, TcpListener as StdTcpListener},
@@ -21,24 +21,22 @@ use anydb_cli::{
   cfg::SslMode,
   wire::{ClientCfg, PgClient},
 };
-use anydb_net::{
-  CancelRegistry, CoreHook, CoreServer, IdleConnPool, IdleParkReq, NetListener, NetTcpStream,
-  NetUdsStream, Shutdown,
-};
+use anydb_net::{CancelRegistry, IdleSlotHandle};
 use anydb_pg_engine::{
   AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup, cluster::LocalAbortHook,
 };
 use anydb_pg_proto::{PROTOCOL_VERSION_3, ServerSecret, SqlSessionSpi};
 use anydb_pg_server::{CancelSecret, IdlePoolGroup, PgIdleSession};
-use anydb_spi_net::{
-  HandshakeOutcome, NetErr, ProtocolServerSpi, RawConn, SpiResumedConn, SpiRunOutcome,
-};
 use anydb_spi_tenant::SessionIdentity;
 use anydb_spi_type::{DatabaseId as SpiDatabaseId, EngineId, PrincipalId, TenantId};
 use anydb_srv::{config, server::serve_instance};
 use clap_args::clap::Command;
-use hio::{Runtime, current_net_core, spawn_local, tcp::TcpStream};
-use hio_conn::{CoreCfg, ListenerCfg};
+use hio::{PlatDriver, Runtime, current_net_core, spawn_local, tcp::TcpStream};
+use hio_conn::{
+  ConnDriver, CoreCfg, CoreHook, CoreServer, HandshakeOutcome, IdleConnPool, IdleParkReq,
+  ListenerCfg, NetListener, ProtocolServer, RawConn, Result as HioNetResult, ResumedConn,
+  RunOutcome, Shutdown,
+};
 use hio_exec::sleep;
 use hio_sync::{AbortSource, AbortToken};
 
@@ -56,25 +54,27 @@ const DRAIN_PASSWORD: &str = "drain-secret";
 
 struct StubHook;
 
-impl<H: ProtocolServerSpi> CoreHook<H> for StubHook {
+impl<D: ConnDriver, H: ProtocolServer<D>> CoreHook<D, H> for StubHook {
+  type Lease = ();
+
+  fn conn_accept(&self, _id: u64) -> HioNetResult<Self::Lease> {
+    Ok(())
+  }
   fn conn_started(&self, _id: u64, _conn: &mut H::Conn) {}
   async fn conn_closed(&self, _id: u64) {}
 }
 
 struct StubHandler;
 
-impl ProtocolServerSpi for StubHandler {
-  type TcpStream = NetTcpStream;
-  type UdsStream = NetUdsStream;
+impl ProtocolServer<PlatDriver> for StubHandler {
   type Conn = ();
-  type Session = PgIdleSession;
-  type UserTls = Infallible;
+  type Idle = PgIdleSession;
 
   async fn handshake(
     &self,
-    _raw: RawConn<Self::TcpStream, Self::UdsStream>,
+    _raw: RawConn<PlatDriver>,
     _abort: AbortToken,
-  ) -> Result<HandshakeOutcome<Self::Conn>, NetErr> {
+  ) -> HioNetResult<HandshakeOutcome<Self::Conn>> {
     Ok(HandshakeOutcome::Cancel)
   }
 
@@ -83,26 +83,26 @@ impl ProtocolServerSpi for StubHandler {
     _conn: Self::Conn,
     _abort: AbortToken,
     _idle_park_delay: Duration,
-  ) -> SpiRunOutcome<Self> {
-    SpiRunOutcome::<Self>::Closed
+  ) -> RunOutcome<PlatDriver, Self::Idle> {
+    RunOutcome::Closed
   }
 
   async fn resume(
     &self,
-    _idle: SpiResumedConn<Self>,
+    _idle: ResumedConn<PlatDriver, Self::Idle>,
     _abort: AbortToken,
-  ) -> Result<Self::Conn, NetErr> {
+  ) -> HioNetResult<Self::Conn> {
     Ok(())
   }
 }
 
 type AttachedListener = (
-  CoreServer<StubHandler, StubHook>,
-  IdleConnPool<PgIdleSession>,
+  CoreServer<PlatDriver, StubHandler, StubHook>,
+  IdleConnPool<PlatDriver, PgIdleSession>,
 );
 
 fn attach_listener_slots(idle: &IdlePoolGroup) -> Result<AttachedListener, TestError> {
-  let listener = NetListener::bind_tcp(
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -114,20 +114,23 @@ fn attach_listener_slots(idle: &IdlePoolGroup) -> Result<AttachedListener, TestE
     CoreCfg::default(),
     Shutdown::new(),
   )?;
-  let idle_pool = IdleConnPool::new(16)?;
-  idle.attach(idle_pool.slot_handle(), core.idle_sweep_waker());
+  let idle_pool = IdleConnPool::new(current_net_core(), 16)?;
+  idle.attach(
+    IdleSlotHandle::from_hio(idle_pool.slot_handle()),
+    core.idle_sweep_waker(),
+  );
   Ok((core, idle_pool))
 }
 
 /// Fabricates parked sessions of one database in the public idle pool.
 async fn park_idle_sessions(
-  pool: &mut IdleConnPool<PgIdleSession>,
+  pool: &mut IdleConnPool<PlatDriver, PgIdleSession>,
   org_id: OrgId,
   db_id: DatabaseId,
   pid_li: impl IntoIterator<Item = u32>,
 ) -> Result<Vec<TcpStream>, TestError> {
   const FALLBACK_PRINCIPAL: PrincipalId = PrincipalId::from_nonzero(NonZeroU64::MIN);
-  let listener = NetListener::bind_tcp(
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),

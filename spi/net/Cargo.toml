@@ -15,5 +15,6 @@ workspace = true
 
 [dependencies]
 anydb_spi_type.workspace = true
+hio_conn = { workspace = true, default-features = false }
 hio_sync = { workspace = true, default-features = false }
 thiserror.workspace = true

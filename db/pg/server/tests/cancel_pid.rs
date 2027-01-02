@@ -1,25 +1,25 @@
 //! Backend process-id allocation and the frozen wire field layout.
 
-use core::{cell::Cell, convert::Infallible, num::NonZeroU64, time::Duration};
+use core::{cell::Cell, num::NonZeroU64, time::Duration};
 use std::{io, net::Ipv4Addr, rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, OrgId, Tso};
 use anydb_net::{
-  CancelHub, CancelRegistry, CancelReq, CoreHook, CoreServer, Error as NetError, IdleConnPool,
-  IdleParkReq, IdleSlotHandle, NetListener, NetTcpStream, NetUdsStream, PID_CORE_CNT, PID_SEQ_MASK,
-  Shutdown, derive_cancel_secret, encode_pid, is_local_pid, is_valid_session_pid, pid_core,
-  pid_is_broadcast, pid_node_id,
+  CancelHub, CancelRegistry, CancelReq, IdleSlotHandle, PID_CORE_CNT, PID_SEQ_MASK,
+  derive_cancel_secret, encode_pid, is_local_pid, is_valid_session_pid, pid_core, pid_is_broadcast,
+  pid_node_id,
 };
 use anydb_pg_server::{
   CancelMatch, CancelSecret, IdlePoolGroup, PgIdleSession, PidAlloc, dispatch_cancel_req,
 };
-use anydb_spi_net::{
-  HandshakeOutcome, NetErr, ProtocolServerSpi, RawConn, SpiResumedConn, SpiRunOutcome,
-};
 use anydb_spi_tenant::SessionIdentity;
 use anydb_spi_type::{DatabaseId as SpiDatabaseId, EngineId, PrincipalId, TenantId};
-use hio::{current_net_core, tcp::TcpStream};
-use hio_conn::{CoreCfg, IdleSweepWaker, ListenerCfg};
+use hio::{PlatDriver, current_net_core, tcp::TcpStream};
+use hio_conn::{
+  ConnDriver, CoreCfg, CoreHook, CoreServer, Error as NetError, HandshakeOutcome, IdleConnPool,
+  IdleParkReq, IdleSweepWaker, ListenerCfg, NetListener, ProtocolServer, RawConn,
+  Result as HioNetResult, ResumedConn, RunOutcome, Shutdown,
+};
 use hio_exec::timeout;
 use hio_sync::{AbortSource, AbortToken};
 use ihash::HashSet;
@@ -175,25 +175,27 @@ fn single_core_allocates_the_full_17_bit_sequence_range() {
 
 struct StubHook;
 
-impl<H: ProtocolServerSpi> CoreHook<H> for StubHook {
+impl<D: ConnDriver, H: ProtocolServer<D>> CoreHook<D, H> for StubHook {
+  type Lease = ();
+
+  fn conn_accept(&self, _id: u64) -> HioNetResult<Self::Lease> {
+    Ok(())
+  }
   fn conn_started(&self, _id: u64, _conn: &mut H::Conn) {}
   async fn conn_closed(&self, _id: u64) {}
 }
 
 struct StubHandler;
 
-impl ProtocolServerSpi for StubHandler {
-  type TcpStream = NetTcpStream;
-  type UdsStream = NetUdsStream;
+impl ProtocolServer<PlatDriver> for StubHandler {
   type Conn = ();
-  type Session = PgIdleSession;
-  type UserTls = Infallible;
+  type Idle = PgIdleSession;
 
   async fn handshake(
     &self,
-    _raw: RawConn<Self::TcpStream, Self::UdsStream>,
+    _raw: RawConn<PlatDriver>,
     _abort: AbortToken,
-  ) -> Result<HandshakeOutcome<Self::Conn>, NetErr> {
+  ) -> HioNetResult<HandshakeOutcome<Self::Conn>> {
     Ok(HandshakeOutcome::Cancel)
   }
 
@@ -202,21 +204,24 @@ impl ProtocolServerSpi for StubHandler {
     _conn: Self::Conn,
     _abort: AbortToken,
     _idle_park_delay: Duration,
-  ) -> SpiRunOutcome<Self> {
-    SpiRunOutcome::<Self>::Closed
+  ) -> RunOutcome<PlatDriver, Self::Idle> {
+    RunOutcome::Closed
   }
 
   async fn resume(
     &self,
-    _idle: SpiResumedConn<Self>,
+    _idle: ResumedConn<PlatDriver, Self::Idle>,
     _abort: AbortToken,
-  ) -> Result<Self::Conn, NetErr> {
+  ) -> HioNetResult<Self::Conn> {
     Ok(())
   }
 }
 
-fn dummy_sweep_waker() -> (CoreServer<StubHandler, StubHook>, IdleSweepWaker) {
-  let listener = NetListener::bind_tcp(
+fn dummy_sweep_waker() -> (
+  CoreServer<PlatDriver, StubHandler, StubHook>,
+  IdleSweepWaker,
+) {
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -274,15 +279,15 @@ fn build_test_session(
 }
 
 struct ParkedFixture {
-  _core: CoreServer<StubHandler, StubHook>,
+  _core: CoreServer<PlatDriver, StubHandler, StubHook>,
   _abort: AbortSource,
-  pool: IdleConnPool<PgIdleSession>,
+  pool: IdleConnPool<PlatDriver, PgIdleSession>,
   slots: IdleSlotHandle<PgIdleSession>,
   _clients: Vec<TcpStream>,
 }
 
 async fn park_real_sessions(idle: &IdlePoolGroup, sessions: Vec<PgIdleSession>) -> ParkedFixture {
-  let listener = NetListener::bind_tcp(
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -290,8 +295,9 @@ async fn park_real_sessions(idle: &IdlePoolGroup, sessions: Vec<PgIdleSession>) 
   .expect("bind loopback listener");
   let addr = listener.tcp_addr().expect("listener addr");
   let (core, waker) = dummy_sweep_waker();
-  let mut pool: IdleConnPool<PgIdleSession> = IdleConnPool::new(64).expect("idle pool");
-  let slots = pool.slot_handle();
+  let mut pool: IdleConnPool<PlatDriver, PgIdleSession> =
+    IdleConnPool::new(current_net_core(), 64).expect("idle pool");
+  let slots = IdleSlotHandle::from_hio(pool.slot_handle());
   idle.attach(slots.clone(), waker);
 
   let count = sessions.len();
@@ -303,7 +309,7 @@ async fn park_real_sessions(idle: &IdlePoolGroup, sessions: Vec<PgIdleSession>) 
       let conn = listener.accept_plain().await.map_err(io::Error::other)?;
       let transport = conn.into_idle_transport().map_err(io::Error::other)?;
       let pid = session.pid;
-      let tenant_id = Some(session.auth.tenant_id);
+      let tenant_id = Some(session.auth.tenant_id.nonzero());
       pool
         .park(
           u64::from(pid),
@@ -498,7 +504,7 @@ async fn idle_pool_scope_count_and_abort_isolate_tenants_and_pids() {
   assert!(idle.abort_pid(pid_a1));
   let swept = fx.pool.sweep();
   assert_eq!(
-    swept.resumed_ids().collect::<Vec<_>>(),
+    swept.resumed_li.iter().map(|c| c.id).collect::<Vec<_>>(),
     vec![u64::from(pid_a1)]
   );
   assert!(!fx.slots.contains_pid(pid_a1));
@@ -509,7 +515,7 @@ async fn idle_pool_scope_count_and_abort_isolate_tenants_and_pids() {
   assert_eq!(idle.abort_scope(org_a, None, None), 1);
   let swept = fx.pool.sweep();
   assert_eq!(
-    swept.resumed_ids().collect::<Vec<_>>(),
+    swept.resumed_li.iter().map(|c| c.id).collect::<Vec<_>>(),
     vec![u64::from(pid_a2)]
   );
   assert!(!fx.slots.contains_pid(pid_a2));
@@ -518,7 +524,7 @@ async fn idle_pool_scope_count_and_abort_isolate_tenants_and_pids() {
   assert_eq!(idle.abort_scope(org_b, None, None), 1);
   let swept = fx.pool.sweep();
   assert_eq!(
-    swept.resumed_ids().collect::<Vec<_>>(),
+    swept.resumed_li.iter().map(|c| c.id).collect::<Vec<_>>(),
     vec![u64::from(pid_b1)]
   );
   assert!(fx.pool.is_empty());
@@ -561,7 +567,7 @@ async fn idle_pool_group_131k_slots_isolate_tenants_and_db_scopes() {
   assert_eq!(idle.abort_scope(OrgId::new(300), None, None), 0);
   assert_eq!(idle.abort_scope(org_b, None, None), expected_b);
   let swept = fx.pool.sweep();
-  assert_eq!(swept.resumed_len(), expected_b);
+  assert_eq!(swept.resumed_li.len(), expected_b);
   assert!(fx.slots.contains_pid(encode_pid(NODE, CORE, 1)));
   assert!(!fx.slots.contains_pid(encode_pid(NODE, CORE, 4)));
 }

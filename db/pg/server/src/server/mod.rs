@@ -1,4 +1,4 @@
-//! Per-core PostgreSQL listener front end over [`anydb_net::CoreServer`].
+//! Per-core PostgreSQL listener front end over [`hio_conn::CoreServer`].
 //!
 //! The generic driver owns acceptance, idle dehydration, inline serving, the
 //! one-hertz sweep and graceful shutdown. This module implements
@@ -16,8 +16,8 @@ use std::{borrow::Cow, io::Error as IoError, rc::Rc};
 
 use anydb_base::{Error as BaseError, PgDiag, TimeoutKind, now_instant};
 use anydb_net::{
-  CancelRegistry, CancelReq, CoreServer, PID_NODE_MASK, ResumedConn as NetResumedConn,
-  SessionIdentityTable, Shutdown, is_local_pid, is_valid_session_pid, pid_node_id,
+  CancelRegistry, CancelReq, IdleSlotHandle, PID_NODE_MASK, SessionIdentityTable, is_local_pid,
+  is_valid_session_pid, pid_node_id, spawn_cancel_dispatch,
 };
 use anydb_pg_err::{
   SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_CANNOT_CONNECT_NOW, SQLSTATE_CONNECTION_FAILURE,
@@ -31,8 +31,11 @@ use anydb_pg_proto::{
   SqlSessionSpi, TIME_ZONE, TransactionStatus,
 };
 use anydb_spi_tenant::{ConnLease, EngineAuthSpi, SessionIdentity};
-use hio::{Either, current_net_core, rt::tuning::SchedGroup, select, try_spawn_local_in};
-use hio_conn::{CoreCfg, CoreStat, IoStream};
+use hio::{Either, PlatDriver, current_net_core, select, try_spawn_local_in};
+use hio_conn::{
+  BACKGROUND_GROUP, CoreCfg, CoreServer, CoreStat, Error as HioConnError, IoStream,
+  ResumedConn as NetResumedConn, Shutdown,
+};
 use hio_exec::{sleep, timeout};
 use hio_sync::AbortToken;
 use ihash::HashMap;
@@ -329,18 +332,32 @@ where
     let hook = PgHook {
       server: Rc::clone(&server),
     };
-    let mut core =
-      CoreServer::build(net_listener, handler, hook, core_cfg, stop).map_err(from_net_err)?;
-    if let Some(port) = cancel_port {
-      core = core.with_cancel(port);
-    }
-    core = core.with_stat(stat);
-    server
-      .idle_group
-      .attach(core.idle_slot_handle(), core.idle_sweep_waker());
+    let core = CoreServer::build(net_listener, handler, hook, core_cfg, stop.clone())
+      .map_err(from_net_err)?;
+    let cancel_guard = cancel_port
+      .map(|port| {
+        let srv = Rc::clone(&server);
+        spawn_cancel_dispatch(port, stop, move |id, secret| {
+          u32::try_from(id).ok().is_some_and(|pid| {
+            CancelReq::new(pid, secret)
+              .is_some_and(|r| srv.dispatch_cancel(&r) != CancelMatch::Miss)
+          })
+        })
+      })
+      .transpose()
+      .map_err(from_net_err)?;
+    let core = core.with_stat(stat);
+    server.idle_group.attach(
+      IdleSlotHandle::from_hio(core.idle_slot_handle()),
+      core.idle_sweep_waker(),
+    );
     spawn_notify_listener(notify_listener, listener_stop.clone());
     spawn_cancel_listener(cancel_listener, Rc::clone(&server), listener_stop);
-    core.run().await.map_err(from_net_err)
+    let run_res = core.run().await.map_err(from_net_err);
+    if let Some(guard) = cancel_guard {
+      guard.shutdown().await;
+    }
+    run_res
   }
 
   /// Negotiates and runs one accepted connection.
@@ -375,7 +392,7 @@ where
   /// Sends `FATAL 57P01` to one parked connection and closes it.
   pub(super) async fn terminate_idle(
     &self,
-    resumed: NetResumedConn<PgIdleSession>,
+    resumed: NetResumedConn<PlatDriver, PgIdleSession>,
     stream: StreamCfg,
   ) {
     let diag = PgDiag::new(SQLSTATE_ADMIN_SHUTDOWN, ADMIN_SHUTDOWN_MSG);
@@ -388,7 +405,7 @@ where
   /// rehydrated to carry the fatal diagnostic and is then closed.
   pub(super) async fn timeout_idle(
     &self,
-    resumed: NetResumedConn<PgIdleSession>,
+    resumed: NetResumedConn<PlatDriver, PgIdleSession>,
     stream: StreamCfg,
   ) {
     let kind = TimeoutKind::IdleSession;
@@ -399,7 +416,7 @@ where
   /// Rehydrates one parked transport, sends `diag` and closes it.
   async fn drain_idle(
     &self,
-    resumed: NetResumedConn<PgIdleSession>,
+    resumed: NetResumedConn<PlatDriver, PgIdleSession>,
     diag: &PgDiag,
     stream: StreamCfg,
   ) {
@@ -621,15 +638,6 @@ async fn drive_listener<L: ListenerTask>(mut task: L, stop: Shutdown) {
   }
 }
 
-/// Background scheduling group aligned with `anydb_net` (`id = 1`, share `250`).
-///
-/// Foreground OLTP sessions stay on `SchedGroup::DEFAULT` (`0`, share `1_000`);
-/// groups `3..=7` stay reserved for per-organization WFQ shares.
-const BACKGROUND_GROUP: SchedGroup = match SchedGroup::from_raw(1) {
-  Some(group) => group,
-  None => SchedGroup::DEFAULT,
-};
-
 /// Drives one optional node-level notification listener until shutdown.
 fn spawn_notify_listener<N>(listener: Option<N>, stop: Shutdown)
 where
@@ -697,7 +705,7 @@ where
 }
 
 /// Converts a network-layer failure into the shared engine error.
-fn from_net_err(err: anydb_net::Error) -> Error {
+fn from_net_err(err: HioConnError) -> Error {
   Error::Net(Box::new(AnydbPgNetError::from(err)))
 }
 

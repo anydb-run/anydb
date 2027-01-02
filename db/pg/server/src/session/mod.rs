@@ -12,7 +12,7 @@ use std::{borrow::Cow, cell::Cell, rc::Rc, time::Instant};
 use anydb_base::{
   Oid, PgDiag, SQLSTATE_ACTIVE_SQL_TXN, TimeoutBudget, TimeoutCeiling, TimeoutKind, now_instant,
 };
-use anydb_net::{CancelRegistry, IdleTls, NetTcpStream};
+use anydb_net::CancelRegistry;
 use anydb_pg_err::{
   SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED,
   SQLSTATE_TRANSACTION_RESOLUTION_UNKNOWN,
@@ -25,7 +25,7 @@ use anydb_pg_proto::{
   StatementOrPortal, TransactionStatus,
   point_stat::{PointStage, elapsed_micros, record_point_stage},
 };
-use anydb_spi_net::{IdleParkReq as SpiIdleParkReq, IdleTls as SpiIdleTls};
+use anydb_spi_net::IdleParkReq as SpiIdleParkReq;
 use anydb_spi_tenant::SessionIdentity;
 use anydb_spi_type::{DeadlineMs, SqlType};
 use anydb_sql_dialect::{PgDialect, SessionVarStore, SqlDialect};

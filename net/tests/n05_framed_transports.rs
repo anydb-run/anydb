@@ -6,14 +6,14 @@ use std::{
   time::Duration,
 };
 
-use anydb_net::{
-  Error, FrameCodec, FramedStream, NetListener, Result as NetResult, TlsAcceptorSlot,
-};
-use hio::{current_net_core, tcp::TcpStream, tls::TlsConnector, uds::UnixStream};
+use hio::{PlatDriver, current_net_core, tcp::TcpStream, tls::TlsConnector, uds::UnixStream};
 use hio_buf::WriteRentExt;
 use hio_cert::client::client_config_builder;
 use hio_chan::oneshot;
-use hio_conn::{FRAME_HEAD_MAX, FrameCfg, FrameHead, IoStream, ListenerCfg, TlsSource};
+use hio_conn::{
+  Error, FRAME_HEAD_MAX, FrameCfg, FrameCodec, FrameHead, FramedStream, IoStream, ListenerCfg,
+  NetListener, Result as NetResult, TlsAcceptorSlot, TlsSource,
+};
 use hio_exec::{sleep, timeout};
 use hio_trait::AsyncWriteRent;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
@@ -68,8 +68,9 @@ fn stream_cfg() -> FrameCfg {
 async fn uds_framed_half_frame_cancel_and_vectored_flush() -> io::Result<()> {
   let uds_path = temp_dir().join(format!("anydb_net_n05_uds_{}.sock", process_id()));
   let _ = remove_file(&uds_path);
-  let listener = NetListener::bind_uds(current_net_core(), &uds_path, ListenerCfg::default())
-    .map_err(io::Error::other)?;
+  let listener =
+    NetListener::<PlatDriver>::bind_uds(current_net_core(), &uds_path, ListenerCfg::default())
+      .map_err(io::Error::other)?;
   let cfg = stream_cfg();
   let (uds_half_tx, uds_half_rx) = oneshot::channel::<()>();
 
@@ -129,7 +130,11 @@ async fn uds_framed_half_frame_cancel_and_vectored_flush() -> io::Result<()> {
     raw.write_all(encoded[3..].to_vec()).await.0?;
     raw.flush().await?;
 
-    let mut resp = FramedStream::<_, TagLen>::new(IoStream::Uds(raw), cfg);
+    let mut resp = FramedStream::<_, TagLen>::with_pool(
+      IoStream::Uds(raw),
+      cfg,
+      current_net_core().shared_pool(),
+    );
     let r1 = resp
       .read_frame()
       .await
@@ -148,7 +153,11 @@ async fn uds_framed_half_frame_cancel_and_vectored_flush() -> io::Result<()> {
     raw2.write_all(vec![b'Q', 0, 0]).await.0?;
     raw2.flush().await?;
     let _ = uds_half_tx.send(());
-    let mut resp2 = FramedStream::<_, TagLen>::new(IoStream::Uds(raw2), cfg);
+    let mut resp2 = FramedStream::<_, TagLen>::with_pool(
+      IoStream::Uds(raw2),
+      cfg,
+      current_net_core().shared_pool(),
+    );
     let fatal = resp2
       .read_frame()
       .await
@@ -174,8 +183,11 @@ async fn tls_framed_half_frame_cancel_and_vectored_flush() -> io::Result<()> {
     .map_err(|_| io::Error::other("cert gen"))?;
   let cert_der = cert.der().to_vec();
   let key_der = signing_key.serialize_der();
-  let slot =
-    TlsAcceptorSlot::new(TlsSource::der(cert_der.clone(), key_der)).map_err(io::Error::other)?;
+  let slot = TlsAcceptorSlot::with_pool(
+    TlsSource::der(cert_der.clone(), key_der),
+    current_net_core().shared_pool(),
+  )
+  .map_err(io::Error::other)?;
 
   let mut root = RootCertStore::empty();
   let _ = root.add(CertificateDer::from(cert_der));
@@ -185,7 +197,7 @@ async fn tls_framed_half_frame_cancel_and_vectored_flush() -> io::Result<()> {
     .with_no_client_auth();
   let connector = TlsConnector::new(client_cfg.into(), current_net_core().shared_pool());
 
-  let listener = NetListener::bind_tcp(
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -288,7 +300,11 @@ async fn tls_framed_half_frame_cancel_and_vectored_flush() -> io::Result<()> {
     tls.write_all(encoded[3..].to_vec()).await.0?;
     tls.flush().await?;
 
-    let mut resp = FramedStream::<_, TagLen>::new(IoStream::Tls(tls), cfg);
+    let mut resp = FramedStream::<_, TagLen>::with_pool(
+      IoStream::Tls(tls),
+      cfg,
+      current_net_core().shared_pool(),
+    );
     let r1 = resp
       .read_frame()
       .await

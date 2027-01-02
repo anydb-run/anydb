@@ -3,8 +3,8 @@
 use core::time::Duration;
 use std::path::PathBuf;
 
-use anydb_net::{CancelHub, TlsAcceptorSlot};
-use hio_conn::TlsMode;
+use anydb_net::CancelHub;
+use hio_conn::{TlsAcceptorSlot, TlsMode};
 use hio_trait::SockKeepAlive;
 
 /// Bytes requested in one read when the buffer has no larger target.

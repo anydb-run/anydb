@@ -431,7 +431,7 @@
       "hio": 51,
       "spi": 14
     },
-    "micro_crates_in_scope": 31
+    "micro_crates_in_scope": 32
   },
   "entries": {
     "alg/base": {
@@ -4162,7 +4162,7 @@
       "src_files": 18,
       "src_lines": 6263,
       "is_micro_crate": false,
-      "prod_callers_count": 39,
+      "prod_callers_count": 38,
       "dev_callers_count": 6,
       "forbidden_alternatives": [
         "bytes::Bytes/BytesMut where IoBuf/AlignedBuf/Slice applies"
@@ -4978,7 +4978,7 @@
       "src_files": 16,
       "src_lines": 4153,
       "is_micro_crate": false,
-      "prod_callers_count": 8,
+      "prod_callers_count": 7,
       "dev_callers_count": 13,
       "forbidden_alternatives": []
     },
@@ -5075,7 +5075,7 @@
       "src_files": 28,
       "src_lines": 6081,
       "is_micro_crate": false,
-      "prod_callers_count": 8,
+      "prod_callers_count": 7,
       "dev_callers_count": 12,
       "forbidden_alternatives": []
     },
@@ -5206,7 +5206,7 @@
       "src_files": 5,
       "src_lines": 1191,
       "is_micro_crate": false,
-      "prod_callers_count": 11,
+      "prod_callers_count": 10,
       "dev_callers_count": 2,
       "forbidden_alternatives": []
     },
@@ -5312,7 +5312,7 @@
       "src_files": 74,
       "src_lines": 19305,
       "is_micro_crate": false,
-      "prod_callers_count": 8,
+      "prod_callers_count": 7,
       "dev_callers_count": 10,
       "forbidden_alternatives": []
     },
@@ -5673,10 +5673,10 @@
         "uds"
       ],
       "src_files": 33,
-      "src_lines": 8610,
+      "src_lines": 8650,
       "is_micro_crate": false,
-      "prod_callers_count": 11,
-      "dev_callers_count": 4,
+      "prod_callers_count": 13,
+      "dev_callers_count": 5,
       "forbidden_alternatives": []
     },
     "hio/net/dns": {
@@ -5756,7 +5756,7 @@
       "src_files": 9,
       "src_lines": 2109,
       "is_micro_crate": false,
-      "prod_callers_count": 22,
+      "prod_callers_count": 21,
       "dev_callers_count": 6,
       "forbidden_alternatives": []
     },
@@ -5793,7 +5793,7 @@
       "src_files": 10,
       "src_lines": 2168,
       "is_micro_crate": false,
-      "prod_callers_count": 15,
+      "prod_callers_count": 14,
       "dev_callers_count": 1,
       "forbidden_alternatives": []
     },
@@ -5854,7 +5854,7 @@
       "src_files": 4,
       "src_lines": 485,
       "is_micro_crate": false,
-      "prod_callers_count": 6,
+      "prod_callers_count": 5,
       "dev_callers_count": 0,
       "forbidden_alternatives": []
     },
@@ -6165,7 +6165,7 @@
       "src_files": 13,
       "src_lines": 3065,
       "is_micro_crate": false,
-      "prod_callers_count": 9,
+      "prod_callers_count": 8,
       "dev_callers_count": 3,
       "forbidden_alternatives": []
     },
@@ -6236,7 +6236,7 @@
       "src_files": 17,
       "src_lines": 4461,
       "is_micro_crate": false,
-      "prod_callers_count": 11,
+      "prod_callers_count": 10,
       "dev_callers_count": 2,
       "forbidden_alternatives": []
     },
@@ -6462,8 +6462,8 @@
       ],
       "features": [],
       "src_files": 6,
-      "src_lines": 332,
-      "is_micro_crate": false,
+      "src_lines": 292,
+      "is_micro_crate": true,
       "prod_callers_count": 4,
       "dev_callers_count": 1,
       "forbidden_alternatives": []

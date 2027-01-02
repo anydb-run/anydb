@@ -51,7 +51,7 @@ pub enum TestError {
   /// PostgreSQL SCRAM failure.
   Scram(ScramError),
   /// Shared network failure.
-  Net(anydb_net::Error),
+  Net(hio_conn::Error),
   /// PostgreSQL network failure.
   PgNet(anydb_pg_net::Error),
   /// Standard IO failure.
@@ -152,8 +152,8 @@ impl From<ScramError> for TestError {
   }
 }
 
-impl From<anydb_net::Error> for TestError {
-  fn from(err: anydb_net::Error) -> Self {
+impl From<hio_conn::Error> for TestError {
+  fn from(err: hio_conn::Error) -> Self {
     Self::Net(err)
   }
 }

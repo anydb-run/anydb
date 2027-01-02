@@ -19,7 +19,7 @@
 //! 524,224 ceiling, while the node field keeps enough values that independently
 //! drawn node ids rarely collide.
 
-use core::cell::RefCell;
+use core::{cell::RefCell, time::Duration};
 use std::rc::Rc;
 
 use anydb_base::crypto::{SHA256_LEN, ct_eq, hmac_sha256, random_fill};
@@ -28,11 +28,10 @@ use hio_chan::{
   AsyncRx, MAsyncTx,
   mpsc::{self, Ring},
 };
-use hio_exec::{Either, select};
+use hio_conn::{Error, Result, Shutdown};
+use hio_exec::{Either, JoinHandle, SchedGroup, select, timeout, try_spawn_local_in};
 use hio_sync::{AbortSource, AbortToken};
 use ihash::HashMap;
-
-use crate::{Error, Result, Shutdown};
 
 /// Largest cancel secret supported across wire protocols.
 pub const MAX_CANCEL_SECRET_LEN: usize = 256;
@@ -551,4 +550,70 @@ pub async fn serve_cancel(mut port: CancelPort, reg: CancelRegistry, stop: Shutd
       Either::Left(None) => break,
     }
   }
+}
+
+const BACKGROUND_GROUP: SchedGroup = match SchedGroup::from_raw(1) {
+  Some(group) => group,
+  None => SchedGroup::DEFAULT,
+};
+
+/// RAII guard that cancels the background cancel-inbox task on drop.
+pub struct CancelTaskGuard(Option<JoinHandle<()>>);
+
+impl CancelTaskGuard {
+  /// Shuts down the spawned cancel task within a bounded grace period.
+  pub async fn shutdown(mut self) {
+    if let Some(mut task) = self.0.take() {
+      task.cancel();
+      let _ = timeout(Duration::from_millis(500), &mut task).await; // reason: best-effort bounded cancel task shutdown
+      if !task.is_finished() {
+        task.cancel();
+      }
+    }
+  }
+}
+
+impl Drop for CancelTaskGuard {
+  fn drop(&mut self) {
+    if let Some(task) = self.0.take() {
+      task.cancel();
+    }
+  }
+}
+
+/// Drains one core's cancel queue and dispatches requests until `stop` fires.
+pub async fn serve_cancel_with(
+  mut port: CancelPort,
+  stop: Shutdown,
+  mut dispatch: impl FnMut(u64, &[u8]) -> bool,
+) {
+  while !stop.hit() {
+    match select(stop.wait(), port.recv()).await {
+      Either::Left(()) => break,
+      Either::Right(Some(req)) => {
+        if !dispatch(u64::from(req.pid), req.secret_slice()) {
+          log::debug!(
+            "anydb_net: cancel request for pid {} was not matched",
+            req.pid
+          );
+        }
+      }
+      Either::Right(None) => break,
+    }
+  }
+}
+
+/// Spawns [`serve_cancel_with`] on the background scheduling group.
+///
+/// # Errors
+///
+/// Returns [`Error::State`] when called outside an active `hio` executor.
+pub fn spawn_cancel_dispatch(
+  port: CancelPort,
+  stop: Shutdown,
+  dispatch: impl FnMut(u64, &[u8]) -> bool + 'static,
+) -> Result<CancelTaskGuard> {
+  let task = try_spawn_local_in(BACKGROUND_GROUP, serve_cancel_with(port, stop, dispatch))
+    .map_err(|_| Error::State("no hio executor on this thread"))?;
+  Ok(CancelTaskGuard(Some(task)))
 }

@@ -16,7 +16,7 @@ mod support_impl;
 #[path = "pg_tenant_support/watch.rs"]
 mod watch_impl;
 
-use core::{convert::Infallible, num::NonZeroU64, time::Duration};
+use core::{num::NonZeroU64, time::Duration};
 use std::{error, net::Ipv4Addr, rc::Rc};
 
 use anydb_autoid::{AutoIdKey, AutoIdKind, AutoIdStore, KvAutoIdStore};
@@ -27,27 +27,23 @@ use anydb_base::{
 use anydb_catalog::{ColumnMeta, ReplicaIdentity, TableKey};
 use anydb_cdc::{InvalidationKey, WatchPayload};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_net::{
-  CancelRegistry, CoreHook, CoreServer, IdleConnPool, IdleParkReq, IdleSlotHandle, NetListener,
-  NetTcpStream, NetUdsStream, Shutdown,
-};
+use anydb_net::{CancelRegistry, IdleSlotHandle};
 use anydb_pg_engine::{
   AnyDbBuilder, AnyDbConfig, CreateRoleSpec, EmbedSqlSession, Error as AnydbError,
   RuntimeInvalidation, auth::try_auth_lookup, cluster::LocalAbortHook,
 };
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_pg_server::{
-  CancelSecret, IdlePoolGroup, PgIdleSession,
-  anydb_spi_net::{
-    HandshakeOutcome, NetErr, ProtocolServerSpi, RawConn, SpiResumedConn, SpiRunOutcome,
-  },
-};
+use anydb_pg_server::{CancelSecret, IdlePoolGroup, PgIdleSession};
 use anydb_spi_tenant::{CapMask, SessionIdentity, TenantMeta};
 use anydb_spi_type::{DatabaseId as SpiDatabaseId, EngineId, PrincipalId, SqlType, TenantId};
 use cdc::{rt, scalar};
 use flaky_feed::FlakyFeed;
-use hio::{current_net_core, tcp::TcpStream};
-use hio_conn::{CoreCfg, ListenerCfg};
+use hio::{PlatDriver, current_net_core, tcp::TcpStream};
+use hio_conn::{
+  ConnDriver, CoreCfg, CoreHook, CoreServer, HandshakeOutcome, IdleConnPool, IdleParkReq,
+  ListenerCfg, NetListener, ProtocolServer, RawConn, Result as HioNetResult, ResumedConn,
+  RunOutcome, Shutdown,
+};
 use hio_exec::timeout;
 use hio_sync::{AbortSource, AbortToken};
 use simple::exec;
@@ -61,25 +57,27 @@ use self::{
 
 pub(crate) struct StubHook;
 
-impl<H: ProtocolServerSpi> CoreHook<H> for StubHook {
+impl<D: ConnDriver, H: ProtocolServer<D>> CoreHook<D, H> for StubHook {
+  type Lease = ();
+
+  fn conn_accept(&self, _id: u64) -> HioNetResult<Self::Lease> {
+    Ok(())
+  }
   fn conn_started(&self, _id: u64, _conn: &mut H::Conn) {}
   async fn conn_closed(&self, _id: u64) {}
 }
 
 pub(crate) struct StubHandler;
 
-impl ProtocolServerSpi for StubHandler {
-  type TcpStream = NetTcpStream;
-  type UdsStream = NetUdsStream;
+impl ProtocolServer<PlatDriver> for StubHandler {
   type Conn = ();
-  type Session = PgIdleSession;
-  type UserTls = Infallible;
+  type Idle = PgIdleSession;
 
   async fn handshake(
     &self,
-    _raw: RawConn<Self::TcpStream, Self::UdsStream>,
+    _raw: RawConn<PlatDriver>,
     _abort: AbortToken,
-  ) -> Result<HandshakeOutcome<Self::Conn>, NetErr> {
+  ) -> HioNetResult<HandshakeOutcome<Self::Conn>> {
     Ok(HandshakeOutcome::Cancel)
   }
 
@@ -88,28 +86,28 @@ impl ProtocolServerSpi for StubHandler {
     _conn: Self::Conn,
     _abort: AbortToken,
     _idle_park_delay: Duration,
-  ) -> SpiRunOutcome<Self> {
-    SpiRunOutcome::<Self>::Closed
+  ) -> RunOutcome<PlatDriver, Self::Idle> {
+    RunOutcome::Closed
   }
 
   async fn resume(
     &self,
-    _idle: SpiResumedConn<Self>,
+    _idle: ResumedConn<PlatDriver, Self::Idle>,
     _abort: AbortToken,
-  ) -> Result<Self::Conn, NetErr> {
+  ) -> HioNetResult<Self::Conn> {
     Ok(())
   }
 }
 
 pub(crate) type AttachedListenerSlots = (
-  CoreServer<StubHandler, StubHook>,
+  CoreServer<PlatDriver, StubHandler, StubHook>,
   IdleSlotHandle<PgIdleSession>,
 );
 
 pub(crate) fn attach_listener_slots(
   idle: &IdlePoolGroup,
 ) -> Result<AttachedListenerSlots, Box<dyn error::Error>> {
-  let listener = NetListener::bind_tcp(
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -121,15 +119,15 @@ pub(crate) fn attach_listener_slots(
     CoreCfg::default(),
     Shutdown::new(),
   )?;
-  let slots = core.idle_slot_handle();
+  let slots = IdleSlotHandle::from_hio(core.idle_slot_handle());
   idle.attach(slots.clone(), core.idle_sweep_waker());
   Ok((core, slots))
 }
 
 pub(crate) struct ParkedFixture {
-  _core: CoreServer<StubHandler, StubHook>,
+  _core: CoreServer<PlatDriver, StubHandler, StubHook>,
   _abort: AbortSource,
-  pub(crate) pool: IdleConnPool<PgIdleSession>,
+  pub(crate) pool: IdleConnPool<PlatDriver, PgIdleSession>,
   pub(crate) slots: IdleSlotHandle<PgIdleSession>,
   _clients: Vec<TcpStream>,
 }
@@ -178,14 +176,15 @@ pub(crate) async fn park_real_sessions(
   sessions: Vec<PgIdleSession>,
 ) -> Result<ParkedFixture, Box<dyn error::Error>> {
   let (core, _) = attach_listener_slots(idle)?;
-  let listener = NetListener::bind_tcp(
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
   )?;
   let addr = listener.tcp_addr()?;
-  let mut pool: IdleConnPool<PgIdleSession> = IdleConnPool::new(64)?;
-  let slots = pool.slot_handle();
+  let mut pool: IdleConnPool<PlatDriver, PgIdleSession> =
+    IdleConnPool::new(current_net_core(), 64)?;
+  let slots = IdleSlotHandle::from_hio(pool.slot_handle());
   idle.attach(slots.clone(), core.idle_sweep_waker());
 
   let count = sessions.len();
@@ -197,7 +196,7 @@ pub(crate) async fn park_real_sessions(
       let conn = listener.accept_plain().await?;
       let transport = conn.into_idle_transport()?;
       let pid = session.pid;
-      let tenant_id = Some(session.auth.tenant_id);
+      let tenant_id = Some(session.auth.tenant_id.nonzero());
       pool.park(
         u64::from(pid),
         IdleParkReq {

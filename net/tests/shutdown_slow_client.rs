@@ -2,23 +2,19 @@
 
 use std::{
   cell::Cell,
-  convert::Infallible,
   io,
   net::Ipv4Addr,
   rc::Rc,
   time::{Duration, Instant},
 };
 
-use anydb_net::{
-  CoreHook, CoreServer, NetListener, NetTcpStream, NetUdsStream, ResumedConn, Shutdown,
-};
-use anydb_spi_net::{
-  DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTls, InlineOutcome, NetErr,
-  NetResult, ProtocolServerSpi, RawConn, RunOutcome, SpiResumedConn, SpiRunOutcome,
-};
-use hio::{current_net_core, spawn_local, tcp::TcpStream};
+use hio::{PlatDriver, current_net_core, spawn_local, tcp::TcpStream};
 use hio_buf::WriteRentExt;
-use hio_conn::{CoreCfg, ListenerCfg};
+use hio_conn::{
+  CoreCfg, CoreHook, CoreServer, DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSession,
+  IdleTls, InlineOutcome, ListenerCfg, NetListener, ProtocolServer, RawConn, Result as HioResult,
+  ResumedConn, RunOutcome, Shutdown,
+};
 use hio_exec::{sleep, timeout};
 use hio_sync::AbortToken;
 use hio_trait::{AsyncReadRent, AsyncWriteRent};
@@ -41,7 +37,7 @@ fn init() {
 /// Protocol state parked by the mock.
 struct Parked;
 
-impl IdleSessionSpi for Parked {
+impl IdleSession for Parked {
   fn idle_timeout_ms(&self) -> u64 {
     0
   }
@@ -50,7 +46,7 @@ impl IdleSessionSpi for Parked {
     None
   }
 
-  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> NetResult<()> {
+  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> HioResult<()> {
     Ok(())
   }
 }
@@ -61,21 +57,18 @@ struct Conn(TcpStream);
 /// Protocol that echoes one four-byte request and parks.
 struct Echo;
 
-impl ProtocolServerSpi for Echo {
-  type TcpStream = NetTcpStream;
-  type UdsStream = NetUdsStream;
+impl ProtocolServer<PlatDriver> for Echo {
   type Conn = Conn;
-  type Session = Parked;
-  type UserTls = Infallible;
+  type Idle = Parked;
 
   async fn handshake(
     &self,
-    raw: RawConn<Self::TcpStream, Self::UdsStream>,
+    raw: RawConn<PlatDriver>,
     _abort: AbortToken,
-  ) -> NetResult<HandshakeOutcome<Self::Conn>> {
+  ) -> HioResult<HandshakeOutcome<Self::Conn>> {
     match raw {
-      RawConn::Tcp(io, _peer) => Ok(HandshakeOutcome::Conn(Conn(io.into_inner()))),
-      RawConn::Uds(_) => Err(NetErr::Protocol("mock accepts TCP only".into())),
+      RawConn::Tcp(io, _peer) => Ok(HandshakeOutcome::Conn(Conn(io))),
+      RawConn::Uds(_) => Err(hio_conn::Error::Protocol("mock accepts TCP only".into())),
     }
   }
 
@@ -84,7 +77,7 @@ impl ProtocolServerSpi for Echo {
     mut conn: Self::Conn,
     abort: AbortToken,
     _idle_park_delay: Duration,
-  ) -> SpiRunOutcome<Self> {
+  ) -> RunOutcome<PlatDriver, Self::Idle> {
     let (res, buf) = conn.0.read(vec![0_u8; ECHO_BYTE_CNT]).await;
     let Ok(cnt) = res else {
       return RunOutcome::Closed;
@@ -96,7 +89,7 @@ impl ProtocolServerSpi for Echo {
       return RunOutcome::Closed;
     }
     RunOutcome::Idle(Box::new(IdleParkReq {
-      io: NetTcpStream::new(conn.0),
+      io: conn.0,
       tls: IdleTls::Plain,
       abort,
       session: Parked,
@@ -107,13 +100,17 @@ impl ProtocolServerSpi for Echo {
     }))
   }
 
-  async fn resume(&self, idle: SpiResumedConn<Self>, _abort: AbortToken) -> NetResult<Self::Conn> {
-    Ok(Conn(idle.io.into_inner()))
+  async fn resume(
+    &self,
+    idle: ResumedConn<PlatDriver, Self::Idle>,
+    _abort: AbortToken,
+  ) -> HioResult<Self::Conn> {
+    Ok(Conn(idle.io))
   }
 
   fn try_inline_idle(
     &self,
-    _slot: &mut Self::Session,
+    _slot: &mut Self::Idle,
     _rx_buf: &[u8],
     _tx_buf: &mut Vec<u8>,
   ) -> InlineOutcome {
@@ -134,7 +131,13 @@ struct SlowHook {
   closed_cnt: Rc<Cell<usize>>,
 }
 
-impl CoreHook<Echo> for SlowHook {
+impl CoreHook<PlatDriver, Echo> for SlowHook {
+  type Lease = ();
+
+  fn conn_accept(&self, _id: u64) -> HioResult<Self::Lease> {
+    Ok(())
+  }
+
   fn conn_started(&self, _id: u64, _conn: &mut Conn) {}
 
   async fn conn_closed(&self, _id: u64) {
@@ -143,14 +146,14 @@ impl CoreHook<Echo> for SlowHook {
 
   fn shutdown_started(&self) {}
 
-  async fn shutdown_idle(&self, _conn: ResumedConn<Parked>) {
+  async fn shutdown_idle(&self, _conn: ResumedConn<PlatDriver, Parked>) {
     self.diag_cnt.set(self.diag_cnt.get() + 1);
     // Far beyond the per-connection shutdown budget, so only a concurrent
     // dispatch can keep the whole drain bounded.
     sleep(Duration::from_secs(30)).await;
   }
 
-  async fn idle_timeout(&self, _conn: ResumedConn<Parked>) {}
+  async fn idle_timeout(&self, _conn: ResumedConn<PlatDriver, Parked>) {}
 
   fn shutdown_abort(&self) {}
 }
@@ -158,7 +161,7 @@ impl CoreHook<Echo> for SlowHook {
 #[hio::test]
 async fn slow_clients_shutdown_concurrently() -> io::Result<()> {
   let stop = Shutdown::new();
-  let listener = NetListener::bind_tcp(
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),

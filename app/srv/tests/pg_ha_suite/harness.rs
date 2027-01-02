@@ -9,7 +9,7 @@ use anydb_cli::{
   wire::{ClientCfg, PgClient},
 };
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_net::{CancelRegistry, NetListener, RawConn, Shutdown};
+use anydb_net::CancelRegistry;
 use anydb_pg_engine::{AnyDbConfig, PgOrgAuth, SharedEngineCfg, cluster::LocalAbortHook};
 use anydb_pg_net::{NetCfg, PgStream, StreamCfg, dial};
 use anydb_pg_proto::{
@@ -20,7 +20,7 @@ use anydb_pg_server::{IdlePoolGroup, Listener, ServerCfg};
 use anydb_srv::admin::{AdminResponse, MetricsSnapshot, route_with_health};
 use hio::{Either, PlatDriver, current_net_core, select, spawn_local, tcp::TcpStream};
 use hio_buf::WriteRentExt;
-use hio_conn::{Endpoint, IoStream, ListenerCfg, TlsMode};
+use hio_conn::{Endpoint, IoStream, ListenerCfg, NetListener, RawConn, Shutdown, TlsMode};
 use hio_trait::{AsyncReadRent, AsyncWriteRent};
 
 use crate::support::{MockEngine, MockServer, clone_node, engine_parts_with_node, hook, opener};
@@ -176,7 +176,7 @@ async fn start_peer(
     let _ = server.run(listener, server_stop, opener).await;
   });
   let admin_listener =
-    NetListener::bind_tcp(current_net_core(), "127.0.0.1:0", ListenerCfg::default())
+    NetListener::<PlatDriver>::bind_tcp(current_net_core(), "127.0.0.1:0", ListenerCfg::default())
       .map_err(err_str)?;
   let admin = admin_listener.tcp_addr().map_err(err_str)?;
   let ready = Rc::new(Cell::new(true));
@@ -212,7 +212,7 @@ fn render_admin(rendered: &AdminResponse) -> Vec<u8> {
 }
 
 /// Serves the minimal admin HTTP surface used by the health and drain cases.
-fn spawn_admin(listener: NetListener, ready: Rc<Cell<bool>>, stop: Shutdown) {
+fn spawn_admin(listener: NetListener<PlatDriver>, ready: Rc<Cell<bool>>, stop: Shutdown) {
   spawn_local(async move {
     loop {
       match select(listener.accept_raw(), stop.wait()).await {

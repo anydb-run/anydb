@@ -1,14 +1,13 @@
 //! `PgCodec` frame header bounds and wire-length clamping.
 
-use anydb_net::{Error as AnydbNetError, FrameCodec};
 use anydb_pg_net::{FRAME_HEADER_LEN, LEN_FIELD_LEN, MAX_PG_FRAME_LEN, PgCodec, StreamCfg};
-use hio_conn::FRAME_HEAD_MAX;
+use hio_conn::{Error as HioConnError, FRAME_HEAD_MAX, FrameCodec};
 
 #[test]
 fn codec_parse_counts_the_type_byte_without_overflow() {
   assert!(matches!(
     PgCodec::parse(&[b'Q', 0xff, 0xff, 0xff, 0xff], 1 << 20),
-    Err(AnydbNetError::FrameTooLarge { limit, .. }) if limit == 1 << 20
+    Err(HioConnError::FrameTooLarge { limit, .. }) if limit == 1 << 20
   ));
 }
 

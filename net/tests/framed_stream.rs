@@ -1,5 +1,6 @@
 //! Generic frame channel tests: coalesced vectored writes, split reads, limits and preludes.
 
+use core::future::Future;
 use std::{
   io,
   net::{Ipv4Addr, SocketAddr},
@@ -7,13 +8,12 @@ use std::{
   time::Duration,
 };
 
-use anydb_net::{Error, FrameCodec, FramedStream, NetListener, Result as NetResult};
-use hio::{ErrorKind, current_net_core, net::Shutdown, tcp::TcpStream};
+use hio::{ErrorKind, PlatDriver, current_net_core, net::Shutdown, tcp::TcpStream};
 use hio_buf::{BufPool, WriteRentExt};
 use hio_chan::oneshot;
 use hio_conn::{
-  Error as ConnError, FRAME_HEAD_MAX, FrameCfg, FrameHead, IoStream, ListenerCfg, RecvBuf,
-  decode_be_u32,
+  Error, Error as ConnError, FRAME_HEAD_MAX, FrameCfg, FrameCodec, FrameHead, FramedStream,
+  IoStream, ListenerCfg, NetListener, RecvBuf, Result as NetResult, decode_be_u32,
 };
 use hio_exec::{sleep, timeout};
 use hio_trait::{AsyncReadRent, AsyncWriteRent, BufResult, IoBufMut};
@@ -65,8 +65,33 @@ fn init() {
   log_init::init();
 }
 
-async fn listener() -> io::Result<(NetListener, SocketAddr)> {
-  let listener = NetListener::bind_tcp(
+async fn run_pair<A, B>(secs: u64, a: A, b: B) -> io::Result<()>
+where
+  A: Future<Output = io::Result<()>>,
+  B: Future<Output = io::Result<()>>,
+{
+  timeout(Duration::from_secs(secs), async {
+    hio::try_join(a, b).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}
+
+async fn dial_framed(
+  addr: SocketAddr,
+  stream_cfg: FrameCfg,
+) -> io::Result<FramedStream<IoStream<PlatDriver>, TagLen>> {
+  let io = IoStream::Tcp(TcpStream::connect(current_net_core(), addr).await?);
+  Ok(FramedStream::with_pool(
+    io,
+    stream_cfg,
+    current_net_core().shared_pool(),
+  ))
+}
+
+async fn listener() -> io::Result<(NetListener<PlatDriver>, SocketAddr)> {
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -97,8 +122,7 @@ async fn frame_coalesce_into_vectored_write_and_grow_across_read() -> io::Result
     Ok::<(), io::Error>(())
   };
   let client = async move {
-    let raw = TcpStream::connect(current_net_core(), addr).await?;
-    let mut stream = FramedStream::<_, TagLen>::new(IoStream::Tcp(raw), stream_cfg);
+    let mut stream = dial_framed(addr, stream_cfg).await?;
     let first = stream
       .read_frame()
       .await
@@ -123,12 +147,7 @@ async fn frame_coalesce_into_vectored_write_and_grow_across_read() -> io::Result
     );
     Ok::<(), io::Error>(())
   };
-  timeout(Duration::from_secs(10), async {
-    hio::try_join(server, client).await
-  })
-  .await
-  .map_err(|_| io::Error::other("timeout"))?
-  .map(|_| ())
+  run_pair(10, server, client).await
 }
 
 #[hio::test]
@@ -154,8 +173,7 @@ async fn batched_frame_stream_round_trip() -> io::Result<()> {
     Ok::<(), io::Error>(())
   };
   let client = async move {
-    let raw = TcpStream::connect(current_net_core(), addr).await?;
-    let mut stream = FramedStream::<_, TagLen>::new(IoStream::Tcp(raw), stream_cfg);
+    let mut stream = dial_framed(addr, stream_cfg).await?;
     for idx in 0..FRAME_CNT {
       let frame = stream
         .read_frame()
@@ -172,12 +190,7 @@ async fn batched_frame_stream_round_trip() -> io::Result<()> {
     }
     Ok::<(), io::Error>(())
   };
-  timeout(Duration::from_secs(30), async {
-    hio::try_join(server, client).await
-  })
-  .await
-  .map_err(|_| io::Error::other("timeout"))?
-  .map(|_| ())
+  run_pair(30, server, client).await
 }
 
 #[hio::test]
@@ -213,12 +226,7 @@ async fn prelude_and_limit_enforced_without_read() -> io::Result<()> {
     assert!(matches!(err, Error::FrameTooLarge { limit: 64, .. }));
     Ok::<(), io::Error>(())
   };
-  timeout(Duration::from_secs(10), async {
-    hio::try_join(server, client).await
-  })
-  .await
-  .map_err(|_| io::Error::other("timeout"))?
-  .map(|_| ())
+  run_pair(10, server, client).await
 }
 
 #[hio::test]
@@ -248,12 +256,7 @@ async fn idle_state_survives_a_park_and_resume() -> io::Result<()> {
     raw.flush().await?;
     Ok::<(), io::Error>(())
   };
-  timeout(Duration::from_secs(10), async {
-    hio::try_join(server, client).await
-  })
-  .await
-  .map_err(|_| io::Error::other("timeout"))?
-  .map(|_| ())
+  run_pair(10, server, client).await
 }
 
 #[hio::test]
@@ -284,8 +287,7 @@ async fn runtime_max_frame_switch_accepts_a_formerly_rejected_frame() -> io::Res
     Ok::<(), io::Error>(())
   };
   let client = async move {
-    let raw = TcpStream::connect(current_net_core(), addr).await?;
-    let mut stream = FramedStream::<_, TagLen>::new(IoStream::Tcp(raw), stream_cfg);
+    let mut stream = dial_framed(addr, stream_cfg).await?;
     stream
       .push_frame(b'C', &[9_u8; 64])
       .map_err(io::Error::other)?;
@@ -424,12 +426,7 @@ async fn managed_read_coalesced_frames_and_deferred_consume_into_idle() -> io::R
     sleep(Duration::from_millis(20)).await;
     Ok::<(), io::Error>(())
   };
-  timeout(Duration::from_secs(10), async {
-    hio::try_join(server, client).await
-  })
-  .await
-  .map_err(|_| io::Error::other("timeout"))?
-  .map(|_| ())
+  run_pair(10, server, client).await
 }
 
 #[hio::test]
@@ -479,12 +476,7 @@ async fn managed_read_partial_frame_spills_and_resumes_managed() -> io::Result<(
     raw.shutdown(Shutdown::Write).await?;
     Ok::<(), io::Error>(())
   };
-  timeout(Duration::from_secs(10), async {
-    hio::try_join(server, client).await
-  })
-  .await
-  .map_err(|_| io::Error::other("timeout"))?
-  .map(|_| ())
+  run_pair(10, server, client).await
 }
 
 #[hio::test]
@@ -518,12 +510,7 @@ async fn managed_read_mixed_with_read_slice_preserves_bytes() -> io::Result<()> 
     sleep(Duration::from_millis(20)).await;
     Ok::<(), io::Error>(())
   };
-  timeout(Duration::from_secs(10), async {
-    hio::try_join(server, client).await
-  })
-  .await
-  .map_err(|_| io::Error::other("timeout"))?
-  .map(|_| ())
+  run_pair(10, server, client).await
 }
 
 #[hio::test]
@@ -588,12 +575,7 @@ async fn managed_read_enforces_idle_timeout() -> io::Result<()> {
     raw.flush().await?;
     Ok::<(), io::Error>(())
   };
-  timeout(Duration::from_secs(10), async {
-    hio::try_join(server, client).await
-  })
-  .await
-  .map_err(|_| io::Error::other("timeout"))?
-  .map(|_| ())
+  run_pair(10, server, client).await
 }
 
 #[hio::test]
@@ -663,7 +645,7 @@ async fn try_read_buffered_frame_handles_coalesced_partial_and_invalid() -> io::
     // Illegal frame header (length 2 < 4) reports an error.
     assert!(matches!(
       stream.wait_buffered_frame().await,
-      Err(anydb_net::Error::FrameLength { len: 2, min: 4 })
+      Err(Error::FrameLength { len: 2, min: 4 })
     ));
     Ok::<(), io::Error>(())
   };
@@ -697,12 +679,7 @@ async fn try_read_buffered_frame_handles_coalesced_partial_and_invalid() -> io::
     sleep(Duration::from_millis(20)).await;
     Ok::<(), io::Error>(())
   };
-  timeout(Duration::from_secs(10), async {
-    hio::try_join(server, client).await
-  })
-  .await
-  .map_err(|_| io::Error::other("timeout"))?
-  .map(|_| ())
+  run_pair(10, server, client).await
 }
 
 #[hio::test]
@@ -718,11 +695,11 @@ async fn cancelled_wait_buffered_frame_poisons_rx_only() -> io::Result<()> {
     assert!(stream.is_poisoned());
     assert!(matches!(
       stream.try_read_buffered_frame(),
-      Err(anydb_net::Error::Cancelled)
+      Err(Error::Cancelled)
     ));
     assert!(matches!(
       stream.wait_buffered_frame().await,
-      Err(anydb_net::Error::Cancelled)
+      Err(Error::Cancelled)
     ));
     // Outbound writes remain live so final FATAL diagnostics still flush.
     stream
@@ -733,10 +710,7 @@ async fn cancelled_wait_buffered_frame_poisons_rx_only() -> io::Result<()> {
     Ok::<(), io::Error>(())
   };
   let client = async move {
-    let mut raw = FramedStream::<_, TagLen>::new(
-      TcpStream::connect(current_net_core(), addr).await?,
-      stream_cfg,
-    );
+    let mut raw = dial_framed(addr, stream_cfg).await?;
     let fatal = raw
       .read_frame()
       .await
@@ -745,10 +719,5 @@ async fn cancelled_wait_buffered_frame_poisons_rx_only() -> io::Result<()> {
     assert_eq!((fatal.tag, fatal.body), (b'E', b"57P01".as_slice()));
     Ok::<(), io::Error>(())
   };
-  timeout(Duration::from_secs(10), async {
-    hio::try_join(server, client).await
-  })
-  .await
-  .map_err(|_| io::Error::other("timeout"))?
-  .map(|_| ())
+  run_pair(10, server, client).await
 }

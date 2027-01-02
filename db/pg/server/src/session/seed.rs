@@ -4,12 +4,12 @@ use core::{future::Future, time::Duration};
 use std::{cell::Cell, rc::Rc};
 
 use anydb_base::TimeoutKind;
-use anydb_net::{CancelRegistry, NetTcpStream};
+use anydb_net::CancelRegistry;
 use anydb_pg_net::Conn;
 use anydb_spi_net::IdleParkReq as SpiIdleParkReq;
 use anydb_spi_tenant::SessionIdentity;
 use anydb_sql_dialect::{PgDialect, SessionVarStore};
-use hio::tls::TlsState;
+use hio::{tcp::TcpStream, tls::TlsState};
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 use ihash::HashSet;
@@ -103,7 +103,7 @@ pub(super) enum LoopEnd {
 }
 
 /// Direct SPI park request emitted when a PostgreSQL session goes idle.
-pub type PgIdleParkReq = SpiIdleParkReq<NetTcpStream, PgIdleSession, Box<TlsState>>;
+pub type PgIdleParkReq = SpiIdleParkReq<TcpStream, PgIdleSession, Box<TlsState>>;
 
 /// Outcome of a session run.
 pub enum RunEnd {

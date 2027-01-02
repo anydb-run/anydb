@@ -12,7 +12,6 @@ use std::{
   time::Duration,
 };
 
-use anydb_net::{Shutdown, TlsAcceptorSlot};
 use anydb_pg_net::{Conn, Error, NetCfg, PgStream, StreamCfg, connect_tcp, connect_uds};
 use anydb_pg_server::{Incoming, Listener};
 use hio::{
@@ -21,7 +20,7 @@ use hio::{
 };
 use hio_buf::{ReadRentExt, WriteRentExt};
 use hio_cert::client::client_config_builder;
-use hio_conn::{IoStream, ManagedFrameRead, TlsSource};
+use hio_conn::{IoStream, ManagedFrameRead, Shutdown, TlsAcceptorSlot, TlsSource};
 use hio_exec::{sleep, timeout};
 use hio_trait::{AsyncReadRent, AsyncWriteRent, AsyncWriteRentVec};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
@@ -409,7 +408,7 @@ async fn certificate_rotation_swaps_acceptor() -> io::Result<()> {
   query(&mut stream, b"one\0").await?;
 
   // Rotate in place, then connect under the new name.
-  slot.install(second.source()).await?;
+  slot.install_async(second.source()).await?;
   let mut stream = tls_dial(addr, &second, root.clone()).await?;
   startup(&mut stream).await?;
   query(&mut stream, b"two\0").await?;

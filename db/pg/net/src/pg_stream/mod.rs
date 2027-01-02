@@ -1,7 +1,7 @@
 //! Zero-buffer PostgreSQL frame channel over the shared framed transport.
 //!
 //! PostgreSQL framing is one thin [`FrameCodec`] on top of
-//! [`anydb_net::FramedStream`]: a tagged frame carries one type byte and a
+//! [`hio_conn::FramedStream`]: a tagged frame carries one type byte and a
 //! four-byte big-endian length. The startup negotiation reuses the same pooled
 //! read buffer through the generic length-prefixed reader, so this crate keeps
 //! no private receive or write buffer.
@@ -16,10 +16,12 @@ mod out;
 use core::{fmt, time::Duration};
 use std::rc::Rc;
 
-use anydb_net::{Error as AnydbNetError, FrameCodec, FramedStream, IdleFramed, IdleTls};
 use anydb_pg_proto::{MAX_STARTUP_PACKET_LEN, MAX_UNAUTH_FRAME_LEN, ProtoError, SSL_REQUEST_CODE};
 use hio_buf::BufPool;
-use hio_conn::{FRAME_HEAD_MAX, FrameCfg, FrameHead, IoStream, ManagedFrameRead, RecvBuf};
+use hio_conn::{
+  Error as HioConnError, FRAME_HEAD_MAX, FrameCfg, FrameCodec, FrameHead, FramedStream, IdleFramed,
+  IdleTls, IoStream, ManagedFrameRead, RecvBuf, Result as HioConnResult,
+};
 use hio_tcp::TcpStream as HioTcpStream;
 use hio_trait::{AsyncReadRent, AsyncReadable, AsyncWriteRentVec};
 
@@ -46,20 +48,20 @@ pub struct PgCodec;
 impl FrameCodec for PgCodec {
   const HEAD_LEN: usize = FRAME_HEADER_LEN;
 
-  fn parse(head: &[u8], max_frame: usize) -> anydb_net::Result<FrameHead> {
+  fn parse(head: &[u8], max_frame: usize) -> HioConnResult<FrameHead> {
     let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
     if len < LEN_FIELD_LEN {
-      return Err(AnydbNetError::FrameLength {
+      return Err(HioConnError::FrameLength {
         len,
         min: LEN_FIELD_LEN,
       });
     }
-    let total = len.checked_add(1).ok_or(AnydbNetError::FrameTooLarge {
+    let total = len.checked_add(1).ok_or(HioConnError::FrameTooLarge {
       len,
       limit: max_frame,
     })?;
     if total > max_frame {
-      return Err(AnydbNetError::FrameTooLarge {
+      return Err(HioConnError::FrameTooLarge {
         len: total,
         limit: max_frame,
       });
@@ -575,25 +577,25 @@ impl From<FrameCfg> for StreamCfg {
 }
 
 /// Maps a shared channel failure into the PostgreSQL transport vocabulary.
-fn map_err(err: anydb_net::Error) -> Error {
+fn map_err(err: HioConnError) -> Error {
   match err {
-    AnydbNetError::FrameLength { len, min } => match (u32::try_from(len), u32::try_from(min)) {
+    HioConnError::FrameLength { len, min } => match (u32::try_from(len), u32::try_from(min)) {
       (Ok(len), Ok(min)) => Error::FrameLength(len, min),
       _ => Error::FrameTooLarge(len, u32::MAX as usize),
     },
-    AnydbNetError::FrameTooLarge { len, limit } => Error::FrameTooLarge(len, limit),
-    AnydbNetError::UnexpectedEof => Error::UnexpectedEof,
-    AnydbNetError::IdleTimeout => Error::IdleTimeout,
-    AnydbNetError::Cancelled => Error::Cancelled,
-    AnydbNetError::IdleWouldBlock => Error::IdleWouldBlock,
+    HioConnError::FrameTooLarge { len, limit } => Error::FrameTooLarge(len, limit),
+    HioConnError::UnexpectedEof => Error::UnexpectedEof,
+    HioConnError::IdleTimeout => Error::IdleTimeout,
+    HioConnError::Cancelled => Error::Cancelled,
+    HioConnError::IdleWouldBlock => Error::IdleWouldBlock,
     other => Error::from(other),
   }
 }
 
 /// Maps a shared channel failure of the untyped startup exchange.
-fn map_startup_err(err: anydb_net::Error) -> Error {
+fn map_startup_err(err: HioConnError) -> Error {
   match err {
-    AnydbNetError::FrameLength { len, .. } => Error::StartupTooShort(len),
+    HioConnError::FrameLength { len, .. } => Error::StartupTooShort(len),
     other => map_err(other),
   }
 }

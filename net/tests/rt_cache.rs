@@ -3,9 +3,8 @@
 use core::any::Any;
 use std::{io, rc::Rc};
 
-use anydb_net::IdleConnPool;
-use anydb_spi_net::{DehydratedOverlay, IdleSessionSpi, NetResult};
 use hio::{PlatDriver, PlatPlatform, current_net_core};
+use hio_conn::{DehydratedOverlay, IdleConnPool, IdleSession, Result as HioConnResult};
 use hio_exec::swap_current_driver;
 use hio_net::{release_active_net_core, try_current_net_core};
 use hio_trait::{DriverCfg, Platform};
@@ -14,7 +13,7 @@ struct StubSession {
   idle_timeout_ms: u64,
 }
 
-impl IdleSessionSpi for StubSession {
+impl IdleSession for StubSession {
   fn idle_timeout_ms(&self) -> u64 {
     self.idle_timeout_ms
   }
@@ -23,7 +22,7 @@ impl IdleSessionSpi for StubSession {
     None
   }
 
-  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> NetResult<()> {
+  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> HioConnResult<()> {
     Ok(())
   }
 }
@@ -50,7 +49,7 @@ async fn idle_pool_builds_on_shared_base_cache() -> io::Result<()> {
   let core = current_net_core();
   let base_core = try_current_net_core::<PlatDriver>().expect("base net core");
   assert!(Rc::ptr_eq(core.pool_rc(), base_core.pool_rc()));
-  let pool = IdleConnPool::<StubSession>::new(4).map_err(io::Error::other)?;
+  let pool = IdleConnPool::<PlatDriver, StubSession>::new(core, 4).map_err(io::Error::other)?;
   assert!(pool.is_empty());
   Ok(())
 }

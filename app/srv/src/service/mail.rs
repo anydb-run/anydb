@@ -4,7 +4,6 @@ mod tls;
 
 use core::{
   cell::{Cell, RefCell},
-  convert::Infallible,
   pin::pin,
   time::Duration,
 };
@@ -16,17 +15,15 @@ use std::{
 use anydb_mail_core::{DkimKeyring, MailPlane};
 use anydb_mail_route::MailIpConfig;
 use anydb_mail_server::{MailCertStore, MailServerConfig};
-use anydb_net::{
-  CoreHook, CoreServer, Error as NetError, NetListener, NetTcpStream, NetUdsStream, Shutdown,
-};
 use anydb_spi_kv::{CdcSource, KvStore};
-use anydb_spi_net::{
-  DehydratedOverlay, HandshakeOutcome, IdleSessionSpi, NetErr, NetResult, ProtocolServerSpi,
-  RawConn as SpiRawConn, RunOutcome, SpiResumedConn, SpiRunOutcome,
-};
 use anydb_spi_obj::ObjStore;
+use hio::PlatDriver;
 use hio_cert::{CertStore, SystemClock};
-use hio_conn::{CoreCfg, ListenerCfg};
+use hio_conn::{
+  ConnDriver, CoreCfg, CoreHook, CoreServer, DehydratedOverlay, Error as HioNetError,
+  HandshakeOutcome, IdleSession, ListenerCfg, NetListener as HioNetListener, ProtocolServer,
+  RawConn, Result as HioNetResult, ResumedConn, RunOutcome, Shutdown,
+};
 use hio_ctrl::ExpBackoff;
 use hio_exec::{Either, JoinHandle, cold_pin, select, sleep, spawn_local};
 use hio_net::{AcceptBackoff, retry_accept_with};
@@ -36,8 +33,9 @@ use ihash::{HashMap, HashMapExt};
 use log::warn;
 use sd_reload::{DrainGate, DrainGuard};
 
-type TcpListener = hio_tcp::TcpListener<hio::PlatDriver>;
-type TcpStream = hio_tcp::TcpStream<hio::PlatDriver>;
+type NetListener = HioNetListener<PlatDriver>;
+type TcpListener = hio_tcp::TcpListener<PlatDriver>;
+type TcpStream = hio_tcp::TcpStream<PlatDriver>;
 
 use self::tls::{TlsWatchReq, resolve_tls_watch, spawn_mail_cert_watch_task};
 use super::{
@@ -52,14 +50,14 @@ pub const MAX_ACTIVE_MAIL_SESSIONS: usize = 4096;
 
 struct MailIdleSession;
 
-impl IdleSessionSpi for MailIdleSession {
+impl IdleSession for MailIdleSession {
   fn idle_timeout_ms(&self) -> u64 {
     0
   }
   fn dehydrate_overlay(&mut self) -> Option<DehydratedOverlay> {
     None
   }
-  fn rehydrate_overlay(&mut self, _: &[u8]) -> NetResult<()> {
+  fn rehydrate_overlay(&mut self, _: &[u8]) -> HioNetResult<()> {
     Ok(())
   }
 }
@@ -71,15 +69,17 @@ struct MailSmtpHook {
   active_cnt: Cell<usize>,
 }
 
-impl<H: ProtocolServerSpi> CoreHook<H> for MailSmtpHook {
-  fn conn_accept(&self, id: u64) -> anydb_net::Result<()> {
+impl<D: ConnDriver, H: ProtocolServer<D>> CoreHook<D, H> for MailSmtpHook {
+  type Lease = ();
+
+  fn conn_accept(&self, id: u64) -> HioNetResult<Self::Lease> {
     if self.active_cnt.get() >= self.max_active_sessions {
-      return Err(NetError::State("mail active session limit reached"));
+      return Err(HioNetError::State("mail active session limit reached"));
     }
     if let Some(drain_gate) = &self.gate {
       let guard = drain_gate
         .enter()
-        .ok_or_else(|| NetError::State("mail listener draining"))?;
+        .ok_or_else(|| HioNetError::State("mail listener draining"))?;
       self.guard_map.borrow_mut().insert(id, guard);
     }
     self.active_cnt.set(self.active_cnt.get() + 1);
@@ -126,23 +126,20 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + 'static> MailSmtpPr
   }
 }
 
-impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + 'static> ProtocolServerSpi
+impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + 'static> ProtocolServer<PlatDriver>
   for MailSmtpProtocol<B, O>
 {
-  type TcpStream = NetTcpStream;
-  type UdsStream = NetUdsStream;
-  type Conn = (NetTcpStream, SocketAddr);
-  type Session = MailIdleSession;
-  type UserTls = Infallible;
+  type Conn = (TcpStream, SocketAddr);
+  type Idle = MailIdleSession;
 
   async fn handshake(
     &self,
-    raw: SpiRawConn<Self::TcpStream, Self::UdsStream>,
+    raw: RawConn<PlatDriver>,
     _: AbortToken,
-  ) -> NetResult<HandshakeOutcome<Self::Conn>> {
+  ) -> HioNetResult<HandshakeOutcome<Self::Conn>> {
     match raw {
-      SpiRawConn::Tcp(stream, peer) => Ok(HandshakeOutcome::Conn((stream, peer))),
-      SpiRawConn::Uds(_) => Err(NetErr::Protocol(Box::from(
+      RawConn::Tcp(stream, peer) => Ok(HandshakeOutcome::Conn((stream, peer))),
+      RawConn::Uds(_) => Err(HioNetError::Protocol(Box::from(
         "SMTP listener does not accept UDS",
       ))),
     }
@@ -153,13 +150,17 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + 'static> ProtocolSe
     (stream, peer): Self::Conn,
     abort: AbortToken,
     _: Duration,
-  ) -> SpiRunOutcome<Self> {
-    self.serve_conn(stream.into_inner(), peer, abort).await;
+  ) -> RunOutcome<PlatDriver, Self::Idle> {
+    self.serve_conn(stream, peer, abort).await;
     RunOutcome::Closed
   }
 
-  async fn resume(&self, _: SpiResumedConn<Self>, _: AbortToken) -> NetResult<Self::Conn> {
-    Err(NetErr::Protocol(Box::from(
+  async fn resume(
+    &self,
+    _: ResumedConn<PlatDriver, Self::Idle>,
+    _: AbortToken,
+  ) -> HioNetResult<Self::Conn> {
+    Err(HioNetError::Protocol(Box::from(
       "SMTP sessions do not resume from idle pool",
     )))
   }

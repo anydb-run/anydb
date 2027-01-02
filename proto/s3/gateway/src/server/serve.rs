@@ -3,7 +3,6 @@
 use core::{net::SocketAddr, time::Duration};
 use std::rc::Rc;
 
-use anydb_net::Shutdown;
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use hio::{
@@ -12,6 +11,7 @@ use hio::{
   tcp::{TcpListener, TcpStream},
   time::sleep,
 };
+use hio_conn::Shutdown;
 use hio_exec::cold_pin;
 use hio_trait::IoResult;
 

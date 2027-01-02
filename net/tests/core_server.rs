@@ -2,24 +2,22 @@
 
 use std::{
   cell::Cell,
-  convert::Infallible,
   io,
   net::{Ipv4Addr, SocketAddr},
   rc::Rc,
   time::{Duration, Instant},
 };
 
-use anydb_net::{
-  CancelHub, CancelReq, CoreHook, CoreServer, NetListener, NetTcpStream, NetUdsStream, ResumedConn,
-  Shutdown,
+use anydb_net::{CancelHub, CancelReq, Shutdown, spawn_cancel_dispatch};
+use hio::{
+  PlatDriver, current_net_core, net::Shutdown as TcpShutdown, select, spawn_local, tcp::TcpStream,
 };
-use anydb_spi_net::{
-  DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTls, InlineOutcome, NetErr,
-  NetResult, ProtocolServerSpi, RawConn, RunOutcome, SpiResumedConn, SpiRunOutcome,
-};
-use hio::{current_net_core, net::Shutdown as TcpShutdown, select, spawn_local, tcp::TcpStream};
 use hio_buf::WriteRentExt;
-use hio_conn::{CoreCfg, ListenerCfg};
+use hio_conn::{
+  ConnDriver, CoreCfg, CoreHook, CoreServer, DehydratedOverlay, Error, HandshakeOutcome,
+  IdleParkReq, IdleSession, IdleTls, InlineOutcome, ListenerCfg, NetListener, ProtocolServer,
+  RawConn, Result as HioResult, ResumedConn, RunOutcome,
+};
 use hio_exec::{sleep, timeout};
 use hio_sync::AbortToken;
 use hio_trait::{AsyncReadRent, AsyncWriteRent, IoError};
@@ -42,7 +40,7 @@ struct MockIdle {
   idle_timeout_ms: u64,
 }
 
-impl IdleSessionSpi for MockIdle {
+impl IdleSession for MockIdle {
   fn idle_timeout_ms(&self) -> u64 {
     self.idle_timeout_ms
   }
@@ -51,7 +49,7 @@ impl IdleSessionSpi for MockIdle {
     None
   }
 
-  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> NetResult<()> {
+  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> HioResult<()> {
     Ok(())
   }
 }
@@ -66,32 +64,29 @@ struct MockConn {
 
 /// Mock protocol handler counting unpark resumes and cancel requests.
 struct MockHandler {
-  /// Number of [`ProtocolServerSpi::resume`] calls.
+  /// Number of [`ProtocolServer::resume`] calls.
   resume_cnt: Rc<Cell<usize>>,
-  /// Number of [`ProtocolServerSpi::handle_cancel`] calls.
+  /// Number of [`ProtocolServer::handle_cancel`] calls.
   cancel_cnt: Rc<Cell<u32>>,
   /// Relative idle-session timeout carried into the parked session.
   idle_timeout_ms: u64,
 }
 
-impl ProtocolServerSpi for MockHandler {
-  type TcpStream = NetTcpStream;
-  type UdsStream = NetUdsStream;
+impl ProtocolServer<PlatDriver> for MockHandler {
   type Conn = MockConn;
-  type Session = MockIdle;
-  type UserTls = Infallible;
+  type Idle = MockIdle;
 
   async fn handshake(
     &self,
-    raw: RawConn<Self::TcpStream, Self::UdsStream>,
+    raw: RawConn<PlatDriver>,
     _abort: AbortToken,
-  ) -> NetResult<HandshakeOutcome<Self::Conn>> {
+  ) -> HioResult<HandshakeOutcome<Self::Conn>> {
     match raw {
       RawConn::Tcp(io, _peer) => Ok(HandshakeOutcome::Conn(MockConn {
-        io: io.into_inner(),
+        io,
         prefix: Vec::new(),
       })),
-      RawConn::Uds(_) => Err(NetErr::Protocol("mock accepts TCP only".into())),
+      RawConn::Uds(_) => Err(Error::Protocol("mock accepts TCP only".into())),
     }
   }
 
@@ -100,7 +95,7 @@ impl ProtocolServerSpi for MockHandler {
     mut conn: MockConn,
     abort: AbortToken,
     idle_park_delay: Duration,
-  ) -> SpiRunOutcome<Self> {
+  ) -> RunOutcome<PlatDriver, Self::Idle> {
     let mut got = conn.prefix;
     while got.len() < 4 {
       let need = 4 - got.len();
@@ -125,7 +120,7 @@ impl ProtocolServerSpi for MockHandler {
       return RunOutcome::Closed;
     }
     RunOutcome::Idle(Box::new(IdleParkReq {
-      io: NetTcpStream::new(conn.io),
+      io: conn.io,
       tls: IdleTls::Plain,
       abort,
       session: MockIdle {
@@ -139,17 +134,21 @@ impl ProtocolServerSpi for MockHandler {
     }))
   }
 
-  async fn resume(&self, idle: SpiResumedConn<Self>, _abort: AbortToken) -> NetResult<Self::Conn> {
+  async fn resume(
+    &self,
+    idle: ResumedConn<PlatDriver, Self::Idle>,
+    _abort: AbortToken,
+  ) -> HioResult<Self::Conn> {
     self.resume_cnt.set(self.resume_cnt.get() + 1);
     Ok(MockConn {
-      io: idle.io.into_inner(),
+      io: idle.io,
       prefix: idle.rx_prefix,
     })
   }
 
   fn try_inline_idle(
     &self,
-    slot: &mut Self::Session,
+    slot: &mut Self::Idle,
     rx_buf: &[u8],
     tx_buf: &mut Vec<u8>,
   ) -> InlineOutcome {
@@ -173,7 +172,7 @@ impl ProtocolServerSpi for MockHandler {
 /// Bound mock server with its address and resume counter.
 struct MockServer {
   /// Server under test.
-  server: CoreServer<MockHandler, NoopHook>,
+  server: CoreServer<PlatDriver, MockHandler, NoopHook>,
   /// Bound TCP address.
   addr: SocketAddr,
   /// Number of unpark resumes observed by the handler.
@@ -184,7 +183,7 @@ struct MockServer {
 
 /// Binds a mock server with the given hot grace period.
 fn mock_server(stop: &Shutdown, idle_park_delay: Duration) -> io::Result<MockServer> {
-  let listener = NetListener::bind_tcp(
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -217,12 +216,17 @@ fn mock_server(stop: &Shutdown, idle_park_delay: Duration) -> io::Result<MockSer
 /// Hook that ignores every lifecycle event.
 struct NoopHook;
 
-impl<H: ProtocolServerSpi> CoreHook<H> for NoopHook {
+impl<D: ConnDriver, H: ProtocolServer<D>> CoreHook<D, H> for NoopHook {
+  type Lease = ();
+
+  fn conn_accept(&self, _id: u64) -> HioResult<Self::Lease> {
+    Ok(())
+  }
   fn conn_started(&self, _id: u64, _conn: &mut H::Conn) {}
   async fn conn_closed(&self, _id: u64) {}
   fn shutdown_started(&self) {}
-  async fn shutdown_idle(&self, _conn: ResumedConn<H::Session>) {}
-  async fn idle_timeout(&self, _conn: ResumedConn<H::Session>) {}
+  async fn shutdown_idle(&self, _conn: ResumedConn<D, H::Idle>) {}
+  async fn idle_timeout(&self, _conn: ResumedConn<D, H::Idle>) {}
   fn shutdown_abort(&self) {}
 }
 
@@ -232,12 +236,17 @@ struct TimeoutHook {
   timeout_cnt: Rc<Cell<usize>>,
 }
 
-impl CoreHook<MockHandler> for TimeoutHook {
+impl CoreHook<PlatDriver, MockHandler> for TimeoutHook {
+  type Lease = ();
+
+  fn conn_accept(&self, _id: u64) -> HioResult<Self::Lease> {
+    Ok(())
+  }
   fn conn_started(&self, _id: u64, _conn: &mut MockConn) {}
   async fn conn_closed(&self, _id: u64) {}
   fn shutdown_started(&self) {}
-  async fn shutdown_idle(&self, _conn: ResumedConn<MockIdle>) {}
-  async fn idle_timeout(&self, _conn: ResumedConn<MockIdle>) {
+  async fn shutdown_idle(&self, _conn: ResumedConn<PlatDriver, MockIdle>) {}
+  async fn idle_timeout(&self, _conn: ResumedConn<PlatDriver, MockIdle>) {
     self.timeout_cnt.set(self.timeout_cnt.get() + 1);
   }
   fn shutdown_abort(&self) {}
@@ -314,7 +323,7 @@ async fn core_server_parks_inlines_and_resumes() -> io::Result<()> {
 #[hio::test]
 async fn idle_deadline_closes_without_resume() -> io::Result<()> {
   let stop = Shutdown::new();
-  let listener = NetListener::bind_tcp(
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -434,7 +443,12 @@ async fn cancel_pump_forwards_request() -> io::Result<()> {
   let Some(port) = port_li.pop() else {
     return Err(io::Error::other("the cancel hub must expose one port"));
   };
-  let server = server.with_cancel(port);
+  let cancel_hit = Rc::clone(&cancel_cnt);
+  let cancel_guard = spawn_cancel_dispatch(port, stop.clone(), move |_id, _secret| {
+    cancel_hit.set(cancel_hit.get() + 1);
+    true
+  })
+  .map_err(io::Error::other)?;
   let server_task = spawn_local(async move { server.run().await.map_err(io::Error::other) });
 
   let req =
@@ -456,6 +470,7 @@ async fn cancel_pump_forwards_request() -> io::Result<()> {
     .await
     .map_err(|_| io::Error::other("the cancel pump must stop with the server"))?
     .map_err(io::Error::other)??;
+  cancel_guard.shutdown().await;
   Ok(())
 }
 
@@ -537,10 +552,12 @@ impl GateHook {
   }
 }
 
-impl<H: ProtocolServerSpi> CoreHook<H> for GateHook {
-  fn conn_accept(&self, _id: u64) -> anydb_net::Result<()> {
+impl<D: ConnDriver, H: ProtocolServer<D>> CoreHook<D, H> for GateHook {
+  type Lease = ();
+
+  fn conn_accept(&self, _id: u64) -> HioResult<Self::Lease> {
     if self.gate.draining.get() {
-      return Err(anydb_net::Error::Io(IoError::from(io::Error::new(
+      return Err(Error::Io(IoError::from(io::Error::new(
         io::ErrorKind::BrokenPipe,
         "core gate draining",
       ))));
@@ -566,7 +583,7 @@ impl<H: ProtocolServerSpi> CoreHook<H> for GateHook {
 #[hio::test]
 async fn core_server_drives_gate_hook_and_releases_lease_once() -> io::Result<()> {
   let core = current_net_core();
-  let listener = NetListener::bind_tcp(
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     core,
     SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
     ListenerCfg::default(),

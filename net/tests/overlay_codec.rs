@@ -1,7 +1,6 @@
 //! Versioned idle-session overlay codec round trips and truncation handling.
 
-use anydb_net::{Error, OverlayReader, OverlayWriter};
-use hio_conn::Error as ConnError;
+use hio_conn::{Error, Error as ConnError, OverlayReader, OverlayWriter};
 
 #[ctor::ctor(unsafe)]
 fn init() {

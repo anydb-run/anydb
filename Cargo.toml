@@ -186,6 +186,10 @@ version = "0.2.2"
 path = "hio/core/trait"
 version = "0.2.2"
 
+[workspace.dependencies.hio_conn]
+path = "hio/net/conn"
+version = "0.1.2"
+
 [workspace.dependencies.hio_test_support]
 path = "hio/core/test/test_support"
 version = "0.1.0"

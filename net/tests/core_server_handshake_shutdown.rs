@@ -2,22 +2,18 @@
 
 use std::{
   cell::Cell,
-  convert::Infallible,
   io,
   net::Ipv4Addr,
   rc::Rc,
   time::{Duration, Instant},
 };
 
-use anydb_net::{
-  CoreHook, CoreServer, NetListener, NetTcpStream, NetUdsStream, ResumedConn, Shutdown,
+use hio::{PlatDriver, current_net_core, tcp::TcpStream};
+use hio_conn::{
+  ConnDriver, CoreCfg, CoreHook, CoreServer, DehydratedOverlay, Error, HandshakeOutcome,
+  IdleSession, InlineOutcome, ListenerCfg, NetListener, ProtocolServer, RawConn,
+  Result as HioResult, ResumedConn, RunOutcome, Shutdown,
 };
-use anydb_spi_net::{
-  DehydratedOverlay, HandshakeOutcome, IdleSessionSpi, InlineOutcome, NetErr, NetResult,
-  ProtocolServerSpi, RawConn, RunOutcome, SpiResumedConn, SpiRunOutcome,
-};
-use hio::{current_net_core, tcp::TcpStream};
-use hio_conn::{CoreCfg, ListenerCfg};
 use hio_exec::{sleep, timeout};
 use hio_sync::AbortToken;
 
@@ -76,7 +72,7 @@ fn init() {
 
 struct MockIdle;
 
-impl IdleSessionSpi for MockIdle {
+impl IdleSession for MockIdle {
   fn idle_timeout_ms(&self) -> u64 {
     0
   }
@@ -85,19 +81,24 @@ impl IdleSessionSpi for MockIdle {
     None
   }
 
-  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> NetResult<()> {
+  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> HioResult<()> {
     Ok(())
   }
 }
 
 struct NoopHook;
 
-impl<H: ProtocolServerSpi> CoreHook<H> for NoopHook {
+impl<D: ConnDriver, H: ProtocolServer<D>> CoreHook<D, H> for NoopHook {
+  type Lease = ();
+
+  fn conn_accept(&self, _id: u64) -> HioResult<Self::Lease> {
+    Ok(())
+  }
   fn conn_started(&self, _id: u64, _conn: &mut H::Conn) {}
   async fn conn_closed(&self, _id: u64) {}
   fn shutdown_started(&self) {}
-  async fn shutdown_idle(&self, _conn: ResumedConn<H::Session>) {}
-  async fn idle_timeout(&self, _conn: ResumedConn<H::Session>) {}
+  async fn shutdown_idle(&self, _conn: ResumedConn<D, H::Idle>) {}
+  async fn idle_timeout(&self, _conn: ResumedConn<D, H::Idle>) {}
   fn shutdown_abort(&self) {}
 }
 
@@ -106,22 +107,19 @@ struct SlowHandler {
   cancelled: Rc<Cell<usize>>,
 }
 
-impl ProtocolServerSpi for SlowHandler {
-  type TcpStream = NetTcpStream;
-  type UdsStream = NetUdsStream;
+impl ProtocolServer<PlatDriver> for SlowHandler {
   type Conn = TcpStream;
-  type Session = MockIdle;
-  type UserTls = Infallible;
+  type Idle = MockIdle;
 
   async fn handshake(
     &self,
-    _raw: RawConn<Self::TcpStream, Self::UdsStream>,
+    _raw: RawConn<PlatDriver>,
     abort: AbortToken,
-  ) -> NetResult<HandshakeOutcome<Self::Conn>> {
+  ) -> HioResult<HandshakeOutcome<Self::Conn>> {
     self.started.set(self.started.get() + 1);
     abort.aborted().await;
     self.cancelled.set(self.cancelled.get() + 1);
-    Err(NetErr::Protocol("handshake cancelled".into()))
+    Err(Error::Protocol("handshake cancelled".into()))
   }
 
   async fn run_active(
@@ -129,17 +127,21 @@ impl ProtocolServerSpi for SlowHandler {
     _conn: Self::Conn,
     _abort: AbortToken,
     _idle_park_delay: Duration,
-  ) -> SpiRunOutcome<Self> {
+  ) -> RunOutcome<PlatDriver, Self::Idle> {
     RunOutcome::Closed
   }
 
-  async fn resume(&self, _idle: SpiResumedConn<Self>, _abort: AbortToken) -> NetResult<Self::Conn> {
-    Err(NetErr::Protocol("not implemented".into()))
+  async fn resume(
+    &self,
+    _idle: ResumedConn<PlatDriver, Self::Idle>,
+    _abort: AbortToken,
+  ) -> HioResult<Self::Conn> {
+    Err(Error::Protocol("not implemented".into()))
   }
 
   fn try_inline_idle(
     &self,
-    _slot: &mut Self::Session,
+    _slot: &mut Self::Idle,
     _rx_buf: &[u8],
     _tx_buf: &mut Vec<u8>,
   ) -> InlineOutcome {
@@ -156,7 +158,7 @@ async fn accept_boundary_caps_pending_handshake() -> io::Result<()> {
   raise_nofile();
   let cap = CoreCfg::MAX_HANDSHAKE_CNT;
   let stop = Shutdown::new();
-  let listener = NetListener::bind_tcp(
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -218,7 +220,7 @@ async fn accept_boundary_caps_pending_handshake() -> io::Result<()> {
 #[hio::test]
 async fn shutdown_cancels_a_pending_handshake() -> io::Result<()> {
   let stop = Shutdown::new();
-  let listener = NetListener::bind_tcp(
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -265,7 +267,7 @@ async fn shutdown_cancels_a_pending_handshake() -> io::Result<()> {
 #[hio::test]
 async fn shutdown_cancels_handshake_before_the_grace_period() -> io::Result<()> {
   let stop = Shutdown::new();
-  let listener = NetListener::bind_tcp(
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),

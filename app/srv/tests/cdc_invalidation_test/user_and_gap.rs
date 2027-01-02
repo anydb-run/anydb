@@ -54,7 +54,10 @@ fn cdc_poll_gap_fences_old_sessions_until_the_feed_recovers() -> TestResult {
       "a reconnect gap must fence sessions admitted before its checkpoint"
     );
     let swept = fx.pool.sweep();
-    assert_eq!(swept.resumed_ids().collect::<Vec<_>>(), vec![61]);
+    assert_eq!(
+      swept.resumed_li.iter().map(|c| c.id).collect::<Vec<_>>(),
+      vec![61]
+    );
     assert!(!fx.slots.contains_pid(61));
     let gap = engine.revoke_status(OrgId::new(org.tenant_id));
     assert!(

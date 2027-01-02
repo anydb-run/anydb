@@ -2,11 +2,13 @@
 
 use std::{io, net::Ipv4Addr, rc::Rc, time::Duration};
 
-use anydb_net::{IdleConnPool, IdleParkReq, NetListener};
+use anydb_net::IdleSlotHandle;
 use anydb_spi_net::{DehydratedOverlay, IdleSessionSpi, NetResult};
-use hio::{current_net_core, tcp::TcpStream};
+use hio::{PlatDriver, current_net_core, tcp::TcpStream};
 use hio_buf::page_byte;
-use hio_conn::ListenerCfg;
+use hio_conn::{
+  IdleConnPool, IdleParkReq, IdleSession, ListenerCfg, NetListener, Result as HioResult,
+};
 use hio_exec::{sleep, timeout};
 use hio_sync::{AbortSource, Notify};
 
@@ -33,7 +35,7 @@ impl MockSession {
   }
 }
 
-impl IdleSessionSpi for MockSession {
+impl IdleSession for MockSession {
   fn idle_timeout_ms(&self) -> u64 {
     self.idle_timeout_ms
   }
@@ -42,7 +44,7 @@ impl IdleSessionSpi for MockSession {
     self.overlay.take()
   }
 
-  fn rehydrate_overlay(&mut self, payload: &[u8]) -> NetResult<()> {
+  fn rehydrate_overlay(&mut self, payload: &[u8]) -> HioResult<()> {
     self.rehydrated = Some(DehydratedOverlay {
       payload: payload.to_vec().into_boxed_slice(),
     });
@@ -53,7 +55,7 @@ impl IdleSessionSpi for MockSession {
 #[hio::test]
 async fn batch_260_loopback_park_sweep_and_reclaim() -> io::Result<()> {
   const CNT: usize = 260;
-  let listener = NetListener::bind_tcp(
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -62,7 +64,7 @@ async fn batch_260_loopback_park_sweep_and_reclaim() -> io::Result<()> {
   let addr = listener.tcp_addr().map_err(io::Error::other)?;
 
   let server = async move {
-    let mut idle_pool = IdleConnPool::new(64).map_err(io::Error::other)?;
+    let mut idle_pool = IdleConnPool::new(current_net_core(), 64).map_err(io::Error::other)?;
     for idx in 0..CNT {
       let conn = listener.accept_plain().await.map_err(io::Error::other)?;
       let transport = conn.into_idle_transport().map_err(io::Error::other)?;
@@ -89,8 +91,8 @@ async fn batch_260_loopback_park_sweep_and_reclaim() -> io::Result<()> {
     sleep(Duration::from_millis(20)).await;
     let deep_sweep = idle_pool.sweep();
     assert!(deep_sweep.first_err.is_none());
-    assert_eq!(deep_sweep.resumed_len(), 0);
-    assert!(deep_sweep.lost_id_li().is_empty());
+    assert_eq!(deep_sweep.resumed_li.len(), 0);
+    assert!(deep_sweep.lost_id_li.is_empty());
     assert_eq!(idle_pool.len(), CNT);
     assert_eq!(
       idle_pool.overlay_byte(),
@@ -98,10 +100,10 @@ async fn batch_260_loopback_park_sweep_and_reclaim() -> io::Result<()> {
     );
 
     assert_eq!(idle_pool.slot_handle().abort_all(), CNT);
-    let mut drained = idle_pool.sweep();
+    let drained = idle_pool.sweep();
     assert!(drained.first_err.is_none());
-    assert!(drained.lost_id_li().is_empty());
-    assert_eq!(drained.take_resumed().count(), CNT);
+    assert!(drained.lost_id_li.is_empty());
+    assert_eq!(drained.resumed_li.len(), CNT);
     assert!(idle_pool.is_empty());
     let _freed = idle_pool.reclaim_idle();
     Ok(())
@@ -127,7 +129,8 @@ async fn batch_260_loopback_park_sweep_and_reclaim() -> io::Result<()> {
 
 #[hio::test]
 async fn next_event_never_reports_a_sweep_for_an_empty_pool() -> io::Result<()> {
-  let mut pool: IdleConnPool<MockSession> = IdleConnPool::new(16).map_err(io::Error::other)?;
+  let mut pool: IdleConnPool<PlatDriver, MockSession> =
+    IdleConnPool::new(current_net_core(), 16).map_err(io::Error::other)?;
   let err = timeout(Duration::from_millis(80), pool.next_event())
     .await
     .err()
@@ -163,11 +166,25 @@ impl IdleSessionSpi for PidSession {
   }
 }
 
+impl IdleSession for PidSession {
+  fn idle_timeout_ms(&self) -> u64 {
+    0
+  }
+
+  fn dehydrate_overlay(&mut self) -> Option<DehydratedOverlay> {
+    None
+  }
+
+  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> HioResult<()> {
+    Ok(())
+  }
+}
+
 #[hio::test]
 async fn pid_index_scales_to_50k_slots_without_rebuild_or_fallback() -> io::Result<()> {
   const BASE_CNT: usize = 256;
   const CHURN_CNT: u32 = 1_000;
-  let listener = NetListener::bind_tcp(
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -178,9 +195,9 @@ async fn pid_index_scales_to_50k_slots_without_rebuild_or_fallback() -> io::Resu
   let client_done = Rc::clone(&done);
 
   let server = async move {
-    let mut idle_pool: IdleConnPool<PidSession> =
-      IdleConnPool::new(64).map_err(io::Error::other)?;
-    let slots = idle_pool.slot_handle();
+    let mut idle_pool: IdleConnPool<PlatDriver, PidSession> =
+      IdleConnPool::new(current_net_core(), 64).map_err(io::Error::other)?;
+    let slots = IdleSlotHandle::from_hio(idle_pool.slot_handle());
     let abort = AbortSource::new();
     for pid in 1..=BASE_CNT as u32 {
       let conn = listener.accept_plain().await.map_err(io::Error::other)?;
@@ -264,7 +281,8 @@ async fn pid_index_scales_to_50k_slots_without_rebuild_or_fallback() -> io::Resu
       let mut swept_b = idle_pool.sweep();
       assert!(swept_b.first_err.is_none());
       let resumed_b = swept_b
-        .take_resumed()
+        .resumed_li
+        .drain(..)
         .next()
         .ok_or_else(|| io::Error::other("missing resumed replacement slot"))?;
       assert_eq!(resumed_b.id, u64::from(pid) + 100_000);
@@ -275,7 +293,8 @@ async fn pid_index_scales_to_50k_slots_without_rebuild_or_fallback() -> io::Resu
       let mut swept_a = idle_pool.sweep();
       assert!(swept_a.first_err.is_none());
       let resumed_a = swept_a
-        .take_resumed()
+        .resumed_li
+        .drain(..)
         .next()
         .ok_or_else(|| io::Error::other("missing resumed shadowed slot"))?;
       assert_eq!(resumed_a.id, u64::from(pid));
@@ -287,9 +306,9 @@ async fn pid_index_scales_to_50k_slots_without_rebuild_or_fallback() -> io::Resu
     assert!(!slots.contains_pid(50_001));
     assert!(!slots.abort_pid(u32::MAX));
     assert_eq!(slots.abort_all(), BASE_CNT);
-    let mut drained = idle_pool.sweep();
+    let drained = idle_pool.sweep();
     assert!(drained.first_err.is_none());
-    assert_eq!(drained.take_resumed().count(), BASE_CNT);
+    assert_eq!(drained.resumed_li.len(), BASE_CNT);
     assert!(idle_pool.is_empty());
     let _ = idle_pool.reclaim_idle();
     done.notify_one();

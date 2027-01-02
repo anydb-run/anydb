@@ -3,7 +3,7 @@
 use core::time::Duration;
 use std::{net::SocketAddr, path::Path, rc::Rc};
 
-use anydb_net::{CancelReq, NetConn, NetListener, RawConn, Shutdown, TlsAcceptorSlot};
+use anydb_net::CancelReq;
 use anydb_pg_net::{
   Conn, Error, LEN_FIELD_LEN, MIN_STARTUP_LEN, NetCfg, PgStream, Result, STARTUP_HEAD_LEN,
   StreamCfg, TLS_ACCEPT, TLS_REJECT,
@@ -20,7 +20,10 @@ use hio::{
   uds::UnixStream,
 };
 use hio_buf::{BufPool, PooledBuf, ReadRentExt, Slice, WriteRentExt};
-use hio_conn::{IoStream, ListenerCfg, TlsMode};
+use hio_conn::{
+  IoStream, ListenerCfg, NetConn as HioNetConn, NetListener as HioNetListener,
+  RawConn as HioRawConn, Shutdown, TlsAcceptorSlot, TlsMode,
+};
 use hio_exec::timeout;
 use hio_trait::{AsyncReadRent, AsyncWriteRent};
 
@@ -56,6 +59,10 @@ pub enum Incoming {
   /// A cancel request names a running backend and closes afterwards.
   Cancel(Box<CancelReq>),
 }
+
+type NetListener = HioNetListener<PlatDriver>;
+type NetConn = HioNetConn<PlatDriver>;
+pub type RawConn = HioRawConn<PlatDriver>;
 
 /// Bound TCP or Unix-socket listener for one hio core.
 ///

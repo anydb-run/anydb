@@ -4,41 +4,32 @@ use std::{
   cell::{Cell, RefCell},
   env::temp_dir,
   fs::remove_file,
-  future::Future,
   io,
-  net::{Ipv4Addr, SocketAddr},
-  pin::pin,
+  net::Ipv4Addr,
   process::id as process_id,
   rc::Rc,
-  task::{Context, Poll, Waker},
   time::Duration,
 };
 
 use anydb_net::{
-  CANCEL_INBOX_CAP, CancelHub, CancelReq, CoreHook, CoreServer, IdleConnPool,
-  IdleParkReq as PoolIdleParkReq, NetListener, NetTcpStream, NetUdsStream, Shutdown,
-  TlsAcceptorSlot,
+  CANCEL_INBOX_CAP, CancelHub, CancelReq, IdleSlotHandle, Shutdown, spawn_cancel_dispatch,
 };
-use anydb_spi_net::{
-  DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTls, InlineOutcome, NetErr,
-  NetResult, ProtocolServerSpi, RawConn, RunOutcome, SpiResumedConn, SpiRunOutcome,
-};
+use anydb_spi_net::{DehydratedOverlay, IdleSessionSpi, NetResult};
 use hio::{
-  PlatDriver, current_net_core,
-  net::NetCore,
-  spawn_local,
+  PlatDriver, current_net_core, spawn_local,
   tcp::TcpStream,
-  tls::{TlsAcceptor, TlsConnector, TlsState, TlsStream},
+  tls::{TlsAcceptor, TlsStream},
   uds::UnixStream,
 };
 use hio_buf::WriteRentExt;
-use hio_cert::client::client_config_builder;
-use hio_conn::{CoreCfg, ListenerCfg, TlsSource};
+use hio_conn::{
+  ConnDriver, CoreCfg, CoreHook, CoreServer, Error, HandshakeOutcome, IdleConnPool, IdleParkReq,
+  IdleSession, IdleTls, InlineOutcome, ListenerCfg, NetListener, ProtocolServer, RawConn,
+  Result as HioResult, ResumedConn, RunOutcome, TlsAcceptorSlot, TlsSource,
+};
 use hio_exec::{sleep, timeout};
 use hio_sync::{AbortSource, AbortToken, Notify};
-use hio_trait::{AsyncReadRent, AsyncWriteRent, DriverCfg, IoError};
-use rcgen::{CertifiedKey, generate_simple_self_signed};
-use rustls::{RootCertStore, pki_types::CertificateDer};
+use hio_trait::{AsyncReadRent, AsyncWriteRent, IoError};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -74,10 +65,12 @@ impl GateHook {
   }
 }
 
-impl<H: ProtocolServerSpi> CoreHook<H> for GateHook {
-  fn conn_accept(&self, _id: u64) -> anydb_net::Result<()> {
+impl<D: ConnDriver, H: ProtocolServer<D>> CoreHook<D, H> for GateHook {
+  type Lease = ();
+
+  fn conn_accept(&self, _id: u64) -> HioResult<Self::Lease> {
     if self.gate.draining.get() {
-      return Err(anydb_net::Error::Io(IoError::from(io::Error::new(
+      return Err(Error::Io(IoError::from(io::Error::new(
         io::ErrorKind::BrokenPipe,
         "core gate draining",
       ))));
@@ -133,39 +126,46 @@ impl IdleSessionSpi for NonPgIdle {
   }
 }
 
+impl IdleSession for NonPgIdle {
+  fn idle_timeout_ms(&self) -> u64 {
+    self.timeout_ms
+  }
+
+  fn dehydrate_overlay(&mut self) -> Option<DehydratedOverlay> {
+    None
+  }
+
+  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> HioResult<()> {
+    Ok(())
+  }
+}
+
 enum NonPgConn {
-  TcpPlain(NetTcpStream),
+  TcpPlain(TcpStream),
   TcpTls(TlsStream<TcpStream>),
-  Uds(NetUdsStream),
+  Uds(UnixStream),
 }
 
 struct NonPgSpiServer {
   tls_acceptor: Option<Rc<TlsAcceptor>>,
   park_tcp: bool,
   resume_cnt: Rc<Cell<usize>>,
-  delivered_cancels: Rc<RefCell<Vec<u32>>>,
 }
 
-impl ProtocolServerSpi for NonPgSpiServer {
-  type TcpStream = NetTcpStream;
-  type UdsStream = NetUdsStream;
+impl ProtocolServer<PlatDriver> for NonPgSpiServer {
   type Conn = NonPgConn;
-  type Session = NonPgIdle;
-  type UserTls = Box<TlsState>;
+  type Idle = NonPgIdle;
 
   async fn handshake(
     &self,
-    raw: RawConn<Self::TcpStream, Self::UdsStream>,
+    raw: RawConn<PlatDriver>,
     _abort: AbortToken,
-  ) -> NetResult<HandshakeOutcome<Self::Conn>> {
+  ) -> HioResult<HandshakeOutcome<Self::Conn>> {
     match raw {
       RawConn::Uds(stream) => Ok(HandshakeOutcome::Conn(NonPgConn::Uds(stream))),
       RawConn::Tcp(stream, _peer) => {
         if let Some(acceptor) = &self.tls_acceptor {
-          let (tls, _sni) = acceptor
-            .accept_with_sni(stream.into_inner())
-            .await
-            .map_err(|err| NetErr::Tls(err.to_string().into()))?;
+          let (tls, _sni) = acceptor.accept_with_sni(stream).await?;
           Ok(HandshakeOutcome::Conn(NonPgConn::TcpTls(tls)))
         } else {
           Ok(HandshakeOutcome::Conn(NonPgConn::TcpPlain(stream)))
@@ -179,7 +179,7 @@ impl ProtocolServerSpi for NonPgSpiServer {
     mut conn: Self::Conn,
     abort: AbortToken,
     _idle_park_delay: Duration,
-  ) -> SpiRunOutcome<Self> {
+  ) -> RunOutcome<PlatDriver, Self::Idle> {
     match &mut conn {
       NonPgConn::Uds(stream) => {
         let (res, buf) = stream.read(vec![0_u8; 4]).await;
@@ -241,7 +241,7 @@ impl ProtocolServerSpi for NonPgSpiServer {
         };
         let (io, state) = tls.into_parts();
         RunOutcome::Idle(Box::new(IdleParkReq {
-          io: NetTcpStream::new(io),
+          io,
           tls: IdleTls::UserTls(Box::new(state)),
           abort,
           session: NonPgIdle {
@@ -258,40 +258,35 @@ impl ProtocolServerSpi for NonPgSpiServer {
     }
   }
 
-  async fn resume(&self, idle: SpiResumedConn<Self>, _abort: AbortToken) -> NetResult<Self::Conn> {
+  async fn resume(
+    &self,
+    idle: ResumedConn<PlatDriver, Self::Idle>,
+    _abort: AbortToken,
+  ) -> HioResult<Self::Conn> {
     self.resume_cnt.set(self.resume_cnt.get() + 1);
     match idle.tls {
       IdleTls::Plain => Ok(NonPgConn::TcpPlain(idle.io)),
       IdleTls::UserTls(state) => {
-        let tls = TlsStream::from_parts(idle.io.into_inner(), *state);
+        let tls = TlsStream::from_parts(idle.io, *state);
         Ok(NonPgConn::TcpTls(tls))
       }
-      IdleTls::Ktls => Err(NetErr::Tls("ktls not used in test".into())),
+      IdleTls::Ktls => Err(Error::Protocol("ktls not used in test".into())),
     }
   }
 
   fn try_inline_idle(
     &self,
-    _slot: &mut Self::Session,
+    _slot: &mut Self::Idle,
     _rx_buf: &[u8],
     _tx_buf: &mut Vec<u8>,
   ) -> InlineOutcome {
     InlineOutcome::Unpark
   }
-
-  fn handle_cancel(&self, id: u64, _secret: &[u8]) -> bool {
-    if let Ok(pid) = u32::try_from(id) {
-      self.delivered_cancels.borrow_mut().push(pid);
-      true
-    } else {
-      false
-    }
-  }
 }
 
 #[hio::test]
 async fn cancel_4096_routes_when_paused_stay_bounded_and_drain_once() -> io::Result<()> {
-  let listener = NetListener::bind_tcp(
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -325,12 +320,20 @@ async fn cancel_4096_routes_when_paused_stay_bounded_and_drain_once() -> io::Res
     tls_acceptor: None,
     park_tcp: false,
     resume_cnt: Rc::new(Cell::new(0)),
-    delivered_cancels: Rc::clone(&delivered),
   };
   let hook = GateHook::with_shutdown(stop.clone());
   let server = CoreServer::build(listener, handler, hook, CoreCfg::default(), stop.clone())
-    .map_err(io::Error::other)?
-    .with_cancel(port);
+    .map_err(io::Error::other)?;
+  let delivered_ref = Rc::clone(&delivered);
+  let cancel_guard = spawn_cancel_dispatch(port, stop.clone(), move |id, _secret| {
+    if let Ok(pid) = u32::try_from(id) {
+      delivered_ref.borrow_mut().push(pid);
+      true
+    } else {
+      false
+    }
+  })
+  .map_err(io::Error::other)?;
   let srv_task = spawn_local(async move { server.run().await.map_err(io::Error::other) });
 
   timeout(TEST_TIMEOUT, async {
@@ -357,6 +360,7 @@ async fn cancel_4096_routes_when_paused_stay_bounded_and_drain_once() -> io::Res
     .await
     .map_err(|_| io::Error::other("server shutdown timed out"))?
     .map_err(io::Error::other)??;
+  cancel_guard.shutdown().await;
 
   // Receiver is closed after exit; new routes must fail immediately.
   let probe = CancelReq::new(hub.pid_for(0, 1).expect("pid"), b"sec1").expect("req");
@@ -366,41 +370,16 @@ async fn cancel_4096_routes_when_paused_stay_bounded_and_drain_once() -> io::Res
 
 #[test]
 fn cancel_spawn_failure_propagates_and_closes_port() -> io::Result<()> {
-  let (driver, _wake) = PlatDriver::new(&DriverCfg::default()).map_err(io::Error::other)?;
-  let core = NetCore::new(driver);
-  let listener = NetListener::bind_tcp(
-    core,
-    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-    ListenerCfg::default(),
-  )
-  .map_err(io::Error::other)?;
   let (hub, mut port_li) = CancelHub::new(1).map_err(io::Error::other)?;
   let port = port_li.pop().expect("port");
   let stop = Shutdown::new();
-  let handler = NonPgSpiServer {
-    tls_acceptor: None,
-    park_tcp: false,
-    resume_cnt: Rc::new(Cell::new(0)),
-    delivered_cancels: Rc::new(RefCell::new(Vec::new())),
-  };
-  let hook = GateHook::with_shutdown(stop.clone());
-  let server = CoreServer::build(listener, handler, hook, CoreCfg::default(), stop)
-    .map_err(io::Error::other)?
-    .with_cancel(port);
 
   // Without an active hio executor on this thread, cancel consumer spawn fails
-  // and `run()` must propagate the error and drop/close the cancel port.
-  let fut = pin!(server.run());
-  let mut cx = Context::from_waker(Waker::noop());
-  let Poll::Ready(res) = fut.poll(&mut cx) else {
-    return Err(io::Error::other("expected immediate spawn failure"));
-  };
+  // and must propagate the error and drop/close the cancel port.
+  let res = spawn_cancel_dispatch(port, stop, |_, _| false);
   assert!(
-    matches!(
-      res,
-      Err(anydb_net::Error::State("no hio executor on this thread"))
-    ),
-    "spawn failure must propagate from run(), got {res:?}"
+    matches!(res, Err(Error::State("no hio executor on this thread"))),
+    "spawn failure must propagate"
   );
 
   let probe = CancelReq::new(hub.pid_for(0, 1).expect("pid"), b"sec1").expect("req");
@@ -414,7 +393,7 @@ fn cancel_spawn_failure_propagates_and_closes_port() -> io::Result<()> {
 #[hio::test]
 async fn cancel_close_and_recv_interleaving_leaves_zero_residue() -> io::Result<()> {
   for round in 0..8_u32 {
-    let listener = NetListener::bind_tcp(
+    let listener = NetListener::<PlatDriver>::bind_tcp(
       current_net_core(),
       (Ipv4Addr::LOCALHOST, 0),
       ListenerCfg::default(),
@@ -427,12 +406,12 @@ async fn cancel_close_and_recv_interleaving_leaves_zero_residue() -> io::Result<
       tls_acceptor: None,
       park_tcp: false,
       resume_cnt: Rc::new(Cell::new(0)),
-      delivered_cancels: Rc::new(RefCell::new(Vec::new())),
     };
     let hook = GateHook::with_shutdown(stop.clone());
     let server = CoreServer::build(listener, handler, hook, CoreCfg::default(), stop.clone())
-      .map_err(io::Error::other)?
-      .with_cancel(port);
+      .map_err(io::Error::other)?;
+    let cancel_guard =
+      spawn_cancel_dispatch(port, stop.clone(), |_, _| true).map_err(io::Error::other)?;
     let srv_task = spawn_local(async move { server.run().await.map_err(io::Error::other) });
 
     let pid = hub.pid_for(0, round + 1).expect("pid");
@@ -450,6 +429,7 @@ async fn cancel_close_and_recv_interleaving_leaves_zero_residue() -> io::Result<
       .await
       .map_err(|_| io::Error::other("interleaved close timed out"))?
       .map_err(io::Error::other)??;
+    cancel_guard.shutdown().await;
     assert!(!hub.route(&req), "closed port must reject after exit");
   }
   Ok(())
@@ -457,13 +437,19 @@ async fn cancel_close_and_recv_interleaving_leaves_zero_residue() -> io::Result<
 
 #[hio::test]
 async fn spi_protocol_uds_and_userspace_tls_park_resume() -> io::Result<()> {
+  use hio::tls::TlsConnector;
+  use hio_cert::client::client_config_builder;
+  use rcgen::{CertifiedKey, generate_simple_self_signed};
+  use rustls::{RootCertStore, pki_types::CertificateDer};
+
   // 1. UDS session via CoreServer + public SPI
   let temp_dir = temp_dir();
   let uds_path = temp_dir.join(format!("anydb_net_if45_{}.sock", process_id()));
   let _ = remove_file(&uds_path);
 
-  let uds_listener = NetListener::bind_uds(current_net_core(), &uds_path, ListenerCfg::default())
-    .map_err(io::Error::other)?;
+  let uds_listener =
+    NetListener::<PlatDriver>::bind_uds(current_net_core(), &uds_path, ListenerCfg::default())
+      .map_err(io::Error::other)?;
   let stop_uds = Shutdown::new();
   let hook_uds = GateHook::with_shutdown(stop_uds.clone());
   let gate_uds = Rc::clone(hook_uds.gate());
@@ -471,7 +457,6 @@ async fn spi_protocol_uds_and_userspace_tls_park_resume() -> io::Result<()> {
     tls_acceptor: None,
     park_tcp: false,
     resume_cnt: Rc::new(Cell::new(0)),
-    delivered_cancels: Rc::new(RefCell::new(Vec::new())),
   };
   let uds_srv = CoreServer::build(
     uds_listener,
@@ -499,13 +484,16 @@ async fn spi_protocol_uds_and_userspace_tls_park_resume() -> io::Result<()> {
     .map_err(io::Error::other)??;
   let _ = remove_file(&uds_path);
 
-  // 2. Userspace TLS park/resume via SpiCoreServer + public SPI
+  // 2. Userspace TLS park/resume via CoreServer
   let CertifiedKey { cert, signing_key } = generate_simple_self_signed(vec!["localhost".into()])
     .map_err(|_| io::Error::other("cert gen"))?;
   let cert_der = cert.der().to_vec();
   let key_der = signing_key.serialize_der();
-  let slot =
-    TlsAcceptorSlot::new(TlsSource::der(cert_der.clone(), key_der)).map_err(io::Error::other)?;
+  let slot = TlsAcceptorSlot::with_pool(
+    TlsSource::der(cert_der.clone(), key_der),
+    current_net_core().shared_pool(),
+  )
+  .map_err(io::Error::other)?;
   let acceptor = slot.get();
 
   let mut root = RootCertStore::empty();
@@ -516,7 +504,7 @@ async fn spi_protocol_uds_and_userspace_tls_park_resume() -> io::Result<()> {
     .with_no_client_auth();
   let connector = TlsConnector::new(client_cfg.into(), current_net_core().shared_pool());
 
-  let tcp_listener = NetListener::bind_tcp(
+  let tcp_listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -531,7 +519,6 @@ async fn spi_protocol_uds_and_userspace_tls_park_resume() -> io::Result<()> {
     tls_acceptor: Some(acceptor),
     park_tcp: true,
     resume_cnt: Rc::clone(&resume_cnt),
-    delivered_cancels: Rc::new(RefCell::new(Vec::new())),
   };
   let cfg = CoreCfg {
     idle_park_delay: Duration::ZERO,
@@ -589,7 +576,7 @@ async fn spi_protocol_uds_and_userspace_tls_park_resume() -> io::Result<()> {
 
 #[hio::test]
 async fn non_pg_idle_slot_table_filters_without_org_or_db() -> io::Result<()> {
-  let listener = NetListener::bind_tcp(
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -600,8 +587,9 @@ async fn non_pg_idle_slot_table_filters_without_org_or_db() -> io::Result<()> {
   let client_done = Rc::clone(&done);
 
   let server = async move {
-    let mut pool: IdleConnPool<NonPgIdle> = IdleConnPool::new(16).map_err(io::Error::other)?;
-    let table = pool.slot_handle();
+    let mut pool: IdleConnPool<PlatDriver, NonPgIdle> =
+      IdleConnPool::new(current_net_core(), 16).map_err(io::Error::other)?;
+    let table = IdleSlotHandle::from_hio(pool.slot_handle());
     let abort = AbortSource::new();
 
     let c1 = listener.accept_plain().await.map_err(io::Error::other)?;
@@ -609,7 +597,7 @@ async fn non_pg_idle_slot_table_filters_without_org_or_db() -> io::Result<()> {
     pool
       .park(
         1,
-        PoolIdleParkReq {
+        IdleParkReq {
           io: t1.io,
           tls: t1.tls,
           abort: abort.token(),
@@ -631,7 +619,7 @@ async fn non_pg_idle_slot_table_filters_without_org_or_db() -> io::Result<()> {
     pool
       .park(
         2,
-        PoolIdleParkReq {
+        IdleParkReq {
           io: t2.io,
           tls: t2.tls,
           abort: abort.token(),
@@ -655,14 +643,24 @@ async fn non_pg_idle_slot_table_filters_without_org_or_db() -> io::Result<()> {
     assert_eq!(table.abort_where(|s| s.pid == 20), 1);
     let swept = pool.sweep();
     assert!(swept.first_err.is_none());
-    assert_eq!(swept.resumed_ids().collect::<Vec<_>>(), vec![2]);
+    assert_eq!(
+      swept.resumed_li.iter().map(|c| c.id).collect::<Vec<_>>(),
+      vec![2]
+    );
     assert!(table.contains_pid(10));
     assert!(!table.contains_pid(20));
 
     assert!(table.abort_pid(10));
     let swept_rest = pool.sweep();
     assert!(swept_rest.first_err.is_none());
-    assert_eq!(swept_rest.resumed_ids().collect::<Vec<_>>(), vec![1]);
+    assert_eq!(
+      swept_rest
+        .resumed_li
+        .iter()
+        .map(|c| c.id)
+        .collect::<Vec<_>>(),
+      vec![1]
+    );
     assert!(!table.contains_pid(10));
     assert!(pool.is_empty());
     done.notify_one();

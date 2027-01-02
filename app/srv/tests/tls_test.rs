@@ -9,14 +9,13 @@ use anydb_cli::{
   cfg::SslMode,
   wire::{ClientCfg, PgClient},
 };
-use anydb_net::{Shutdown, TlsAcceptorSlot};
 use anydb_pg_engine::{AnyDbConfig, CreateRoleSpec, PgOrgAuth};
 use anydb_pg_net::NetCfg;
 use anydb_pg_proto::ServerSecret;
 use anydb_pg_server::{Listener, ServerCfg};
 use anydb_spi_tenant::CapMask;
 use hio::{Runtime, current_net_core, spawn_local};
-use hio_conn::{TlsMode, TlsSource};
+use hio_conn::{Shutdown, TlsAcceptorSlot, TlsMode, TlsSource};
 use hio_exec::sleep;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -69,10 +68,10 @@ fn dedicated_tls_listener_accepts_a_verified_handshake() -> TestResult {
         ..ServerCfg::default()
       };
       let mut net_cfg = server_cfg.listener_cfg(NetCfg::default());
-      net_cfg.tls = Some(TlsAcceptorSlot::new(TlsSource::pem(
-        data_path("tls_cert.pem"),
-        data_path("tls_key.pem"),
-      ))?);
+      net_cfg.tls = Some(TlsAcceptorSlot::with_pool(
+        TlsSource::pem(data_path("tls_cert.pem"), data_path("tls_key.pem")),
+        current_net_core().shared_pool(),
+      )?);
       let listener = Listener::bind_tcp(current_net_core(), "127.0.0.1:0", net_cfg)?;
       let addr = listener.tcp_addr()?;
       let stop = Shutdown::new();

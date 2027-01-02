@@ -86,11 +86,10 @@ async fn split_header_still_decodes_one_frame() -> io::Result<()> {
 async fn tls_and_uds_split_header_and_zero_idle_buffer() -> io::Result<()> {
   use std::{env, fs, process};
 
-  use anydb_net::TlsAcceptorSlot;
   use anydb_pg_net::{Error as PgNetError, PgStream, connect_uds};
   use hio::tls::TlsConnector;
   use hio_cert::client::client_config_builder;
-  use hio_conn::{IoStream, TlsMode, TlsSource};
+  use hio_conn::{IoStream, TlsAcceptorSlot, TlsMode, TlsSource};
   use rcgen::{CertifiedKey, generate_simple_self_signed};
   use rustls::{RootCertStore, pki_types::CertificateDer};
 

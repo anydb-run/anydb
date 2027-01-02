@@ -13,9 +13,7 @@ use std::{
   time::Duration,
 };
 
-use anydb_net::{
-  CancelHub, CancelPort, CancelRegistry, CancelReq, Shutdown, TlsAcceptorSlot, serve_cancel,
-};
+use anydb_net::{CancelHub, CancelPort, CancelRegistry, CancelReq, serve_cancel};
 use anydb_pg_net::{Conn, Error, NetCfg, PgStream, StreamCfg, connect_tcp, connect_uds};
 use anydb_pg_server::Listener;
 #[cfg(target_os = "macos")]
@@ -28,7 +26,7 @@ use hio::{run_each, topo::Placement};
 use hio_buf::WriteRentExt;
 use hio_cert::client::client_config_builder;
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
-use hio_conn::{IoStream, ManagedFrameRead, TlsSource};
+use hio_conn::{IoStream, ManagedFrameRead, Shutdown, TlsAcceptorSlot, TlsSource};
 use hio_exec::{sleep, timeout};
 use hio_trait::{AsyncReadRent, AsyncWriteRentVec};
 use rcgen::{CertifiedKey, generate_simple_self_signed};

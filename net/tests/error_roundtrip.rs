@@ -3,8 +3,8 @@
 use std::{error::Error as StdError, io};
 
 use anydb_base::{Error as BaseError, TimeoutKind};
-use anydb_net::Error;
 use hio_buf::BufError;
+use hio_conn::Error;
 use hio_trait::{ErrorKind, IoError};
 
 fn roundtrip(err: BaseError) -> Result<BaseError, Box<dyn StdError>> {

@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 hio = { workspace = true, default-features = false, features = [
+  "idle",
   "tcp",
   "tls",
   "uds"

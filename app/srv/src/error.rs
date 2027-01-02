@@ -34,7 +34,7 @@ pub enum Error {
   Runtime(#[from] anydb_runtime_meta::Error),
   /// Protocol-independent network failure.
   #[error(transparent)]
-  Net(#[from] anydb_net::Error),
+  Net(#[from] hio_conn::Error),
   /// PostgreSQL network failure.
   #[cfg(feature = "role-sql")]
   #[error(transparent)]

@@ -1,6 +1,6 @@
 //! Plain TCP, local socket, and TLS transports with ALPN/SNI capture and idle dehydration.
 
-use core::future::Future;
+use core::{convert::Infallible, future::Future};
 use std::{net::SocketAddr, rc::Rc};
 
 use hio_buf::BufPool;
@@ -56,26 +56,64 @@ pub enum IdleTlsMode {
   UserTls,
 }
 
+/// Default userspace TLS payload carried by [`IdleTls`] when `U` is omitted.
+#[cfg(feature = "tls")]
+pub type DefaultUserTls = Box<TlsState>;
+/// Default userspace TLS payload carried by [`IdleTls`] when the `tls` feature is disabled.
+#[cfg(not(feature = "tls"))]
+pub type DefaultUserTls = Infallible;
+
+/// Capability trait for userspace TLS payloads carried inside [`IdleTls`].
+pub trait IdleTlsState {
+  /// Whether the parked state already offloaded record protection to kTLS.
+  #[inline]
+  fn is_ktls_offloaded(&self) -> bool {
+    false
+  }
+
+  /// Whether the parked userspace state still holds unread records or plaintext.
+  #[inline]
+  fn has_buffered_read(&self) -> bool {
+    false
+  }
+}
+
+impl IdleTlsState for Infallible {}
+impl IdleTlsState for () {}
+
+#[cfg(feature = "tls")]
+impl IdleTlsState for Box<TlsState> {
+  #[inline]
+  fn is_ktls_offloaded(&self) -> bool {
+    (**self).is_ktls_offloaded()
+  }
+
+  #[inline]
+  fn has_buffered_read(&self) -> bool {
+    (**self).has_buffered_read()
+  }
+}
+
 /// Compact TLS payload of one parked connection.
 ///
 /// A kTLS-offloaded stream dehydrated by [`IoStream::into_idle`] parks as
 /// [`IdleTls::UserTls`]: its detached [`TlsState`] keeps the negotiated ALPN,
 /// the kernel-offload stage, and the consumed `close_notify` marker even though
 /// the userspace machine is already gone. [`IdleTls::Ktls`] is the single state
-/// for a transport parked outside that path (for example through an SPI
-/// bridge) that holds no userspace state at all, so it cannot carry ALPN.
-pub enum IdleTls {
+/// for a transport parked outside that path that holds no userspace state at
+/// all, so it cannot carry ALPN.
+#[derive(Debug, PartialEq, Eq)]
+pub enum IdleTls<U = DefaultUserTls> {
   /// Plaintext TCP.
   Plain,
   /// Kernel TLS parked without userspace state; ALPN and `close_notify`
   /// history are not recoverable from this state.
   Ktls,
   /// Userspace TLS; the detached handshake state is parked beside the socket.
-  #[cfg(feature = "tls")]
-  UserTls(Box<TlsState>),
+  UserTls(U),
 }
 
-impl IdleTls {
+impl<U: IdleTlsState> IdleTls<U> {
   /// Record protection mode of this parked transport.
   #[inline]
   #[must_use]
@@ -83,9 +121,7 @@ impl IdleTls {
     match self {
       Self::Plain => IdleTlsMode::Plain,
       Self::Ktls => IdleTlsMode::Ktls,
-      #[cfg(feature = "tls")]
       Self::UserTls(state) if state.is_ktls_offloaded() => IdleTlsMode::Ktls,
-      #[cfg(feature = "tls")]
       Self::UserTls(_) => IdleTlsMode::UserTls,
     }
   }
@@ -96,7 +132,6 @@ impl IdleTls {
   #[must_use]
   pub fn has_buffered_read(&self) -> bool {
     match self {
-      #[cfg(feature = "tls")]
       Self::UserTls(state) => state.has_buffered_read(),
       Self::Plain | Self::Ktls => false,
     }
@@ -264,6 +299,8 @@ where
       IdleTls::Ktls => Self::Ktls(KtlsStream::new(transport.io)),
       #[cfg(feature = "tls")]
       IdleTls::UserTls(state) => Self::Tls(TlsStream::from_parts(transport.io, *state)),
+      #[cfg(not(feature = "tls"))]
+      IdleTls::UserTls(never) => match never {},
     }
   }
 }

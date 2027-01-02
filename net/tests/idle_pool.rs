@@ -8,11 +8,13 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_net::{IdleConnPool, IdleParkReq, IdleTake, NetConn, NetListener};
-use anydb_spi_net::{DehydratedOverlay, IdleSessionSpi, IdleTlsMode, NetResult};
-use hio::{current_net_core, net::AsyncReadable, tcp::TcpStream};
+use hio::{PlatDriver, current_net_core, net::AsyncReadable, tcp::TcpStream};
 use hio_buf::{WriteRentExt, page_byte};
-use hio_conn::{IDLE_SLOT_META_BYTE, IdleSlot, IdleWake, ListenerCfg};
+use hio_conn::{
+  DehydratedOverlay, IDLE_SLOT_META_BYTE, IdleConnPool, IdleParkReq, IdleSession, IdleSlot,
+  IdleTake, IdleTlsMode, IdleTransport, IdleWake, ListenerCfg, NetConn, NetListener,
+  Result as HioResult,
+};
 use hio_exec::{sleep, timeout};
 use hio_slab::{PAGE_SLOT_CNT, PagedGenSlab, SlabKey};
 use hio_sync::AbortSource;
@@ -49,8 +51,8 @@ impl MockSession {
   }
 }
 
-async fn bind_loopback() -> io::Result<(NetListener, SocketAddr)> {
-  let listener = NetListener::bind_tcp(
+async fn bind_loopback() -> io::Result<(NetListener<PlatDriver>, SocketAddr)> {
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -60,7 +62,7 @@ async fn bind_loopback() -> io::Result<(NetListener, SocketAddr)> {
   Ok((listener, addr))
 }
 
-impl IdleSessionSpi for MockSession {
+impl IdleSession for MockSession {
   fn idle_timeout_ms(&self) -> u64 {
     self.idle_timeout_ms
   }
@@ -69,7 +71,7 @@ impl IdleSessionSpi for MockSession {
     self.overlay.take()
   }
 
-  fn rehydrate_overlay(&mut self, payload: &[u8]) -> NetResult<()> {
+  fn rehydrate_overlay(&mut self, payload: &[u8]) -> HioResult<()> {
     self.rehydrated = Some(DehydratedOverlay {
       payload: payload.to_vec().into_boxed_slice(),
     });
@@ -159,7 +161,7 @@ async fn tier0_to_tier1_park_and_resume() -> io::Result<()> {
     let transport = conn.into_idle_transport().map_err(io::Error::other)?;
     assert_eq!(transport.tls.mode(), IdleTlsMode::Plain);
 
-    let mut idle_pool = IdleConnPool::new(16).map_err(io::Error::other)?;
+    let mut idle_pool = IdleConnPool::new(current_net_core(), 16).map_err(io::Error::other)?;
     let abort = AbortSource::new();
     idle_pool
       .park(
@@ -206,7 +208,7 @@ async fn tier0_to_tier1_park_and_resume() -> io::Result<()> {
 
     let mut conn = NetConn::from_idle_transport(
       peer,
-      anydb_net::IdleTransport {
+      IdleTransport {
         io: resumed.io,
         tls: resumed.tls,
         pool: pool_buf,
@@ -243,7 +245,7 @@ async fn park_shrinks_hot_overlay_and_deep_sleep_uses_one_page() -> io::Result<(
   let server = async move {
     let conn = listener.accept_plain().await.map_err(io::Error::other)?;
     let transport = conn.into_idle_transport().map_err(io::Error::other)?;
-    let mut idle_pool = IdleConnPool::new(16).map_err(io::Error::other)?;
+    let mut idle_pool = IdleConnPool::new(current_net_core(), 16).map_err(io::Error::other)?;
     let abort = AbortSource::new();
     // A protocol encoder may reserve a large scratch block for a tiny payload.
     let mut payload = Vec::with_capacity(64 * 1024);
@@ -278,7 +280,7 @@ async fn park_shrinks_hot_overlay_and_deep_sleep_uses_one_page() -> io::Result<(
       sleep(Duration::from_millis(1)).await;
       let sweep = idle_pool.sweep();
       assert!(sweep.first_err.is_none());
-      assert_eq!(sweep.resumed_len(), 0);
+      assert_eq!(sweep.resumed_li.len(), 0);
     }
     assert_eq!(
       idle_pool.overlay_byte(),
@@ -312,7 +314,7 @@ async fn tier1_to_tier2a_deep_sleep_and_resume() -> io::Result<()> {
   let server = async move {
     let conn = listener.accept_plain().await.map_err(io::Error::other)?;
     let transport = conn.into_idle_transport().map_err(io::Error::other)?;
-    let mut idle_pool = IdleConnPool::new(16).map_err(io::Error::other)?;
+    let mut idle_pool = IdleConnPool::new(current_net_core(), 16).map_err(io::Error::other)?;
     let abort = AbortSource::new();
     idle_pool
       .park(
@@ -333,7 +335,7 @@ async fn tier1_to_tier2a_deep_sleep_and_resume() -> io::Result<()> {
     sleep(Duration::from_millis(30)).await;
     let sweep = idle_pool.sweep();
     assert!(sweep.first_err.is_none());
-    assert_eq!(sweep.resumed_len(), 0);
+    assert!(sweep.resumed_li.is_empty());
     assert_eq!(idle_pool.len(), 1);
 
     let event = loop {
@@ -383,7 +385,7 @@ async fn sweep_expires_deadline_and_aborted_slot() -> io::Result<()> {
   let (listener, addr) = bind_loopback().await?;
 
   let server = async move {
-    let mut idle_pool = IdleConnPool::new(16).map_err(io::Error::other)?;
+    let mut idle_pool = IdleConnPool::new(current_net_core(), 16).map_err(io::Error::other)?;
 
     let c1 = listener.accept_plain().await.map_err(io::Error::other)?;
     let t1 = c1.into_idle_transport().map_err(io::Error::other)?;
@@ -422,24 +424,21 @@ async fn sweep_expires_deadline_and_aborted_slot() -> io::Result<()> {
       )
       .map_err(io::Error::other)?;
 
-    assert_eq!(
-      idle_pool
-        .slot_handle()
-        .abort_where(|slot| slot.idle_timeout_ms == 0),
-      1
-    );
+    let aborted = idle_pool
+      .slot_handle()
+      .abort_where(|s| s.session.idle_timeout_ms == 0);
+    assert_eq!(aborted, 1);
     sleep(Duration::from_millis(60)).await;
     let sweep = idle_pool.sweep();
-    assert!(sweep.first_err.is_none());
-    assert!(sweep.lost_id_li().is_empty());
-    assert_eq!(sweep.resumed_len(), 1, "the aborted slot resumes");
-    assert_eq!(sweep.resumed_ids().collect::<Vec<_>>(), vec![2]);
+    assert!(sweep.first_err.is_none() && sweep.lost_id_li.is_empty());
+    assert_eq!(sweep.resumed_li.len(), 1, "the aborted slot resumes");
+    assert_eq!(sweep.resumed_li[0].id, 2);
     assert_eq!(
-      sweep.expired_len(),
+      sweep.expired_li.len(),
       1,
       "the deadline-expired slot never resumes"
     );
-    assert_eq!(sweep.expired_ids().collect::<Vec<_>>(), vec![1]);
+    assert_eq!(sweep.expired_li[0].id, 1);
     assert!(idle_pool.is_empty());
     Ok(())
   };
@@ -466,7 +465,7 @@ async fn peer_hangup_reports_closed() -> io::Result<()> {
   let server = async move {
     let conn = listener.accept_plain().await.map_err(io::Error::other)?;
     let transport = conn.into_idle_transport().map_err(io::Error::other)?;
-    let mut idle_pool = IdleConnPool::new(16).map_err(io::Error::other)?;
+    let mut idle_pool = IdleConnPool::new(current_net_core(), 16).map_err(io::Error::other)?;
     let abort = AbortSource::new();
     idle_pool
       .park(
@@ -485,15 +484,12 @@ async fn peer_hangup_reports_closed() -> io::Result<()> {
       .map_err(io::Error::other)?;
 
     let event = loop {
-      match idle_pool.next_event().await.map_err(io::Error::other)? {
-        IdleWake::Ready(cnt) => {
-          break idle_pool
-            .event_slice(cnt)
-            .first()
-            .copied()
-            .ok_or_else(|| io::Error::other("missing hup event"))?;
-        }
-        IdleWake::Sweep => {}
+      if let IdleWake::Ready(cnt) = idle_pool.next_event().await.map_err(io::Error::other)? {
+        break idle_pool
+          .event_slice(cnt)
+          .first()
+          .copied()
+          .ok_or_else(|| io::Error::other("missing hup event"))?;
       }
     };
     let outcome = idle_pool.resume_event(event);
@@ -523,7 +519,7 @@ async fn parks_clean_session_without_cold_overlay() -> io::Result<()> {
   let server = async move {
     let conn = listener.accept_plain().await.map_err(io::Error::other)?;
     let transport = conn.into_idle_transport().map_err(io::Error::other)?;
-    let mut idle_pool = IdleConnPool::new(16).map_err(io::Error::other)?;
+    let mut idle_pool = IdleConnPool::new(current_net_core(), 16).map_err(io::Error::other)?;
     let abort = AbortSource::new();
     idle_pool
       .park(
@@ -565,7 +561,7 @@ async fn inline_try_recv_send_rearm_serves_without_unpark() -> io::Result<()> {
   let server = async move {
     let conn = listener.accept_plain().await.map_err(io::Error::other)?;
     let transport = conn.into_idle_transport().map_err(io::Error::other)?;
-    let mut idle_pool = IdleConnPool::new(16).map_err(io::Error::other)?;
+    let mut idle_pool = IdleConnPool::new(current_net_core(), 16).map_err(io::Error::other)?;
     let abort = AbortSource::new();
     let key = idle_pool
       .park_keyed(
@@ -634,7 +630,7 @@ async fn park_settled_survives_a_cancelled_readiness_wait() -> io::Result<()> {
     // descriptor for a moment, which the settled park must tolerate.
     let _ = timeout(Duration::from_millis(1), conn.io.readable()).await;
     let transport = conn.into_idle_transport().map_err(io::Error::other)?;
-    let mut idle_pool = IdleConnPool::new(16).map_err(io::Error::other)?;
+    let mut idle_pool = IdleConnPool::new(current_net_core(), 16).map_err(io::Error::other)?;
     let abort = AbortSource::new();
     idle_pool
       .park_settled(
@@ -676,7 +672,8 @@ async fn sweep_and_reclaim_tick_stay_o1_without_periodic_full_scan() -> io::Resu
   let (listener, addr) = bind_loopback().await?;
 
   let server = async move {
-    let mut pool: IdleConnPool<MockSession> = IdleConnPool::new(64).map_err(io::Error::other)?;
+    let mut pool: IdleConnPool<PlatDriver, MockSession> =
+      IdleConnPool::new(current_net_core(), 64).map_err(io::Error::other)?;
     assert!(!pool.reclaim_pending() && !pool.reclaim_tick());
     assert_eq!(pool.wheel_node_stat(), (0, 0));
 
@@ -709,8 +706,10 @@ async fn sweep_and_reclaim_tick_stay_o1_without_periodic_full_scan() -> io::Resu
     let start = Instant::now();
     for _ in 0..1_000 {
       let sweep = pool.sweep();
-      assert!(sweep.first_err.is_none() && sweep.resumed_len() == 0 && sweep.expired_len() == 0);
-      assert!(sweep.lost_id_li().is_empty() && !pool.reclaim_tick());
+      assert!(
+        sweep.first_err.is_none() && sweep.resumed_li.is_empty() && sweep.expired_li.is_empty()
+      );
+      assert!(sweep.lost_id_li.is_empty() && !pool.reclaim_tick());
     }
     assert!(
       start.elapsed() < Duration::from_secs(1),
@@ -722,16 +721,14 @@ async fn sweep_and_reclaim_tick_stay_o1_without_periodic_full_scan() -> io::Resu
 
     sleep(Duration::from_millis(280)).await;
     let expired = pool.sweep();
-    assert!(expired.first_err.is_none() && expired.resumed_len() == 0);
-    assert_eq!(
-      expired.expired_ids().collect::<Vec<_>>(),
-      vec![STEADY_CNT as u64 + 1]
-    );
+    assert!(expired.first_err.is_none() && expired.resumed_li.is_empty());
+    assert_eq!(expired.expired_li.len(), 1);
+    assert_eq!(expired.expired_li[0].id, STEADY_CNT as u64 + 1);
     assert_eq!((pool.wheel_node_stat(), pool.len()), ((0, 0), STEADY_CNT));
 
     assert_eq!(pool.slot_handle().abort_all(), STEADY_CNT);
     let drained = pool.sweep();
-    assert!(drained.first_err.is_none() && drained.resumed_len() == STEADY_CNT);
+    assert!(drained.first_err.is_none() && drained.resumed_li.len() == STEADY_CNT);
     assert!(pool.is_empty() && pool.reclaim_pending());
     for _ in 0..64 {
       let _ = pool.reclaim_idle();

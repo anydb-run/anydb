@@ -20,13 +20,12 @@ use std::{
 };
 
 use anydb_base::TimeoutBudget;
-use anydb_net::{Shutdown, TlsAcceptorSlot};
 use anydb_pg_engine::{AnyDbConfig, PgOrgAuth};
 use anydb_pg_net::NetCfg;
 use anydb_pg_proto::ServerSecret;
 use anydb_pg_server::{Listener, ServerCfg};
 use hio::{Runtime, current_net_core, spawn_local};
-use hio_conn::{TlsMode, TlsSource};
+use hio_conn::{Shutdown, TlsAcceptorSlot, TlsMode, TlsSource};
 use hio_exec::sleep;
 use test_support::TestError;
 
@@ -324,10 +323,13 @@ async fn start_server(
   let mut net_cfg = server_cfg.listener_cfg(NetCfg::default());
   if tls == TlsMode::Require {
     let data = format!("{}/../../cli/tests/data", env!("CARGO_MANIFEST_DIR"));
-    net_cfg.tls = Some(TlsAcceptorSlot::new(TlsSource::pem(
-      format!("{data}/tls_cert.pem"),
-      format!("{data}/tls_key.pem"),
-    ))?);
+    net_cfg.tls = Some(TlsAcceptorSlot::with_pool(
+      TlsSource::pem(
+        format!("{data}/tls_cert.pem"),
+        format!("{data}/tls_key.pem"),
+      ),
+      current_net_core().shared_pool(),
+    )?);
   }
   let listener = Listener::bind_tcp(current_net_core(), "127.0.0.1:0", net_cfg)?;
   let addr = listener.tcp_addr()?;

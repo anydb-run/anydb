@@ -26,7 +26,7 @@
 //!   [`anydb_base::EffectiveTimeout::resolve`] without a global runtime cap.
 //!
 //! Idle connections leave the reactor entirely: their socket and metadata move
-//! into one [`anydb_net::IdleConnPool`], and a one-hertz sweep enforces
+//! into one [`hio_conn::IdleConnPool`], and a one-hertz sweep enforces
 //! `idle_session_timeout` and coldens the overlay after a longer quiet period.
 
 #![forbid(unsafe_code)]

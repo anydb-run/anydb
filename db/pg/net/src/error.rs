@@ -3,7 +3,7 @@
 use core::{mem::size_of, result};
 use std::io;
 
-use anydb_net::Error as NetError;
+use hio_conn::Error as NetError;
 use hio_signal::SignalError;
 use hio_tls::TlsError;
 use hio_trait::IoError;

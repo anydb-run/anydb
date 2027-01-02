@@ -116,13 +116,8 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       login_role_oid,
       admitted,
     };
-    let tls = match tls {
-      IdleTls::Plain => SpiIdleTls::Plain,
-      IdleTls::Ktls => SpiIdleTls::Ktls,
-      IdleTls::UserTls(state) => SpiIdleTls::UserTls(state),
-    };
     Ok(RunEnd::Idle(Box::new(SpiIdleParkReq {
-      io: NetTcpStream::new(io),
+      io,
       tls,
       abort: driver_abort,
       session,

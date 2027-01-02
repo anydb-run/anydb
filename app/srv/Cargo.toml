@@ -376,13 +376,13 @@ hio = { workspace = true, features = ["net", "fs", "ext"] }
 anydb_valkey_engine = { version = "0.1.0", path = "../../db/valkey/engine", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-hio_linux = { path = "../../hio/driver/linux", version = "0.2.2", default-features = false, features = ["net", "tcp", "udp", "uds", "fs", "signal"] }
+hio_linux = { path = "../../hio/driver/linux", version = "0.2.2", default-features = false, features = ["net", "tcp", "udp", "uds", "fs", "signal", "idle"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-hio_mac = { path = "../../hio/driver/mac", version = "0.2.3", default-features = false, features = ["net", "tcp", "udp", "uds", "fs", "signal"] }
+hio_mac = { path = "../../hio/driver/mac", version = "0.2.3", default-features = false, features = ["net", "tcp", "udp", "uds", "fs", "signal", "idle"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-hio_win = { path = "../../hio/driver/win", version = "0.2.2", default-features = false, features = ["net", "tcp", "udp", "uds", "fs", "signal"] }
+hio_win = { path = "../../hio/driver/win", version = "0.2.2", default-features = false, features = ["net", "tcp", "udp", "uds", "fs", "signal", "idle"] }
 windows-sys = { version = "0.101.0", features = [
   "Win32_Storage_FileSystem",
   "Win32_System_SystemInformation"

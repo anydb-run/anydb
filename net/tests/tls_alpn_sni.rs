@@ -2,27 +2,24 @@
 
 use std::{convert::Infallible, io, net::Ipv4Addr, time::Duration};
 
-use anydb_net::{
-  CoreHook, CoreServer, Error, IdleConnPool, IdleParkReq, IdleTake, IdleTls, IdleTransport,
-  NetConn, NetListener, NetTcpStream, NetUdsStream, Shutdown, SpiTlsConv, TlsAcceptorSlot,
-};
-use anydb_spi_net::{
-  DehydratedOverlay, HandshakeOutcome, IdleParkReq as SpiIdleParkReq, IdleSessionSpi,
-  IdleTls as SpiIdleTls, IdleTlsMode, InlineOutcome, NetErr, NetResult, ProtocolServerSpi, RawConn,
-  RunOutcome, SpiResumedConn, SpiRunOutcome,
-};
+use anydb_spi_net::{IdleTls as SpiIdleTls, IdleTlsMode};
 use hio::{
-  current_net_core, spawn_local,
+  PlatDriver, current_net_core, spawn_local,
   tcp::TcpStream,
   tls::{TlsAcceptor, TlsConnector},
 };
 use hio_buf::WriteRentExt;
 use hio_cert::{bundle::server_config_builder, client::client_config_builder};
 use hio_chan::oneshot;
-use hio_conn::{CoreCfg, IdleWake, IoStream, ListenerCfg, TlsSource};
+use hio_conn::{
+  CoreCfg, CoreHook, CoreServer, DehydratedOverlay, Error, HandshakeOutcome, IdleConnPool,
+  IdleParkReq, IdleSession, IdleTake, IdleTls, IdleTransport, IdleWake, IoStream, ListenerCfg,
+  NetConn, NetListener, ProtocolServer, RawConn, Result as HioResult, RunOutcome, Shutdown,
+  TlsAcceptorSlot, TlsSource,
+};
 use hio_exec::timeout;
 use hio_sync::{AbortSource, AbortToken};
-use hio_trait::{AsyncReadRent, AsyncWriteRent};
+use hio_trait::{AsyncReadRent, AsyncWriteRent, ErrorKind, IoError};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{
   ClientConfig, RootCertStore,
@@ -72,7 +69,7 @@ fn client_cfg(material: &CertMaterial, alpn_li: Vec<Vec<u8>>) -> ClientConfig {
 
 struct MockSession;
 
-impl IdleSessionSpi for MockSession {
+impl IdleSession for MockSession {
   fn idle_timeout_ms(&self) -> u64 {
     0
   }
@@ -81,7 +78,7 @@ impl IdleSessionSpi for MockSession {
     None
   }
 
-  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> NetResult<()> {
+  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> HioResult<()> {
     Ok(())
   }
 }
@@ -91,9 +88,9 @@ impl IdleSessionSpi for MockSession {
 /// The rest of the application record stays inside the detached TLS state, so
 /// every caller exercises a genuinely buffered record.
 async fn accept_buffered_userspace_tls(
-  listener: &NetListener,
+  listener: &NetListener<PlatDriver>,
   acceptor: &TlsAcceptor,
-) -> io::Result<NetConn> {
+) -> io::Result<NetConn<PlatDriver>> {
   let conn = listener.accept_plain().await.map_err(io::Error::other)?;
   let IoStream::Tcp(io) = conn.io else {
     return Err(io::Error::other("expected plain TCP"));
@@ -119,10 +116,12 @@ async fn accept_buffered_userspace_tls(
 async fn captures_alpn_sni_and_rehydrates_tls_transport() -> io::Result<()> {
   let mat = CertMaterial::new("db.org.local")?;
   let alpn_li = vec![b"valkey".to_vec()];
-  let slot = TlsAcceptorSlot::with_alpn(mat.source(), alpn_li).map_err(io::Error::other)?;
+  let slot =
+    TlsAcceptorSlot::with_pool_alpn(mat.source(), current_net_core().shared_pool(), alpn_li)
+      .map_err(io::Error::other)?;
   assert_eq!(slot.alpn_li(), &[b"valkey".to_vec()]);
 
-  let listener = NetListener::bind_tcp(
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -153,7 +152,7 @@ async fn captures_alpn_sni_and_rehydrates_tls_transport() -> io::Result<()> {
     if tls.mode() == IdleTlsMode::UserTls {
       assert!(matches!(tls, IdleTls::UserTls(_)));
     }
-    let mut idle_pool = IdleConnPool::new(16).map_err(io::Error::other)?;
+    let mut idle_pool = IdleConnPool::new(current_net_core(), 16).map_err(io::Error::other)?;
     let abort = AbortSource::new();
     idle_pool
       .park_settled(
@@ -245,7 +244,7 @@ async fn captures_alpn_sni_and_rehydrates_tls_transport() -> io::Result<()> {
 #[hio::test]
 async fn rejects_userspace_tls_dehydration_with_buffered_plaintext() -> io::Result<()> {
   let mat = CertMaterial::new("user.tls.local")?;
-  let listener = NetListener::bind_tcp(
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -282,7 +281,7 @@ async fn rejects_userspace_tls_dehydration_with_buffered_plaintext() -> io::Resu
     };
     assert!(tls.has_buffered_read());
     let (io, state) = tls.into_parts();
-    let mut pool = IdleConnPool::new(16).map_err(io::Error::other)?;
+    let mut pool = IdleConnPool::new(current_net_core(), 16).map_err(io::Error::other)?;
     let abort = AbortSource::new();
     let err = pool
       .park(
@@ -336,9 +335,13 @@ async fn ktls_never_fabricates_an_unnegotiated_alpn() -> io::Result<()> {
   // the handshake negotiates nothing. The driver must report that absence even
   // when a kernel offload dropped the userspace record instead of guessing the
   // configured protocol.
-  let slot =
-    TlsAcceptorSlot::with_alpn(mat.source(), vec![b"valkey".to_vec()]).map_err(io::Error::other)?;
-  let listener = NetListener::bind_tcp(
+  let slot = TlsAcceptorSlot::with_pool_alpn(
+    mat.source(),
+    current_net_core().shared_pool(),
+    vec![b"valkey".to_vec()],
+  )
+  .map_err(io::Error::other)?;
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -389,15 +392,19 @@ async fn ktls_never_fabricates_an_unnegotiated_alpn() -> io::Result<()> {
 async fn slot_reload_and_install_preserve_alpn() -> io::Result<()> {
   let mat_old = CertMaterial::new("old.org.local")?;
   let mat_new = CertMaterial::new("new.org.local")?;
-  let slot = TlsAcceptorSlot::with_alpn(mat_old.source(), vec![b"postgresql".to_vec()])
-    .map_err(io::Error::other)?;
-  slot.reload().await.map_err(io::Error::other)?;
+  let slot = TlsAcceptorSlot::with_pool_alpn(
+    mat_old.source(),
+    current_net_core().shared_pool(),
+    vec![b"postgresql".to_vec()],
+  )
+  .map_err(io::Error::other)?;
+  slot.reload_async().await.map_err(io::Error::other)?;
   slot
-    .install(mat_new.source())
+    .install_async(mat_new.source())
     .await
     .map_err(io::Error::other)?;
 
-  let listener = NetListener::bind_tcp(
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -449,9 +456,13 @@ async fn slot_reload_and_install_preserve_alpn() -> io::Result<()> {
 async fn custom_alpn_survives_split() -> io::Result<()> {
   let mat = CertMaterial::new("split.alpn.local")?;
   let alpn = b"anydb.custom".to_vec();
-  let slot =
-    TlsAcceptorSlot::with_alpn(mat.source(), vec![alpn.clone()]).map_err(io::Error::other)?;
-  let listener = NetListener::bind_tcp(
+  let slot = TlsAcceptorSlot::with_pool_alpn(
+    mat.source(),
+    current_net_core().shared_pool(),
+    vec![alpn.clone()],
+  )
+  .map_err(io::Error::other)?;
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -510,7 +521,7 @@ async fn custom_alpn_survives_split() -> io::Result<()> {
 
 struct InfallibleSession;
 
-impl IdleSessionSpi for InfallibleSession {
+impl IdleSession for InfallibleSession {
   fn idle_timeout_ms(&self) -> u64 {
     0
   }
@@ -519,40 +530,32 @@ impl IdleSessionSpi for InfallibleSession {
     None
   }
 
-  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> NetResult<()> {
+  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> HioResult<()> {
     Ok(())
   }
 }
 
 struct InfalliblePlainProto;
 
-impl ProtocolServerSpi for InfalliblePlainProto {
-  type TcpStream = NetTcpStream;
-  type UdsStream = NetUdsStream;
-  type UserTls = Infallible;
-  type Conn = NetTcpStream;
-  type Session = InfallibleSession;
+impl ProtocolServer<PlatDriver> for InfalliblePlainProto {
+  type Conn = TcpStream;
+  type Idle = InfallibleSession;
 
   async fn handshake(
     &self,
-    raw: RawConn<Self::TcpStream, Self::UdsStream>,
+    raw: RawConn<PlatDriver>,
     _abort: AbortToken,
-  ) -> NetResult<HandshakeOutcome<Self::Conn>> {
+  ) -> HioResult<HandshakeOutcome<Self::Conn>> {
     let RawConn::Tcp(mut io, _peer) = raw else {
-      return Err(NetErr::Protocol("unexpected non-TCP connection".into()));
+      return Err(Error::Protocol("unexpected non-TCP connection".into()));
     };
     let (res, hdr) = io.read(vec![0u8; 4]).await;
-    let n = res.map_err(|err| NetErr::Io(err.into()))?;
+    let n = res?;
     if n < 4 || &hdr[..4] != b"PING" {
-      return Err(NetErr::Protocol(
-        "unexpected non-plaintext handshake".into(),
-      ));
+      return Err(Error::Protocol("unexpected non-plaintext handshake".into()));
     }
-    io.write_all(b"PONG".to_vec())
-      .await
-      .0
-      .map_err(|err| NetErr::Io(err.into()))?;
-    io.flush().await.map_err(|err| NetErr::Io(err.into()))?;
+    io.write_all(b"PONG".to_vec()).await.0?;
+    io.flush().await?;
     Ok(HandshakeOutcome::Conn(io))
   }
 
@@ -561,10 +564,10 @@ impl ProtocolServerSpi for InfalliblePlainProto {
     conn: Self::Conn,
     abort: AbortToken,
     _idle_park_delay: Duration,
-  ) -> SpiRunOutcome<Self> {
-    RunOutcome::Idle(Box::new(SpiIdleParkReq {
+  ) -> RunOutcome<PlatDriver, Self::Idle> {
+    RunOutcome::Idle(Box::new(IdleParkReq {
       io: conn,
-      tls: SpiIdleTls::Plain,
+      tls: IdleTls::Plain,
       abort,
       session: InfallibleSession,
       idle_timeout_ms: 0,
@@ -574,32 +577,33 @@ impl ProtocolServerSpi for InfalliblePlainProto {
     }))
   }
 
-  async fn resume(&self, _idle: SpiResumedConn<Self>, _abort: AbortToken) -> NetResult<Self::Conn> {
-    Err(NetErr::Closed)
-  }
-
-  fn try_inline_idle(
+  async fn resume(
     &self,
-    _slot: &mut Self::Session,
-    _rx_buf: &[u8],
-    _tx_buf: &mut Vec<u8>,
-  ) -> InlineOutcome {
-    InlineOutcome::Unpark
+    _idle: hio_conn::ResumedConn<PlatDriver, Self::Idle>,
+    _abort: AbortToken,
+  ) -> HioResult<Self::Conn> {
+    Err(Error::Io(IoError::new(ErrorKind::UnexpectedEof)))
   }
 }
 
 struct NoopHook;
 
-impl CoreHook<InfalliblePlainProto> for NoopHook {
-  fn conn_started(&self, _id: u64, _conn: &mut NetTcpStream) {}
+impl CoreHook<PlatDriver, InfalliblePlainProto> for NoopHook {
+  type Lease = ();
+
+  fn conn_accept(&self, _id: u64) -> HioResult<Self::Lease> {
+    Ok(())
+  }
+
+  fn conn_started(&self, _id: u64, _conn: &mut TcpStream) {}
 
   async fn conn_closed(&self, _id: u64) {}
 }
 
 #[hio::test]
 async fn rv42_01_infallible_core_server_rejects_userspace_tls_state() -> io::Result<()> {
-  // 1. Live CoreServer with UserTls = Infallible accepts plaintext and rejects unexpected TLS ClientHello bytes.
-  let plain_listener = NetListener::bind_tcp(
+  // 1. Live CoreServer accepts plaintext and rejects unexpected TLS ClientHello bytes.
+  let plain_listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -634,7 +638,7 @@ async fn rv42_01_infallible_core_server_rejects_userspace_tls_state() -> io::Res
     TlsConnector::new(client_cfg.clone().into(), current_net_core().shared_pool());
   assert!(
     probe_connector.connect(&host, tls_probe_tcp).await.is_err(),
-    "CoreServer with UserTls = Infallible must reject unexpected TLS handshake"
+    "CoreServer must reject unexpected TLS handshake"
   );
   stop.trigger();
   srv_task
@@ -642,9 +646,10 @@ async fn rv42_01_infallible_core_server_rejects_userspace_tls_state() -> io::Res
     .map_err(|_| io::Error::other("core server panicked"))?
     .map_err(io::Error::other)?;
 
-  // 2. SpiTlsConv for UserTls = Infallible accepts Plain/Ktls and rejects UserTls(TlsState) as Protocol error.
-  let slot = TlsAcceptorSlot::new(mat.source()).map_err(io::Error::other)?;
-  let listener = NetListener::bind_tcp(
+  // 2. Single-source IdleTls<Infallible> matches hio_conn::IdleTls without conversion glue.
+  let slot = TlsAcceptorSlot::with_pool(mat.source(), current_net_core().shared_pool())
+    .map_err(io::Error::other)?;
+  let listener = NetListener::<PlatDriver>::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),
     ListenerCfg::default(),
@@ -658,18 +663,16 @@ async fn rv42_01_infallible_core_server_rejects_userspace_tls_state() -> io::Res
       return Err(io::Error::other("expected userspace TLS"));
     };
     let (_io, state) = tls.into_parts();
-    assert!(matches!(
-      <Infallible as SpiTlsConv>::from_hio_tls(hio_conn::IdleTls::Plain),
-      Ok(SpiIdleTls::Plain)
-    ));
-    assert!(matches!(
-      <Infallible as SpiTlsConv>::from_hio_tls(hio_conn::IdleTls::Ktls),
-      Ok(SpiIdleTls::Ktls)
-    ));
-    let err = <Infallible as SpiTlsConv>::from_hio_tls(hio_conn::IdleTls::UserTls(Box::new(state)))
-      .err()
-      .ok_or_else(|| io::Error::other("Infallible SpiTlsConv must reject UserTls state"))?;
-    assert!(matches!(err, hio_conn::Error::Protocol(_)));
+    assert_eq!(
+      SpiIdleTls::<Infallible>::Plain,
+      IdleTls::<Infallible>::Plain
+    );
+    assert_eq!(SpiIdleTls::<Infallible>::Ktls, IdleTls::<Infallible>::Ktls);
+    assert_eq!(SpiIdleTls::<Infallible>::Plain.mode(), IdleTlsMode::Plain);
+    assert_eq!(SpiIdleTls::<Infallible>::Ktls.mode(), IdleTlsMode::Ktls);
+    assert!(!SpiIdleTls::<Infallible>::Plain.has_buffered_read());
+    let parked = IdleTls::UserTls(Box::new(state));
+    assert!(!parked.has_buffered_read());
     Ok(())
   };
 
