@@ -33,7 +33,7 @@ use anydb_s3_gateway::{
   meta::{DEFAULT_BUCKET_NS, ObjectExtraMeta, SseAlg, SseMeta, parse_version_id},
 };
 use anydb_spi_kv::{KeyRange, KvStore};
-use anydb_spi_type::{EngineId, EngineMask, TenantId};
+use anydb_spi_type::{EngineId, TenantId};
 use aws_sigv4::{SignReq, sign_headers};
 use common::{HttpResp, send_raw_http, send_signed, setup_tenant_owner};
 use gw::{assert_s3_err, init_plane, start_gateway_with_obj};
@@ -161,7 +161,7 @@ async fn fd2_22_23_43_anti_enumeration_sts3_versioning_and_binary_events()
   let dis_tid = TenantId::new(dis_meta.tenant_id).ok_or("dis tid")?;
   plane
     .mutate_tenant(TenantId::ROOT, dis_tid, |m| {
-      m.engine_mask = EngineMask::from_raw(0);
+      m.engine_mask = 0;
     })
     .await?;
 
@@ -411,9 +411,11 @@ async fn fd2_44_cenv2_aad_isolation_and_tenant_kek_rotation() -> Result<(), Box<
   assert_eq!(unwrapped_102.as_bytes(), dek_101.as_bytes());
 
   // End-to-end SSE-S3 over gateway writes 60B CENV v2 bound to tenant KEK id.
-  let mut cfg = S3GatewayCfg::default();
-  cfg.max_skew_secs = None;
-  cfg.sse_key_provider = Some(provider);
+  let cfg = S3GatewayCfg {
+    max_skew_secs: None,
+    sse_key_provider: Some(provider),
+    ..Default::default()
+  };
   let stop = Shutdown::new();
   let bound = bind_s3_gateway("127.0.0.1:0".parse()?, kv.clone(), obj, cfg, stop.clone())?;
   let addr = bound.local_addr()?;

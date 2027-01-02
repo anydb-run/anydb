@@ -531,13 +531,18 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
     let mp_ex: ObjectExtraMeta = ok_or_fail(icode_decode(&mp_cur.http_meta_raw), "decode mp extra");
     let manifest = ok_or_fail(mp_ex.part_manifest().ok_or("missing part_manifest"), "mp part_manifest");
     assert_eq!(manifest.parts.len(), 2);
+    let mut mp_first = None;
     for entry in &manifest.parts {
       let part_ok = ok_or_fail(ok_or_fail(entry.blob_coord.ok_or("missing mp part coord"), "coord").to_obj_key(), "mp part obj key");
       let part_blob = ok_or_fail(obj.get(&part_ok).await, "get mp part blob").data;
       assert!(part_blob.starts_with(CHUNK_MAGIC));
       assert!(!part_blob.windows(20).any(|w| w == b"MP-SECRET-PART-ONE!!"));
       assert!(!part_blob.windows(20).any(|w| w == b"MP-SECRET-PART-TWO!!"));
+      if mp_first.is_none() {
+        mp_first = Some((part_ok, part_blob));
+      }
     }
+    let (mp_ok, mp_blob) = ok_or_fail(mp_first.ok_or("missing first mp part"), "mp first");
 
     let mut mp_expected = mp_p1.clone();
     mp_expected.extend_from_slice(&mp_p2);

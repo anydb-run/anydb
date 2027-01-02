@@ -41,8 +41,10 @@ async fn start_gw(
   obj: PackMemObjStore,
 ) -> Result<(SocketAddr, String, Shutdown, hio::JoinHandle<()>), Box<dyn Error>> {
   let stop = Shutdown::new();
-  let mut cfg = S3GatewayCfg::default();
-  cfg.max_skew_secs = None;
+  let cfg = S3GatewayCfg {
+    max_skew_secs: None,
+    ..Default::default()
+  };
   let bound = bind_s3_gateway("127.0.0.1:0".parse()?, kv, obj, cfg, stop.clone())?;
   let addr = bound.local_addr()?;
   let host = addr.to_string();
@@ -271,6 +273,7 @@ async fn gv6_90_104_110_retired_grace_and_undetermined_pack_safety() -> Result<(
 
   // GV6_110: if catalog still shows live_byte > 0, reclaim_empty_pack refuses deletion.
   let fake_cat = PackCatalogRecord {
+    bucket_id: 0,
     pack_id: rec.coord.ver,
     live_byte: 4096,
     total_byte: 20_480,
