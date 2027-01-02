@@ -179,3 +179,42 @@ fn anydb_invoke_commit_triggers_and_rollback_zero_leak() -> TestResult {
     Ok(())
   })
 }
+
+#[test]
+fn gv7_54_and_6_122_outbox_encodes_pg_text_and_monotonic_event_id() -> TestResult {
+  run_on_stack(|| async {
+    let (mut sess, engine, origin) = open_session_with_kv("gv7_54_outbox").await?;
+    exec(
+      &mut sess,
+      "CREATE TABLE evt_t (id int PRIMARY KEY, d date, raw bytea, arr int4[], doc jsonb);\
+       CREATE TRIGGER evt_trg AFTER INSERT ON evt_t \
+       FOR EACH ROW EXECUTE FUNCTION anydb.invoke('/ops/evt');",
+    )
+    .await?;
+    exec(
+      &mut sess,
+      "INSERT INTO evt_t VALUES (1, '2026-01-02', '\\xdeadbeef', '{10,20}', '{\"k\":\"v\"}')",
+    )
+    .await?;
+    exec(
+      &mut sess,
+      "INSERT INTO evt_t VALUES (2, '2026-01-03', '\\xcafe', '{30}', '{\"k\":\"v2\"}')",
+    )
+    .await?;
+
+    let mut entries = scan_outbox(&engine, origin).await?;
+    assert_eq!(entries.len(), 2);
+    entries.sort_by_key(|(_, e, _)| e.event_id);
+    assert_ne!(entries[0].1.event_id, entries[1].1.event_id);
+    let json_text = String::from_utf8_lossy(&entries[0].2.inline_payload);
+    assert!(json_text.contains("\"d\":\"2026-01-02\""), "{json_text}");
+    assert!(json_text.contains("\"arr\":\"{10,20}\""), "{json_text}");
+    assert!(
+      json_text.contains("\"doc\":{\"k\":\"v\"}"),
+      "jsonb must be inlined as JSON object: {json_text}"
+    );
+    assert!(!json_text.contains("Array("), "{json_text}");
+    assert!(!json_text.contains("Jsonb("), "{json_text}");
+    Ok(())
+  })
+}

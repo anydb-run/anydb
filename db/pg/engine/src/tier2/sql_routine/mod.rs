@@ -33,6 +33,7 @@ fn sql_routine_from_def(
   let mut arg_name_li = Vec::new();
   let mut arg_ty_li = Vec::new();
   let mut arg_elem_ty_li = Vec::new();
+  let mut custom_arg_li = Vec::new();
   for &arg_id in arena.list_slice(def.arg_li) {
     let Node::FuncArg(arg) = arena.node(arg_id) else {
       continue;
@@ -51,11 +52,12 @@ fn sql_routine_from_def(
         .map(|ident| ident.name.as_str().to_owned())
         .unwrap_or_default(),
     );
-    let (ty, elem) = type_and_elem_of_node(arena, arg.type_name, src);
+    let (ty, elem, custom) = type_and_elem_of_node(arena, arg.type_name, src);
     arg_ty_li.push(ty);
     arg_elem_ty_li.push(elem);
+    custom_arg_li.push(custom);
   }
-  let (ret_ty, ret_elem_ty) = def.return_type.map_or((SqlType::Text, None), |id| {
+  let (ret_ty, ret_elem_ty, _) = def.return_type.map_or((SqlType::Text, None, None), |id| {
     type_and_elem_of_node(arena, id, src)
   });
   let out_col_li = if def.returns_set && def.return_type.is_none() {
@@ -103,6 +105,7 @@ fn sql_routine_from_def(
     arg_name_li,
     arg_ty_li,
     arg_elem_ty_li,
+    custom_arg_li,
     ret_ty,
     ret_elem_ty,
     out_col_li,
@@ -117,23 +120,62 @@ fn sql_routine_from_def(
 }
 
 pub(crate) fn pl_sig_key_in(func: &CompiledFunction, default_schema: &str) -> FuncSigKey {
-  let (schema, name) = match func.name.split_once('.') {
-    Some((s, n)) => (s.to_owned(), n.to_owned()),
-    None => (default_schema.to_owned(), func.name.clone()),
-  };
-  let arg_ty_li = func
-    .param_li
-    .iter()
-    .filter(|p| p.mode.is_input())
-    .map(|p| {
-      // Catalog types outside the static map are stored as text.
-      resolve_exact_type_and_elem(&p.type_name).unwrap_or((SqlType::Text, None))
-    })
-    .collect();
+  if let Ok(parsed) = parse_pg(&func.source)
+    && let Some(&stmt_id) = parsed.stmt_li.first()
+    && let Stmt::Create(create) = parsed.stmt(stmt_id)
+    && let CreateObject::Function(def) = &create.object
+    && let Some((schema_opt, name)) = node_list_schema_name(&parsed.arena, def.name)
+  {
+    let schema = schema_opt.unwrap_or_else(|| default_schema.to_owned());
+    let mut arg_ty_li = Vec::new();
+    let mut custom_arg_li = Vec::new();
+    for &arg_id in parsed.arena.list_slice(def.arg_li) {
+      let Node::FuncArg(arg) = parsed.arena.node(arg_id) else {
+        continue;
+      };
+      if arg
+        .mode
+        .as_ref()
+        .is_some_and(|mode| mode.name.as_str().eq_ignore_ascii_case("out"))
+      {
+        continue;
+      }
+      let (ty, elem, custom) = type_and_elem_of_node(&parsed.arena, arg.type_name, &func.source);
+      arg_ty_li.push((ty, elem));
+      custom_arg_li.push(custom);
+    }
+    return FuncSigKey {
+      schema,
+      name,
+      arg_ty_li,
+      custom_arg_li,
+    };
+  }
+  let mut arg_ty_li = Vec::new();
+  let mut custom_arg_li = Vec::new();
+  for p in func.param_li.iter().filter(|p| p.mode.is_input()) {
+    match resolve_exact_type_and_elem(&p.type_name) {
+      Some((ty, elem)) => {
+        arg_ty_li.push((ty, elem));
+        custom_arg_li.push(None);
+      }
+      None => {
+        let trimmed = p.type_name.trim();
+        let is_arr = trimmed.ends_with("[]");
+        arg_ty_li.push(if is_arr {
+          (SqlType::AnyArray, Some(SqlType::Text))
+        } else {
+          (SqlType::Text, None)
+        });
+        custom_arg_li.push(Some(trimmed.to_ascii_lowercase()));
+      }
+    }
+  }
   FuncSigKey {
-    schema,
-    name,
+    schema: default_schema.to_owned(),
+    name: func.name.clone(),
     arg_ty_li,
+    custom_arg_li,
   }
 }
 
@@ -300,16 +342,18 @@ fn score_arg_type_match(
   None
 }
 
-pub(crate) fn sig_args_match(
-  stored: &[(SqlType, Option<SqlType>)],
-  target: &[(SqlType, Option<SqlType>)],
-) -> bool {
-  stored.len() == target.len()
-    && stored
+pub(crate) fn sig_args_match(key: &FuncSigKey, target: &[ResolvedArgSig]) -> bool {
+  key.arg_ty_li.len() == target.len()
+    && key
+      .arg_ty_li
       .iter()
-      .zip(target)
-      .all(|((s_ty, s_elem), (t_ty, t_elem))| {
-        s_ty == t_ty && (s_elem == t_elem || s_elem.is_none() || t_elem.is_none())
+      .enumerate()
+      .all(|(idx, (s_ty, s_elem))| {
+        let ((t_ty, t_elem), t_custom) = &target[idx];
+        let s_custom = key.custom_arg_li.get(idx).and_then(Option::as_deref);
+        *s_ty == *t_ty
+          && (*s_elem == *t_elem || s_elem.is_none() || t_elem.is_none())
+          && s_custom == t_custom.as_deref()
       })
 }
 
@@ -582,4 +626,8 @@ fn normalize_sql_func_param(body: &str, func_name: &str, arg_name_li: &[String])
 
 mod scan;
 
-use scan::*;
+pub(crate) use scan::{canonical_custom_type_name, node_list_schema_name};
+use scan::{
+  is_expr_intro_kw, is_fromless_srf_select, node_list_name, parse_returns_table_col,
+  starts_with_statement_keyword, type_and_elem_of_node,
+};

@@ -23,8 +23,16 @@ pub(crate) struct DeferredScope {
   pub(crate) trigger: TriggerMeta,
 }
 
-/// Schema-scoped lowercase constraint name key for `SET CONSTRAINTS`.
-pub(crate) type ConstraintScopeKey = (SchemaId, String);
+/// Table-and-schema-scoped lowercase constraint name key for `SET CONSTRAINTS` (`GV7_91`).
+pub(crate) type ConstraintScopeKey = (SchemaId, u64, String);
+
+/// Watermark over the deferred queue only, without touching savepoint or mode state (`GV7_84`).
+#[derive(Clone, Copy)]
+pub(crate) struct DeferredMark {
+  pub(crate) deferred_len: usize,
+  pub(crate) scope_len: usize,
+  pub(crate) fired_undo_len: usize,
+}
 
 /// Savepoint watermark over the deferred queue, fired flags and `SET CONSTRAINTS` modes.
 #[derive(Clone)]
@@ -182,12 +190,21 @@ impl AfterTriggerState {
     res.map_err(trigger_host_error)
   }
 
-  /// Whether `trigger` on `schema_id` is currently deferred under transaction `SET CONSTRAINTS` modes.
-  pub(crate) fn is_deferred(&self, schema_id: SchemaId, trigger: &TriggerMeta) -> bool {
+  /// Whether `trigger` on `(schema_id, table_id)` is currently deferred under `SET CONSTRAINTS` modes.
+  pub(crate) fn is_deferred(
+    &self,
+    schema_id: SchemaId,
+    table_id: u64,
+    trigger: &TriggerMeta,
+  ) -> bool {
     if !trigger.is_constraint || !trigger.deferrable {
       return false;
     }
-    let key = (schema_id, trigger.name.as_str().to_ascii_lowercase());
+    let key = (
+      schema_id,
+      table_id,
+      trigger.name.as_str().to_ascii_lowercase(),
+    );
     if let Some(&mode) = self.name_override.get(&key) {
       return mode;
     }
@@ -235,21 +252,30 @@ impl AfterTriggerState {
     }
   }
 
-  /// Updates `SET CONSTRAINTS` overrides for `ALL` or explicit schema-qualified trigger names.
+  /// Captures the current deferred queue watermark before a retryable `AFTER` phase attempt.
+  pub(crate) fn deferred_mark(&self) -> DeferredMark {
+    DeferredMark {
+      deferred_len: self.deferred_queue.len(),
+      scope_len: self.deferred_scope_li.len(),
+      fired_undo_len: self.fired_undo_li.len(),
+    }
+  }
+
+  /// Updates `SET CONSTRAINTS` overrides for `ALL` or explicit table-scoped constraint names.
   pub(crate) fn set_constraints_mode(
     &mut self,
     all: bool,
-    key_li: &[(SchemaId, String)],
+    key_li: &[ConstraintScopeKey],
     deferred: bool,
   ) {
     if all {
       self.all_override = Some(deferred);
       self.name_override.clear();
     } else {
-      for (schema_id, name) in key_li {
+      for (schema_id, table_id, name) in key_li {
         self
           .name_override
-          .insert((*schema_id, name.to_ascii_lowercase()), deferred);
+          .insert((*schema_id, *table_id, name.to_ascii_lowercase()), deferred);
       }
     }
   }
@@ -327,20 +353,13 @@ impl AfterTriggerState {
     res.map_err(trigger_host_error)
   }
 
-  /// Truncates deferred events and restores `SET CONSTRAINTS` modes back to
-  /// savepoint `name`.
-  pub(crate) async fn rollback_to(state: &Rc<RefCell<Self>>, name: &str) -> Result<(), Tier2Error> {
+  /// Truncates only the deferred queue entries appended since `mark` (`GV7_84`).
+  pub(crate) async fn truncate_deferred_to(
+    state: &Rc<RefCell<Self>>,
+    mark: DeferredMark,
+  ) -> Result<(), Tier2Error> {
     let (target_len, mut queue, mut spill) = {
       let mut guard = state.borrow_mut();
-      let Some(pos) = guard
-        .savepoint_li
-        .iter()
-        .rposition(|mark| mark.name == name)
-      else {
-        return Ok(());
-      };
-      let mark = guard.savepoint_li[pos].clone();
-      guard.savepoint_li.truncate(pos + 1);
       while guard.fired_undo_li.len() > mark.fired_undo_len {
         if let Some(ev_idx) = guard.fired_undo_li.pop()
           && let Some(slot) = guard.deferred_fired.get_mut(ev_idx)
@@ -354,8 +373,6 @@ impl AfterTriggerState {
       guard
         .scope_index_map
         .retain(|_, &mut sid| sid < scope_len_u32);
-      guard.all_override = mark.all_override;
-      guard.name_override = mark.name_override;
       let placeholder = Self::new_spill(guard.tenant_id);
       (
         mark.deferred_len,
@@ -370,6 +387,33 @@ impl AfterTriggerState {
       guard.deferred_spill = spill;
     }
     res.map_err(trigger_host_error)
+  }
+
+  /// Truncates deferred events and restores `SET CONSTRAINTS` modes back to
+  /// savepoint `name`.
+  pub(crate) async fn rollback_to(state: &Rc<RefCell<Self>>, name: &str) -> Result<(), Tier2Error> {
+    let Some(mark) = ({
+      let mut guard = state.borrow_mut();
+      let Some(pos) = guard
+        .savepoint_li
+        .iter()
+        .rposition(|mark| mark.name == name)
+      else {
+        return Ok(());
+      };
+      let mark = guard.savepoint_li[pos].clone();
+      guard.savepoint_li.truncate(pos + 1);
+      guard.all_override = mark.all_override;
+      guard.name_override = mark.name_override;
+      Some(DeferredMark {
+        deferred_len: mark.deferred_len,
+        scope_len: mark.scope_len,
+        fired_undo_len: mark.fired_undo_len,
+      })
+    }) else {
+      return Ok(());
+    };
+    Self::truncate_deferred_to(state, mark).await
   }
 
   /// Clears all statement frames, deferred events, spill segments and modes on
@@ -403,7 +447,7 @@ impl AfterTriggerState {
 
   pub(crate) fn next_pending_idx(
     &self,
-    filter_key_li: Option<&[(SchemaId, String)]>,
+    filter_key_li: Option<&[ConstraintScopeKey]>,
   ) -> Option<usize> {
     if !self.has_pending_deferred() {
       return None;
@@ -422,7 +466,7 @@ impl AfterTriggerState {
   pub(crate) fn is_event_pending(
     &self,
     ev_idx: usize,
-    filter_key_li: Option<&[(SchemaId, String)]>,
+    filter_key_li: Option<&[ConstraintScopeKey]>,
     queue_scope: u32,
   ) -> bool {
     if self.deferred_fired.get(ev_idx).copied() != Some(false) {
@@ -434,10 +478,125 @@ impl AfterTriggerState {
     let Some(scope) = self.deferred_scope_li.get(queue_scope as usize) else {
       return false;
     };
-    key_li.iter().any(|(schema_id, name)| {
-      scope.table_meta.schema_id == *schema_id
+    key_li.iter().any(|(schema_id, table_id, name)| {
+      scope.table_id == *table_id
+        && scope.table_meta.schema_id == *schema_id
         && scope.trigger.name.as_str().eq_ignore_ascii_case(name)
     })
+  }
+
+  /// Resolves `SET CONSTRAINTS` target names against explicit schemas or `search_path` (`GV7_91`).
+  pub(crate) fn resolve_constraint_scope_li<
+    B: KvStore + Clone + 'static,
+    P: TenantPlaneSpi + 'static,
+  >(
+    engine: &EngineCtx<B, P>,
+    trigger_map: &HashMap<u64, Rc<TriggerSet>>,
+    scope: (OrgId, DatabaseId),
+    search_li: &[String],
+    user_name: &str,
+    raw_name_li: &[(Option<String>, String)],
+    deferred: bool,
+  ) -> Result<Vec<ConstraintScopeKey>, Tier2Error> {
+    let (org_id, db_id) = scope;
+    let dir = engine.catalog.dir.borrow();
+    let mut candidate_schema_li: Vec<SchemaId> = Vec::new();
+    for entry in search_li {
+      let resolved = if entry == "$user" || entry == "\"$user\"" {
+        user_name
+      } else {
+        entry.as_str()
+      };
+      if resolved.eq_ignore_ascii_case("pg_catalog") {
+        continue;
+      }
+      if let Some(meta) = dir.schema(org_id, db_id, resolved)
+        && !candidate_schema_li.contains(&meta.schema_id)
+      {
+        candidate_schema_li.push(meta.schema_id);
+      }
+    }
+    let mut out = Vec::with_capacity(raw_name_li.len());
+    for (schema_opt, cname) in raw_name_li {
+      let cname_lower = cname.to_ascii_lowercase();
+      let display = match schema_opt {
+        Some(s) => format!("{s}.{cname}"),
+        None => cname.clone(),
+      };
+      let explicit_sid = match schema_opt {
+        Some(schema_name) => {
+          let Some(sid) = dir.schema(org_id, db_id, schema_name).map(|s| s.schema_id) else {
+            return Err(Tier2Error::sql(
+              "42704",
+              format!("constraint \"{display}\" does not exist"),
+            ));
+          };
+          Some(sid)
+        }
+        None => None,
+      };
+      let mut resolved_any = false;
+      let schema_scan: Vec<SchemaId> = match explicit_sid {
+        Some(sid) => vec![sid],
+        None => candidate_schema_li.clone(),
+      };
+      for sid in schema_scan {
+        let mut matched_in_schema: Vec<ConstraintScopeKey> = Vec::new();
+        for (_, embed) in dir.table_li(org_id, db_id) {
+          if embed.meta.schema_id != sid {
+            continue;
+          }
+          let table_id = embed.meta.table_id.get();
+          let mut trig_matched = false;
+          if let Some(set) = trigger_map.get(&table_id) {
+            for trig in set.trigger_li() {
+              if trig.is_constraint && trig.name.as_str().eq_ignore_ascii_case(cname) {
+                if deferred && !trig.deferrable {
+                  return Err(Tier2Error::sql(
+                    "55000",
+                    format!("constraint \"{cname}\" is not deferrable"),
+                  ));
+                }
+                trig_matched = true;
+              }
+            }
+          }
+          let constr_matched = embed
+            .meta
+            .constraint_li
+            .iter()
+            .any(|c| c.name.as_str().eq_ignore_ascii_case(cname));
+          if constr_matched && !trig_matched && deferred {
+            return Err(Tier2Error::sql(
+              "55000",
+              format!("constraint \"{cname}\" is not deferrable"),
+            ));
+          }
+          if trig_matched || constr_matched {
+            let key = (sid, table_id, cname_lower.clone());
+            if !matched_in_schema.contains(&key) {
+              matched_in_schema.push(key);
+            }
+          }
+        }
+        if !matched_in_schema.is_empty() {
+          for key in matched_in_schema {
+            if !out.contains(&key) {
+              out.push(key);
+            }
+          }
+          resolved_any = true;
+          break;
+        }
+      }
+      if !resolved_any {
+        return Err(Tier2Error::sql(
+          "42704",
+          format!("constraint \"{display}\" does not exist"),
+        ));
+      }
+    }
+    Ok(out)
   }
 
   pub(crate) fn mark_event_fired(&mut self, ev_idx: usize) {

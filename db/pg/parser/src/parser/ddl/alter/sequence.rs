@@ -147,8 +147,11 @@ impl<'a> Parser<'a> {
       ));
     }
     if self.eat_kw(word::AS)? {
-      let _ = self.parse_type_name()?;
-      return Ok((AlterActionKind::Generic, AlterActionDetail::None));
+      let ty = self.parse_type_name()?;
+      return Ok((
+        AlterActionKind::Generic,
+        AlterActionDetail::SequenceType(ty),
+      ));
     }
     Err(self.unexpected())
   }

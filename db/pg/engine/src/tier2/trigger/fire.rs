@@ -347,6 +347,7 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
     let phase_res = async {
       loop {
         let notice_cnt = host.notice_li.borrow().len();
+        let deferred_mark = after_trigger.borrow().deferred_mark();
         host.push_live_sp().await.map_err(Tier2Error::from_pl)?;
         let attempt = async {
           if has_row {
@@ -391,7 +392,11 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
                         target_col_li,
                         capture: Some(&marker_capture),
                       },
-                      |trig| after_trigger.borrow().is_deferred(meta.schema_id, trig),
+                      |trig| {
+                        after_trigger
+                          .borrow()
+                          .is_deferred(meta.schema_id, table_id, trig)
+                      },
                     )
                     .await
                     .map_err(trigger_host_error)?
@@ -451,6 +456,7 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
             return Ok(());
           }
           Err(err) => {
+            AfterTriggerState::truncate_deferred_to(after_trigger, deferred_mark).await?;
             host.rollback_live_sp().await.map_err(Tier2Error::from_pl)?;
             host.notice_li.borrow_mut().truncate(notice_cnt);
             if !matches!(err, Tier2Error::SequenceRefill) {
@@ -631,7 +637,18 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
     let resolved_key_li = if parsed.all {
       Vec::new()
     } else {
-      self.resolve_constraint_name_li(engine, (org_id, db_id), &parsed.name_li, parsed.deferred)?
+      let search_li = crate::sql::util::effective_search_path(Some(&*host.guc.borrow()));
+      let user_name = host.auth.borrow().principal_name.clone();
+      let trigger_map = self.trigger_map.borrow();
+      AfterTriggerState::resolve_constraint_scope_li(
+        engine,
+        &trigger_map,
+        (org_id, db_id),
+        &search_li,
+        &user_name,
+        &parsed.name_li,
+        parsed.deferred,
+      )?
     };
     after_trigger
       .borrow_mut()
@@ -652,81 +669,6 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
         .await?;
     }
     Ok(())
-  }
-
-  fn resolve_constraint_name_li<P: TenantPlaneSpi + 'static>(
-    &self,
-    engine: &EngineCtx<B, P>,
-    scope: (OrgId, DatabaseId),
-    raw_name_li: &[String],
-    deferred: bool,
-  ) -> Result<Vec<ConstraintScopeKey>, Tier2Error> {
-    let (org_id, db_id) = scope;
-    let dir = engine.catalog.dir.borrow();
-    let trigger_map = self.trigger_map.borrow();
-    let mut out = Vec::with_capacity(raw_name_li.len());
-    for raw in raw_name_li {
-      let (schema_opt, cname) = match raw.rsplit_once('.') {
-        Some((s, c)) => (Some(s), c),
-        None => (None, raw.as_str()),
-      };
-      let target_schema_id = if let Some(schema_name) = schema_opt {
-        let Some(sid) = dir.schema(org_id, db_id, schema_name).map(|s| s.schema_id) else {
-          return Err(Tier2Error::sql(
-            "42704",
-            format!("constraint \"{raw}\" does not exist"),
-          ));
-        };
-        Some(sid)
-      } else {
-        None
-      };
-      let mut found_any = false;
-      let mut found_deferrable = false;
-      let cname_lower = cname.to_ascii_lowercase();
-      for (_, embed) in dir.table_li(org_id, db_id) {
-        if let Some(sid) = target_schema_id
-          && embed.meta.schema_id != sid
-        {
-          continue;
-        }
-        let mut matched_here = false;
-        if let Some(set) = trigger_map.get(&embed.meta.table_id.get()) {
-          for trig in set.trigger_li() {
-            if trig.is_constraint && trig.name.as_str().eq_ignore_ascii_case(cname) {
-              found_any = true;
-              matched_here = true;
-              found_deferrable |= trig.deferrable;
-            }
-          }
-        }
-        for constr in &embed.meta.constraint_li {
-          if constr.name.as_str().eq_ignore_ascii_case(cname) {
-            found_any = true;
-            matched_here = true;
-          }
-        }
-        if matched_here {
-          let key = (embed.meta.schema_id, cname_lower.clone());
-          if !out.contains(&key) {
-            out.push(key);
-          }
-        }
-      }
-      if !found_any {
-        return Err(Tier2Error::sql(
-          "42704",
-          format!("constraint \"{raw}\" does not exist"),
-        ));
-      }
-      if deferred && !found_deferrable {
-        return Err(Tier2Error::sql(
-          "55000",
-          format!("constraint \"{cname}\" is not deferrable"),
-        ));
-      }
-    }
-    Ok(out)
   }
 
   /// Captures one affected row's `OLD`/`NEW` image into `capture` for transition tables.

@@ -676,3 +676,57 @@ fn gv6_124_alter_view_rejects_missing_and_unsupported_actions() -> TestResult {
     Ok(())
   }))
 }
+
+#[test]
+fn gv7_80_96_and_6_119_routine_overload_dotted_schema_and_alter_seq_as() -> TestResult {
+  let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+  rt.block_on(Box::pin(async {
+    let (_engine, mut admin, _org_auth) = setup_engine("gv7_80_96_org", "main_db").await?;
+    exec_all(
+      &mut admin,
+      "CREATE TYPE enum_a AS ENUM ('a');\
+       CREATE TYPE enum_b AS ENUM ('b');\
+       CREATE FUNCTION ov_enum(x enum_a) RETURNS text LANGUAGE sql AS $$ SELECT 'is_a' $$;\
+       CREATE FUNCTION ov_enum(x enum_b) RETURNS text LANGUAGE sql AS $$ SELECT 'is_b' $$;\
+       DROP FUNCTION ov_enum(enum_a);",
+    )
+    .await?;
+    // `ov_enum(enum_b)` must survive `DROP FUNCTION ov_enum(enum_a)`.
+    assert_eq!(
+      query_rows(
+        &mut admin,
+        "SELECT proname FROM pg_proc WHERE proname = 'ov_enum'",
+      )
+      .await?,
+      vec![vec![String::from("ov_enum")]]
+    );
+
+    // GV7_96: dotted schema name `"a.b"` keeps its exact schema boundary.
+    exec_all(
+      &mut admin,
+      "CREATE SCHEMA \"a.b\";\
+       CREATE ROLE bob LOGIN PASSWORD 'p' NOSUPERUSER;\
+       GRANT USAGE, CREATE ON SCHEMA \"a.b\" TO bob;\
+       CREATE FUNCTION \"a.b\".dotted_fn() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 42; END $$;",
+    )
+    .await?;
+    assert_eq!(
+      query_rows(
+        &mut admin,
+        "SELECT n.nspname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE p.proname = 'dotted_fn'",
+      )
+      .await?,
+      vec![vec![String::from("a.b")]]
+    );
+    exec_all(&mut admin, "ALTER FUNCTION \"a.b\".dotted_fn() OWNER TO bob").await?;
+    exec_all(&mut admin, "DROP FUNCTION \"a.b\".dotted_fn()").await?;
+
+    // GV6_119: `ALTER SEQUENCE ... AS <type>` explicitly returns 0A000.
+    exec_all(&mut admin, "CREATE SEQUENCE seq_as_t").await?;
+    assert_eq!(
+      err_sqlstate(&mut admin, "ALTER SEQUENCE seq_as_t AS smallint").await?,
+      "0A000"
+    );
+    Ok(())
+  }))
+}

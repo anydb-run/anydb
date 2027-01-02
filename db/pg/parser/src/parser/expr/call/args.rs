@@ -2,7 +2,10 @@
 
 use super::{ExprParseFrame, ExprState, FuncCallCtx, LoopStep, Parser};
 use crate::{
-  ExprAstId, NamedArg, Node, NodeId, NodeList, error::Result, keyword::word, token::Tag,
+  ExprAstId, NamedArg, Node, NodeId, NodeList,
+  error::{Error, ErrorKind, Result},
+  keyword::word,
+  token::Tag,
 };
 
 impl<'a> Parser<'a> {
@@ -131,12 +134,14 @@ impl<'a> Parser<'a> {
         .map_or(0, |pos| pos + 1);
       let mut slot_li: [Option<NodeId>; 7] = [None; 7];
       let mut pos_idx = 0usize;
+      let mut seen_named = false;
       for idx in ctx.buf_start..end {
         let node = state.node_buf[idx as usize];
         if let Some((_, ident)) = state.named_slot_li[named_start..]
           .iter()
           .find(|(slot_idx, _)| *slot_idx == idx)
         {
+          seen_named = true;
           let index = match ident.name.as_str().to_ascii_lowercase().as_str() {
             "years" => 0,
             "months" => 1,
@@ -145,13 +150,42 @@ impl<'a> Parser<'a> {
             "hours" => 4,
             "mins" => 5,
             "secs" => 6,
-            _ => continue,
+            other => {
+              return Err(Error::new(
+                self.src,
+                ident.span.start() as usize,
+                ErrorKind::Syntax,
+                format!("unknown make_interval parameter \"{other}\""),
+              ));
+            }
           };
+          if slot_li[index].is_some() {
+            return Err(Error::new(
+              self.src,
+              ident.span.start() as usize,
+              ErrorKind::Syntax,
+              format!("argument name \"{}\" used more than once", ident.name),
+            ));
+          }
           slot_li[index] = Some(node);
         } else {
-          if let Some(slot) = slot_li.get_mut(pos_idx) {
-            *slot = Some(node);
+          if seen_named {
+            return Err(Error::new(
+              self.src,
+              self.cur.span.start() as usize,
+              ErrorKind::Syntax,
+              String::from("positional argument cannot follow named argument"),
+            ));
           }
+          let Some(slot) = slot_li.get_mut(pos_idx) else {
+            return Err(Error::new(
+              self.src,
+              self.cur.span.start() as usize,
+              ErrorKind::Syntax,
+              String::from("too many positional arguments for make_interval"),
+            ));
+          };
+          *slot = Some(node);
           pos_idx += 1;
         }
       }

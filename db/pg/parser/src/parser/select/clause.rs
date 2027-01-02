@@ -230,9 +230,6 @@ impl<'a> Parser<'a> {
   /// Parses one window frame bound.
   fn parse_frame_bound(&mut self) -> Result<FrameBound> {
     if self.eat_kw(word::UNBOUNDED)? {
-      if self.tag() == Tag::LParen {
-        self.skip_balanced_paren()?;
-      }
       if self.eat_kw(word::PRECEDING)? {
         return Ok(FrameBound::UnboundedPreceding);
       }

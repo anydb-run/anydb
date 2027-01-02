@@ -152,7 +152,7 @@ pub(super) fn escape_single_quoted_end(text: &str, mut idx: usize) -> usize {
   bytes.len()
 }
 
-pub(super) fn node_list_schema_name(
+pub(crate) fn node_list_schema_name(
   arena: &AstArena<'_>,
   node_li: anydb_pg_parser::NodeList,
 ) -> Option<(Option<String>, String)> {
@@ -200,23 +200,60 @@ pub(super) fn node_list_name(
   name
 }
 
+/// Builds a canonical custom type name (`"schema"."type"[]`) preserving identifier boundaries.
+pub(crate) fn canonical_custom_type_name(
+  arena: &AstArena<'_>,
+  type_name: &anydb_pg_parser::TypeName,
+) -> String {
+  let mut part_out = Vec::new();
+  for &id in arena.list_slice(type_name.name) {
+    match arena.node(id) {
+      Node::Ident(ident) => part_out.push(quote_sig_ident(ident.name.as_str())),
+      Node::Name { part_li, .. } => {
+        for &part in arena.list_slice(*part_li) {
+          if let Node::Ident(ident) = arena.node(part) {
+            part_out.push(quote_sig_ident(ident.name.as_str()));
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+  let mut name = part_out.join(".");
+  for _ in 0..type_name.array_dim {
+    name.push_str("[]");
+  }
+  name
+}
+
 pub(super) fn type_and_elem_of_node(
   arena: &AstArena<'_>,
   id: anydb_pg_parser::NodeId,
   src: &str,
-) -> (SqlType, Option<SqlType>) {
+) -> (SqlType, Option<SqlType>, Option<String>) {
   let Node::Type(type_name) = arena.node(id) else {
-    return (SqlType::Text, None);
+    return (SqlType::Text, None, None);
   };
-  // Routine signatures may name catalog types (enums, domains) that the static
-  // map does not carry; those are stored as text, like their table columns.
-  let base = type_name.builtin.unwrap_or_else(|| {
-    resolve_exact_type_and_elem(type_name.span.slice(src)).map_or(SqlType::Text, |(ty, _)| ty)
-  });
-  if type_name.array_dim > 0 {
-    return (SqlType::AnyArray, Some(base));
+  if let Some(base) = type_name.builtin {
+    return if type_name.array_dim > 0 {
+      (SqlType::AnyArray, Some(base), None)
+    } else {
+      (base, None, None)
+    };
   }
-  (base, None)
+  if let Some((ty, elem)) = resolve_exact_type_and_elem(type_name.span.slice(src)) {
+    return if type_name.array_dim > 0 && elem.is_none() {
+      (SqlType::AnyArray, Some(ty), None)
+    } else {
+      (ty, elem, None)
+    };
+  }
+  let custom = canonical_custom_type_name(arena, type_name);
+  if type_name.array_dim > 0 {
+    (SqlType::AnyArray, Some(SqlType::Text), Some(custom))
+  } else {
+    (SqlType::Text, None, Some(custom))
+  }
 }
 
 pub(super) fn starts_with_statement_keyword(text: &str) -> bool {

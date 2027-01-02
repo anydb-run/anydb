@@ -227,11 +227,12 @@ impl<'a> Parser<'a> {
     query: StmtId,
   ) -> Result<NodeId> {
     self.expect_tag(Tag::RParen)?;
-    self.parse_cte_search_cycle()?;
+    let search_or_cycle = self.parse_cte_search_cycle()?;
     Ok(self.arena.push(Node::Cte(Cte {
       name: header.name,
       column_li: header.column_li,
       materialized: header.materialized,
+      search_or_cycle,
       query,
       span: self.span_from(cte_start),
     })))
@@ -239,23 +240,31 @@ impl<'a> Parser<'a> {
 
   /// Parses optional `SEARCH` and `CYCLE` clauses after a recursive CTE.
   #[inline(never)]
-  fn parse_cte_search_cycle(&mut self) -> Result<()> {
+  fn parse_cte_search_cycle(&mut self) -> Result<bool> {
+    let mut seen = false;
     while self.is_kw(word::SEARCH) || self.is_kw(word::CYCLE) {
+      seen = true;
       if self.eat_kw(word::SEARCH)? {
         if !self.eat_word(word::DEPTH)? {
           self.expect_word(word::BREADTH)?;
         }
         self.expect_kw(word::FIRST)?;
         self.expect_kw(word::BY)?;
-        while !self.is_kw(word::SET) && !self.at_stmt_end() {
-          self.bump()?;
+        loop {
+          let _ = self.parse_ident_any()?;
+          if !self.eat_tag(Tag::Comma)? {
+            break;
+          }
         }
         self.expect_kw(word::SET)?;
         let _ = self.parse_name()?;
       } else {
         self.expect_kw(word::CYCLE)?;
-        while !self.is_kw(word::SET) && !self.at_stmt_end() {
-          self.bump()?;
+        loop {
+          let _ = self.parse_ident_any()?;
+          if !self.eat_tag(Tag::Comma)? {
+            break;
+          }
         }
         self.expect_kw(word::SET)?;
         let _ = self.parse_ident_any()?;
@@ -269,7 +278,7 @@ impl<'a> Parser<'a> {
         let _ = self.parse_name()?;
       }
     }
-    Ok(())
+    Ok(seen)
   }
 
   /// Parses a set expression, with `INTERSECT` binding tighter than the rest.

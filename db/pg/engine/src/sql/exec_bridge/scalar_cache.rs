@@ -19,7 +19,6 @@ use anydb_spi_plugin::{
 };
 use anydb_spi_type::{Datum as SpiDatum, SqlType};
 use hipstr::LocalHipStr;
-use ihash::{FNV1A64_OFFSET, fnv1a64_update};
 use wsieve::WSieve;
 
 use super::GucUpdateLi;
@@ -338,7 +337,7 @@ impl GucF32Cache {
   }
 }
 
-/// Content fingerprint of the staged plugin GUC writes, without heap allocation.
+/// Length-prefixed content fingerprint of staged plugin GUC writes (`GV6_122`).
 pub(super) fn guc_update_fingerprint(staged: Option<&GucUpdateLi>) -> u64 {
   let Some(staged) = staged else {
     return 0;
@@ -347,17 +346,20 @@ pub(super) fn guc_update_fingerprint(staged: Option<&GucUpdateLi>) -> u64 {
   if staged.is_empty() {
     return 0;
   }
-  let mut hash = FNV1A64_OFFSET;
+  let mut buf = Vec::with_capacity(16 + staged.len() * 24);
+  buf.extend_from_slice(&(staged.len() as u64).to_le_bytes());
   for write in staged.iter() {
-    hash = fnv1a64_update(hash, write.key.as_bytes());
+    buf.extend_from_slice(&(write.key.len() as u32).to_le_bytes());
+    buf.extend_from_slice(write.key.as_bytes());
     match write.value.as_deref() {
       Some(value) => {
-        hash = fnv1a64_update(hash, b"\x01");
-        hash = fnv1a64_update(hash, value.as_bytes());
+        buf.push(1);
+        buf.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        buf.extend_from_slice(value.as_bytes());
       }
-      None => hash = fnv1a64_update(hash, b"\x00"),
+      None => buf.push(0),
     }
-    hash = fnv1a64_update(hash, &[u8::from(write.is_local)]);
+    buf.push(u8::from(write.is_local));
   }
-  hash
+  ihash::hash64(&buf)
 }

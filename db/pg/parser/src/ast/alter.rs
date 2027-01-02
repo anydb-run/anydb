@@ -358,6 +358,8 @@ pub enum AlterActionDetail {
   SequenceCycle(bool),
   /// `RESTART [WITH] value`.
   SequenceRestart(Option<ExprAstId>),
+  /// `ALTER SEQUENCE s AS <type>`.
+  SequenceType(NodeId),
   /// `OWNED BY table.column` or `OWNED BY NONE`.
   SequenceOwnedBy(Option<NodeList>),
   /// `ENABLE [REPLICA | ALWAYS] TRIGGER <name | ALL | USER>` or

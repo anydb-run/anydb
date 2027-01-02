@@ -187,20 +187,6 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
       .collect()
   }
 
-  /// Every PL/pgSQL routine signature and source text registered in one database.
-  pub fn pl_function_src_li(&self, org_id: OrgId, db_id: DatabaseId) -> Vec<(String, String)> {
-    let catalog = self.func_map.borrow();
-    catalog
-      .sig_li(org_id, db_id)
-      .iter()
-      .filter_map(|key| {
-        let entry = catalog.entry(org_id, db_id, key)?;
-        entry.pl()?;
-        Some((key.sig_text(), entry.src.clone()))
-      })
-      .collect()
-  }
-
   /// Lists every `sig_text` matching optional `schema`, `name`, and `arg_ty_li`
   /// without mutating the registry.
   pub(crate) fn matching_function_sig_li(
@@ -209,12 +195,12 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
     db_id: DatabaseId,
     schema: Option<&str>,
     name: &str,
-    arg_ty_li: Option<&[SigArgTy]>,
+    arg_ty_li: Option<&[ResolvedArgSig]>,
   ) -> Result<Vec<String>, String> {
     let in_scope = |key: &FuncSigKey| {
       key.name == name
         && schema.is_none_or(|s| key.schema == s)
-        && arg_ty_li.is_none_or(|arg_li| sig_args_match(&key.arg_ty_li, arg_li))
+        && arg_ty_li.is_none_or(|arg_li| sig_args_match(key, arg_li))
     };
     let catalog = self.func_map.borrow();
     let mut out_li: Vec<String> = Vec::new();
@@ -238,12 +224,12 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
     db_id: DatabaseId,
     schema: Option<&str>,
     name: &str,
-    arg_ty_li: Option<&[SigArgTy]>,
+    arg_ty_li: Option<&[ResolvedArgSig]>,
   ) -> Result<Vec<String>, String> {
     let in_scope = |key: &FuncSigKey| {
       key.name == name
         && schema.is_none_or(|s| key.schema == s)
-        && arg_ty_li.is_none_or(|arg_li| sig_args_match(&key.arg_ty_li, arg_li))
+        && arg_ty_li.is_none_or(|arg_li| sig_args_match(key, arg_li))
     };
     let mut catalog = self.func_map.borrow_mut();
     let mut match_li: Vec<(FuncSigKey, String)> = Vec::new();

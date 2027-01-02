@@ -103,7 +103,7 @@ pub(super) fn forget_session(tier2_id: u64) {
 /// Parsed clauses of a `SET CONSTRAINTS` statement.
 pub(crate) struct ParsedSetConstraints {
   pub(crate) all: bool,
-  pub(crate) name_li: Vec<String>,
+  pub(crate) name_li: Vec<(Option<String>, String)>,
   pub(crate) deferred: bool,
 }
 
@@ -166,12 +166,15 @@ pub(crate) fn parse_set_constraints_sql(
           _ => None,
         })
         .collect();
-      if let Some(last) = part_li.last() {
-        name_li.push(if part_li.len() > 1 {
-          part_li.join(".")
-        } else {
-          last.clone()
-        });
+      match part_li.as_slice() {
+        [cname] => name_li.push((None, cname.clone())),
+        [schema, cname] => name_li.push((Some(schema.clone()), cname.clone())),
+        _ => {
+          return Err((
+            "42601",
+            String::from("improper qualified name (too many dotted names)"),
+          ));
+        }
       }
     }
   }

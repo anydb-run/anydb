@@ -459,10 +459,18 @@ impl<'a> Parser<'a> {
       match self.tag() {
         Tag::Comma if depth == 0 => return Ok(()),
         Tag::LParen | Tag::LBracket => depth += 1,
-        Tag::RParen | Tag::RBracket => depth = depth.saturating_sub(1),
+        Tag::RParen | Tag::RBracket => {
+          if depth == 0 {
+            return Err(self.unexpected());
+          }
+          depth -= 1;
+        }
         _ => {}
       }
       self.bump()?;
+    }
+    if depth != 0 {
+      return Err(self.unexpected());
     }
     Ok(())
   }

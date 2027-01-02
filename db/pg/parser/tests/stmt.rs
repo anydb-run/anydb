@@ -676,3 +676,21 @@ fn partition_operator_class_preserves_name_and_expression() {
     );
   }
 }
+
+#[test]
+fn gv6_119_rejects_malformed_drop_alter_lock_and_frame_clauses() {
+  for bad_sql in [
+    "DROP TABLE 123",
+    "DROP bogus target_obj",
+    "DROP TABLE t (junk)",
+    "ALTER TABLE t SET (x = 1",
+    "LOCK TABLE t NOWAIT junk",
+    "SELECT sum(1) OVER (ROWS UNBOUNDED (1) PRECEDING)",
+    "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r) SEARCH DEPTH FIRST n SET ord SELECT * FROM r",
+  ] {
+    let err = parse(bad_sql).expect_err(bad_sql);
+    assert_eq!(err.kind, ErrorKind::Syntax, "{bad_sql}");
+  }
+  // REASSIGN OWNED still parses through dedicated parser entry point.
+  assert!(parse("REASSIGN OWNED BY alice TO bob").is_ok());
+}

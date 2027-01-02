@@ -81,10 +81,13 @@ impl<'a> Parser<'a> {
           self.bump()?;
           DropKind::Owned
         }
-        _ => {
+        "access" | "aggregate" | "cast" | "collation" | "conversion" | "event" | "foreign"
+        | "group" | "language" | "operator" | "rule" | "server" | "statistics" | "tablespace"
+        | "text" | "transform" => {
           self.bump()?;
           DropKind::Generic
         }
+        _ => return Err(self.unexpected()),
       }
     };
     if kind == DropKind::Owned {
@@ -125,7 +128,26 @@ impl<'a> Parser<'a> {
       false
     };
     if matches!(kind, DropKind::Generic) {
-      self.skip_statement_tail()?;
+      if self.at_stmt_end() {
+        return Err(self.unexpected());
+      }
+      let mut depth = 0_u32;
+      while !self.at_stmt_end() {
+        match self.tag() {
+          Tag::LParen | Tag::LBracket => depth += 1,
+          Tag::RParen | Tag::RBracket => {
+            if depth == 0 {
+              return Err(self.unexpected());
+            }
+            depth -= 1;
+          }
+          _ => {}
+        }
+        self.bump()?;
+      }
+      if depth != 0 {
+        return Err(self.unexpected());
+      }
       return Ok(self.arena.push_stmt(Stmt::Drop(DropStmt {
         kind,
         if_exists,
@@ -160,6 +182,9 @@ impl<'a> Parser<'a> {
         }
       }
       self.expect_tag(Tag::RParen)?;
+    }
+    if !self.at_stmt_end() {
+      return Err(self.unexpected());
     }
     Ok(self.arena.push_stmt(Stmt::Drop(DropStmt {
       kind,
@@ -199,16 +224,13 @@ impl<'a> Parser<'a> {
             span,
           }));
         } else {
-          if self.tag() == Tag::LParen {
-            self.skip_balanced_paren()?;
-          }
           name_li.push(self.arena.push(Node::Name {
             part_li,
             span: self.span_from(start),
           }));
         }
       } else {
-        self.bump()?;
+        return Err(self.unexpected());
       }
       if self.eat_word(word::ON)? {
         let table_start = self.cur.span.start();
@@ -221,6 +243,9 @@ impl<'a> Parser<'a> {
       if !self.eat_tag(Tag::Comma)? {
         break;
       }
+    }
+    if name_li.is_empty() {
+      return Err(self.unexpected());
     }
     Ok(self.arena.push_list(name_li))
   }

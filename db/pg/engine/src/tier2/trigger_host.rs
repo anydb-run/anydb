@@ -208,10 +208,17 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> TriggerHostImpl<
       .map_or_else(String::new, |entry| entry.name.to_string());
     let source_path = format!("pg/{schema}/{}", self.meta.name.as_str());
     let event_kind = event_keyword(event).to_ascii_lowercase();
-    let payload = encode_invoke_payload(self.meta, trigger, event, &schema, old, new);
+    let payload = encode_invoke_payload(self.meta, trigger, event, &schema, old, new)?;
     let seq = self.host.next_transition_id.get().wrapping_add(1);
     self.host.next_transition_id.set(seq);
-    let event_id = self.host.txn_start_ts.wrapping_shl(16) | (seq & 0xffff);
+    let event_id = self
+      .host
+      .engine
+      .store
+      .tso
+      .tso()
+      .await
+      .map_err(|err| Tier2Error::message(err.to_string()))?;
     let ts_ms = u64::try_from((self.host.stmt_now_micro / 1_000).max(0)).unwrap_or(0);
     let tenant_id = self.meta.org_id.get();
     let ctx: SpiTriggerCtx = self.host.after_trigger.borrow().trigger_ctx();
@@ -551,7 +558,7 @@ fn encode_invoke_payload(
   schema: &str,
   old: Option<&RowImage>,
   new: Option<&RowImage>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, Tier2Error> {
   let mut out = String::with_capacity(128);
   out.push_str("{\"schema\":");
   write_escaped_json_str(schema, &mut out);
@@ -562,17 +569,21 @@ fn encode_invoke_payload(
   out.push_str(",\"op\":");
   write_escaped_json_str(event_keyword(event), &mut out);
   out.push_str(",\"old\":");
-  push_row_json(&mut out, meta, old);
+  push_row_json(&mut out, meta, old)?;
   out.push_str(",\"new\":");
-  push_row_json(&mut out, meta, new);
+  push_row_json(&mut out, meta, new)?;
   out.push('}');
-  out.into_bytes()
+  Ok(out.into_bytes())
 }
 
-fn push_row_json(out: &mut String, meta: &TableMeta, row: Option<&RowImage>) {
+fn push_row_json(
+  out: &mut String,
+  meta: &TableMeta,
+  row: Option<&RowImage>,
+) -> Result<(), Tier2Error> {
   let Some(img) = row else {
     out.push_str("null");
-    return;
+    return Ok(());
   };
   out.push('{');
   let mut first = true;
@@ -587,47 +598,53 @@ fn push_row_json(out: &mut String, meta: &TableMeta, row: Option<&RowImage>) {
     write_escaped_json_str(col.name.as_str(), out);
     out.push(':');
     let datum = img.val_li.get(ord).unwrap_or(&OwnedDatum::Null);
-    push_datum_json(out, datum);
+    push_datum_json(out, datum)?;
   }
   out.push('}');
+  Ok(())
 }
 
-fn push_datum_json(out: &mut String, datum: &OwnedDatum) {
+fn datum_pg_text(datum: &OwnedDatum) -> Result<String, Tier2Error> {
+  let mut raw = Vec::new();
+  anydb_pg_proto::encode_datum_text(datum.as_datum(), &mut raw)
+    .map_err(|err| Tier2Error::message(err.to_string()))?;
+  Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+
+fn push_datum_json(out: &mut String, datum: &OwnedDatum) -> Result<(), Tier2Error> {
   match datum {
     OwnedDatum::Null => out.push_str("null"),
     OwnedDatum::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-    OwnedDatum::Int1(v) => out.push_str(&v.to_string()),
-    OwnedDatum::Uint1(v) => out.push_str(&v.to_string()),
-    OwnedDatum::Int2(v) => out.push_str(&v.to_string()),
-    OwnedDatum::Uint2(v) => out.push_str(&v.to_string()),
-    OwnedDatum::Int4(v) => out.push_str(&v.to_string()),
-    OwnedDatum::Uint4(v) => out.push_str(&v.to_string()),
-    OwnedDatum::Int8(v) => out.push_str(&v.to_string()),
-    OwnedDatum::Uint8(v) => out.push_str(&v.to_string()),
-    OwnedDatum::Int128(v) => out.push_str(&v.get().to_string()),
-    OwnedDatum::Uint128(v) => out.push_str(&v.get().to_string()),
-    OwnedDatum::Oid(v) => out.push_str(&v.to_string()),
+    OwnedDatum::Int1(_)
+    | OwnedDatum::Uint1(_)
+    | OwnedDatum::Int2(_)
+    | OwnedDatum::Uint2(_)
+    | OwnedDatum::Int4(_)
+    | OwnedDatum::Uint4(_)
+    | OwnedDatum::Int8(_)
+    | OwnedDatum::Uint8(_)
+    | OwnedDatum::Int128(_)
+    | OwnedDatum::Uint128(_)
+    | OwnedDatum::Oid(_)
+    | OwnedDatum::Jsonb(_) => out.push_str(&datum_pg_text(datum)?),
     OwnedDatum::Float4(v) => {
-      if v.is_finite() {
-        out.push_str(&v.to_string());
-      } else {
-        out.push_str("null");
-      }
+      out.push_str(
+        &v.is_finite()
+          .then(|| v.to_string())
+          .unwrap_or_else(|| String::from("null")),
+      );
     }
     OwnedDatum::Float8(v) => {
-      if v.is_finite() {
-        out.push_str(&v.to_string());
-      } else {
-        out.push_str("null");
-      }
+      out.push_str(
+        &v.is_finite()
+          .then(|| v.to_string())
+          .unwrap_or_else(|| String::from("null")),
+      );
     }
     OwnedDatum::Text(s) => write_escaped_json_str(s.as_str(), out),
-    OwnedDatum::Uuid(u) => write_escaped_json_str(&u.to_string(), out),
-    OwnedDatum::Timestamp(ts) => write_escaped_json_str(&ts.to_string(), out),
-    OwnedDatum::Inet(ip) => write_escaped_json_str(&ip.to_string(), out),
-    OwnedDatum::Numeric(n) => write_escaped_json_str(&n.to_string(), out),
-    other => write_escaped_json_str(&format!("{other:?}"), out),
+    other => write_escaped_json_str(&datum_pg_text(other)?, out),
   }
+  Ok(())
 }
 
 /// Default base exponential backoff delay in milliseconds for async trigger outbox entries.

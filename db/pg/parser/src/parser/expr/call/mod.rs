@@ -152,18 +152,22 @@ impl<'a> Parser<'a> {
     min_bp: u8,
   ) -> Result<LoopStep> {
     self.expect_tag(Tag::LParen)?;
-    // `make_interval` takes seven optional named parameters. The generic
-    // argument loop discards names, so preserve them for this one builtin and
-    // fill missing positions with zero.
-    let make_interval = self
-      .arena
-      .list_slice(name)
-      .last()
-      .and_then(|&id| match self.arena.node(id) {
-        Node::Ident(ident) => Some(ident.name.as_str()),
-        _ => None,
-      })
-      .is_some_and(|ident| ident.eq_ignore_ascii_case("make_interval"));
+    // `make_interval` takes seven optional named parameters. Only match the
+    // unqualified or `pg_catalog.make_interval` builtin so user-defined
+    // schema functions preserve `Node::NamedArg` (`GV6_118`).
+    let make_interval = match self.arena.list_slice(name) {
+      [id] => matches!(
+        self.arena.node(*id),
+        Node::Ident(ident) if ident.name.as_str().eq_ignore_ascii_case("make_interval")
+      ),
+      [schema_id, func_id] => matches!(
+        (self.arena.node(*schema_id), self.arena.node(*func_id)),
+        (Node::Ident(schema), Node::Ident(func))
+          if schema.name.as_str().eq_ignore_ascii_case("pg_catalog")
+            && func.name.as_str().eq_ignore_ascii_case("make_interval")
+      ),
+      _ => false,
+    };
 
     if let Some(kind) = self.special_func(name) {
       return self.start_special_func(state, start, name, kind, min_bp);

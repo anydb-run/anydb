@@ -107,3 +107,16 @@ fn gv6_121_sys_func_arity_and_named_args_enforced() -> Result<(), Error> {
   assert_eq!(schemas.output_li()[0].sql_type, SqlType::NameArray);
   Ok(())
 }
+
+#[test]
+fn gv6_119_cte_search_and_cycle_return_unsupported() {
+  for sql in [
+    "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 2) SEARCH DEPTH FIRST BY n SET ord SELECT * FROM r",
+    "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 2) CYCLE n SET is_cyc TO '1' DEFAULT '0' USING path SELECT * FROM r",
+  ] {
+    assert!(
+      matches!(bind(sql), Err(Error::Unsupported(_))),
+      "expected 0A000 Unsupported for `{sql}`"
+    );
+  }
+}

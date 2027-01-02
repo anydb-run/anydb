@@ -339,6 +339,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       if let Err(err) = ddl::persist_routine_obj(
         &self.engine,
         &self.identity.auth,
+        &item.schema_name,
         &item.sig_text,
         &item.text,
         item.owner_role_id,

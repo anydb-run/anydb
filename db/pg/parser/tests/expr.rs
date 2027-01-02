@@ -446,6 +446,30 @@ fn make_interval_named_args_expand_to_seven_positions() {
     panic!("expected function call");
   };
   assert_eq!(arena.list_slice(*arg_li).len(), 7);
+
+  // GV6_118: reject unknown/duplicate/misordered/excess arguments on built-in make_interval.
+  for bad in [
+    "make_interval(foo => 1)",
+    "make_interval(days => 1, days => 2)",
+    "make_interval(1, years => 2)",
+    "make_interval(days => 1, 2)",
+    "make_interval(1, 2, 3, 4, 5, 6, 7, 8)",
+  ] {
+    assert!(parse_expression(bad).is_err(), "expected error for `{bad}`");
+  }
+  // pg_catalog.make_interval expands cleanly while user_schema.make_interval preserves NamedArg.
+  let (arena, pg_id) = expr("pg_catalog.make_interval(secs => 5)");
+  let Expr::Func { arg_li, .. } = arena.expr(pg_id) else {
+    panic!("expected pg_catalog.make_interval call");
+  };
+  assert_eq!(arena.list_slice(*arg_li).len(), 7);
+  let (arena, user_id) = expr("user_schema.make_interval(foo => 1)");
+  let Expr::Func { arg_li, .. } = arena.expr(user_id) else {
+    panic!("expected user_schema.make_interval call");
+  };
+  let user_args = arena.list_slice(*arg_li);
+  assert_eq!(user_args.len(), 1);
+  assert!(matches!(arena.node(user_args[0]), Node::NamedArg(_)));
 }
 
 #[test]

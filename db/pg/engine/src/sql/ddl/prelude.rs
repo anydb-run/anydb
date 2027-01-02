@@ -103,7 +103,7 @@ pub(super) use crate::{
   },
   tier2::{
     GinDocAllocator, GinSpec, GinWriteCtx, HnswBuiltReq, HnswGraphConn, PartitionChild,
-    PartitionRoot, SigArgTy, key_kind_li_for, sql_routine_from_source_in, trigger_event_set,
+    PartitionRoot, ResolvedArgSig, key_kind_li_for, sql_routine_from_source_in, trigger_event_set,
     trigger_transition_name, update_trigger_enable, view_trigger_rel_id,
   },
 };

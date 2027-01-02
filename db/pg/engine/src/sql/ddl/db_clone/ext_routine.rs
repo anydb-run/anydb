@@ -76,26 +76,27 @@ pub(super) async fn clone_routine_li<B: KvStore + Clone + 'static, P: TenantPlan
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let mut pending = Vec::new();
-  for (sig_text, src) in engine.tier2.pl_function_src_li(org_id, src_db_id) {
-    let schema_name = sig_text.split('.').next().unwrap_or("public");
-    let owner = routine_owner(engine, org_id, src_db_id, &sig_text)?;
-    let sig = engine
+  for (sig_key, func) in engine.tier2.pl_function_entry_li(org_id, src_db_id) {
+    let schema_name = sig_key.schema;
+    let sig_text = engine
       .tier2
-      .register_function_sig_in(org_id, dst_db_id, &src, schema_name, true)
+      .register_function_sig_in(org_id, dst_db_id, &func.source, &schema_name, true)
       .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
-    pending.push((sig, src, owner));
+    let owner = routine_owner(engine, org_id, src_db_id, &sig_text)?;
+    pending.push((schema_name, sig_text, func.source, owner));
   }
   for routine in engine.tier2.sql_function_li(org_id, src_db_id) {
+    let schema_name = routine.schema.clone();
     let src = routine.src.clone();
     let owner = routine_owner(engine, org_id, src_db_id, &routine.sig_text())?;
-    let sig = engine
+    let sig_text = engine
       .tier2
       .register_sql_function_sig(org_id, dst_db_id, routine, true)
       .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
-    pending.push((sig, src, owner));
+    pending.push((schema_name, sig_text, src, owner));
   }
-  for (sig, src, owner) in pending {
-    persist_routine_obj(engine, dst_auth, &sig, &src, owner, budget).await?;
+  for (schema_name, sig, src, owner) in pending {
+    persist_routine_obj(engine, dst_auth, &schema_name, &sig, &src, owner, budget).await?;
     copy_acl(engine, org_id, src_db_id, dst_db_id, &sig, budget).await?;
   }
   Ok(())

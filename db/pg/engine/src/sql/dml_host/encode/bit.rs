@@ -9,8 +9,14 @@ use anydb_pg_err::{
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_spi_type::SqlType;
 
+/// Maximum bit width accepted by integer-to-bit assignment (`GV7_95`, aligned with `GV6_82`).
+const MAX_INT_BIT_WIDTH: usize = 8 * 1024 * 1024;
+
 /// Coerces one value to the compact bit payload of a `bit`/`varbit` column.
 pub(super) fn coerce_bit_datum(col: &ColumnMeta, value: OwnedDatum) -> PgResult<OwnedDatum> {
+  if value.is_null() {
+    return Ok(value);
+  }
   let width = match col.typmod {
     width if width > 0 => Some(width as usize),
     _ if col.pg_type == SqlType::Bit => Some(1),
@@ -41,19 +47,25 @@ pub(super) fn coerce_bit_datum(col: &ColumnMeta, value: OwnedDatum) -> PgResult<
     }
     _ => {}
   }
-  let Some(number) = bit_integer(&value) else {
-    return Ok(value);
-  };
-  let width = width.map_or_else(
-    || {
+  let number = bit_integer(&value)?;
+  let width = match width {
+    Some(width) => {
+      if width > MAX_INT_BIT_WIDTH {
+        return Err(pg_error(
+          SQLSTATE_INVALID_PARAMETER_VALUE,
+          format!("bit string length {width} exceeds maximum {MAX_INT_BIT_WIDTH}"),
+        ));
+      }
+      width
+    }
+    None => {
       if number < 0 {
         64
       } else {
         (64 - (number as u64).leading_zeros()).max(1) as usize
       }
-    },
-    |width| width.min(128),
-  );
+    }
+  };
   let bits = bits_from_count(width, &pack_integer_bits(number, width))?;
   Ok(OwnedDatum::Bit(bits))
 }
@@ -90,8 +102,8 @@ fn bit_fit_len(len: usize, width: Option<usize>, ty: SqlType) -> PgResult<()> {
   Ok(())
 }
 
-/// Extracts the integer value of one datum, if it is an integer.
-fn bit_integer(value: &OwnedDatum) -> Option<i64> {
+/// Extracts the integer value of one datum, rejecting out-of-range or non-bit values.
+fn bit_integer(value: &OwnedDatum) -> PgResult<i64> {
   let number = match value {
     OwnedDatum::Int1(v) => i128::from(*v),
     OwnedDatum::Int2(v) => i128::from(*v),
@@ -102,10 +114,17 @@ fn bit_integer(value: &OwnedDatum) -> Option<i64> {
     OwnedDatum::Uint2(v) => i128::from(*v),
     OwnedDatum::Uint4(v) => i128::from(*v),
     OwnedDatum::Uint8(v) => i128::from(*v),
-    OwnedDatum::Uint128(v) => i128::try_from(v.get()).ok()?,
-    _ => return None,
+    OwnedDatum::Uint128(v) => {
+      i128::try_from(v.get()).map_err(|_| pg_error("22003", "integer out of range for type bit"))?
+    }
+    _ => {
+      return Err(pg_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        "cannot coerce value to bit",
+      ));
+    }
   };
-  i64::try_from(number).ok()
+  i64::try_from(number).map_err(|_| pg_error("22003", "integer out of range for type bit"))
 }
 
 /// Packs `'0'`/`'1'` characters most significant first into payload bytes.
@@ -121,17 +140,25 @@ fn pack_bits(raw: &str) -> Vec<u8> {
   packed
 }
 
-/// Packs the low `width` bits of one integer, most significant first.
+/// Packs the low 64 bits of one signed integer sign-extended across `width` bits.
 fn pack_integer_bits(value: i64, width: usize) -> Vec<u8> {
-  let raw = value as u128;
-  let mut packed = vec![0_u8; width.div_ceil(8)];
-  for idx in 0..width {
-    let shift = width - 1 - idx;
-    if shift < 128
-      && (raw >> shift) & 1 == 1
-      && let Some(slot) = packed.get_mut(idx / 8)
-    {
-      *slot |= 0x80 >> (idx % 8);
+  let byte_len = width.div_ceil(8);
+  let fill = if value < 0 { 0xFF_u8 } else { 0x00_u8 };
+  let mut packed = vec![fill; byte_len];
+  let rem = width % 8;
+  if rem != 0
+    && let Some(last) = packed.last_mut()
+  {
+    *last &= 0xFF_u8 << (8 - rem);
+  }
+  let raw = value as u64;
+  for bit_from_lsb in 0..width.min(64) {
+    let idx = width - 1 - bit_from_lsb;
+    let mask = 1_u8 << (7 - (idx % 8));
+    if (raw >> bit_from_lsb) & 1 == 1 {
+      packed[idx / 8] |= mask;
+    } else {
+      packed[idx / 8] &= !mask;
     }
   }
   packed

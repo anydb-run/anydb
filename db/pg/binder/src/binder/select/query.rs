@@ -41,6 +41,9 @@ impl<C: CatalogView> Binder<'_, C> {
     cte: &Cte<'_>,
     recursive: bool,
   ) -> Result<()> {
+    if cte.search_or_cycle {
+      return Err(Error::Unsupported("WITH query SEARCH/CYCLE clause"));
+    }
     let name = String::from(cte.name.as_str());
     let alias_li = name_text(arena, cte.column_li);
     if recursive && is_union_body(arena, cte.query) {

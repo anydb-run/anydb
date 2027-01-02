@@ -163,8 +163,12 @@ pub(super) async fn exec_alter_sequence<
         };
         restart_opt = Some(value);
       }
-      // `AS type` is parsed as a placeholder detail and has no effect here.
-      AlterActionDetail::None => {}
+      AlterActionDetail::SequenceType(_) => {
+        return Err(pg_error(
+          SQLSTATE_FEATURE_NOT_SUPPORTED,
+          "ALTER SEQUENCE ... AS is not supported",
+        ));
+      }
       _ => {
         return Err(pg_error(
           SQLSTATE_SYNTAX_ERROR,

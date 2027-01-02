@@ -69,6 +69,8 @@ pub struct Cte<'a> {
   pub column_li: NodeList,
   /// `Some(true)` for `MATERIALIZED`, `Some(false)` for `NOT MATERIALIZED`.
   pub materialized: Option<bool>,
+  /// Whether `SEARCH` or `CYCLE` clauses were specified (`0A000` in binder).
+  pub search_or_cycle: bool,
   /// Defining statement.
   pub query: StmtId,
   /// Source span.

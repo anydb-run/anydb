@@ -686,3 +686,67 @@ fn deferred_trigger_survives_sequence_refill_retry() -> TestResult {
     Ok(())
   })
 }
+
+#[test]
+fn gv7_84_and_91_retry_truncates_deferred_queue_and_set_constraints_uses_search_path() -> TestResult
+{
+  run_on_stack(|| async {
+    let cfg = AnyDbConfig::default();
+    let mut sess = open_session(&cfg, "gv7_84_91").await?;
+
+    // GV7_84: an AFTER STATEMENT trigger triggering SequenceRefill retries `fire_after_phase_li`
+    // and must not duplicate already-queued deferred constraint trigger entries.
+    exec(
+      &mut sess,
+      "CREATE SEQUENCE retry_seq INCREMENT 1;\
+       CREATE TABLE retry_src (id int);\
+       CREATE TABLE retry_def_log (id int);\
+       CREATE TABLE retry_stmt_log (seq_val bigint);\
+       CREATE FUNCTION retry_def_fn() RETURNS trigger AS $$ \
+       BEGIN INSERT INTO retry_def_log VALUES (NEW.id); RETURN NULL; END; \
+       $$ LANGUAGE plpgsql;\
+       CREATE FUNCTION retry_stmt_fn() RETURNS trigger AS $$ \
+       BEGIN INSERT INTO retry_stmt_log VALUES (nextval('retry_seq')); RETURN NULL; END; \
+       $$ LANGUAGE plpgsql;\
+       CREATE CONSTRAINT TRIGGER retry_def_trg AFTER INSERT ON retry_src \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION retry_def_fn();\
+       CREATE TRIGGER retry_stmt_trg AFTER INSERT ON retry_src \
+         FOR EACH STATEMENT EXECUTE FUNCTION retry_stmt_fn();",
+    )
+    .await?;
+    exec(&mut sess, "INSERT INTO retry_src VALUES (42)").await?;
+    assert_eq!(
+      scalar_text(&exec(&mut sess, "SELECT count(*) FROM retry_def_log").await?),
+      "1"
+    );
+
+    // GV7_91: `SET CONSTRAINTS` follows `search_path`, rejects non-deferrable first match with 55000,
+    // and handles same-schema tables with identical constraint names accurately.
+    exec(
+      &mut sess,
+      "CREATE SCHEMA s_first;\
+       CREATE SCHEMA s_second;\
+       CREATE TABLE s_first.t_imm (id int);\
+       CREATE TABLE s_second.t_def (id int);\
+       CREATE FUNCTION noop_chk() RETURNS trigger AS $$ BEGIN RETURN NULL; END; $$ LANGUAGE plpgsql;\
+       CREATE CONSTRAINT TRIGGER chk_dup AFTER INSERT ON s_first.t_imm \
+         NOT DEFERRABLE FOR EACH ROW EXECUTE FUNCTION noop_chk();\
+       CREATE CONSTRAINT TRIGGER chk_dup AFTER INSERT ON s_second.t_def \
+         DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION noop_chk();",
+    )
+    .await?;
+    exec(&mut sess, "SET search_path TO s_first, s_second").await?;
+    exec(&mut sess, "BEGIN").await?;
+    assert_eq!(
+      err_sqlstate(&mut sess, "SET CONSTRAINTS chk_dup DEFERRED").await?,
+      "55000"
+    );
+    exec(&mut sess, "ROLLBACK").await?;
+
+    exec(&mut sess, "SET search_path TO s_second, s_first").await?;
+    exec(&mut sess, "BEGIN").await?;
+    exec(&mut sess, "SET CONSTRAINTS chk_dup DEFERRED").await?;
+    exec(&mut sess, "ROLLBACK").await?;
+    Ok(())
+  })
+}

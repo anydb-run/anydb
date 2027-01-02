@@ -396,7 +396,7 @@ struct RoutineOwnerTarget<'a> {
   /// Optional schema qualifier.
   qualifier: Option<&'a str>,
   /// Resolved argument identity.
-  arg_sig: &'a [SigArgTy],
+  arg_sig: &'a [ResolvedArgSig],
 }
 
 /// Transfers ownership of exactly one routine overload.
@@ -413,7 +413,7 @@ async fn exec_routine_owner<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 's
   search_li: &[String],
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  let sig_text = matching_routine_sig(
+  let (schema_name, sig_text) = matching_routine_sig(
     engine,
     auth,
     target.name,
@@ -427,11 +427,7 @@ async fn exec_routine_owner<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 's
     &sig_text,
   );
   require_routine_owner(engine, auth, &sig_text, owner, budget).await?;
-  let schema_name = match sig_text.split_once('.') {
-    Some((schema, _)) => schema,
-    None => "public",
-  };
-  let schema_id = schema_id_for_name(engine, auth, schema_name)?;
+  let schema_id = schema_id_for_name(engine, auth, &schema_name)?;
   require_role_schema_create(engine, auth, schema_id, new_owner, budget).await?;
   let src = engine
     .tier2
@@ -446,7 +442,16 @@ async fn exec_routine_owner<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 's
         format!("source of function \"{sig_text}\" is not loaded"),
       )
     })?;
-  persist_routine_obj(engine, auth, &sig_text, &src, new_owner, budget).await
+  persist_routine_obj(
+    engine,
+    auth,
+    &schema_name,
+    &sig_text,
+    &src,
+    new_owner,
+    budget,
+  )
+  .await
 }
 
 /// Resolves the unique registered signature of one routine overload.
@@ -459,21 +464,25 @@ fn matching_routine_sig<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'stati
   auth: &SessionIdentity,
   name: &str,
   qualifier: Option<&str>,
-  arg_ty_li: &[SigArgTy],
+  arg_ty_li: &[ResolvedArgSig],
   search_li: &[String],
-) -> PgResult<String> {
-  let hit_li = match qualifier {
-    Some(schema) => engine
-      .tier2
-      .matching_function_sig_li(
-        OrgId::new(auth.tenant_id.get()),
-        DatabaseId::new(auth.db_id.get()),
-        Some(schema),
-        name,
-        Some(arg_ty_li),
-      )
-      .map_err(|err| pg_error("42725", err))?,
+) -> PgResult<(String, String)> {
+  let (resolved_schema, hit_li) = match qualifier {
+    Some(schema) => {
+      let li = engine
+        .tier2
+        .matching_function_sig_li(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          Some(schema),
+          name,
+          Some(arg_ty_li),
+        )
+        .map_err(|err| pg_error("42725", err))?;
+      (schema.to_owned(), li)
+    }
     None => {
+      let mut resolved_schema = String::new();
       let mut resolved_li = Vec::new();
       for entry in search_li {
         let candidate = if entry == "$user" {
@@ -505,11 +514,12 @@ fn matching_routine_sig<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'stati
           )
           .map_err(|err| pg_error("42725", err))?;
         if !candidate_li.is_empty() {
+          resolved_schema = candidate.to_owned();
           resolved_li = candidate_li;
           break;
         }
       }
-      resolved_li
+      (resolved_schema, resolved_li)
     }
   };
   let mut iter = hit_li.into_iter();
@@ -525,7 +535,7 @@ fn matching_routine_sig<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'stati
       format!("function name \"{name}\" is not unique"),
     ));
   }
-  Ok(sig_text)
+  Ok((resolved_schema, sig_text))
 }
 
 /// Rejects an ownership transfer by a caller that is neither superuser nor the

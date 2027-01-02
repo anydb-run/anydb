@@ -185,7 +185,9 @@ impl<'a> Parser<'a> {
       };
     }
     let nowait = self.eat_word(word::NOWAIT)?;
-    self.skip_statement_tail()?;
+    if !self.at_stmt_end() {
+      return Err(self.unexpected());
+    }
     let table_li = self.arena.push_list(table_li);
     Ok(self.arena.push_stmt(Stmt::Lock(LockStmt {
       table_li,
@@ -768,6 +770,6 @@ impl<'a> Parser<'a> {
 fn is_generic_stmt_word(text: &str) -> bool {
   matches!(
     text,
-    word::CHECKPOINT | word::IMPORT | word::LOAD | word::REASSIGN | word::REPACK | word::SECURITY
+    word::CHECKPOINT | word::IMPORT | word::LOAD | word::REPACK | word::SECURITY
   )
 }

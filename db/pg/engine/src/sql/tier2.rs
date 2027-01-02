@@ -109,12 +109,13 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           let is_fn = parsed.as_ref().map_or(def.return_type.is_some(), |func| {
             func.kind == FunctionKind::Function
           });
-          // A qualified target keeps its own schema; only an unqualified name
-          // consults `search_path` for the default creation schema.
-          let default_schema = match parsed.as_ref().and_then(|func| func.name.split_once('.')) {
-            Some((schema, _)) => schema.to_owned(),
-            None => ddl::default_routine_schema(&self.engine, &self.identity.auth, &search_li)?,
-          };
+          let default_schema =
+            match crate::tier2::node_list_schema_name(&parsed_ast.arena, def.name)
+              .and_then(|(schema, _)| schema)
+            {
+              Some(schema) => schema,
+              None => ddl::default_routine_schema(&self.engine, &self.identity.auth, &search_li)?,
+            };
           let (sig_text, sig) = self
             .engine
             .tier2

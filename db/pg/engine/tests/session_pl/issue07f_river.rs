@@ -671,3 +671,34 @@ fn data_modifying_cte_update_from_cte_returning() -> TestResult {
     Ok(())
   }))
 }
+
+#[test]
+fn gv7_95_bit_assignment_preserves_width_above_128_and_rejects_overflow() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let (_engine, mut session) = new_session().await?;
+    run_sql(&mut session, "CREATE TABLE bit256_t (id int, b bit(256))").await?;
+    run_sql(&mut session, "INSERT INTO bit256_t VALUES (1, 5)").await?;
+    let len_out = run_sql(
+      &mut session,
+      "SELECT bit_length(b) FROM bit256_t WHERE id = 1",
+    )
+    .await?;
+    assert_eq!(cell_text(&len_out, 0, 0), "256");
+
+    let abort = AbortSource::new();
+    let token = abort.token();
+    assert!(
+      session
+        .execute_simple(
+          "INSERT INTO bit256_t VALUES (2, 100000000000000000000)",
+          TimeoutBudget::empty(),
+          &token,
+        )
+        .await
+        .is_err(),
+      "out-of-range integer must fail instead of penetrating storage"
+    );
+    Ok(())
+  }))
+}

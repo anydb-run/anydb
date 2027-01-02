@@ -54,7 +54,7 @@ pub(super) fn parse_drop_func_sig<B: KvStore + Clone + 'static, P: TenantPlaneSp
   search_li: &[String],
   arena: &AstArena<'_>,
   arg_li: Option<NodeList>,
-) -> PgResult<Option<Vec<SigArgTy>>> {
+) -> PgResult<Option<Vec<ResolvedArgSig>>> {
   let Some(arg_li) = arg_li else {
     return Ok(None);
   };
@@ -89,22 +89,26 @@ fn resolve_routine_arg_type<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 's
   search_li: &[String],
   arena: &AstArena<'_>,
   type_node: NodeId,
-) -> PgResult<SigArgTy> {
+) -> PgResult<ResolvedArgSig> {
   let Node::Type(tn) = arena.node(type_node) else {
     return Err(pg_error("42704", "type does not exist"));
   };
   let part_li = node_list_part_li(arena, tn.name);
   let ref_li: Vec<&str> = part_li.iter().map(String::as_str).collect();
   if enum_oid_of(engine, auth, &ref_li, search_li).is_some() {
-    return Ok(if tn.array_dim > 0 {
-      (SqlType::AnyArray, Some(SqlType::Text))
-    } else {
-      (SqlType::Text, None)
-    });
+    let custom = crate::tier2::canonical_custom_type_name(arena, tn);
+    return Ok((
+      if tn.array_dim > 0 {
+        (SqlType::AnyArray, Some(SqlType::Text))
+      } else {
+        (SqlType::Text, None)
+      },
+      Some(custom),
+    ));
   }
   let reg = engine.plugin.reg.borrow();
   let (ty, elem, _) = column_type(arena, tn, Some(&reg))?;
-  Ok((ty, elem))
+  Ok(((ty, elem), None))
 }
 
 /// Requires the caller to hold schema creation privileges (`owner`, `CREATE`, or superuser).
@@ -143,12 +147,12 @@ pub(crate) async fn persist_routine_obj<
 >(
   engine: &EngineCtx<B, P>,
   auth: &SessionIdentity,
+  schema_name: &str,
   sig_text: &str,
   src: &str,
   owner_role_id: RoleId,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  let schema_name = sig_text.split('.').next().unwrap_or("public");
   let schema_id = schema_id_for_name(engine, auth, schema_name)?;
   let existing = engine.tier2.routine_meta_of(
     OrgId::new(auth.tenant_id.get()),
@@ -588,7 +592,16 @@ pub(super) async fn exec_create_function<
   // `OR REPLACE` keeps the recorded creator; a fresh routine belongs to the
   // caller. Persist first, then apply to the in-memory registry.
   let owner_role_id = existing_owner.unwrap_or(RoleId::new(auth.principal_id.get()));
-  persist_routine_obj(engine, auth, &sig_text, &src, owner_role_id, budget).await?;
+  persist_routine_obj(
+    engine,
+    auth,
+    &routine.schema,
+    &sig_text,
+    &src,
+    owner_role_id,
+    budget,
+  )
+  .await?;
   engine
     .tier2
     .register_sql_function_sig(

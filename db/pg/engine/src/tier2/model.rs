@@ -188,8 +188,24 @@ pub(crate) struct HnswEntrySnapshot {
 
 /// Argument type pair `(base_type, optional_array_element_type)` in routine signatures.
 pub(crate) type SigArgTy = (SqlType, Option<SqlType>);
+pub(crate) type ResolvedArgSig = (SigArgTy, Option<String>);
 
-/// Canonical overload key `(schema, name, arg_ty_li)` for user routines.
+/// Quotes an identifier component only when special characters (`.`/`"`/`(`) or leading digits
+/// require boundary preservation inside `FuncSigKey::sig_text` (`GV7_96`).
+pub(crate) fn quote_sig_ident(ident: &str) -> String {
+  let clean = !ident.is_empty()
+    && !ident.as_bytes()[0].is_ascii_digit()
+    && ident
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+  if clean {
+    ident.to_owned()
+  } else {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+  }
+}
+
+/// Canonical overload key `(schema, name, arg_ty_li, custom_arg_li)` for user routines.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FuncSigKey {
   /// Normalized schema name (default `"public"`).
@@ -198,21 +214,27 @@ pub struct FuncSigKey {
   pub name: String,
   /// Argument `(SqlType, element_type)` pairs.
   pub arg_ty_li: Vec<SigArgTy>,
+  /// Canonical type names for user-defined catalog arguments (enums/domains) (`GV7_80`).
+  pub custom_arg_li: Vec<Option<String>>,
 }
 
 impl FuncSigKey {
   /// Canonical string representation used for `func_src_map` and runtime dispatch.
   pub fn sig_text(&self) -> String {
-    let mut out = String::with_capacity(self.schema.len() + self.name.len() + 16);
-    out.push_str(&self.schema);
+    let schema = quote_sig_ident(&self.schema);
+    let name = quote_sig_ident(&self.name);
+    let mut out = String::with_capacity(schema.len() + name.len() + 16);
+    out.push_str(&schema);
     out.push('.');
-    out.push_str(&self.name);
+    out.push_str(&name);
     out.push('(');
     for (idx, (ty, elem)) in self.arg_ty_li.iter().enumerate() {
       if idx != 0 {
         out.push(',');
       }
-      if *ty == SqlType::AnyArray
+      if let Some(custom) = self.custom_arg_li.get(idx).and_then(Option::as_deref) {
+        out.push_str(custom);
+      } else if *ty == SqlType::AnyArray
         && let Some(elem_ty) = elem
       {
         out.push_str(elem_ty.name());
@@ -251,6 +273,8 @@ pub struct SqlRoutine {
   pub arg_ty_li: Vec<SqlType>,
   /// Element types when an argument is `SqlType::AnyArray`.
   pub arg_elem_ty_li: Vec<Option<SqlType>>,
+  /// Canonical type names for user-defined catalog arguments (enums/domains).
+  pub custom_arg_li: Vec<Option<String>>,
   /// Declared result type.
   pub ret_ty: SqlType,
   /// Element type when result is `SqlType::AnyArray`.
@@ -290,6 +314,7 @@ impl SqlRoutine {
       schema: self.schema.clone(),
       name: self.name.clone(),
       arg_ty_li,
+      custom_arg_li: self.custom_arg_li.clone(),
     }
   }
 

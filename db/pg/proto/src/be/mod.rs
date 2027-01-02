@@ -162,15 +162,9 @@ impl Severity {
     }
   }
 
-  fn parse(value: &str) -> Self {
-    // PostgreSQL reports debug levels as `DEBUG1` through `DEBUG5`.
-    SEVERITY_MAP.get(value).copied().unwrap_or_else(|| {
-      if value.starts_with("DEBUG") {
-        Self::Debug
-      } else {
-        Self::Error
-      }
-    })
+  fn parse(value: &str) -> Option<Self> {
+    // PostgreSQL reports exact severity tokens in `SEVERITY_MAP` (`GV7_54`).
+    SEVERITY_MAP.get(value).copied()
   }
 }
 
@@ -296,10 +290,15 @@ impl<'a> ErrorResponse<'a> {
       let value = r.cstr()?;
       match field {
         b'V' => {
-          response.severity = Severity::parse(value);
+          response.severity =
+            Severity::parse(value).ok_or(ProtoError::BadValue("error severity"))?;
           saw_non_localized = true;
         }
-        b'S' if !saw_non_localized => response.severity = Severity::parse(value),
+        b'S' if !saw_non_localized => {
+          if let Some(severity) = Severity::parse(value) {
+            response.severity = severity;
+          }
+        }
         b'C' => response.sqlstate = SqlState::try_from(value.as_bytes())?,
         b'M' => response.message = value,
         b'D' => response.detail = Some(value),

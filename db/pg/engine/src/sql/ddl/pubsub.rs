@@ -346,7 +346,7 @@ pub(super) async fn exec_alter_publication<
       if pub_entry.table_name_li.is_empty() {
         require_tenant_admin(engine, auth, "alter publication", budget).await?;
       } else {
-        let _ = resolve_pub_table_li(
+        resolve_pub_table_li(
           engine,
           auth,
           &pub_entry.table_name_li,

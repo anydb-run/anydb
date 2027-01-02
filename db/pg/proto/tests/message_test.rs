@@ -636,3 +636,22 @@ fn borrowed_parse_and_bind_into_reuse_buffers_without_boxing() {
     Err(ProtoError::Eof { need: 2, got: 0 })
   ));
 }
+
+#[test]
+fn gv7_54_error_severity_rejects_unknown_prefix_heuristics() {
+  for bad in [b"DEBUG_BOGUS".as_slice(), b"FATAL2", b"PANIC_X"] {
+    let mut body = Vec::new();
+    body.push(b'V');
+    body.extend_from_slice(bad);
+    body.push(0);
+    body.extend_from_slice(b"C00000\0Mx\0\0");
+    let mut raw = Vec::with_capacity(5 + body.len());
+    raw.push(b'E');
+    raw.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+    raw.extend_from_slice(&body);
+    assert!(matches!(
+      BeMessage::parse_frame(&raw),
+      Err(ProtoError::BadValue("error severity"))
+    ));
+  }
+}
