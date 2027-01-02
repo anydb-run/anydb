@@ -200,19 +200,26 @@ fn numeric_key_preserves_negative_and_big_exponent_boundaries() {
     assert!(pair[0] < pair[1], "{pair:?}");
   }
 
-  // Positive 0.5 has exponent 0 => rank 0x03, ordkey::encode_i64_arr(0) = 0x8000...0000.
+  // Positive 0.5 = 0.50 * 100^0 => rank 0x03, exp100 = 0 (0x8000..0000), digit 50 => 0x33, term 0x00.
   let pos_half = numeric_key(&"0.5".parse::<SqlDecimal>().unwrap());
-  assert_eq!(&pos_half[..9], &[0x03, 0x80, 0, 0, 0, 0, 0, 0, 0]);
-  // Positive 0.05 has exponent -1 => ordkey::encode_i64_arr(-1) = 0x7FFF...FFFF.
+  assert_eq!(pos_half, &[0x03, 0x80, 0, 0, 0, 0, 0, 0, 0, 0x33, 0x00]);
+  // Positive 0.05 = 0.05 * 100^0 => rank 0x03, exp100 = 0 (0x8000..0000), digit 5 => 0x06, term 0x00.
   let pos_frac = numeric_key(&"0.05".parse::<SqlDecimal>().unwrap());
+  assert_eq!(pos_frac, &[0x03, 0x80, 0, 0, 0, 0, 0, 0, 0, 0x06, 0x00]);
+  // Positive 0.005 = 0.50 * 100^-1 => rank 0x03, exp100 = -1 (0x7FFF..FFFF), digit 50 => 0x33, term 0x00.
+  let pos_milli = numeric_key(&"0.005".parse::<SqlDecimal>().unwrap());
   assert_eq!(
-    &pos_frac[..9],
-    &[0x03, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+    pos_milli,
+    &[
+      0x03, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x33, 0x00
+    ]
   );
-  // Negative -0.5 complements exponent 0 -> 0x7FFF...FFFF.
+  // Negative -0.5 complements exponent 0, digit 50 (0x33), and terminator 0x00.
   let neg_half = numeric_key(&"-0.5".parse::<SqlDecimal>().unwrap());
   assert_eq!(
-    &neg_half[..9],
-    &[0x01, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+    neg_half,
+    &[
+      0x01, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, !0x33_u8, 0xFF
+    ]
   );
 }

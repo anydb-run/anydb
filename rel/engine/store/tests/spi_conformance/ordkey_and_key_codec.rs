@@ -94,62 +94,49 @@ fn mock_and_kv_rel_index_all_datum_ordkey_parity() -> TestResult {
 
 #[test]
 fn mock_and_kv_rel_ordkey_boundary_and_composite_parity() -> TestResult {
-  let f4_seq = [
-    f32::from_bits(0xFFFF_FFFF),
-    f32::from_bits(0xFFC0_0001),
-    f32::from_bits(0xFF80_0001),
-    f32::NEG_INFINITY,
-    -1.0_f32,
-    -0.0_f32,
-    0.0_f32,
-    1.0_f32,
-    f32::INFINITY,
-    f32::from_bits(0x7F80_0001),
-    f32::from_bits(0x7FC0_0001),
-    f32::from_bits(0x7FFF_FFFF),
-  ];
+  let enc1 = |d: Datum<'_>| -> Result<Vec<u8>, RelErr> {
+    let mut out = Vec::new();
+    try_encode_spi_key_col(&[d], &mut out)?;
+    Ok(out)
+  };
+  let f4_seq = [f32::NEG_INFINITY, -1.0, 0.0, 1.0, f32::INFINITY, f32::NAN];
   let mut prev_f4: Option<Vec<u8>> = None;
   for val in f4_seq {
-    let mut encoded = Vec::new();
-    try_encode_spi_key_col(&[Datum::Float4(val)], &mut encoded)?;
+    let encoded = enc1(Datum::Float4(val))?;
     assert_eq!(encoded.len(), 5);
-    if let Some(p) = prev_f4 {
-      assert!(
-        p < encoded,
-        "Float4 non-strict order at bits {:#010x}",
-        val.to_bits()
-      );
-    }
+    assert!(prev_f4.as_ref().is_none_or(|p| p < &encoded));
     prev_f4 = Some(encoded);
   }
+  assert_eq!(enc1(Datum::Float4(-0.0))?, enc1(Datum::Float4(0.0))?);
+  let f4_nan = enc1(Datum::Float4(f32::NAN))?;
+  for bits in [
+    0xFFFF_FFFF_u32,
+    0xFFC0_0001,
+    0xFF80_0001,
+    0x7F80_0001,
+    0x7FFF_FFFF,
+  ] {
+    assert_eq!(enc1(Datum::Float4(f32::from_bits(bits)))?, f4_nan);
+  }
 
-  let f8_seq = [
-    f64::from_bits(0xFFFF_FFFF_FFFF_FFFF),
-    f64::from_bits(0xFFF8_0000_0000_0001),
-    f64::from_bits(0xFFF0_0000_0000_0001),
-    f64::NEG_INFINITY,
-    -1.0_f64,
-    -0.0_f64,
-    0.0_f64,
-    1.0_f64,
-    f64::INFINITY,
-    f64::from_bits(0x7FF0_0000_0000_0001),
-    f64::from_bits(0x7FF8_0000_0000_0001),
-    f64::from_bits(0x7FFF_FFFF_FFFF_FFFF),
-  ];
+  let f8_seq = [f64::NEG_INFINITY, -1.0, 0.0, 1.0, f64::INFINITY, f64::NAN];
   let mut prev_f8: Option<Vec<u8>> = None;
   for val in f8_seq {
-    let mut encoded = Vec::new();
-    try_encode_spi_key_col(&[Datum::Float8(val)], &mut encoded)?;
+    let encoded = enc1(Datum::Float8(val))?;
     assert_eq!(encoded.len(), 9);
-    if let Some(p) = prev_f8 {
-      assert!(
-        p < encoded,
-        "Float8 non-strict order at bits {:#018x}",
-        val.to_bits()
-      );
-    }
+    assert!(prev_f8.as_ref().is_none_or(|p| p < &encoded));
     prev_f8 = Some(encoded);
+  }
+  assert_eq!(enc1(Datum::Float8(-0.0))?, enc1(Datum::Float8(0.0))?);
+  let f8_nan = enc1(Datum::Float8(f64::NAN))?;
+  for bits in [
+    0xFFFF_FFFF_FFFF_FFFF_u64,
+    0xFFF8_0000_0000_0001,
+    0xFFF0_0000_0000_0001,
+    0x7FF0_0000_0000_0001,
+    0x7FFF_FFFF_FFFF_FFFF,
+  ] {
+    assert_eq!(enc1(Datum::Float8(f64::from_bits(bits)))?, f8_nan);
   }
 
   let boundary_groups: &[(&str, &[OwnedDatum])] = &[
@@ -278,9 +265,10 @@ fn mock_and_kv_rel_ordkey_boundary_and_composite_parity() -> TestResult {
       "TimeTzExt",
       &[
         OwnedDatum::Null,
-        OwnedDatum::TimeTz(i64::MIN, i32::MIN),
         OwnedDatum::TimeTz(i64::MIN, i32::MAX),
+        OwnedDatum::TimeTz(i64::MIN, i32::MIN),
         OwnedDatum::TimeTz(i64::MAX, i32::MAX),
+        OwnedDatum::TimeTz(i64::MAX, i32::MIN),
       ],
     ),
     (
@@ -367,16 +355,14 @@ fn mock_and_kv_rel_ordkey_boundary_and_composite_parity() -> TestResult {
 
   // Verify independent byte representations for key tags, signed flips, IEEE-754 floats,
   // NUL-escaped strings/bytes, canonical `-0.0 == 0.0` vector encoding, and composite keys.
-  let expected_vec_zero: &[u8] = &[
-    0x16, 0x80, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-  ];
+  let expected_vec_zero: &[u8] = &[0x16, 0x80, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0x00];
   let fixed_byte_cases: &[(&[Datum<'_>], &[u8])] = &[
     (&[Datum::Null], &[0x00]),
     (&[Datum::Bool(true)], &[0x01, 0x01]),
     (&[Datum::Int1(i8::MIN)], &[0x02, 0x00]),
     (&[Datum::Int1(-1)], &[0x02, 0x7F]),
     (&[Datum::Int1(0)], &[0x02, 0x80]),
-    (&[Datum::Float4(-0.0)], &[0x0C, 0x7F, 0xFF, 0xFF, 0xFF]),
+    (&[Datum::Float4(-0.0)], &[0x0C, 0x80, 0x00, 0x00, 0x00]),
     (&[Datum::Float4(0.0)], &[0x0C, 0x80, 0x00, 0x00, 0x00]),
     (
       &[Datum::Text("a\0b")],
@@ -422,8 +408,8 @@ fn mock_and_kv_rel_ordkey_boundary_and_composite_parity() -> TestResult {
   let composite_seq: Vec<Vec<OwnedDatum>> = vec![
     vec![OwnedDatum::Null, OwnedDatum::Null],
     vec![OwnedDatum::Null, OwnedDatum::Text("".into())],
-    vec![OwnedDatum::Float8(-0.0), OwnedDatum::Int8(i64::MAX)],
-    vec![OwnedDatum::Float8(0.0), OwnedDatum::Int8(i64::MIN)],
+    vec![OwnedDatum::Float8(-0.0), OwnedDatum::Int8(i64::MIN)],
+    vec![OwnedDatum::Float8(0.0), OwnedDatum::Int8(i64::MAX)],
     vec![OwnedDatum::Text("".into()), OwnedDatum::Null],
     vec![OwnedDatum::Text("".into()), OwnedDatum::Text("".into())],
     vec![OwnedDatum::Text("".into()), OwnedDatum::Text("a".into())],

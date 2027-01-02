@@ -3,8 +3,8 @@
 use anydb_spi_type::{ColId, ColSchema, Datum, DecodedRow, IndexId, SqlType, TableId};
 
 use super::{
-  check_signed_int_pk, col_bytes, col_opt_u64, col_str, col_u8, col_u8_or_zero, col_u16,
-  col_u16_or_zero, col_u32_or_zero, col_u64, decode_signed_int_handle,
+  check_signed_int_pk, col_bytes, col_opt_u64, col_str, col_u8, col_u16, col_u32, col_u64,
+  decode_signed_int_handle,
 };
 use crate::{
   CdcMode, IndexSchema, KeyBuilder, RelKey, RelResult, RelRow, RowBuilder, ShardKey,
@@ -191,10 +191,10 @@ impl RelRow for ResourceRow {
       config: col_bytes(row, 9, "config")?,
       created_ms: col_u64(row, 10, "created_ms")?,
       retired_ms: col_opt_u64(row, 11, "retired_ms")?,
-      home_region: col_u16_or_zero(row, 12, "home_region")?,
-      jurisdiction_tag: col_u8_or_zero(row, 13, "jurisdiction_tag")?,
-      jurisdiction_custom: col_u8_or_zero(row, 14, "jurisdiction_custom")?,
-      default_kek_id: col_u32_or_zero(row, 15, "default_kek_id")?,
+      home_region: col_u16(row, 12, "home_region")?,
+      jurisdiction_tag: col_u8(row, 13, "jurisdiction_tag")?,
+      jurisdiction_custom: col_u8(row, 14, "jurisdiction_custom")?,
+      default_kek_id: col_u32(row, 15, "default_kek_id")?,
     })
   }
 }

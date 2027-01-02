@@ -30,6 +30,7 @@ mod key_range_test;
 mod multi_engine_test;
 mod numeric_edge_test;
 mod numeric_test;
+mod pg_oid_test;
 mod pg_text_test;
 mod r8k5_key_successor_test;
 mod r9k17b_numeric_f64_rounding_test;

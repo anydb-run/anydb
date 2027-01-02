@@ -3,8 +3,8 @@
 use anydb_spi_type::{CharacterWidth, ColId, ColSchema, Datum, DecodedRow, SqlType, TableId};
 
 use super::{
-  check_signed_int_pk, col_bool, col_opt_str, col_str, col_u8, col_u8_or_zero, col_u16_or_zero,
-  col_u32, col_u32_or_zero, col_u64, col_u64_arr, decode_signed_int_handle,
+  check_signed_int_pk, col_bool, col_opt_str, col_str, col_u8, col_u16, col_u32, col_u64,
+  col_u64_arr, decode_signed_int_handle,
 };
 use crate::{
   CdcMode, KeyBuilder, RelKey, RelResult, RelRow, RowBuilder, ShardKey, StaticHandleLayout,
@@ -201,10 +201,10 @@ impl RelRow for TenantRow {
       has_subtree_sys_rule: col_bool(row, 16, "has_subtree_sys_rule")?,
       created_ms: col_u64(row, 17, "created_ms")?,
       updated_ms: col_u64(row, 18, "updated_ms")?,
-      home_region: col_u16_or_zero(row, 19, "home_region")?,
-      jurisdiction_tag: col_u8_or_zero(row, 20, "jurisdiction_tag")?,
-      jurisdiction_custom: col_u8_or_zero(row, 21, "jurisdiction_custom")?,
-      default_kek_id: col_u32_or_zero(row, 22, "default_kek_id")?,
+      home_region: col_u16(row, 19, "home_region")?,
+      jurisdiction_tag: col_u8(row, 20, "jurisdiction_tag")?,
+      jurisdiction_custom: col_u8(row, 21, "jurisdiction_custom")?,
+      default_kek_id: col_u32(row, 22, "default_kek_id")?,
     })
   }
 }

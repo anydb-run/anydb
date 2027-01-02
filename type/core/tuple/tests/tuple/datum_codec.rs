@@ -6,9 +6,9 @@ use anydb_base::Error as AnydbBaseError;
 use anydb_spi_type::InetAddr;
 use anydb_tuple::{
   Error, KeyDatum, VectorFloat32Ref, VectorFloat32Val, decode_bool_i64, decode_key, decode_value,
-  encode_inet_key_into, encode_key, encode_key_li, encode_value,
+  encode_inet_key_into, encode_key, encode_key_li, encode_value, key_datum_len,
 };
-use ordkey::decode_f64_arr;
+use ordkey::{decode_f64_arr, encode_f64_arr};
 
 use super::TestResult;
 
@@ -134,16 +134,13 @@ fn integer_and_float_round_trip() -> TestResult {
 }
 
 #[test]
-fn compact_byte_length_uses_signed_varint() -> TestResult {
+fn compact_byte_length_uses_unsigned_varint() -> TestResult {
   let mut encoded = Vec::new();
   encode_value(
     &KeyDatum::Bytea(Cow::Borrowed(b"hello".as_slice())),
     &mut encoded,
   )?;
-  assert_eq!(
-    encoded,
-    vec![COMPACT_BYTEA_TAG, 10, 104, 101, 108, 108, 111]
-  );
+  assert_eq!(encoded, vec![COMPACT_BYTEA_TAG, 5, 104, 101, 108, 108, 111]);
 
   let mut cursor = encoded.as_slice();
   assert_eq!(
@@ -151,6 +148,23 @@ fn compact_byte_length_uses_signed_varint() -> TestResult {
     KeyDatum::Bytea(Cow::Owned(b"hello".to_vec()))
   );
   assert!(cursor.is_empty());
+
+  // 64-byte payload fits in a 1-byte unsigned varint (0x40), not 2-byte zigzag.
+  let payload_64 = vec![b'a'; 64];
+  let mut encoded_64 = Vec::new();
+  encode_value(
+    &KeyDatum::Bytea(Cow::Borrowed(&payload_64)),
+    &mut encoded_64,
+  )?;
+  assert_eq!(encoded_64[0], COMPACT_BYTEA_TAG);
+  assert_eq!(encoded_64[1], 64);
+  assert_eq!(encoded_64.len(), 66);
+  let mut cursor_64 = encoded_64.as_slice();
+  assert_eq!(
+    decode_value(&mut cursor_64)?,
+    KeyDatum::Bytea(Cow::Borrowed(payload_64.as_slice()))
+  );
+  assert!(cursor_64.is_empty());
   Ok(())
 }
 
@@ -565,4 +579,31 @@ fn inet_key_preserves_pg_prefix_order() -> TestResult {
   )?;
   assert!(inet_a < inet_b);
   Ok(())
+}
+
+#[test]
+fn float_key_rejects_non_canonical_negative_zero_and_nans() {
+  for non_canonical in [
+    -0.0_f64,
+    f64::from_bits(0xFFF8_0000_0000_0001),
+    f64::from_bits(0x7FF8_0000_0000_0001),
+    f64::from_bits(0x7FF0_0000_0000_0001),
+  ] {
+    let mut raw = vec![FLOAT_TAG];
+    raw.extend_from_slice(&encode_f64_arr(non_canonical));
+    assert!(matches!(
+      decode_key(&mut raw.as_slice()),
+      Err(Error::InvalidLength {
+        kind: "float key payload",
+        actual: 8
+      })
+    ));
+    assert!(matches!(
+      key_datum_len(&raw),
+      Err(Error::InvalidLength {
+        kind: "float key payload",
+        actual: 8
+      })
+    ));
+  }
 }

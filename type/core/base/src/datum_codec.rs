@@ -122,7 +122,7 @@ pub fn encode_datum(value: Datum<'_>, out: &mut Vec<u8>) -> Result<()> {
     }
     Datum::Int1(v) => {
       out.push(TAG_I8);
-      out.push(v as u8);
+      out.push(v.to_le_bytes()[0]);
     }
     Datum::Uint1(v) => {
       out.push(TAG_U8);
@@ -280,6 +280,11 @@ fn encode_vector(value: &[f32], out: &mut Vec<u8>) -> Result<()> {
 /// Appends one tagged `numeric` datum to `out`.
 fn encode_numeric(value: &SqlDecimal, out: &mut Vec<u8>) {
   out.push(TAG_NUMERIC);
+  encode_numeric_payload(value, out);
+}
+
+/// Appends the compact scientific-notation `numeric` payload without a leading `TAG_NUMERIC`.
+pub fn encode_numeric_payload(value: &SqlDecimal, out: &mut Vec<u8>) {
   match value {
     SqlDecimal::NaN => out.push(NUMERIC_NAN),
     SqlDecimal::Infinity => out.push(NUMERIC_INF),
@@ -304,6 +309,58 @@ fn encode_numeric(value: &SqlDecimal, out: &mut Vec<u8>) {
       push_bytes(out, &mag);
     }
   }
+}
+
+/// Decodes one compact scientific-notation `numeric` payload without a leading `TAG_NUMERIC`.
+pub fn decode_numeric_payload(raw: &[u8]) -> Result<(SqlDecimal, usize)> {
+  let mut cursor = Cursor::new(raw);
+  let value = decode_numeric_body(&mut cursor)?;
+  Ok((value, cursor.pos))
+}
+
+fn decode_numeric_body(c: &mut Cursor<'_>) -> Result<SqlDecimal> {
+  let kind = c.u8().map_err(|_| Error::Codec("numeric kind"))?;
+  Ok(match kind {
+    NUMERIC_NAN => SqlDecimal::NaN,
+    NUMERIC_INF => SqlDecimal::Infinity,
+    NUMERIC_NEG_INF => SqlDecimal::NegInfinity,
+    NUMERIC_SMALL => {
+      let scale = i16::from(c.u8().map_err(|_| Error::Codec("numeric small scale"))?);
+      if scale > MAX_SMALL_SCALE {
+        return Err(Error::Codec("numeric small scale is invalid"));
+      }
+      let coef = c
+        .var_i128()
+        .map_err(|_| Error::Codec("numeric small coefficient"))?;
+      SqlDecimal::small(coef, scale)
+    }
+    NUMERIC_BIG => {
+      let sign = match c.u8().map_err(|_| Error::Codec("numeric sign"))? {
+        SIGN_ZERO => Sign::NoSign,
+        SIGN_MINUS => Sign::Minus,
+        SIGN_PLUS => Sign::Plus,
+        _ => return Err(Error::Codec("numeric sign is invalid")),
+      };
+      let scale = c.var_i64().map_err(|_| Error::Codec("numeric scale"))?;
+      let mag = c.bytes().map_err(|_| Error::Codec("numeric magnitude"))?;
+      match sign {
+        Sign::NoSign if !mag.is_empty() => {
+          return Err(Error::Codec("numeric zero sign with non-empty magnitude"));
+        }
+        Sign::Minus | Sign::Plus if mag.is_empty() || mag[0] == 0 => {
+          return Err(Error::Codec("numeric magnitude is non-canonical"));
+        }
+        _ => {}
+      }
+      let unscaled = BigInt::from_bytes_be(sign, mag);
+      let out = SqlDecimal::finite(BigDecimal::new(unscaled, scale));
+      if out.is_small() {
+        return Err(Error::Codec("non-canonical big numeric"));
+      }
+      out
+    }
+    _ => return Err(Error::Codec("unknown numeric kind")),
+  })
 }
 
 /// Decodes one tagged binary datum starting at `offset`, returning the value
@@ -492,51 +549,7 @@ fn decode_value(c: &mut Cursor<'_>) -> Result<OwnedDatum> {
       let net = decode_inet_bytes(&raw[..len]).ok_or(Error::Codec("inet prefix is invalid"))?;
       OwnedDatum::Inet(net)
     }
-    TAG_NUMERIC => {
-      let kind = c.u8().map_err(|_| Error::Codec("numeric kind"))?;
-      let numeric = match kind {
-        NUMERIC_NAN => SqlDecimal::NaN,
-        NUMERIC_INF => SqlDecimal::Infinity,
-        NUMERIC_NEG_INF => SqlDecimal::NegInfinity,
-        NUMERIC_SMALL => {
-          let scale = i16::from(c.u8().map_err(|_| Error::Codec("numeric small scale"))?);
-          if scale > MAX_SMALL_SCALE {
-            return Err(Error::Codec("numeric small scale is invalid"));
-          }
-          let coef = c
-            .var_i128()
-            .map_err(|_| Error::Codec("numeric small coefficient"))?;
-          SqlDecimal::small(coef, scale)
-        }
-        NUMERIC_BIG => {
-          let sign = match c.u8().map_err(|_| Error::Codec("numeric sign"))? {
-            SIGN_ZERO => Sign::NoSign,
-            SIGN_MINUS => Sign::Minus,
-            SIGN_PLUS => Sign::Plus,
-            _ => return Err(Error::Codec("numeric sign is invalid")),
-          };
-          let scale = c.var_i64().map_err(|_| Error::Codec("numeric scale"))?;
-          let mag = c.bytes().map_err(|_| Error::Codec("numeric magnitude"))?;
-          match sign {
-            Sign::NoSign if !mag.is_empty() => {
-              return Err(Error::Codec("numeric zero sign with non-empty magnitude"));
-            }
-            Sign::Minus | Sign::Plus if mag.is_empty() || mag[0] == 0 => {
-              return Err(Error::Codec("numeric magnitude is non-canonical"));
-            }
-            _ => {}
-          }
-          let unscaled = BigInt::from_bytes_be(sign, mag);
-          let out = SqlDecimal::finite(BigDecimal::new(unscaled, scale));
-          if out.is_small() {
-            return Err(Error::Codec("non-canonical big numeric"));
-          }
-          out
-        }
-        _ => return Err(Error::Codec("unknown numeric kind")),
-      };
-      OwnedDatum::Numeric(numeric)
-    }
+    TAG_NUMERIC => OwnedDatum::Numeric(decode_numeric_body(c)?),
     TAG_ARRAY => {
       let arr = SqlArray::from_raw_bytes(c.bytes()?.to_vec().into())
         .ok_or(Error::Codec("array is invalid"))?;

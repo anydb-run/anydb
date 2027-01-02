@@ -19,7 +19,8 @@ use core::{
 use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::{
-  ColId, Datum, MemReservation, OwnedDatum, PrefixRange, SPLITMIX_GAMMA, SqlArray, splitmix64,
+  ColId, Datum, MemReservation, OwnedDatum, PrefixRange, SPLITMIX_GAMMA, SqlArray, TextLane,
+  splitmix64,
 };
 use anydb_expr::{BinaryOp, EvalCtx, ExprId, ExprIr, ExprNode, cast_datum, eval_row};
 use anydb_index::Handle;

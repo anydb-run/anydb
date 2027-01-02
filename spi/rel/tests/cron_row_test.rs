@@ -219,12 +219,17 @@ fn cron_run_row_roundtrip_maps_states_and_results() -> Result<(), Box<dyn Error>
   assert_eq!(record.attempt, 2);
   assert_eq!(record.node_id, NodeId::new(11));
 
-  // Orphaned rows still owning a lease read back as in-flight attempts.
+  // Orphaned rows always map to Failed regardless of lease_until_ms.
   let mut orphaned_live = running.clone();
   orphaned_live.state = CRON_RUN_ORPHANED;
-  assert_eq!(row_to_run(&orphaned_live)?.status, CronRunStatus::Running);
+  assert_eq!(row_to_run(&orphaned_live)?.status, CronRunStatus::Failed);
   orphaned_live.lease_until_ms = 0;
   assert_eq!(row_to_run(&orphaned_live)?.status, CronRunStatus::Failed);
+
+  // Zero attempt must be rejected rather than silently rewritten to 1.
+  let mut zero_attempt = running.clone();
+  zero_attempt.attempt = 0;
+  assert!(row_to_run(&zero_attempt).is_err());
 
   let finished = CronRunRow {
     state: CRON_RUN_SUCCEEDED,
@@ -259,15 +264,124 @@ fn cron_run_row_roundtrip_maps_states_and_results() -> Result<(), Box<dyn Error>
 }
 
 #[test]
-fn corrupt_cron_action_header_is_rejected() {
-  let mut row = job_to_row_at(&job_meta(), None, 1, 10);
-  row.action[3] ^= 0xff;
-  let err: CronResult<CronJobMeta> = row_to_job(&row);
-  assert!(err.is_err());
+fn corrupt_cron_action_header_and_cross_column_drift_are_rejected() {
+  use anydb_spi_rel::CronWireAction;
+
+  let row = job_to_row_at(&job_meta(), None, 1, 10);
+  assert!(row.action.len() > anydb_spi_type::ANYFRAME_V1_HDR_LEN);
+
+  // Magic bit flip, truncated frame, trailing byte, and payload flip must all fail.
+  let mut bad_magic = row.clone();
+  bad_magic.action[3] ^= 0xff;
+  assert!(row_to_job(&bad_magic).is_err());
+
+  let mut truncated = row.clone();
+  truncated.action.pop();
+  assert!(row_to_job(&truncated).is_err());
+
+  let mut trailing = row.clone();
+  trailing.action.push(0);
+  assert!(row_to_job(&trailing).is_err());
+
+  let mut bad_body = row.clone();
+  let last = bad_body.action.len() - 1;
+  bad_body.action[last] ^= 0xff;
+  assert!(CronWireAction::decode(&bad_body.action).is_err());
+
+  // Cross-column drift between CronJobRow and CronWireAction must be rejected.
+  let mut bad_cmd = row.clone();
+  bad_cmd.command = String::from("SELECT 2");
+  assert!(row_to_job(&bad_cmd).is_err());
+
+  let mut bad_db = row.clone();
+  bad_db.db_name = String::from("other_db");
+  assert!(row_to_job(&bad_db).is_err());
+
+  let mut bad_user = row;
+  bad_user.username = String::from("bob");
+  assert!(row_to_job(&bad_user).is_err());
 
   // Zero identifiers cannot map back to a valid task or run contract.
   let record: CronResult<CronRunRecord> = row_to_run(&CronRunRow::default());
   assert!(record.is_err());
+}
+
+#[test]
+fn resource_and_tenant_reject_missing_or_null_not_null_cols() -> RelResult<()> {
+  use anydb_spi_rel::{RelErr, ResourceRow, SpiRowCodec, TenantRow, encode_spi_row};
+  use anydb_spi_type::{ColId, OwnedDatum, RowCodec};
+
+  let res_base = [
+    (ColId::new(1), OwnedDatum::Uint8(1)),
+    (ColId::new(2), OwnedDatum::Uint8(1)),
+    (ColId::new(3), OwnedDatum::Text(Box::from("pg"))),
+    (ColId::new(4), OwnedDatum::Uint2(1)),
+    (ColId::new(5), OwnedDatum::Text(Box::from("db1"))),
+    (ColId::new(6), OwnedDatum::Uint8(1)),
+    (ColId::new(7), OwnedDatum::Uint1(0)),
+    (ColId::new(8), OwnedDatum::Uint1(0)),
+    (ColId::new(9), OwnedDatum::Bytea(Box::from(&[][..]))),
+    (ColId::new(10), OwnedDatum::Uint8(100)),
+    (ColId::new(11), OwnedDatum::Null),
+  ];
+  let codec = SpiRowCodec;
+  let res_missing = encode_spi_row(&res_base)?;
+  let mut scratch = RowScratch::new();
+  let decoded_missing = codec
+    .decode_row(&[], &res_missing, &[], &mut scratch)
+    .map_err(|err| RelErr::TypeMismatch(err.to_string().into()))?;
+  assert!(ResourceRow::decode(&decoded_missing).is_err());
+
+  let mut res_null_cols = res_base.to_vec();
+  for id in 12..=15 {
+    res_null_cols.push((ColId::new(id), OwnedDatum::Null));
+  }
+  let res_null = encode_spi_row(&res_null_cols)?;
+  let decoded_null = codec
+    .decode_row(&[], &res_null, &[], &mut scratch)
+    .map_err(|err| RelErr::TypeMismatch(err.to_string().into()))?;
+  assert!(ResourceRow::decode(&decoded_null).is_err());
+
+  let tenant_arr = anydb_spi_rel::encode_u64_array(&[1]);
+  let ten_base = [
+    (ColId::new(1), OwnedDatum::Uint8(1)),
+    (ColId::new(2), OwnedDatum::Uint8(0)),
+    (ColId::new(3), OwnedDatum::Uint1(0)),
+    (
+      ColId::new(4),
+      OwnedDatum::Array(anydb_spi_rel::array_ref_from_bytes(&tenant_arr).to_owned_buf()),
+    ),
+    (ColId::new(5), OwnedDatum::Text(Box::from("root"))),
+    (ColId::new(6), OwnedDatum::Null),
+    (ColId::new(7), OwnedDatum::Bool(false)),
+    (ColId::new(8), OwnedDatum::Bool(false)),
+    (ColId::new(9), OwnedDatum::Bool(false)),
+    (ColId::new(10), OwnedDatum::Uint8(1)),
+    (ColId::new(11), OwnedDatum::Uint8(1000)),
+    (ColId::new(12), OwnedDatum::Uint4(10)),
+    (ColId::new(13), OwnedDatum::Uint4(10)),
+    (ColId::new(14), OwnedDatum::Uint8(1)),
+    (ColId::new(15), OwnedDatum::Uint8(0)),
+    (ColId::new(16), OwnedDatum::Bool(false)),
+    (ColId::new(17), OwnedDatum::Uint8(100)),
+    (ColId::new(18), OwnedDatum::Uint8(100)),
+  ];
+  let ten_missing = encode_spi_row(&ten_base)?;
+  let decoded_ten_missing = codec
+    .decode_row(&[], &ten_missing, &[], &mut scratch)
+    .map_err(|err| RelErr::TypeMismatch(err.to_string().into()))?;
+  assert!(TenantRow::decode(&decoded_ten_missing).is_err());
+
+  let mut ten_null_cols = ten_base.to_vec();
+  for id in 19..=22 {
+    ten_null_cols.push((ColId::new(id), OwnedDatum::Null));
+  }
+  let ten_null = encode_spi_row(&ten_null_cols)?;
+  let decoded_ten_null = codec
+    .decode_row(&[], &ten_null, &[], &mut scratch)
+    .map_err(|err| RelErr::TypeMismatch(err.to_string().into()))?;
+  assert!(TenantRow::decode(&decoded_ten_null).is_err());
+  Ok(())
 }
 
 #[test]

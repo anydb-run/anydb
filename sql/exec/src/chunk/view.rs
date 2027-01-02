@@ -128,9 +128,9 @@ impl ColumnView for DataChunk {
     self.col_li.get(col)?.text_lane()
   }
 
+  #[inline]
   fn bool_at(&self, col: usize, row: usize) -> Option<bool> {
-    let physical = DataChunk::physical_row(self, row)?;
-    self.col_li.get(col)?.bool_at(physical)
+    self.col_li.get(col)?.bool_at(row)
   }
 
   fn null_word_li(&self, col: usize) -> Option<&[u64]> {

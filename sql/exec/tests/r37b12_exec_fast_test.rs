@@ -9,8 +9,8 @@ use std::{cell::RefCell, env, error, fs, path::PathBuf, process, rc::Rc};
 
 use anydb_base::{OwnedDatum, SqlDecimal, TimeoutBudget};
 use anydb_exec::{
-  AggSpec, AggregateExec, BoundScalar, DataRow, EvalScratch, ExecContext, FilterExec,
-  HioSpillDevice, PhysExec, Predicate, ProjectExec, ScalarExpr, SlotValue, SpillManager,
+  AggSpec, AggregateExec, BoundScalar, DataRow, EvalScratch, ExecContext, FilterExec, HashJoinExec,
+  HioSpillDevice, JoinKind, PhysExec, Predicate, ProjectExec, ScalarExpr, SlotValue, SpillManager,
   ValuesExec,
 };
 use anydb_expr::{BinaryOp, ExprNode, FuncId};
@@ -427,6 +427,116 @@ fn int_fast_agg_i64_i32_date_nulls_sparse_and_spill() -> TestResult {
       dt_out[1],
       vec![OwnedDatum::Date(10001), OwnedDatum::Int8(5)]
     );
+    Ok::<(), Box<dyn error::Error>>(())
+  }))
+}
+
+#[test]
+fn gv6_99_residual_mapped_view_hash_join_over_decimal_date_text_and_bool() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(Box::pin(async {
+    // Probe: [join_k, dec, date, text, flag]; Build: [join_k, dec, date, flag].
+    // Combined join columns:
+    //   0: probe.k, 1: probe.dec, 2: probe.date, 3: probe.text, 4: probe.flag,
+    //   5: build.k, 6: build.dec, 7: build.date, 8: build.flag
+    // Combined non-contiguous residual columns trigger `ResidualMappedView` and
+    // require forwarding `physical_row`, `decimal64_lane`, `date_lane`, `text_lane`, `bool_at`.
+    let probe_ty = vec![
+      SqlType::Int4,
+      SqlType::Numeric,
+      SqlType::Date,
+      SqlType::Text,
+      SqlType::Bool,
+    ];
+    let build_ty = vec![
+      SqlType::Int4,
+      SqlType::Numeric,
+      SqlType::Date,
+      SqlType::Bool,
+    ];
+    let out_ty = vec![
+      SqlType::Int4,
+      SqlType::Numeric,
+      SqlType::Date,
+      SqlType::Text,
+      SqlType::Bool,
+      SqlType::Int4,
+      SqlType::Numeric,
+      SqlType::Date,
+      SqlType::Bool,
+    ];
+    let probe_rows = vec![
+      vec![
+        OwnedDatum::Int4(1),
+        dec(150, 2),
+        OwnedDatum::Date(20_000),
+        OwnedDatum::Text("ok".into()),
+        OwnedDatum::Bool(true),
+      ],
+      vec![
+        OwnedDatum::Int4(1),
+        dec(50, 2),
+        OwnedDatum::Date(20_000),
+        OwnedDatum::Text("ok".into()),
+        OwnedDatum::Bool(true),
+      ],
+      vec![
+        OwnedDatum::Int4(1),
+        dec(200, 2),
+        OwnedDatum::Date(19_999),
+        OwnedDatum::Text("ok".into()),
+        OwnedDatum::Bool(true),
+      ],
+      vec![
+        OwnedDatum::Int4(1),
+        dec(200, 2),
+        OwnedDatum::Date(20_005),
+        OwnedDatum::Text("ok".into()),
+        OwnedDatum::Bool(false),
+      ],
+      vec![
+        OwnedDatum::Int4(1),
+        dec(200, 2),
+        OwnedDatum::Date(20_005),
+        OwnedDatum::Text("no".into()),
+        OwnedDatum::Bool(true),
+      ],
+    ];
+    let build_rows = vec![vec![
+      OwnedDatum::Int4(1),
+      dec(100, 2),
+      OwnedDatum::Date(20_000),
+      OwnedDatum::Bool(true),
+    ]];
+
+    let residual = Predicate::And(vec![
+      Predicate::Gt(ScalarExpr::Col(1), ScalarExpr::Col(6)),
+      Predicate::Ge(ScalarExpr::Col(2), ScalarExpr::Col(7)),
+      Predicate::Eq(
+        ScalarExpr::Col(3),
+        ScalarExpr::Const(OwnedDatum::Text("ok".into())),
+      ),
+      Predicate::Eq(ScalarExpr::Col(4), ScalarExpr::Col(8)),
+    ]);
+
+    let mut join = PhysExec::HashJoin(Box::new(
+      HashJoinExec::new(
+        values(build_ty, build_rows),
+        values(probe_ty, probe_rows),
+        vec![ScalarExpr::Col(0)],
+        vec![ScalarExpr::Col(0)],
+        JoinKind::Inner,
+        out_ty,
+      )
+      .with_residual(residual),
+    ));
+
+    let out = collect_rows(&mut join).await?;
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0][1], dec(150, 2));
+    assert_eq!(out[0][2], OwnedDatum::Date(20_000));
+    assert_eq!(out[0][3], OwnedDatum::Text("ok".into()));
+    assert_eq!(out[0][4], OwnedDatum::Bool(true));
     Ok::<(), Box<dyn error::Error>>(())
   }))
 }

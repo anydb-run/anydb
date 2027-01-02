@@ -111,10 +111,10 @@ pub fn all_datum_ordered_groups() -> Vec<(&'static str, Vec<OwnedDatum>)> {
       vec![
         OwnedDatum::Float4(f32::NEG_INFINITY),
         OwnedDatum::Float4(-12.5),
-        OwnedDatum::Float4(-0.0),
         OwnedDatum::Float4(0.0),
         OwnedDatum::Float4(12.5),
         OwnedDatum::Float4(f32::INFINITY),
+        OwnedDatum::Float4(f32::NAN),
       ],
     ),
     (
@@ -122,10 +122,10 @@ pub fn all_datum_ordered_groups() -> Vec<(&'static str, Vec<OwnedDatum>)> {
       vec![
         OwnedDatum::Float8(f64::NEG_INFINITY),
         OwnedDatum::Float8(-12.5),
-        OwnedDatum::Float8(-0.0),
         OwnedDatum::Float8(0.0),
         OwnedDatum::Float8(12.5),
         OwnedDatum::Float8(f64::INFINITY),
+        OwnedDatum::Float8(f64::NAN),
       ],
     ),
     (
@@ -184,9 +184,10 @@ pub fn all_datum_ordered_groups() -> Vec<(&'static str, Vec<OwnedDatum>)> {
     (
       "TimeTz",
       vec![
-        OwnedDatum::TimeTz(100, -3600),
+        OwnedDatum::TimeTz(3_600_000_100, 3600),
         OwnedDatum::TimeTz(100, 0),
         OwnedDatum::TimeTz(200, 0),
+        OwnedDatum::TimeTz(100, -3600),
       ],
     ),
     (

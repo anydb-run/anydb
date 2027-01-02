@@ -134,6 +134,22 @@ impl ColumnView for ResidualJoinView<'_> {
     self.lane(col)?.f64_lane()
   }
 
+  fn decimal64_lane(&self, col: usize) -> Option<(&[i64], i16)> {
+    self.lane(col)?.decimal64_lane()
+  }
+
+  fn decimal128_lane(&self, col: usize) -> Option<(&[i128], i16)> {
+    self.lane(col)?.decimal128_lane()
+  }
+
+  fn date_lane(&self, col: usize) -> Option<&[i32]> {
+    self.lane(col)?.date_lane()
+  }
+
+  fn text_lane(&self, col: usize) -> Option<TextLane<'_>> {
+    self.lane(col)?.text_lane()
+  }
+
   fn bool_at(&self, col: usize, row: usize) -> Option<bool> {
     self.lane(col)?.bool_at(row)
   }
@@ -177,6 +193,10 @@ impl<V: ColumnView> ColumnView for ResidualMappedView<'_, V> {
     self.inner.is_null(self.map_col(col), row)
   }
 
+  fn physical_row(&self, row: usize) -> Option<usize> {
+    self.inner.physical_row(row)
+  }
+
   fn is_dense(&self) -> bool {
     self.inner.is_dense()
   }
@@ -195,6 +215,22 @@ impl<V: ColumnView> ColumnView for ResidualMappedView<'_, V> {
 
   fn f64_lane(&self, col: usize) -> Option<&[f64]> {
     self.inner.f64_lane(self.map_col(col))
+  }
+
+  fn decimal64_lane(&self, col: usize) -> Option<(&[i64], i16)> {
+    self.inner.decimal64_lane(self.map_col(col))
+  }
+
+  fn decimal128_lane(&self, col: usize) -> Option<(&[i128], i16)> {
+    self.inner.decimal128_lane(self.map_col(col))
+  }
+
+  fn date_lane(&self, col: usize) -> Option<&[i32]> {
+    self.inner.date_lane(self.map_col(col))
+  }
+
+  fn text_lane(&self, col: usize) -> Option<TextLane<'_>> {
+    self.inner.text_lane(self.map_col(col))
   }
 
   fn bool_at(&self, col: usize, row: usize) -> Option<bool> {

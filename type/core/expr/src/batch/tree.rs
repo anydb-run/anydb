@@ -374,8 +374,8 @@ fn load_column<'a, V: ColumnView>(
       let words = word_len(row_len);
       let mut bit_li = scratch.take_u64(words);
       bit_li.resize(words, 0);
-      for row in 0..row_len {
-        if !is_bit_set(&null_li, row) && view.bool_at(col, row)? {
+      for (row, &phys) in phys_li.iter().enumerate() {
+        if !is_bit_set(&null_li, row) && view.bool_at(col, phys)? {
           set_bit_idx(&mut bit_li, row);
         }
       }

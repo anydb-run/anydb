@@ -247,3 +247,68 @@ fn wide_numeric_falls_back_to_owned_lane() {
   .expect("chunk");
   assert_eq!(chunk.owned(0, 0), Some(OwnedDatum::Numeric(value)));
 }
+
+#[test]
+fn gv6_99_sparse_bool_eval_batch_mask_uses_physical_rows() {
+  // Select only physical rows 2 and 3 (`0b1100`): logical index 0 -> phys 2,
+  // logical index 1 -> phys 3. Double indirection would panic (`sel[2]` OOB).
+  let mut chunk = DataChunk::from_column(
+    vec![SqlType::Bool],
+    vec![vec![
+      OwnedDatum::Bool(true),
+      OwnedDatum::Bool(false),
+      OwnedDatum::Bool(false),
+      OwnedDatum::Bool(true),
+    ]],
+  )
+  .expect("bool chunk");
+  chunk.select_mask(&[0b1100]).expect("select_mask");
+  assert_eq!(chunk.row_len(), 2);
+
+  let ir = ExprIr::from_node_li(&[ExprNode::Column(0), ExprNode::Not(ExprId(0))]);
+  let mask = eval_batch_mask(&ir, ExprId(1), &chunk, &[])
+    .expect("eval_batch_mask")
+    .expect("vector path");
+  // phys 2 = false -> NOT false = true (logical row 0)
+  // phys 3 = true  -> NOT true  = false
+  assert_eq!(selected_rows(&mask, chunk.row_len()), vec![0]);
+
+  // Also check sparse bool column with NULLs (`[Some(true), Some(false), None, Some(true)]`).
+  let mut nullable_chunk = DataChunk::from_column(
+    vec![SqlType::Bool, SqlType::Int4],
+    vec![
+      vec![
+        OwnedDatum::Bool(false),
+        OwnedDatum::Bool(true),
+        OwnedDatum::Null,
+        OwnedDatum::Bool(true),
+      ],
+      vec![
+        OwnedDatum::Int4(10),
+        OwnedDatum::Int4(20),
+        OwnedDatum::Int4(30),
+        OwnedDatum::Int4(40),
+      ],
+    ],
+  )
+  .expect("nullable bool chunk");
+  nullable_chunk
+    .select_mask(&[0b1100])
+    .expect("select_mask nullable");
+  let ir_and = ExprIr::from_node_li(&[
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::Int4(35),
+    ExprNode::Binary {
+      op: BinaryOp::Gt,
+      left: ExprId(1),
+      right: ExprId(2),
+    },
+    ExprNode::And(ExprId(0), ExprId(3)),
+  ]);
+  let and_mask = eval_batch_mask(&ir_and, ExprId(4), &nullable_chunk, &[])
+    .expect("and_mask")
+    .expect("vector path");
+  // logical 0 -> phys 2 (NULL, 30) -> UNKNOWN; logical 1 -> phys 3 (true, 40 > 35) -> true.
+  assert_eq!(selected_rows(&and_mask, nullable_chunk.row_len()), vec![1]);
+}

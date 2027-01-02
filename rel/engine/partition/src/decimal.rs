@@ -9,7 +9,7 @@ use core::{
 
 use anydb_base::SqlDecimal;
 use anydb_hash::SipHash24;
-use anydb_tuple::encode_numeric_key_into;
+use anydb_tuple::{KeyBuf, encode_numeric_key_into, encode_small_numeric_key_into};
 
 use crate::{
   error::{Error, Result},
@@ -282,11 +282,7 @@ impl Ord for DecimalKey {
         DecimalRepr::Big {
           canonical_key: r, ..
         },
-      ) => {
-        let mut buf = [0_u8; SMALL_NUMERIC_KEY_MAX];
-        let len = encode_small_numeric_key(*l_m, *l_s, &mut buf);
-        buf[..len].cmp(r.as_slice())
-      }
+      ) => cmp_small_against_big_key(*l_m, *l_s, r.as_slice()),
       (
         DecimalRepr::Big {
           canonical_key: l, ..
@@ -295,76 +291,28 @@ impl Ord for DecimalKey {
           mantissa: r_m,
           scale: r_s,
         },
-      ) => {
-        let mut buf = [0_u8; SMALL_NUMERIC_KEY_MAX];
-        let len = encode_small_numeric_key(*r_m, *r_s, &mut buf);
-        l.as_slice().cmp(&buf[..len])
-      }
+      ) => cmp_small_against_big_key(*r_m, *r_s, l.as_slice()).reverse(),
       _ => self.0.tag().cmp(&other.0.tag()),
     }
   }
 }
 
-/// Rank bytes matching `anydb_tuple::decimal_key` (`encode_numeric_key_into`).
-const NUMERIC_KEY_NEGATIVE: u8 = 0x01;
-const NUMERIC_KEY_ZERO: u8 = 0x02;
-const NUMERIC_KEY_POSITIVE: u8 = 0x03;
-/// Maximum byte length of an encoded inline `i128` numeric key (`1 + 8 + 40 + 1`).
-const SMALL_NUMERIC_KEY_MAX: usize = 50;
-
-/// Encodes `(mantissa, scale)` into the exact `encode_numeric_key_into` byte
-/// order on the stack so `Small` vs `Big` comparison never allocates or loses
-/// large `u32` scales.
-fn encode_small_numeric_key(
-  mantissa: i128,
-  scale: u32,
-  out: &mut [u8; SMALL_NUMERIC_KEY_MAX],
-) -> usize {
-  if mantissa == 0 {
-    out[0] = NUMERIC_KEY_ZERO;
-    return 1;
-  }
-  let mut digits = [0_u8; 40];
-  let mut pos = digits.len();
-  let mut mag = mantissa.unsigned_abs();
-  loop {
-    pos -= 1;
-    let Ok(rem) = u8::try_from(mag % 10) else {
-      break;
-    };
-    digits[pos] = b'0' + rem;
-    mag /= 10;
-    if mag == 0 {
-      break;
+/// Compares one inline `(mantissa, scale)` against an already Base-100 BCD
+/// encoded `Big` key without heap allocation (`KeyBuf` inline capacity 64 > max
+/// 30-byte `i128` Base-100 key).
+fn cmp_small_against_big_key(mantissa: i128, scale: u32, big_key: &[u8]) -> Ordering {
+  let mut buf = KeyBuf::new();
+  match encode_small_numeric_key_into(mantissa, scale, &mut buf) {
+    Ok(()) => buf.as_slice().cmp(big_key),
+    // Unreachable for `(i128, u32)`: scale fits in `u32` and pairs <= 20.
+    Err(_err) => {
+      if mantissa < 0 {
+        Ordering::Less
+      } else {
+        Ordering::Greater
+      }
     }
   }
-  let digit_cnt = digits.len() - pos;
-  let Ok(digit_cnt_i64) = i64::try_from(digit_cnt) else {
-    return 0;
-  };
-  let exponent = digit_cnt_i64 - i64::from(scale);
-  let mut end = digits.len();
-  while end > pos + 1 && digits[end - 1] == b'0' {
-    end -= 1;
-  }
-  let sig_len = end - pos;
-  let negative = mantissa < 0;
-  out[0] = if negative {
-    NUMERIC_KEY_NEGATIVE
-  } else {
-    NUMERIC_KEY_POSITIVE
-  };
-  let exp_bytes = (exponent.cast_unsigned() ^ (1_u64 << 63)).to_be_bytes();
-  out[1..9].copy_from_slice(&exp_bytes);
-  out[9..9 + sig_len].copy_from_slice(&digits[pos..end]);
-  let total = 10 + sig_len;
-  out[9 + sig_len] = 0;
-  if negative {
-    for byte in &mut out[1..total] {
-      *byte = !*byte;
-    }
-  }
-  total
 }
 
 /// Largest power of ten whose value still fits in `i128`.

@@ -120,14 +120,6 @@ pub fn col_u32(row: &DecodedRow<'_>, col_id: u32, name: &str) -> RelResult<u32> 
   }
 }
 
-pub fn col_u32_or_zero(row: &DecodedRow<'_>, col_id: u32, name: &str) -> RelResult<u32> {
-  match row.get(ColId::new(col_id)) {
-    None | Some(Datum::Null) => Ok(0),
-    Some(Datum::Uint4(val)) => Ok(val),
-    Some(_) => Err(mismatch_col(name)),
-  }
-}
-
 pub fn col_u16(row: &DecodedRow<'_>, col_id: u32, name: &str) -> RelResult<u16> {
   match row
     .get(ColId::new(col_id))
@@ -138,14 +130,6 @@ pub fn col_u16(row: &DecodedRow<'_>, col_id: u32, name: &str) -> RelResult<u16> 
   }
 }
 
-pub fn col_u16_or_zero(row: &DecodedRow<'_>, col_id: u32, name: &str) -> RelResult<u16> {
-  match row.get(ColId::new(col_id)) {
-    None | Some(Datum::Null) => Ok(0),
-    Some(Datum::Uint2(val)) => Ok(val),
-    Some(_) => Err(mismatch_col(name)),
-  }
-}
-
 pub fn col_u8(row: &DecodedRow<'_>, col_id: u32, name: &str) -> RelResult<u8> {
   match row
     .get(ColId::new(col_id))
@@ -153,14 +137,6 @@ pub fn col_u8(row: &DecodedRow<'_>, col_id: u32, name: &str) -> RelResult<u8> {
   {
     Datum::Uint1(val) => Ok(val),
     _ => Err(mismatch_col(name)),
-  }
-}
-
-pub fn col_u8_or_zero(row: &DecodedRow<'_>, col_id: u32, name: &str) -> RelResult<u8> {
-  match row.get(ColId::new(col_id)) {
-    None | Some(Datum::Null) => Ok(0),
-    Some(Datum::Uint1(val)) => Ok(val),
-    Some(_) => Err(mismatch_col(name)),
   }
 }
 

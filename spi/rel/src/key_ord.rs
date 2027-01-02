@@ -1,10 +1,14 @@
 //! Authoritative `ordkey`-backed order-preserving datum key encoder for `anydb_spi_rel`.
 
-use anydb_spi_type::{Datum, InetAddr, OwnedDatum};
+use anydb_spi_type::{Datum, InetAddr, OwnedDatum, encode_date_wire, timetz_utc};
+use icode::varint::decode_var_u64;
 use ordkey::{
-  encode_bytes, encode_f32_arr, encode_f64_arr, encode_i8_arr, encode_i16_arr, encode_i32_arr,
-  encode_i64_arr, encode_i128_arr, encode_u8_arr, encode_u16_arr, encode_u32_arr, encode_u64_arr,
-  encode_u128_arr,
+  NUMERIC_KEY_INFINITY, NUMERIC_KEY_NAN, NUMERIC_KEY_NEG_INFINITY, encode_bytes,
+  encode_bytes_prefix, encode_bytes_term, encode_decimal_ascii_base100,
+  encode_decimal_i128_base100, encode_f32_arr, encode_f64_arr, encode_i8_arr, encode_i16_arr,
+  encode_i32_arr, encode_i32_desc_arr, encode_i64_arr, encode_i128_arr, encode_u8_arr,
+  encode_u16_arr, encode_u32_arr, encode_u64_arr, encode_u128_arr, encoded_bytes_len,
+  encoded_bytes_prefix_len,
 };
 
 use crate::error::{RelErr, RelResult};
@@ -18,6 +22,9 @@ const DIGIT_PER_WORD: usize = 9;
 const WORD_BUF_LEN: usize = 9;
 const WORD_SIZE: usize = 4;
 const WORD_MAX: u32 = 999_999_999;
+const MAX_INLINE_DECIMAL_PRECISION: u8 = 38;
+const ORDER_BATCH_ELEM: usize = 64;
+const F32_LEN: usize = 4;
 const DIG_TO_BYTE: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
 const TEN_POW: [u32; 10] = [
   1,
@@ -174,15 +181,15 @@ pub fn encode_inet_ord(addr: InetAddr, out: &mut Vec<u8>) -> RelResult<()> {
 pub fn encode_decimal_ord(raw: &[u8], out: &mut Vec<u8>) -> RelResult<()> {
   match raw {
     [DECIMAL_NEG_INFINITY] => {
-      out.push(0x00);
+      out.push(NUMERIC_KEY_NEG_INFINITY);
       Ok(())
     }
     [DECIMAL_INFINITY] => {
-      out.push(0x04);
+      out.push(NUMERIC_KEY_INFINITY);
       Ok(())
     }
     [DECIMAL_NAN] => {
-      out.push(0x05);
+      out.push(NUMERIC_KEY_NAN);
       Ok(())
     }
     [DECIMAL_EXTENDED, rest @ ..] => encode_extended_numeric_ord(rest, out),
@@ -240,11 +247,25 @@ pub fn encode_spi_datum_ord(datum: Datum<'_>, out: &mut Vec<u8>) -> RelResult<()
     }
     Datum::Float4(v) => {
       out.push(KeyTag::Float4 as u8);
-      out.extend_from_slice(&encode_f32_arr(v));
+      let canonical = if v.is_nan() {
+        f32::NAN
+      } else if v == 0.0 {
+        0.0_f32
+      } else {
+        v
+      };
+      out.extend_from_slice(&encode_f32_arr(canonical));
     }
     Datum::Float8(v) => {
       out.push(KeyTag::Float8 as u8);
-      out.extend_from_slice(&encode_f64_arr(v));
+      let canonical = if v.is_nan() {
+        f64::NAN
+      } else if v == 0.0 {
+        0.0_f64
+      } else {
+        v
+      };
+      out.extend_from_slice(&encode_f64_arr(canonical));
     }
     Datum::Text(v) => {
       out.push(KeyTag::Text as u8);
@@ -272,7 +293,7 @@ pub fn encode_spi_datum_ord(datum: Datum<'_>, out: &mut Vec<u8>) -> RelResult<()
     }
     Datum::Date(v) => {
       out.push(KeyTag::Date as u8);
-      out.extend_from_slice(&encode_i32_arr(v));
+      out.extend_from_slice(&encode_i64_arr(encode_date_wire(v)));
     }
     Datum::Time(v) => {
       out.push(KeyTag::Time as u8);
@@ -280,14 +301,12 @@ pub fn encode_spi_datum_ord(datum: Datum<'_>, out: &mut Vec<u8>) -> RelResult<()
     }
     Datum::TimeTz(v, off) => {
       out.push(KeyTag::TimeTz as u8);
-      out.extend_from_slice(&encode_i64_arr(v));
-      out.extend_from_slice(&encode_i32_arr(off));
+      out.extend_from_slice(&encode_i128_arr(timetz_utc(v, off)));
+      out.extend_from_slice(&encode_i32_desc_arr(off));
     }
     Datum::Interval(v) => {
       out.push(KeyTag::Interval as u8);
-      out.extend_from_slice(&encode_i32_arr(v.month));
-      out.extend_from_slice(&encode_i32_arr(v.day));
-      out.extend_from_slice(&encode_i64_arr(v.micro));
+      out.extend_from_slice(&encode_i128_arr(v.cmp_micro()));
     }
     Datum::Vector(v) => {
       encode_vector_ord(v, out)?;
@@ -354,44 +373,43 @@ fn encode_vector_ord(vec: &[f32], out: &mut Vec<u8>) -> RelResult<()> {
     }
   }
   out.push(KeyTag::Vector as u8);
-  let mut order_buf = Vec::with_capacity(vec.len() * 4);
-  for &elem in vec {
-    let canonical = if elem == 0.0 { 0.0_f32 } else { elem };
-    order_buf.extend_from_slice(&encode_f32_arr(canonical));
-  }
-  encode_bytes(&order_buf, out);
-  out.reserve(vec.len() * 4);
-  for &elem in vec {
-    let canonical = if elem == 0.0 { 0.0_f32 } else { elem };
-    out.extend_from_slice(&canonical.to_le_bytes());
+  let mut stack_buf = [0_u8; ORDER_BATCH_ELEM * F32_LEN];
+  if vec.len() <= ORDER_BATCH_ELEM {
+    for (dst, &elem) in stack_buf.as_chunks_mut::<F32_LEN>().0.iter_mut().zip(vec) {
+      let canonical = if elem == 0.0 { 0.0_f32 } else { elem };
+      dst.copy_from_slice(&encode_f32_arr(canonical));
+    }
+    let used = vec.len() * F32_LEN;
+    let order_bytes = &stack_buf[..used];
+    out.reserve(encoded_bytes_len(order_bytes));
+    encode_bytes(order_bytes, out);
+  } else {
+    let mut order_len = 2_usize;
+    for group in vec.chunks(ORDER_BATCH_ELEM) {
+      for (dst, &elem) in stack_buf.as_chunks_mut::<F32_LEN>().0.iter_mut().zip(group) {
+        let canonical = if elem == 0.0 { 0.0_f32 } else { elem };
+        dst.copy_from_slice(&encode_f32_arr(canonical));
+      }
+      let used = group.len() * F32_LEN;
+      order_len += encoded_bytes_prefix_len(&stack_buf[..used]);
+    }
+    out.reserve(order_len);
+    for group in vec.chunks(ORDER_BATCH_ELEM) {
+      for (dst, &elem) in stack_buf.as_chunks_mut::<F32_LEN>().0.iter_mut().zip(group) {
+        let canonical = if elem == 0.0 { 0.0_f32 } else { elem };
+        dst.copy_from_slice(&encode_f32_arr(canonical));
+      }
+      let used = group.len() * F32_LEN;
+      encode_bytes_prefix(&stack_buf[..used], out);
+    }
+    encode_bytes_term(out);
   }
   Ok(())
 }
 
 fn encode_extended_numeric_ord(rest: &[u8], out: &mut Vec<u8>) -> RelResult<()> {
-  let mut len = 0_u64;
-  let mut used = 0_usize;
-  let mut shift = 0_u32;
-  loop {
-    let &byte = rest
-      .get(used)
-      .ok_or_else(|| RelErr::TypeMismatch(Box::from("invalid decimal varint")))?;
-    if used > 0 && byte == 0 {
-      return Err(RelErr::TypeMismatch(Box::from("overlong decimal varint")));
-    }
-    if shift == 63 && byte > 1 {
-      return Err(RelErr::TypeMismatch(Box::from("decimal varint overflow")));
-    }
-    used += 1;
-    len |= u64::from(byte & 0x7F) << shift;
-    if byte & 0x80 == 0 {
-      break;
-    }
-    shift += 7;
-    if shift >= 64 {
-      return Err(RelErr::TypeMismatch(Box::from("invalid decimal varint")));
-    }
-  }
+  let (len, used) = decode_var_u64(rest)
+    .map_err(|_| RelErr::TypeMismatch(Box::from("invalid or non-canonical decimal varint")))?;
   let len =
     usize::try_from(len).map_err(|_| RelErr::TypeMismatch(Box::from("invalid decimal length")))?;
   if used.checked_add(len) != Some(rest.len()) {
@@ -408,13 +426,11 @@ fn encode_extended_numeric_ord(rest: &[u8], out: &mut Vec<u8>) -> RelResult<()> 
     Some(dot) => (&body[..dot], &body[dot + 1..]),
     None => (body, &[][..]),
   };
-  if int_digits.is_empty()
-    || !int_digits.iter().all(u8::is_ascii_digit)
-    || !frac_digits.iter().all(u8::is_ascii_digit)
-  {
+  if int_digits.is_empty() {
     return Err(RelErr::TypeMismatch(Box::from("invalid decimal text")));
   }
-  emit_normalized_decimal_key(negative, int_digits, frac_digits, out)
+  encode_decimal_ascii_base100(negative, int_digits, frac_digits, out)
+    .map_err(|_| RelErr::TypeMismatch(Box::from("invalid decimal text or exponent")))
 }
 
 fn encode_compact_numeric_ord(raw: &[u8], out: &mut Vec<u8>) -> RelResult<()> {
@@ -441,11 +457,51 @@ fn encode_compact_numeric_ord(raw: &[u8], out: &mut Vec<u8>) -> RelResult<()> {
   }
   let negative = payload[0] & 0x80 == 0;
   let mask = if negative { u32::MAX } else { 0 };
-  let mut digits = [b'0'; DECIMAL_MAX_PRECISION as usize];
-  let mut len = 0_usize;
   let mut cursor = 0_usize;
   let mut first = true;
 
+  if precision <= MAX_INLINE_DECIMAL_PRECISION {
+    let mut coef = 0_u128;
+    if int_left > 0 {
+      let val = read_dec_word(payload, &mut cursor, DIG_TO_BYTE[int_left], &mut first)? ^ mask;
+      if val >= TEN_POW[int_left] {
+        return Err(RelErr::TypeMismatch(Box::from("invalid decimal digit")));
+      }
+      coef = coef * u128::from(TEN_POW[int_left]) + u128::from(val);
+    }
+    for _ in 0..int_word {
+      let val = read_dec_word(payload, &mut cursor, WORD_SIZE, &mut first)? ^ mask;
+      if val > WORD_MAX {
+        return Err(RelErr::TypeMismatch(Box::from("invalid decimal word")));
+      }
+      coef = coef * u128::from(TEN_POW[DIGIT_PER_WORD]) + u128::from(val);
+    }
+    for _ in 0..frac_word {
+      let val = read_dec_word(payload, &mut cursor, WORD_SIZE, &mut first)? ^ mask;
+      if val > WORD_MAX {
+        return Err(RelErr::TypeMismatch(Box::from("invalid decimal word")));
+      }
+      coef = coef * u128::from(TEN_POW[DIGIT_PER_WORD]) + u128::from(val);
+    }
+    if frac_left > 0 {
+      let val = read_dec_word(payload, &mut cursor, DIG_TO_BYTE[frac_left], &mut first)? ^ mask;
+      if val
+        .checked_mul(TEN_POW[DIGIT_PER_WORD - frac_left])
+        .is_none_or(|scaled| scaled > WORD_MAX)
+      {
+        return Err(RelErr::TypeMismatch(Box::from("invalid decimal digit")));
+      }
+      coef = coef * u128::from(TEN_POW[frac_left]) + u128::from(val);
+    }
+    let signed = i128::try_from(coef)
+      .map(|mag| if negative { -mag } else { mag })
+      .map_err(|_| RelErr::TypeMismatch(Box::from("decimal magnitude overflow")))?;
+    return encode_decimal_i128_base100(signed, i64::from(fraction), out)
+      .map_err(|_| RelErr::TypeMismatch(Box::from("numeric exponent overflow")));
+  }
+
+  let mut digits = [b'0'; DECIMAL_MAX_PRECISION as usize];
+  let mut len = 0_usize;
   if int_left > 0 {
     let val = read_dec_word(payload, &mut cursor, DIG_TO_BYTE[int_left], &mut first)? ^ mask;
     if val >= TEN_POW[int_left] {
@@ -477,52 +533,8 @@ fn encode_compact_numeric_ord(raw: &[u8], out: &mut Vec<u8>) -> RelResult<()> {
     }
     push_dec_digits(&mut digits, &mut len, val, frac_left)?;
   }
-  emit_normalized_decimal_key(negative, &digits[..int_cnt], &digits[int_cnt..len], out)
-}
-
-fn emit_normalized_decimal_key(
-  negative: bool,
-  int_digits: &[u8],
-  frac_digits: &[u8],
-  out: &mut Vec<u8>,
-) -> RelResult<()> {
-  let (exponent, trimmed_int, trimmed_frac) =
-    if let Some(idx) = int_digits.iter().position(|d| *d != b'0') {
-      let exp = i64::try_from(int_digits.len() - idx)
-        .map_err(|_| RelErr::TypeMismatch(Box::from("numeric exponent overflow")))?;
-      (exp, &int_digits[idx..], frac_digits)
-    } else if let Some(idx) = frac_digits.iter().position(|d| *d != b'0') {
-      let neg_idx = i64::try_from(idx)
-        .map_err(|_| RelErr::TypeMismatch(Box::from("numeric exponent overflow")))?;
-      (-neg_idx, &[][..], &frac_digits[idx..])
-    } else {
-      out.push(0x02);
-      return Ok(());
-    };
-
-  let mut frac_end = trimmed_frac.len();
-  while frac_end > 0 && trimmed_frac[frac_end - 1] == b'0' {
-    frac_end -= 1;
-  }
-  let mut int_end = trimmed_int.len();
-  if frac_end == 0 {
-    while int_end > 1 && trimmed_int[int_end - 1] == b'0' {
-      int_end -= 1;
-    }
-  }
-
-  out.push(if negative { 0x01 } else { 0x03 });
-  let body_start = out.len();
-  out.extend_from_slice(&encode_i64_arr(exponent));
-  out.extend_from_slice(&trimmed_int[..int_end]);
-  out.extend_from_slice(&trimmed_frac[..frac_end]);
-  out.push(0);
-  if negative {
-    for b in &mut out[body_start..] {
-      *b = !*b;
-    }
-  }
-  Ok(())
+  encode_decimal_ascii_base100(negative, &digits[..int_cnt], &digits[int_cnt..len], out)
+    .map_err(|_| RelErr::TypeMismatch(Box::from("numeric exponent overflow")))
 }
 
 fn read_dec_word(raw: &[u8], cursor: &mut usize, size: usize, first: &mut bool) -> RelResult<u32> {

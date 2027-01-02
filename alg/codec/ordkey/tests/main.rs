@@ -556,3 +556,103 @@ fn invert_copy_large_simd_boundaries_match_scalar() {
     }
   }
 }
+
+#[test]
+fn base100_decimal_key_parity_and_order() {
+  use ordkey::{
+    NUMERIC_KEY_NEGATIVE, NUMERIC_KEY_POSITIVE, NUMERIC_KEY_ZERO, emit_base100_pairs,
+    encode_decimal_ascii_base100, encode_decimal_i128_base100,
+  };
+
+  let mut z1 = Vec::new();
+  let mut z2 = Vec::new();
+  encode_decimal_i128_base100(0, 5, &mut z1).unwrap();
+  encode_decimal_ascii_base100(true, b"000", b"0000", &mut z2).unwrap();
+  assert_eq!(z1, vec![NUMERIC_KEY_ZERO]);
+  assert_eq!(z1, z2);
+
+  // `1.5 == 1.50` across i128, ascii, and raw pairs: 0.01 50 * 100^1.
+  let mut a1 = Vec::new();
+  let mut a2 = Vec::new();
+  let mut a3 = Vec::new();
+  encode_decimal_i128_base100(15, 1, &mut a1).unwrap();
+  encode_decimal_i128_base100(150, 2, &mut a2).unwrap();
+  encode_decimal_ascii_base100(false, b"01", b"500", &mut a3).unwrap();
+  assert_eq!(a1, a2);
+  assert_eq!(a1, a3);
+  assert_eq!(
+    a1,
+    vec![NUMERIC_KEY_POSITIVE, 0x80, 0, 0, 0, 0, 0, 0, 1, 2, 51, 0]
+  );
+
+  // Compare i128 and ASCII outputs across negative, fractional, and large scales.
+  type Base100Case<'a> = (i128, i64, bool, &'a [u8], &'a [u8]);
+  let samples: &[Base100Case<'_>] = &[
+    (-1000, 0, true, b"1000", b""),
+    (-100, 0, true, b"100", b""),
+    (-15, 1, true, b"1", b"5"),
+    (-1, 0, true, b"1", b""),
+    (-5, 1, true, b"0", b"5"),
+    (-5, 2, true, b"0", b"05"),
+    (-5, 3, true, b"0", b"005"),
+    (0, 0, false, b"0", b""),
+    (5, 3, false, b"0", b"005"),
+    (5, 2, false, b"0", b"05"),
+    (5, 1, false, b"0", b"5"),
+    (1, 0, false, b"1", b""),
+    (15, 1, false, b"1", b"5"),
+    (100, 0, false, b"100", b""),
+    (100_001, 3, false, b"100", b"001"),
+    (1000, 0, false, b"1000", b""),
+    (1, -4, false, b"10000", b""),
+  ];
+  let mut keys = Vec::new();
+  for &(coef, scale, neg, int_d, frac_d) in samples {
+    let mut k_i128 = Vec::new();
+    let mut k_ascii = Vec::new();
+    encode_decimal_i128_base100(coef, scale, &mut k_i128).unwrap();
+    encode_decimal_ascii_base100(neg, int_d, frac_d, &mut k_ascii).unwrap();
+    assert_eq!(k_i128, k_ascii, "coef={coef} scale={scale}");
+    keys.push(k_i128);
+  }
+  for pair in keys.windows(2) {
+    assert!(pair[0] < pair[1], "{pair:?}");
+  }
+
+  let mut eq_neg_scale = Vec::new();
+  encode_decimal_i128_base100(1, -3, &mut eq_neg_scale).unwrap();
+  assert_eq!(eq_neg_scale, keys[samples.len() - 2]);
+
+  let mut neg_half = Vec::new();
+  emit_base100_pairs(true, 0, &[50], &mut neg_half).unwrap();
+  assert_eq!(
+    neg_half,
+    vec![
+      NUMERIC_KEY_NEGATIVE,
+      0x7F,
+      0xFF,
+      0xFF,
+      0xFF,
+      0xFF,
+      0xFF,
+      0xFF,
+      0xFF,
+      !51_u8,
+      0xFF
+    ]
+  );
+
+  // Reject invalid Base-100 pairs and non-digit ASCII inputs.
+  assert_eq!(
+    emit_base100_pairs(false, 1, &[100], &mut Vec::new()),
+    Err(Error::InvalidNumeric)
+  );
+  assert_eq!(
+    encode_decimal_ascii_base100(false, b"12a", b"", &mut Vec::new()),
+    Err(Error::InvalidNumeric)
+  );
+  assert_eq!(
+    encode_decimal_i128_base100(1, i64::MIN, &mut Vec::new()),
+    Err(Error::NumericExponent)
+  );
+}

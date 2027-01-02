@@ -38,6 +38,18 @@ const VAR_UINT_TAG: u8 = 0x09;
 const VECTOR_FLOAT32_TAG: u8 = 0x14;
 /// Order-preserving comparable `VectorFloat32` key payload.
 const VECTOR_KEY_TAG: u8 = 0x15;
+/// Bit pattern of `-0.0_f64`, rejected in comparable float keys.
+const NEG_ZERO_F64_BITS: u64 = (-0.0_f64).to_bits();
+/// Canonical positive quiet `NaN` bit pattern emitted by `encode_key`.
+const CANONICAL_NAN_F64_BITS: u64 = f64::NAN.to_bits();
+
+/// Returns whether `value` uses the canonical float key bit pattern (`+0.0`
+/// rather than `-0.0`, and canonical positive quiet `NaN`).
+#[inline]
+fn is_canonical_key_f64(value: f64) -> bool {
+  value.to_bits() != NEG_ZERO_F64_BITS
+    && (!value.is_nan() || value.to_bits() == CANONICAL_NAN_F64_BITS)
+}
 /// One decoded scalar. Bytes hold the logical string without key padding.
 #[derive(Debug, Clone, PartialEq)]
 pub enum KeyDatum<'a> {
@@ -84,7 +96,7 @@ fn encode<B: TupleBuf>(value: &KeyDatum<'_>, comparable: bool, out: &mut B) -> R
       } else {
         out.push(COMPACT_BYTEA_TAG);
         let mut buf = [0_u8; MAX_VARINT_LEN];
-        out.extend_from_slice(encode_var_i64(raw.len() as i64, &mut buf));
+        out.extend_from_slice(encode_var_u64(raw.len() as u64, &mut buf));
         out.extend_from_slice(raw);
       }
     }
@@ -133,7 +145,7 @@ fn encode<B: TupleBuf>(value: &KeyDatum<'_>, comparable: bool, out: &mut B) -> R
 
 /// Validates a `COMPACT_BYTEA_TAG` payload and returns `(slice, total_width)`.
 fn compact_bytea_slice(rest: &[u8]) -> Result<(&[u8], usize)> {
-  let (len, prefix_len) = decode_var_i64(rest).map_err(|_| Error::VarInt)?;
+  let (len, prefix_len) = decode_var_u64(rest).map_err(|_| Error::VarInt)?;
   let len = usize::try_from(len).map_err(|_| Error::InvalidLength {
     kind: "compact bytes",
     actual: rest.len(),
@@ -190,7 +202,14 @@ fn decode<'a, const KEY: bool>(data: &mut &'a [u8]) -> Result<KeyDatum<'a>> {
       let bytes = rest
         .first_chunk()
         .ok_or(Error::UnexpectedEof("float datum"))?;
-      (KeyDatum::Float(decode_f64_arr(*bytes)), 8)
+      let value = decode_f64_arr(*bytes);
+      if KEY && !is_canonical_key_f64(value) {
+        return Err(Error::InvalidLength {
+          kind: "float key payload",
+          actual: 8,
+        });
+      }
+      (KeyDatum::Float(value), 8)
     }
     VAR_INT_TAG if !KEY => {
       let (value, used) = decode_var_i64(rest).map_err(|_| Error::VarInt)?;
@@ -250,8 +269,14 @@ fn datum_len<const KEY: bool>(raw: &[u8]) -> Result<usize> {
       8
     }
     FLOAT_TAG => {
-      if rest.len() < 8 {
-        return Err(Error::UnexpectedEof("fixed-width datum"));
+      let bytes = rest
+        .first_chunk::<8>()
+        .ok_or(Error::UnexpectedEof("fixed-width datum"))?;
+      if KEY && !is_canonical_key_f64(decode_f64_arr(*bytes)) {
+        return Err(Error::InvalidLength {
+          kind: "float key payload",
+          actual: 8,
+        });
       }
       8
     }

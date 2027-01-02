@@ -587,31 +587,6 @@ fn s13_r03_validators_outbox_alloc_and_insert_grant() {
 
 #[test]
 fn gv1_01_cron_wire_action_evolution_roundtrip() {
-  #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-  #[icode(default)]
-  struct CronEngineCmdPayloadV2 {
-    engine_kind: u8,
-    db_name: String,
-    username: String,
-    cmd: String,
-    timeout_ms: u32,
-  }
-
-  #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-  #[icode(default)]
-  struct CronWorkerFnPayloadV2 {
-    target: String,
-    payload: Vec<u8>,
-    priority: u8,
-  }
-
-  #[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
-  #[icode(extensible)]
-  enum CronWireActionV2 {
-    EngineCmd(CronEngineCmdPayloadV2),
-    WorkerFn(CronWorkerFnPayloadV2),
-    Ping(u64),
-  }
   let db_v1 = CronWireAction::EngineCmd(CronEngineCmdPayload {
     engine_kind: 1,
     db_name: "app".into(),
@@ -619,55 +594,30 @@ fn gv1_01_cron_wire_action_evolution_roundtrip() {
     cmd: "SELECT 1".into(),
   });
   let db_raw = db_v1.encode();
-  let decoded_db_v2: CronWireActionV2 = icode::decode(&db_raw[4..]).unwrap();
-  assert_eq!(
-    decoded_db_v2,
-    CronWireActionV2::EngineCmd(CronEngineCmdPayloadV2 {
-      engine_kind: 1,
-      db_name: "app".into(),
-      username: "postgres".into(),
-      cmd: "SELECT 1".into(),
-      timeout_ms: 0,
-    })
-  );
+  assert!(db_raw.starts_with(b"CRA\x01") && db_raw.len() > 24);
+  assert_eq!(CronWireAction::decode(&db_raw).unwrap(), db_v1);
+
   let worker_v1 = CronWireAction::WorkerFn(CronWorkerFnPayload {
     target: "ops/scan".into(),
     payload: vec![7, 8, 9],
   });
   let worker_raw = worker_v1.encode();
-  let decoded_worker_v2: CronWireActionV2 = icode::decode(&worker_raw[4..]).unwrap();
-  assert_eq!(
-    decoded_worker_v2,
-    CronWireActionV2::WorkerFn(CronWorkerFnPayloadV2 {
-      target: "ops/scan".into(),
-      payload: vec![7, 8, 9],
-      priority: 0,
-    })
-  );
-  let mut db_v2_wire = Vec::from(&db_raw[..4]);
-  db_v2_wire.extend_from_slice(&icode::encode(&CronWireActionV2::EngineCmd(
-    CronEngineCmdPayloadV2 {
-      engine_kind: 1,
-      db_name: "app".into(),
-      username: "postgres".into(),
-      cmd: "SELECT 1".into(),
-      timeout_ms: 500,
-    },
-  )));
-  assert_eq!(CronWireAction::decode(&db_v2_wire).unwrap(), db_v1);
+  assert!(worker_raw.starts_with(b"CRA\x01") && worker_raw.len() > 24);
+  assert_eq!(CronWireAction::decode(&worker_raw).unwrap(), worker_v1);
 
-  let mut worker_v2_wire = Vec::from(&db_raw[..4]);
-  worker_v2_wire.extend_from_slice(&icode::encode(&CronWireActionV2::WorkerFn(
-    CronWorkerFnPayloadV2 {
-      target: "ops/scan".into(),
-      payload: vec![7, 8, 9],
-      priority: 5,
-    },
-  )));
-  assert_eq!(CronWireAction::decode(&worker_v2_wire).unwrap(), worker_v1);
-  let mut unknown_v2_wire = Vec::from(&db_raw[..4]);
-  unknown_v2_wire.extend_from_slice(&icode::encode(&CronWireActionV2::Ping(99)));
-  assert!(CronWireAction::decode(&unknown_v2_wire).is_err());
+  // Strict AnyFrame v1 framing rejects legacy `CRA\x01`, corrupted CRC, and trailing bytes.
+  let mut legacy_wire = Vec::from(&b"CRA\x01"[..]);
+  legacy_wire.extend_from_slice(&icode::encode(&db_v1));
+  assert!(CronWireAction::decode(&legacy_wire).is_err());
+
+  let mut tampered = db_raw.clone();
+  let last = tampered.len() - 1;
+  tampered[last] ^= 0x01;
+  assert!(CronWireAction::decode(&tampered).is_err());
+
+  let mut trailing = worker_raw;
+  trailing.push(0x00);
+  assert!(CronWireAction::decode(&trailing).is_err());
 }
 
 #[test]

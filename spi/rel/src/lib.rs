@@ -72,8 +72,8 @@ pub use sys_row::{
   TRIGGER_RULE_SCHEMA, TenantRow, TenantRowKey, TriggerRuleRecord, TriggerRuleRecordKey,
   WORKER_SECRET_COL_CIPHERTEXT, WORKER_SECRET_SCHEMA, WorkerSecretRow, WorkerSecretRowKey,
   action_from_wire, col_bool, col_bytes, col_i32, col_i64, col_opt_str, col_opt_u64, col_str,
-  col_u8, col_u8_or_zero, col_u16, col_u16_or_zero, col_u32, col_u32_or_zero, col_u64, col_u64_arr,
-  job_to_row_at, row_to_job, row_to_run, wire_from_action,
+  col_u8, col_u16, col_u32, col_u64, col_u64_arr, job_to_row_at, row_to_job, row_to_run,
+  wire_from_action,
 };
 pub use txn::{
   PutMode, RelCatalog, RelKey, RelRow, RelScan, RelStaticTable, RelTable, RelTxn,

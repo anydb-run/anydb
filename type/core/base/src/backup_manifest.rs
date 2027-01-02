@@ -1,4 +1,4 @@
-//! Shared `ST1_15` backup root manifest model and big-endian codec.
+//! Shared `ST1_15` backup root manifest model and `AnyFrame v1`-framed codec.
 //!
 //! A backup root is one immutable manifest that pins the consistent read
 //! timestamp, the per-shard WAL span and SST object list, and the catalog
@@ -6,17 +6,33 @@
 //! decode this exact layout, so the model and codec live here as the single
 //! authoritative definition.
 //!
-//! The layout is a hand-rolled, bounds-checked big-endian encoding: version
-//! first, length-prefixed strings, then every field in declaration order.
-//! Decoding rejects unknown versions, truncated payloads, non-UTF-8 strings,
-//! and trailing bytes.
+//! The wire payload is wrapped in an `AnyFrame v1` envelope (24-byte header with
+//! magic, version, CRC32C header and payload checksums, and strict incompat
+//! flags), uses `u32` collection/string length prefixes with anti-OOM caps,
+//! stores 64-bit `keyspace_id`, rejects unknown `cap_mask` bits, and verifies
+//! WAL sequence and replication slot LSN invariants on both encode and decode.
 
-use core::str;
+use core::{mem::size_of, str};
 
+use anydb_spi_type::{
+  ANYFRAME_V1_INCOMPAT_CANONICAL_STRICT, FrameV1Error, decode_anyframe_v1, encode_anyframe_v1,
+};
 use ihash::{HashSet, HashSetExt};
 
 /// Binary layout version of a backup root manifest known to this build.
 pub const BACKUP_ROOT_FORMAT_VER: u16 = 1;
+
+/// `AnyFrame v1` domain magic for encoded backup root manifests.
+const BACKUP_ROOT_MAGIC: [u8; 4] = *b"BKRM";
+
+/// Maximum encoded payload size accepted by `BackupRootManifest::decode` (64 MiB).
+const BACKUP_ROOT_MAX_PAYLOAD_LEN: usize = 64 * 1024 * 1024;
+
+/// Maximum entries allowed in any manifest list to bound decode allocations.
+const MAX_MANIFEST_ENTRIES: usize = 1_048_576;
+
+/// Maximum string byte length allowed in any manifest string field.
+const MAX_MANIFEST_STR_LEN: usize = 16 * 1024 * 1024;
 
 /// Capability bit: the root carries one span per independent storage shard.
 pub const CAP_MULTI_SHARD: u64 = 1 << 0;
@@ -29,6 +45,10 @@ pub const CAP_NON_CONTIGUOUS_PHYS_ID: u64 = 1 << 2;
 
 /// Capability bit: the catalog watermark pins dictionary and key reference versions.
 pub const CAP_DICT_KEY_PIN: u64 = 1 << 3;
+
+/// Bitmask of all defined capability bits in [`BackupRootManifest::cap_mask`].
+pub const CAP_KNOWN_MASK: u64 =
+  CAP_MULTI_SHARD | CAP_LOG_SPAN | CAP_NON_CONTIGUOUS_PHYS_ID | CAP_DICT_KEY_PIN;
 
 /// One shard's immutable objects and WAL span inside a backup root.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -92,7 +112,7 @@ pub struct BackupRootManifest {
   pub consistent_read_ts: u64,
   /// Cluster identifier the backup was taken from.
   pub cluster_id: u64,
-  /// Keyspace identifier the backup was taken from.
+  /// Keyspace identifier the backup was taken from (`u64` on wire, narrowed to `u32` until cross-crate widening).
   pub keyspace_id: u32,
   /// Logical replication slot positions pinned by this root.
   pub slot_li: Vec<BackupSlotPin>,
@@ -118,7 +138,7 @@ pub enum BackupManifestError {
     /// Declared manifest format version.
     format_ver: u16,
   },
-  /// The payload ended before the labelled field.
+  /// The payload ended before the labelled field or failed envelope integrity checks.
   #[error("backup root truncated at {0}")]
   Truncated(&'static str),
   /// A length-prefixed string field is not valid UTF-8.
@@ -130,11 +150,11 @@ pub enum BackupManifestError {
   /// Bytes remain after the last manifest field.
   #[error("backup root has trailing bytes")]
   TrailingBytes,
-  /// A collection has more entries than its `u16` count field can express.
-  #[error("{0} exceeds the 65535 entry limit")]
+  /// A collection has more entries than the manifest limit allows.
+  #[error("{0} exceeds the entry limit")]
   EntryCountOverflow(&'static str),
-  /// A string is longer than its `u16` length field can express.
-  #[error("{0} exceeds the 65535 byte limit")]
+  /// A string is longer than the manifest limit allows.
+  #[error("{0} exceeds the byte limit")]
   StringLenOverflow(&'static str),
 }
 
@@ -159,7 +179,10 @@ fn push_count(
   len: usize,
   label: &'static str,
 ) -> Result<(), BackupManifestError> {
-  let count = u16::try_from(len).map_err(|_| BackupManifestError::EntryCountOverflow(label))?;
+  if len > MAX_MANIFEST_ENTRIES {
+    return Err(BackupManifestError::EntryCountOverflow(label));
+  }
+  let count = u32::try_from(len).map_err(|_| BackupManifestError::EntryCountOverflow(label))?;
   out.extend_from_slice(&count.to_be_bytes());
   Ok(())
 }
@@ -169,10 +192,74 @@ fn push_len_str(
   text: &str,
   label: &'static str,
 ) -> Result<(), BackupManifestError> {
-  let len = u16::try_from(text.len()).map_err(|_| BackupManifestError::StringLenOverflow(label))?;
+  if text.len() > MAX_MANIFEST_STR_LEN {
+    return Err(BackupManifestError::StringLenOverflow(label));
+  }
+  let len = u32::try_from(text.len()).map_err(|_| BackupManifestError::StringLenOverflow(label))?;
   out.extend_from_slice(&len.to_be_bytes());
   out.extend_from_slice(text.as_bytes());
   Ok(())
+}
+
+fn validate_invariants(
+  format_ver: u16,
+  min_reader_ver: u16,
+  cap_mask: u64,
+  slot_li: &[BackupSlotPin],
+  shard_li: &[ShardBackupSpan],
+) -> Result<(), BackupManifestError> {
+  if format_ver != BACKUP_ROOT_FORMAT_VER {
+    return Err(BackupManifestError::UnsupportedVersion(format_ver));
+  }
+  if min_reader_ver == 0 || min_reader_ver > format_ver {
+    return Err(BackupManifestError::InvalidMinReaderVer {
+      min_reader_ver,
+      format_ver,
+    });
+  }
+  if (cap_mask & !CAP_KNOWN_MASK) != 0 {
+    return Err(BackupManifestError::Truncated(
+      "unknown backup root capability bits",
+    ));
+  }
+  for slot in slot_li {
+    if slot.restart_lsn > slot.confirmed_flush_lsn {
+      return Err(BackupManifestError::Truncated("backup slot LSN order"));
+    }
+  }
+  for span in shard_li {
+    let Some(replay_ceiling) = span.wal_flushed_seq.checked_add(1) else {
+      return Err(BackupManifestError::Truncated("shard WAL sequence bounds"));
+    };
+    if span.wal_retained_min_seq > span.wal_replay_start_seq
+      || span.wal_replay_start_seq > replay_ceiling
+    {
+      return Err(BackupManifestError::Truncated("shard WAL sequence bounds"));
+    }
+  }
+  Ok(())
+}
+
+fn map_frame_err(err: FrameV1Error) -> BackupManifestError {
+  match err {
+    FrameV1Error::Truncated => BackupManifestError::Truncated("backup root truncated"),
+    FrameV1Error::TrailingBytes => BackupManifestError::TrailingBytes,
+    FrameV1Error::HeaderChecksumMismatch => {
+      BackupManifestError::Truncated("backup root header checksum")
+    }
+    FrameV1Error::PayloadChecksumMismatch => {
+      BackupManifestError::Truncated("backup root payload checksum")
+    }
+    FrameV1Error::MagicMismatch => BackupManifestError::Truncated("backup root magic"),
+    FrameV1Error::UnsupportedVersion(ver) => BackupManifestError::UnsupportedVersion(ver),
+    FrameV1Error::UnsupportedIncompatFlags(_) => {
+      BackupManifestError::Truncated("backup root incompat flags")
+    }
+    FrameV1Error::UnsupportedAlg => BackupManifestError::Truncated("backup root algorithm flags"),
+    FrameV1Error::PayloadTooLarge { .. } | FrameV1Error::LengthOverflow => {
+      BackupManifestError::EntryCountOverflow("backup root frame")
+    }
+  }
 }
 
 /// Bounds-checked big-endian cursor over one decoded manifest payload.
@@ -184,6 +271,10 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
   const fn new(raw: &'a [u8]) -> Self {
     Self { raw, pos: 0 }
+  }
+
+  fn remaining(&self) -> usize {
+    self.raw.len().saturating_sub(self.pos)
   }
 
   fn take(&mut self, len: usize) -> Option<&'a [u8]> {
@@ -213,8 +304,13 @@ impl<'a> Reader<'a> {
     Some(i64::from_be_bytes(self.take(8)?.try_into().ok()?))
   }
 
-  fn u16_string(&mut self, label: &'static str) -> Result<String, BackupManifestError> {
-    let len = usize::from(self.u16().ok_or(BackupManifestError::Truncated(label))?);
+  fn u32_string(&mut self, label: &'static str) -> Result<String, BackupManifestError> {
+    let len_u32 = self.u32().ok_or(BackupManifestError::Truncated(label))?;
+    let len =
+      usize::try_from(len_u32).map_err(|_| BackupManifestError::StringLenOverflow(label))?;
+    if len > MAX_MANIFEST_STR_LEN {
+      return Err(BackupManifestError::StringLenOverflow(label));
+    }
     let raw = self
       .take(len)
       .ok_or(BackupManifestError::Truncated(label))?;
@@ -244,80 +340,117 @@ fn next_i64(r: &mut Reader<'_>, label: &'static str) -> Result<i64, BackupManife
   r.i64().ok_or(BackupManifestError::Truncated(label))
 }
 
-fn next_count(r: &mut Reader<'_>, label: &'static str) -> Result<usize, BackupManifestError> {
-  Ok(usize::from(next_u16(r, label)?))
+fn next_count(
+  r: &mut Reader<'_>,
+  min_elem_bytes: usize,
+  label: &'static str,
+) -> Result<usize, BackupManifestError> {
+  let raw_cnt = next_u32(r, label)?;
+  let cnt = usize::try_from(raw_cnt).map_err(|_| BackupManifestError::EntryCountOverflow(label))?;
+  if cnt > MAX_MANIFEST_ENTRIES {
+    return Err(BackupManifestError::EntryCountOverflow(label));
+  }
+  let min_bytes = cnt
+    .checked_mul(min_elem_bytes)
+    .ok_or(BackupManifestError::EntryCountOverflow(label))?;
+  if min_bytes > r.remaining() {
+    return Err(BackupManifestError::Truncated(label));
+  }
+  Ok(cnt)
 }
 
 impl BackupRootManifest {
-  /// Encodes the manifest into its versioned binary layout.
+  /// Encodes the manifest into an `AnyFrame v1`-enveloped binary layout.
   ///
-  /// Only the layout version this build can also decode is accepted, so an
-  /// exporter never writes bytes no reader in this build could verify.
+  /// Only the layout version this build can also decode is accepted, unknown
+  /// `cap_mask` bits are rejected, and WAL/LSN invariants are verified before
+  /// sealing the frame.
   pub fn encode(&self) -> Result<Vec<u8>, BackupManifestError> {
-    if self.format_ver != BACKUP_ROOT_FORMAT_VER {
-      return Err(BackupManifestError::UnsupportedVersion(self.format_ver));
-    }
-    if self.min_reader_ver == 0 || self.min_reader_ver > self.format_ver {
-      return Err(BackupManifestError::InvalidMinReaderVer {
-        min_reader_ver: self.min_reader_ver,
-        format_ver: self.format_ver,
-      });
-    }
-    let mut out = Vec::new();
-    push_u16(&mut out, self.format_ver);
-    push_u16(&mut out, self.min_reader_ver);
-    push_u64(&mut out, self.cap_mask);
-    push_u64(&mut out, self.root_epoch);
+    validate_invariants(
+      self.format_ver,
+      self.min_reader_ver,
+      self.cap_mask,
+      &self.slot_li,
+      &self.shard_li,
+    )?;
+    let mut payload = Vec::new();
+    push_u16(&mut payload, self.format_ver);
+    push_u16(&mut payload, self.min_reader_ver);
+    push_u64(&mut payload, self.cap_mask);
+    push_u64(&mut payload, self.root_epoch);
     match self.parent_root_epoch {
       Some(parent) => {
-        out.push(1);
-        push_u64(&mut out, parent);
+        payload.push(1);
+        push_u64(&mut payload, parent);
       }
-      None => out.push(0),
+      None => payload.push(0),
     }
-    push_u64(&mut out, self.consistent_read_ts);
-    push_u64(&mut out, self.cluster_id);
-    push_u32(&mut out, self.keyspace_id);
-    push_count(&mut out, self.slot_li.len(), "backup root slot list")?;
+    push_u64(&mut payload, self.consistent_read_ts);
+    push_u64(&mut payload, self.cluster_id);
+    push_u64(&mut payload, u64::from(self.keyspace_id));
+    push_count(&mut payload, self.slot_li.len(), "backup root slot list")?;
     for slot in &self.slot_li {
-      push_len_str(&mut out, &slot.name, "backup slot name")?;
-      push_u64(&mut out, slot.confirmed_flush_lsn);
-      push_u64(&mut out, slot.restart_lsn);
+      push_len_str(&mut payload, &slot.name, "backup slot name")?;
+      push_u64(&mut payload, slot.confirmed_flush_lsn);
+      push_u64(&mut payload, slot.restart_lsn);
     }
-    push_count(&mut out, self.shard_li.len(), "backup root shard list")?;
+    push_count(&mut payload, self.shard_li.len(), "backup root shard list")?;
     for span in &self.shard_li {
-      push_u64(&mut out, span.shard_id);
-      push_u64(&mut out, span.manifest_seq);
-      push_u64(&mut out, span.wal_replay_start_seq);
-      push_u64(&mut out, span.wal_retained_min_seq);
-      push_u64(&mut out, span.wal_flushed_seq);
-      push_count(&mut out, span.sst_obj_li.len(), "backup root object list")?;
+      push_u64(&mut payload, span.shard_id);
+      push_u64(&mut payload, span.manifest_seq);
+      push_u64(&mut payload, span.wal_replay_start_seq);
+      push_u64(&mut payload, span.wal_retained_min_seq);
+      push_u64(&mut payload, span.wal_flushed_seq);
+      push_count(
+        &mut payload,
+        span.sst_obj_li.len(),
+        "backup root object list",
+      )?;
       for obj in &span.sst_obj_li {
-        push_len_str(&mut out, obj, "backup root object name")?;
+        push_len_str(&mut payload, obj, "backup root object name")?;
       }
     }
-    push_i64(&mut out, self.catalog.next_phys_table_id);
-    push_i64(&mut out, self.catalog.next_phys_index_id);
-    push_u32(&mut out, self.catalog.next_pg_oid);
+    push_i64(&mut payload, self.catalog.next_phys_table_id);
+    push_i64(&mut payload, self.catalog.next_phys_index_id);
+    push_u32(&mut payload, self.catalog.next_pg_oid);
     push_count(
-      &mut out,
+      &mut payload,
       self.catalog.preserved_phys_id_li.len(),
       "backup root preserved id list",
     )?;
     for id in &self.catalog.preserved_phys_id_li {
-      push_i64(&mut out, *id);
+      push_i64(&mut payload, *id);
     }
-    push_u64(&mut out, self.catalog.dict_ver);
-    push_len_str(&mut out, &self.catalog.key_ref, "backup root key reference")?;
-    Ok(out)
+    push_u64(&mut payload, self.catalog.dict_ver);
+    push_len_str(
+      &mut payload,
+      &self.catalog.key_ref,
+      "backup root key reference",
+    )?;
+    encode_anyframe_v1(
+      BACKUP_ROOT_MAGIC,
+      BACKUP_ROOT_FORMAT_VER,
+      ANYFRAME_V1_INCOMPAT_CANONICAL_STRICT,
+      &payload,
+    )
+    .map_err(map_frame_err)
   }
 
-  /// Decodes a manifest from its versioned binary layout.
+  /// Decodes and verifies a manifest from its `AnyFrame v1`-enveloped binary layout.
   ///
-  /// Unknown versions, truncated payloads, non-UTF-8 strings, and trailing
-  /// bytes are rejected.
+  /// Unknown versions, bad checksums, unknown capability/incompat bits,
+  /// invalid WAL/LSN invariants, truncated payloads, non-UTF-8 strings, and
+  /// trailing bytes are rejected.
   pub fn decode(raw: &[u8]) -> Result<Self, BackupManifestError> {
-    let mut r = Reader::new(raw);
+    let payload = decode_anyframe_v1(
+      raw,
+      BACKUP_ROOT_MAGIC,
+      BACKUP_ROOT_FORMAT_VER,
+      ANYFRAME_V1_INCOMPAT_CANONICAL_STRICT,
+      BACKUP_ROOT_MAX_PAYLOAD_LEN,
+    )
+    .map_err(map_frame_err)?;
+    let mut r = Reader::new(payload);
     let format_ver = next_u16(&mut r, "backup root truncated")?;
     if format_ver != BACKUP_ROOT_FORMAT_VER {
       return Err(BackupManifestError::UnsupportedVersion(format_ver));
@@ -330,6 +463,11 @@ impl BackupRootManifest {
       });
     }
     let cap_mask = next_u64(&mut r, "backup root truncated")?;
+    if (cap_mask & !CAP_KNOWN_MASK) != 0 {
+      return Err(BackupManifestError::Truncated(
+        "unknown backup root capability bits",
+      ));
+    }
     let root_epoch = next_u64(&mut r, "backup root truncated")?;
     let parent_root_epoch = match r
       .u8()
@@ -341,11 +479,13 @@ impl BackupRootManifest {
     };
     let consistent_read_ts = next_u64(&mut r, "backup root truncated")?;
     let cluster_id = next_u64(&mut r, "backup root truncated")?;
-    let keyspace_id = next_u32(&mut r, "backup root truncated")?;
-    let slot_cnt = next_count(&mut r, "backup root slot list")?;
+    let keyspace_id_u64 = next_u64(&mut r, "backup root truncated")?;
+    let keyspace_id = u32::try_from(keyspace_id_u64)
+      .map_err(|_| BackupManifestError::Truncated("backup root keyspace_id exceeds u32"))?;
+    let slot_cnt = next_count(&mut r, size_of::<u32>() + 16, "backup root slot list")?;
     let mut slot_li = Vec::with_capacity(slot_cnt.min(64));
     for _ in 0..slot_cnt {
-      let name = r.u16_string("backup slot name")?;
+      let name = r.u32_string("backup slot name")?;
       let confirmed_flush_lsn = next_u64(&mut r, "backup slot position")?;
       let restart_lsn = next_u64(&mut r, "backup slot position")?;
       slot_li.push(BackupSlotPin {
@@ -354,7 +494,7 @@ impl BackupRootManifest {
         restart_lsn,
       });
     }
-    let shard_cnt = next_count(&mut r, "backup root shard list")?;
+    let shard_cnt = next_count(&mut r, 40 + size_of::<u32>(), "backup root shard list")?;
     let mut shard_li = Vec::with_capacity(shard_cnt.min(64));
     for _ in 0..shard_cnt {
       let shard_id = next_u64(&mut r, "backup shard span")?;
@@ -362,10 +502,10 @@ impl BackupRootManifest {
       let wal_replay_start_seq = next_u64(&mut r, "backup shard span")?;
       let wal_retained_min_seq = next_u64(&mut r, "backup shard span")?;
       let wal_flushed_seq = next_u64(&mut r, "backup shard span")?;
-      let obj_cnt = next_count(&mut r, "backup root object list")?;
+      let obj_cnt = next_count(&mut r, size_of::<u32>(), "backup root object list")?;
       let mut sst_obj_li = Vec::with_capacity(obj_cnt.min(64));
       for _ in 0..obj_cnt {
-        sst_obj_li.push(r.u16_string("backup root object name")?);
+        sst_obj_li.push(r.u32_string("backup root object name")?);
       }
       shard_li.push(ShardBackupSpan {
         shard_id,
@@ -379,16 +519,17 @@ impl BackupRootManifest {
     let next_phys_table_id = next_i64(&mut r, "backup catalog watermark")?;
     let next_phys_index_id = next_i64(&mut r, "backup catalog watermark")?;
     let next_pg_oid = next_u32(&mut r, "backup catalog watermark")?;
-    let preserved_cnt = next_count(&mut r, "backup root preserved id list")?;
+    let preserved_cnt = next_count(&mut r, size_of::<i64>(), "backup root preserved id list")?;
     let mut preserved_phys_id_li = Vec::with_capacity(preserved_cnt.min(64));
     for _ in 0..preserved_cnt {
       preserved_phys_id_li.push(next_i64(&mut r, "backup preserved id")?);
     }
     let dict_ver = next_u64(&mut r, "backup catalog watermark")?;
-    let key_ref = r.u16_string("backup root key reference")?;
+    let key_ref = r.u32_string("backup root key reference")?;
     if !r.is_empty() {
       return Err(BackupManifestError::TrailingBytes);
     }
+    validate_invariants(format_ver, min_reader_ver, cap_mask, &slot_li, &shard_li)?;
     Ok(Self {
       format_ver,
       min_reader_ver,
@@ -420,6 +561,7 @@ impl BackupRootManifest {
     if let Some(prev) = prev {
       for span in &prev.shard_li {
         for obj in &span.sst_obj_li {
+          // reason: HashSet::insert boolean return is unused when seeding seen objects.
           let _ = seen.insert(obj.clone());
         }
       }

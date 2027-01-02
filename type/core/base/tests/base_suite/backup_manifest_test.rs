@@ -2,14 +2,18 @@ use std::error::Error as StdError;
 
 use anydb_base::{
   BACKUP_ROOT_FORMAT_VER, BackupManifestError, BackupRootManifest, BackupSlotPin, CAP_DICT_KEY_PIN,
-  CAP_LOG_SPAN, CAP_MULTI_SHARD, CAP_NON_CONTIGUOUS_PHYS_ID, CatalogWatermark, ShardBackupSpan,
+  CAP_KNOWN_MASK, CAP_LOG_SPAN, CAP_MULTI_SHARD, CAP_NON_CONTIGUOUS_PHYS_ID, CatalogWatermark,
+  ShardBackupSpan,
+};
+use anydb_spi_type::{
+  ANYFRAME_V1_HDR_LEN, ANYFRAME_V1_INCOMPAT_CANONICAL_STRICT, encode_anyframe_v1,
 };
 
 fn sample_root() -> BackupRootManifest {
   BackupRootManifest {
     format_ver: BACKUP_ROOT_FORMAT_VER,
     min_reader_ver: BACKUP_ROOT_FORMAT_VER,
-    cap_mask: CAP_MULTI_SHARD | CAP_LOG_SPAN | CAP_NON_CONTIGUOUS_PHYS_ID | CAP_DICT_KEY_PIN,
+    cap_mask: CAP_KNOWN_MASK,
     root_epoch: 2,
     parent_root_epoch: Some(1),
     consistent_read_ts: 2_000,
@@ -40,28 +44,32 @@ fn sample_root() -> BackupRootManifest {
 }
 
 #[test]
-fn backup_root_manifest_roundtrips_big_endian_layout() -> Result<(), Box<dyn StdError>> {
-  let root = sample_root();
+fn backup_root_manifest_roundtrips_anyframe_v1_and_widened_collections()
+-> Result<(), Box<dyn StdError>> {
+  let mut root = sample_root();
+  // Exceed old u16 (65535) limit to prove u32 widening works end-to-end.
+  root.catalog.preserved_phys_id_li = (1..=65_537_i64).collect();
   let encoded = root.encode()?;
-  assert_eq!(&encoded[..2], &BACKUP_ROOT_FORMAT_VER.to_be_bytes());
+  assert_eq!(&encoded[..4], b"BKRM");
+  assert!(encoded.len() > ANYFRAME_V1_HDR_LEN);
   let decoded = BackupRootManifest::decode(&encoded)?;
   assert_eq!(decoded, root);
 
-  let mut full = root.clone();
+  let mut full = sample_root();
   full.parent_root_epoch = None;
   full.shard_li[0].sst_obj_li = vec![String::from("sst/0001")];
   let full_encoded = full.encode()?;
   let full_decoded = BackupRootManifest::decode(&full_encoded)?;
   assert_eq!(full_decoded, full);
   assert_eq!(
-    root.incremental_export_objs(Some(&full)),
+    sample_root().incremental_export_objs(Some(&full)),
     vec![String::from("sst/0003")]
   );
   Ok(())
 }
 
 #[test]
-fn backup_root_manifest_rejects_out_of_range_fields() -> Result<(), Box<dyn StdError>> {
+fn backup_root_manifest_rejects_out_of_range_and_corrupt_frames() -> Result<(), Box<dyn StdError>> {
   let mut bad_ver = sample_root();
   bad_ver.format_ver = 2;
   assert_eq!(
@@ -81,6 +89,7 @@ fn backup_root_manifest_rejects_out_of_range_fields() -> Result<(), Box<dyn StdE
     BackupRootManifest::decode(&[]),
     Err(BackupManifestError::Truncated("backup root truncated"))
   );
+
   let root = sample_root();
   let encoded = root.encode()?;
   let mut trailing = encoded.clone();
@@ -89,34 +98,96 @@ fn backup_root_manifest_rejects_out_of_range_fields() -> Result<(), Box<dyn StdE
     BackupRootManifest::decode(&trailing),
     Err(BackupManifestError::TrailingBytes)
   );
-  let mut future = encoded;
-  future[..2].copy_from_slice(&2_u16.to_be_bytes());
+
+  let mut truncated = encoded.clone();
+  truncated.pop();
   assert_eq!(
-    BackupRootManifest::decode(&future),
+    BackupRootManifest::decode(&truncated),
+    Err(BackupManifestError::Truncated("backup root truncated"))
+  );
+
+  let mut bad_hdr = encoded.clone();
+  bad_hdr[0] = b'X';
+  assert_eq!(
+    BackupRootManifest::decode(&bad_hdr),
+    Err(BackupManifestError::Truncated(
+      "backup root header checksum"
+    ))
+  );
+
+  let mut bad_payload = encoded;
+  let last = bad_payload.len() - 1;
+  bad_payload[last] ^= 0x01;
+  assert_eq!(
+    BackupRootManifest::decode(&bad_payload),
+    Err(BackupManifestError::Truncated(
+      "backup root payload checksum"
+    ))
+  );
+
+  // Unknown frame version wrapped in valid CRC fails with UnsupportedVersion.
+  let future_frame = encode_anyframe_v1(*b"BKRM", 2, ANYFRAME_V1_INCOMPAT_CANONICAL_STRICT, b"")?;
+  assert_eq!(
+    BackupRootManifest::decode(&future_frame),
     Err(BackupManifestError::UnsupportedVersion(2))
   );
   Ok(())
 }
 
 #[test]
-fn backup_root_manifest_rejects_overlong_collections_and_strings() -> Result<(), Box<dyn StdError>>
-{
-  let mut overlong_slots = sample_root();
-  let overlong = usize::from(u16::MAX) + 1;
-  overlong_slots.slot_li = vec![BackupSlotPin::default(); overlong];
+fn backup_root_manifest_rejects_unknown_caps_and_invalid_wal_or_slot_order()
+-> Result<(), Box<dyn StdError>> {
+  let mut bad_cap = sample_root();
+  bad_cap.cap_mask |= 1 << 4;
+  assert!(matches!(
+    bad_cap.encode(),
+    Err(BackupManifestError::Truncated(_))
+  ));
+
+  let mut bad_slot = sample_root();
+  bad_slot.slot_li[0].restart_lsn = 42;
+  bad_slot.slot_li[0].confirmed_flush_lsn = 41;
+  assert!(matches!(
+    bad_slot.encode(),
+    Err(BackupManifestError::Truncated("backup slot LSN order"))
+  ));
+
+  let mut bad_wal = sample_root();
+  bad_wal.shard_li[0].wal_retained_min_seq = 10;
+  bad_wal.shard_li[0].wal_replay_start_seq = 8;
+  assert!(matches!(
+    bad_wal.encode(),
+    Err(BackupManifestError::Truncated("shard WAL sequence bounds"))
+  ));
+
+  let mut bad_wal_gap = sample_root();
+  bad_wal_gap.shard_li[0].wal_replay_start_seq = 11;
+  bad_wal_gap.shard_li[0].wal_flushed_seq = 9;
+  assert!(matches!(
+    bad_wal_gap.encode(),
+    Err(BackupManifestError::Truncated("shard WAL sequence bounds"))
+  ));
+
+  // Verify decode side rejects tampered cap_mask and corrupt large counts without OOM.
+  let mut raw_payload = Vec::new();
+  raw_payload.extend_from_slice(&1_u16.to_be_bytes());
+  raw_payload.extend_from_slice(&1_u16.to_be_bytes());
+  raw_payload.extend_from_slice(&(CAP_KNOWN_MASK | (1 << 8)).to_be_bytes());
+  let framed_bad_cap = encode_anyframe_v1(
+    *b"BKRM",
+    1,
+    ANYFRAME_V1_INCOMPAT_CANONICAL_STRICT,
+    &raw_payload,
+  )?;
+  assert!(matches!(
+    BackupRootManifest::decode(&framed_bad_cap),
+    Err(BackupManifestError::Truncated(_))
+  ));
+
+  // Ensure the 4 original capability bits remain intact.
   assert_eq!(
-    overlong_slots.encode(),
-    Err(BackupManifestError::EntryCountOverflow(
-      "backup root slot list"
-    ))
-  );
-  let mut overlong_key = sample_root();
-  overlong_key.catalog.key_ref = "k".repeat(overlong);
-  assert_eq!(
-    overlong_key.encode(),
-    Err(BackupManifestError::StringLenOverflow(
-      "backup root key reference"
-    ))
+    CAP_KNOWN_MASK,
+    CAP_MULTI_SHARD | CAP_LOG_SPAN | CAP_NON_CONTIGUOUS_PHYS_ID | CAP_DICT_KEY_PIN
   );
   Ok(())
 }

@@ -5,7 +5,8 @@ use anydb_spi_cron::{
   CronAction, CronEngineKind, CronErr, CronJobMeta, CronResult, CronRunRecord, CronRunStatus,
 };
 use anydb_spi_type::{
-  ColId, ColSchema, Datum, DecodedRow, IndexId, JobId, NodeId, SqlType, TableId, TenantId,
+  ANYFRAME_V1_INCOMPAT_CANONICAL_STRICT, ColId, ColSchema, Datum, DecodedRow, IndexId, JobId,
+  NodeId, SqlType, TableId, TenantId, decode_anyframe_v1, encode_anyframe_v1,
 };
 
 use super::{
@@ -413,12 +414,15 @@ pub const CRON_RUN_FAILED: u8 = 2;
 /// Cron run state: owning job was removed while this run lease existed.
 pub const CRON_RUN_ORPHANED: u8 = 3;
 
-/// Fixed magic and single-byte version header (`CRA` v1) for [`CronWireAction`].
-const CRON_ACTION_HEADER_V1: &[u8; 4] = b"CRA\x01";
+/// `AnyFrame v1` magic tag for [`CronWireAction`].
+const CRON_ACTION_MAGIC: [u8; 4] = *b"CRA\x01";
+/// `AnyFrame v1` format version for [`CronWireAction`].
+const CRON_ACTION_FORMAT_VER: u16 = 1;
+/// Upper bound on an encoded [`CronWireAction`] payload (16 MiB).
+const CRON_ACTION_MAX_PAYLOAD_LEN: usize = 16 * 1024 * 1024;
 
 /// Engine command payload for [`CronWireAction::EngineCmd`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct CronEngineCmdPayload {
   /// Target engine kind discriminant.
   pub engine_kind: u8,
@@ -432,7 +436,6 @@ pub struct CronEngineCmdPayload {
 
 /// Worker handler invocation payload for [`CronWireAction::WorkerFn`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct CronWorkerFnPayload {
   /// Target worker handler path.
   pub target: String,
@@ -442,7 +445,6 @@ pub struct CronWorkerFnPayload {
 
 /// Trigger outbox event payload for [`CronWireAction::TriggerEvent`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct CronTriggerEventPayload {
   /// Trigger topic or routing key.
   pub topic: String,
@@ -452,7 +454,6 @@ pub struct CronTriggerEventPayload {
 
 /// Wire payload layout for [`CronJobRow::action`] shared by `cron_sched` and SQL `cron.*`.
 #[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
-#[icode(extensible)]
 pub enum CronWireAction {
   /// Execute a command against a target database engine.
   EngineCmd(CronEngineCmdPayload),
@@ -463,23 +464,37 @@ pub enum CronWireAction {
 }
 
 impl CronWireAction {
-  /// Encodes this action with its versioned magic header into [`CronJobRow::action`] bytes.
-  #[must_use]
-  pub fn encode(&self) -> Vec<u8> {
+  /// Encodes this action inside a canonical `AnyFrame v1` envelope.
+  pub fn try_encode(&self) -> RelResult<Vec<u8>> {
     let body = icode::encode(self);
-    let mut out = Vec::with_capacity(CRON_ACTION_HEADER_V1.len() + body.len());
-    out.extend_from_slice(CRON_ACTION_HEADER_V1);
-    out.extend_from_slice(&body);
-    out
+    encode_anyframe_v1(
+      CRON_ACTION_MAGIC,
+      CRON_ACTION_FORMAT_VER,
+      ANYFRAME_V1_INCOMPAT_CANONICAL_STRICT,
+      &body,
+    )
+    .map_err(|err| RelErr::TypeMismatch(format!("cron action frame encode error: {err}").into()))
   }
 
-  /// Decodes [`CronJobRow::action`] bytes into a [`CronWireAction`], rejecting missing or mismatched headers.
-  pub fn decode(raw: &[u8]) -> RelResult<Self> {
-    let Some(body) = raw.strip_prefix(CRON_ACTION_HEADER_V1) else {
-      return Err(RelErr::TypeMismatch(Box::from(
-        "invalid cron action magic or version",
-      )));
+  /// Encodes this action with its `AnyFrame v1` envelope into [`CronJobRow::action`] bytes.
+  #[must_use]
+  pub fn encode(&self) -> Vec<u8> {
+    let Ok(frame) = self.try_encode() else {
+      return Vec::new();
     };
+    frame
+  }
+
+  /// Decodes [`CronJobRow::action`] bytes into a [`CronWireAction`], validating the `AnyFrame v1` envelope.
+  pub fn decode(raw: &[u8]) -> RelResult<Self> {
+    let body = decode_anyframe_v1(
+      raw,
+      CRON_ACTION_MAGIC,
+      CRON_ACTION_FORMAT_VER,
+      ANYFRAME_V1_INCOMPAT_CANONICAL_STRICT,
+      CRON_ACTION_MAX_PAYLOAD_LEN,
+    )
+    .map_err(|err| RelErr::TypeMismatch(format!("invalid cron action frame: {err}").into()))?;
     icode::decode(body)
       .map_err(|err| RelErr::TypeMismatch(format!("invalid cron action: {err}").into()))
   }
@@ -557,9 +572,10 @@ fn encode_action(action: &CronAction, username: &str) -> Vec<u8> {
   wire_from_action(action, username).encode()
 }
 
-fn decode_action(raw: &[u8]) -> CronResult<CronAction> {
+fn decode_action_wire(raw: &[u8]) -> CronResult<(CronWireAction, CronAction)> {
   let wire = CronWireAction::decode(raw).map_err(|err| CronErr::Store(err.to_string().into()))?;
-  action_from_wire(wire)
+  let action = action_from_wire(wire.clone())?;
+  Ok((wire, action))
 }
 
 /// Maps one job metadata record into its persisted `cron_job` row at `now_ms`.
@@ -600,7 +616,20 @@ pub fn row_to_job(row: &CronJobRow) -> CronResult<CronJobMeta> {
     JobId::new(row.job_id).ok_or_else(|| CronErr::Store(Box::from("zero job_id in store")))?;
   let tenant_id = TenantId::new(row.tenant_id)
     .ok_or_else(|| CronErr::Store(Box::from("zero tenant_id in store")))?;
-  let action = decode_action(&row.action)?;
+  let (wire, action) = decode_action_wire(&row.action)?;
+  let (expected_kind, expected_db, expected_cmd) = action_meta(&action);
+  if row.engine_kind != expected_kind || row.db_name != expected_db || row.command != expected_cmd {
+    return Err(CronErr::Store(Box::from(
+      "cron_job row columns diverge from action payload",
+    )));
+  }
+  if let CronWireAction::EngineCmd(cmd) = &wire
+    && cmd.username != row.username
+  {
+    return Err(CronErr::Store(Box::from(
+      "cron_job row username diverges from engine command payload",
+    )));
+  }
   Ok(CronJobMeta {
     job_id,
     tenant_id,
@@ -620,10 +649,12 @@ pub fn row_to_run(row: &CronRunRow) -> CronResult<CronRunRecord> {
     JobId::new(row.job_id).ok_or_else(|| CronErr::Store(Box::from("zero job_id in run")))?;
   let tenant_id = TenantId::new(row.tenant_id)
     .ok_or_else(|| CronErr::Store(Box::from("zero tenant_id in run")))?;
+  if row.attempt == 0 {
+    return Err(CronErr::Store(Box::from("zero attempt in cron_run")));
+  }
   let status = match row.state {
     CRON_RUN_RUNNING => CronRunStatus::Running,
     CRON_RUN_SUCCEEDED => CronRunStatus::Succeeded,
-    CRON_RUN_ORPHANED if row.lease_until_ms > 0 => CronRunStatus::Running,
     CRON_RUN_FAILED | CRON_RUN_ORPHANED => CronRunStatus::Failed,
     other => {
       return Err(CronErr::Store(
@@ -637,7 +668,7 @@ pub fn row_to_run(row: &CronRunRow) -> CronResult<CronRunRecord> {
     fire_sec: row.fire_sec,
     finished_sec: row.finished_sec,
     status,
-    attempt: row.attempt.max(1),
+    attempt: row.attempt,
     node_id: NodeId::new(row.node_id),
     claim_gen: row.claim_gen,
     err_msg: row.err_msg.as_deref().map(Box::from),

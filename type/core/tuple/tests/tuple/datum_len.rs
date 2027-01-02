@@ -197,13 +197,19 @@ fn truncated_datums_are_rejected() -> TestResult {
     })
   ));
 
-  // Negative zigzag varint length (0x01 => -1) under COMPACT_BYTEA_TAG must be rejected.
+  // Unsigned varint length under COMPACT_BYTEA_TAG: `[0x02, 0x01, 0x00]` has len 1,
+  // while `[0x02, 0x02, 0x00]` is truncated and overlong varints fail.
+  assert_eq!(value_datum_len(&[0x02, 0x01, 0x00])?, 3);
   assert!(matches!(
-    value_datum_len(&[0x02, 0x01, 0x00]),
+    value_datum_len(&[0x02, 0x02, 0x00]),
     Err(Error::InvalidLength {
       kind: "compact bytes",
       ..
     })
+  ));
+  assert!(matches!(
+    value_datum_len(&[0x02, 0x80, 0x00]),
+    Err(Error::VarInt)
   ));
   Ok(())
 }

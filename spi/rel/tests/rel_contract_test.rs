@@ -688,7 +688,7 @@ fn if250_rel_static_table_blanket_crud_rollback_corrupt_and_buf_reuse() {
 }
 
 #[test]
-fn g01_tenant_and_resource_trailing_cols_default_zero_and_roundtrip() {
+fn gv7_66_tenant_and_resource_reject_missing_trailing_cols_and_roundtrip() {
   use anydb_spi_type::{ColSchema, SqlType};
   let path = encode_u64_array(&[1, 7]);
   let dummy_key = b"static-row-aad-dummy";
@@ -718,30 +718,21 @@ fn g01_tenant_and_resource_trailing_cols_default_zero_and_roundtrip() {
     raw
   };
   let mut scratch = RowScratch::new();
-  let raw_tenant = encode_prefix(&TENANT_SCHEMA.col_li[..18]);
-  let legacy_t =
-    decode_static_row_with_aad::<TenantRow>(&raw_tenant, &mut scratch, dummy_aad).unwrap();
-  assert_eq!(
-    (
-      legacy_t.home_region,
-      legacy_t.jurisdiction_tag,
-      legacy_t.jurisdiction_custom,
-      legacy_t.default_kek_id
-    ),
-    (0, 0, 0, 0)
+  let raw_tenant_short = encode_prefix(&TENANT_SCHEMA.col_li[..18]);
+  assert!(
+    decode_static_row_with_aad::<TenantRow>(&raw_tenant_short, &mut scratch, dummy_aad).is_err()
   );
-  let raw_res = encode_prefix(&RESOURCE_SCHEMA.col_li[..11]);
-  let legacy_r =
-    decode_static_row_with_aad::<ResourceRow>(&raw_res, &mut scratch, dummy_aad).unwrap();
-  assert_eq!(
-    (
-      legacy_r.home_region,
-      legacy_r.jurisdiction_tag,
-      legacy_r.jurisdiction_custom,
-      legacy_r.default_kek_id
-    ),
-    (0, 0, 0, 0)
+  let raw_res_short = encode_prefix(&RESOURCE_SCHEMA.col_li[..11]);
+  assert!(
+    decode_static_row_with_aad::<ResourceRow>(&raw_res_short, &mut scratch, dummy_aad).is_err()
   );
+
+  let raw_tenant_full = encode_prefix(TENANT_SCHEMA.col_li);
+  let full_t =
+    decode_static_row_with_aad::<TenantRow>(&raw_tenant_full, &mut scratch, dummy_aad).unwrap();
+  let raw_res_full = encode_prefix(RESOURCE_SCHEMA.col_li);
+  let full_r =
+    decode_static_row_with_aad::<ResourceRow>(&raw_res_full, &mut scratch, dummy_aad).unwrap();
 
   fn check_roundtrip<R: RelStaticTable + PartialEq + Debug>(
     row: &R,
@@ -764,7 +755,7 @@ fn g01_tenant_and_resource_trailing_cols_default_zero_and_roundtrip() {
       jurisdiction_tag: 3,
       jurisdiction_custom: 9,
       default_kek_id: 77,
-      ..legacy_t
+      ..full_t
     },
     dummy_aad,
     &mut buf,
@@ -776,7 +767,7 @@ fn g01_tenant_and_resource_trailing_cols_default_zero_and_roundtrip() {
       jurisdiction_tag: 5,
       jurisdiction_custom: 6,
       default_kek_id: 88,
-      ..legacy_r
+      ..full_r
     },
     dummy_aad,
     &mut buf,

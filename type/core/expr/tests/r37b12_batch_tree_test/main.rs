@@ -11,6 +11,7 @@ use anydb_spi_type::SqlType;
 
 #[derive(Clone)]
 enum TestCol {
+  Bool(Vec<bool>, Vec<u64>),
   Int4(Vec<i32>, Vec<u64>),
   Int8(Vec<i64>, Vec<u64>),
   Float4(Vec<f32>, Vec<u64>),
@@ -46,6 +47,7 @@ impl TestCol {
 
   fn ty(&self) -> SqlType {
     match self {
+      Self::Bool(..) => SqlType::Bool,
       Self::Int4(..) => SqlType::Int4,
       Self::Int8(..) => SqlType::Int8,
       Self::Float4(..) => SqlType::Float4,
@@ -58,6 +60,7 @@ impl TestCol {
 
   fn len(&self) -> usize {
     match self {
+      Self::Bool(v, _) => v.len(),
       Self::Int4(v, _) => v.len(),
       Self::Int8(v, _) => v.len(),
       Self::Float4(v, _) => v.len(),
@@ -71,7 +74,8 @@ impl TestCol {
 
   fn null_words(&self) -> &[u64] {
     match self {
-      Self::Int4(_, n)
+      Self::Bool(_, n)
+      | Self::Int4(_, n)
       | Self::Int8(_, n)
       | Self::Float4(_, n)
       | Self::Float8(_, n)
@@ -84,6 +88,7 @@ impl TestCol {
 
   fn owned_datum(&self, phys: usize) -> OwnedDatum {
     match self {
+      Self::Bool(v, _) => OwnedDatum::Bool(v[phys]),
       Self::Int4(v, _) => OwnedDatum::Int4(v[phys]),
       Self::Int8(v, _) => OwnedDatum::Int8(v[phys]),
       Self::Float4(v, _) => OwnedDatum::Float4(v[phys]),
@@ -217,6 +222,13 @@ impl ColumnView for TestView {
   fn date_lane(&self, col: usize) -> Option<&[i32]> {
     match self.col_li.get(col)? {
       TestCol::Date(v, _) => Some(v.as_slice()),
+      _ => None,
+    }
+  }
+
+  fn bool_at(&self, col: usize, row: usize) -> Option<bool> {
+    match self.col_li.get(col)? {
+      TestCol::Bool(v, _) => v.get(row).copied(),
       _ => None,
     }
   }
@@ -617,6 +629,52 @@ fn extract_cast_neg_and_div_by_zero_null_parity() {
   for (row, exp) in flt_exp.iter().enumerate() {
     assert_eq!(batch_row_owned(&flt_got, row), *exp, "flt row {row}");
   }
+}
+
+#[test]
+fn gv6_99_sparse_bool_column_view_uses_physical_row() {
+  // Physical values `[false, false, true, false]` with `sel = [2, 0, 3]` must read `[true, false, false]`.
+  let view = TestView::sparse(
+    vec![TestCol::Bool(vec![false, false, true, false], vec![0])],
+    vec![2, 0, 3],
+  );
+  let ir = ExprIr::from_node_li(&[ExprNode::Column(0)]);
+  let mut scratch = BatchScratch::default();
+  let got = eval_batch_tree(
+    &ir,
+    ExprId(0),
+    &view,
+    &[],
+    EvalPolicy::default(),
+    &mut scratch,
+  )
+  .expect("eval ok")
+  .expect("batch col");
+  assert_eq!(batch_row_owned(&got, 0), OwnedDatum::Bool(true));
+  assert_eq!(batch_row_owned(&got, 1), OwnedDatum::Bool(false));
+  assert_eq!(batch_row_owned(&got, 2), OwnedDatum::Bool(false));
+
+  // Also verify sparse bool with NULLs on unselected physical rows.
+  let view_null = TestView::sparse(
+    vec![TestCol::Bool(
+      vec![true, false, false, true],
+      vec![1_u64 << 1],
+    )],
+    vec![3, 1, 0],
+  );
+  let got_null = eval_batch_tree(
+    &ir,
+    ExprId(0),
+    &view_null,
+    &[],
+    EvalPolicy::default(),
+    &mut scratch,
+  )
+  .expect("eval ok")
+  .expect("batch col");
+  assert_eq!(batch_row_owned(&got_null, 0), OwnedDatum::Bool(true));
+  assert_eq!(batch_row_owned(&got_null, 1), OwnedDatum::Null);
+  assert_eq!(batch_row_owned(&got_null, 2), OwnedDatum::Bool(true));
 }
 
 mod compare_mirror;

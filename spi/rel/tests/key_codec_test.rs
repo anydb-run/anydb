@@ -17,7 +17,7 @@ use anydb_spi_rel::{
   prefix_upper, row_key, row_prefix, table_prefix, try_encode_spi_key_col,
 };
 use anydb_spi_type::{
-  ArrayRef, Datum, DecimalRef, IndexId, InetAddr, KeyspaceCodec, KeyspaceId, TableId,
+  ArrayRef, Datum, DecimalRef, IndexId, InetAddr, KeyspaceCodec, KeyspaceId, SqlInterval, TableId,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -332,5 +332,133 @@ fn spi_rel_colocated_tenant_primitives_match_physical_layout() -> TestResult {
     ),
     Err(RelErr::TypeMismatch(_))
   ));
+  Ok(())
+}
+
+#[test]
+fn gv7_04_and_gv7_05_float_temporal_vector_and_base100_numeric_keys() -> TestResult {
+  // Float4/Float8: `-0.0 == +0.0`, all `NaN` bit patterns fold to canonical qNaN > +Infinity.
+  let mut k_neg_zero_f4 = Vec::new();
+  let mut k_pos_zero_f4 = Vec::new();
+  let mut k_inf_f4 = Vec::new();
+  let mut k_neg_nan_f4 = Vec::new();
+  let mut k_pos_nan_f4 = Vec::new();
+  try_encode_spi_key_col(&[Datum::Float4(-0.0)], &mut k_neg_zero_f4)?;
+  try_encode_spi_key_col(&[Datum::Float4(0.0)], &mut k_pos_zero_f4)?;
+  try_encode_spi_key_col(&[Datum::Float4(f32::INFINITY)], &mut k_inf_f4)?;
+  try_encode_spi_key_col(
+    &[Datum::Float4(f32::from_bits(0xFFC0_0001))],
+    &mut k_neg_nan_f4,
+  )?;
+  try_encode_spi_key_col(
+    &[Datum::Float4(f32::from_bits(0x7FC0_0042))],
+    &mut k_pos_nan_f4,
+  )?;
+  assert_eq!(k_neg_zero_f4, k_pos_zero_f4);
+  assert_eq!(k_neg_nan_f4, k_pos_nan_f4);
+  assert!(k_inf_f4 < k_neg_nan_f4);
+
+  let mut k_neg_zero_f8 = Vec::new();
+  let mut k_pos_zero_f8 = Vec::new();
+  let mut k_inf_f8 = Vec::new();
+  let mut k_neg_nan_f8 = Vec::new();
+  let mut k_pos_nan_f8 = Vec::new();
+  try_encode_spi_key_col(&[Datum::Float8(-0.0)], &mut k_neg_zero_f8)?;
+  try_encode_spi_key_col(&[Datum::Float8(0.0)], &mut k_pos_zero_f8)?;
+  try_encode_spi_key_col(&[Datum::Float8(f64::INFINITY)], &mut k_inf_f8)?;
+  try_encode_spi_key_col(
+    &[Datum::Float8(f64::from_bits(0xFFF8_0000_0000_0001))],
+    &mut k_neg_nan_f8,
+  )?;
+  try_encode_spi_key_col(
+    &[Datum::Float8(f64::from_bits(0x7FF8_0000_0000_0042))],
+    &mut k_pos_nan_f8,
+  )?;
+  assert_eq!(k_neg_zero_f8, k_pos_zero_f8);
+  assert_eq!(k_neg_nan_f8, k_pos_nan_f8);
+  assert!(k_inf_f8 < k_neg_nan_f8);
+
+  // Date: i32::MIN -> i64::MIN < finite < i32::MAX -> i64::MAX.
+  let mut d_min = Vec::new();
+  let mut d_zero = Vec::new();
+  let mut d_max = Vec::new();
+  try_encode_spi_key_col(&[Datum::Date(i32::MIN)], &mut d_min)?;
+  try_encode_spi_key_col(&[Datum::Date(0)], &mut d_zero)?;
+  try_encode_spi_key_col(&[Datum::Date(i32::MAX)], &mut d_max)?;
+  assert_eq!(d_min.len(), 9);
+  assert!(d_min < d_zero && d_zero < d_max);
+
+  // TimeTz: 12:00:00+02 (UTC 10:00) < 11:00:00+00 (UTC 11:00), and equal UTC breaks ties east-desc (+02 < +00).
+  let mut tz_12_p2 = Vec::new();
+  let mut tz_11_00 = Vec::new();
+  let mut tz_10_00 = Vec::new();
+  try_encode_spi_key_col(&[Datum::TimeTz(12 * 3_600_000_000, 7200)], &mut tz_12_p2)?;
+  try_encode_spi_key_col(&[Datum::TimeTz(11 * 3_600_000_000, 0)], &mut tz_11_00)?;
+  try_encode_spi_key_col(&[Datum::TimeTz(10 * 3_600_000_000, 0)], &mut tz_10_00)?;
+  assert!(tz_12_p2 < tz_11_00);
+  assert!(tz_12_p2 < tz_10_00);
+
+  // Interval: 1 mon == 30 days, and 1 day < 48 hours.
+  let mut iv_1mon = Vec::new();
+  let mut iv_30d = Vec::new();
+  let mut iv_1d = Vec::new();
+  let mut iv_48h = Vec::new();
+  try_encode_spi_key_col(
+    &[Datum::Interval(SqlInterval {
+      month: 1,
+      day: 0,
+      micro: 0,
+    })],
+    &mut iv_1mon,
+  )?;
+  try_encode_spi_key_col(
+    &[Datum::Interval(SqlInterval {
+      month: 0,
+      day: 30,
+      micro: 0,
+    })],
+    &mut iv_30d,
+  )?;
+  try_encode_spi_key_col(
+    &[Datum::Interval(SqlInterval {
+      month: 0,
+      day: 1,
+      micro: 0,
+    })],
+    &mut iv_1d,
+  )?;
+  try_encode_spi_key_col(
+    &[Datum::Interval(SqlInterval {
+      month: 0,
+      day: 0,
+      micro: 48 * 3_600_000_000,
+    })],
+    &mut iv_48h,
+  )?;
+  assert_eq!(iv_1mon, iv_30d);
+  assert!(iv_1d < iv_48h);
+
+  // Vector: no redundant `4 * dim` tail, and >64-elem batch matches ordkey BytesFrame.
+  let zero_vec = vec![0.0_f32; 1536];
+  let mut enc_vec = Vec::new();
+  try_encode_spi_key_col(&[Datum::Vector(&zero_vec)], &mut enc_vec)?;
+  assert_eq!(enc_vec.len(), 1 + 10_754);
+
+  let mut small_vec = Vec::new();
+  try_encode_spi_key_col(&[Datum::Vector(&[1.0_f32, -0.0_f32])], &mut small_vec)?;
+  assert_eq!(small_vec[0], KeyTag::Vector as u8);
+  let frame = ordkey::BytesFrame::parse(&small_vec[1..]).expect("single ordkey frame");
+  assert_eq!(frame.consumed(), small_vec.len() - 1);
+  assert_eq!(frame.decoded_len(), 8);
+
+  // Numeric: Base-100 BCD output matches `ordkey` directly.
+  let mut k_num = Vec::new();
+  try_encode_spi_key_col(
+    &[Datum::Numeric(DecimalRef::new(&[2, 1, 0x81, 0x05]))],
+    &mut k_num,
+  )?;
+  let mut expected_num = vec![KeyTag::Numeric as u8];
+  ordkey::encode_decimal_i128_base100(15, 1, &mut expected_num)?;
+  assert_eq!(k_num, expected_num);
   Ok(())
 }

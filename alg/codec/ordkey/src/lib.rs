@@ -13,6 +13,7 @@ extern crate alloc;
 
 mod bytes;
 mod cursor;
+mod decimal;
 mod error;
 mod grouped;
 mod prefix;
@@ -27,6 +28,11 @@ pub use bytes::{
   scan_bytes_len,
 };
 pub use cursor::KeyCursor;
+pub use decimal::{
+  NUMERIC_KEY_INFINITY, NUMERIC_KEY_NAN, NUMERIC_KEY_NEG_INFINITY, NUMERIC_KEY_NEGATIVE,
+  NUMERIC_KEY_POSITIVE, NUMERIC_KEY_ZERO, emit_base100_pairs, encode_decimal_ascii_base100,
+  encode_decimal_i128_base100,
+};
 pub use error::Error;
 pub use grouped::{
   GroupedBytesEncoder, decode_bytes_grouped, decode_bytes_grouped_desc,

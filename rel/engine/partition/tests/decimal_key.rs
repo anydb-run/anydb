@@ -313,3 +313,29 @@ fn gv7_28_extreme_scale_preserves_total_order_and_range_routing() {
     103
   );
 }
+
+#[test]
+fn small_vs_big_base100_order_parity_covers_exponents_and_signs() {
+  let ordered = [
+    "-1e100".parse::<DecimalKey>().expect("-1e100"),
+    "-1e39".parse::<DecimalKey>().expect("-1e39"),
+    DecimalKey::new(-10_i128.pow(31), 0),
+    DecimalKey::new(-10_i128.pow(30), 0),
+    DecimalKey::new(-100_i128, 0),
+    DecimalKey::new(-15_i128, 1),
+    DecimalKey::new(-1_i128, u32::MAX),
+    DecimalKey::new(0, 0),
+    DecimalKey::new(1_i128, u32::MAX),
+    DecimalKey::new(15_i128, 1),
+    DecimalKey::new(100_i128, 0),
+    DecimalKey::new(10_i128.pow(30), 0),
+    DecimalKey::new(10_i128.pow(31), 0),
+    "1e39".parse::<DecimalKey>().expect("1e39"),
+    "1e100".parse::<DecimalKey>().expect("1e100"),
+  ];
+  for (i, left) in ordered.iter().enumerate() {
+    for (j, right) in ordered.iter().enumerate() {
+      assert_eq!(left.cmp(right), i.cmp(&j), "pos {i} vs {j}");
+    }
+  }
+}

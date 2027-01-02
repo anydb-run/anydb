@@ -11,6 +11,10 @@ pub enum Error {
   InvalidBool,
   /// Unconsumed trailing bytes remained when finishing a tuple cursor.
   TrailingBytes,
+  /// Encountered an invalid digit or Base-100 pair while encoding a numeric key.
+  InvalidNumeric,
+  /// Numeric key exponent overflowed the signed 64-bit key range.
+  NumericExponent,
 }
 
 impl fmt::Display for Error {
@@ -20,6 +24,8 @@ impl fmt::Display for Error {
       Self::InvalidEscape => "invalid escape sequence in encoded bytes",
       Self::InvalidBool => "invalid boolean byte in encoded key",
       Self::TrailingBytes => "unexpected trailing bytes in encoded key",
+      Self::InvalidNumeric => "invalid numeric digit in order key",
+      Self::NumericExponent => "numeric order key exponent overflow",
     };
     f.write_str(msg)
   }

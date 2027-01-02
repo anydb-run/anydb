@@ -10,8 +10,10 @@ mod bitmask;
 mod character;
 mod codec;
 mod config;
+mod date_wire;
 mod endpoint;
 mod error;
+mod frame_v1;
 mod fts_wire;
 mod id;
 mod keyspace;
@@ -35,10 +37,15 @@ pub use config::{
   MIN_PGCRYPTO_MAX_S2K_ITER, MIN_PGCRYPTO_MAX_SHA_ROUND, NodePluginCfg, PgCryptoCfg, RetryCfg,
   SharedEngineCfg, validate_shared_invariants,
 };
+pub use date_wire::{decode_date_wire, encode_date_wire};
 pub use endpoint::{
   MAX_NODE_ENDPOINTS, NetClass, NodeEndpoint, NodeEndpointSet, PlaneMask, offset_peer_addr,
 };
 pub use error::{TypeErr, TypeResult};
+pub use frame_v1::{
+  ANYFRAME_V1_HDR_LEN, ANYFRAME_V1_INCOMPAT_CANONICAL_STRICT, ANYFRAME_V1_INCOMPAT_KNOWN_MASK,
+  FrameV1Error, decode_anyframe_v1, encode_anyframe_v1,
+};
 pub use fts_wire::{OwnedTsQuery, OwnedTsVector, TsQueryRef, TsVectorRef};
 pub use id::{
   ColId, CommitTs, CredentialId, DatabaseId, DeadlineMs, EngineId, EngineMask, Epoch, HlcTs,

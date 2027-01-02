@@ -61,7 +61,8 @@ pub use ascii::{parse_f64, parse_i64, parse_u64};
 pub use autoid::{AutoIdCfg, AutoIdCfgErr};
 pub use backup_manifest::{
   BACKUP_ROOT_FORMAT_VER, BackupManifestError, BackupRootManifest, BackupSlotPin, CAP_DICT_KEY_PIN,
-  CAP_LOG_SPAN, CAP_MULTI_SHARD, CAP_NON_CONTIGUOUS_PHYS_ID, CatalogWatermark, ShardBackupSpan,
+  CAP_KNOWN_MASK, CAP_LOG_SPAN, CAP_MULTI_SHARD, CAP_NON_CONTIGUOUS_PHYS_ID, CatalogWatermark,
+  ShardBackupSpan,
 };
 pub use clock::{now_ms, now_us, update_wall_clock};
 pub use column_view::{ColumnView, TextLane, VIEW_WORD_BIT};
@@ -75,7 +76,7 @@ pub use datum::{
   inet_cmp, parse_inet, timetz_cmp, write_date, write_mac, write_time, write_time_tz,
   write_timestamp,
 };
-pub use datum_codec::{decode_datum, encode_datum};
+pub use datum_codec::{decode_datum, decode_numeric_payload, encode_datum, encode_numeric_payload};
 pub use diag::{PgDiag, SqlDiag};
 pub use duration::parse_duration_ms;
 pub use error::{Error, Result, kv_err_to_base};
