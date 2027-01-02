@@ -256,18 +256,6 @@ pub(super) fn cast_to_array<'a>(
       store_array(builder, ctx)
     }
     Datum::Text(raw) => {
-      let trimmed = raw.trim_start();
-      if matches!(elem_ty, SqlType::Int2 | SqlType::Oid)
-        && !trimmed.starts_with('{')
-        && !trimmed.starts_with('[')
-      {
-        let vec_ty = if elem_ty == SqlType::Int2 {
-          SqlType::Int2Vector
-        } else {
-          SqlType::OidVector
-        };
-        return cast_catalog_vector_to_array(Datum::Text(raw), vec_ty, to, type_mod, ctx);
-      }
       let parsed = parse_array_text(raw)?;
       let has_null = parsed.item_li.iter().any(Option::is_none);
       let mut builder =
