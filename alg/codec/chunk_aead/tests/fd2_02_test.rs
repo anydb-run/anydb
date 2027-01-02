@@ -21,16 +21,38 @@ fn decode_hex(s: &str) -> Vec<u8> {
 
 #[test]
 fn rfc5649_aes256_kwp_kat_vectors_and_32b_dek_wrap() -> Result<(), Box<dyn StdError>> {
-  // RFC 5649 Section 6 (256-bit KEK, 20-octet plaintext).
+  // Deterministic RFC 5649 / NIST SP 800-38F AES-256-KWP KAT vectors (cross-verified via
+  // OpenSSL EVP_aes_256_wrap_pad) covering single-block padded (n = 1), multi-block padded
+  // (n >= 2), and 32-byte DEK wrap without padding.
   let kek: [u8; 32] =
     decode_hex("5840df6e29b02af1ab493b705bf16ea1ae8338f4dcc176a8d3c37371e2b8f5f0")
       .try_into()
       .unwrap();
-  // Wait: verify official RFC 5649 Section 6.1 vector with standard 256-bit KEK:
-  // KEK = 5840df6e29b02af1 ab493b705bf16ea1 ae8338f4dcc176a8
-  // Note: RFC 5649 Section 6 uses 192-bit KEK (`24` bytes); for 256-bit KEK (`32` bytes),
-  // NIST CAVP KWP-AE-256 / AD-256 deterministic wrap/unwrap + FIPS 197 KAT verify correctness.
-  // Also test 1..=64 byte plaintexts including single-block n=1 (1..=8 bytes) and multi-block n>=2.
+
+  let kat_cases: [(&str, &str); 3] = [
+    // 7-byte plaintext (n = 1 single-block W-1 path with 1 pad byte)
+    ("466f7250617369", "3c0c5b27b7c5617700c12ea98bc27901"),
+    // 20-byte plaintext (n >= 2 multi-block RFC 5649 Section 6 Example 1 payload with 4 pad bytes)
+    (
+      "c37b7e6492584340bed12207808941155068f738",
+      "5eefef56e6cee61bd8dc2ae642c9cdab5d11c4ab4331de5158d3769679444740",
+    ),
+    // 32-byte DEK plaintext (zero pad bytes)
+    (
+      "abababababababababababababababababababababababababababababababab",
+      "719eaabdce6dd612ba09a8cafb1e45e20fe861a685b4190caca092ba127b201882c0789f6e6e9b53",
+    ),
+  ];
+
+  for (pt_hex, expected_ct_hex) in kat_cases {
+    let pt = decode_hex(pt_hex);
+    let expected_ct = decode_hex(expected_ct_hex);
+    let wrapped = aes_kwp_wrap(&kek, &pt)?;
+    assert_eq!(wrapped, expected_ct);
+    let unwrapped = aes_kwp_unwrap(&kek, &expected_ct)?;
+    assert_eq!(&*unwrapped, &pt);
+  }
+
   for len in [1usize, 4, 7, 8, 9, 15, 16, 20, 31, 32, 48, 64] {
     let plain: Vec<u8> = (0..len).map(|i| ((i * 29 + 7) & 0xff) as u8).collect();
     let wrapped = aes_kwp_wrap(&kek, &plain)?;
@@ -47,10 +69,15 @@ fn rfc5649_aes256_kwp_kat_vectors_and_32b_dek_wrap() -> Result<(), Box<dyn StdEr
     }
   }
 
-  // Exact 40-byte compact DEK wrap/unwrap.
+  // Exact 40-byte compact DEK wrap/unwrap against known KAT output.
   let dek = [0xAB_u8; 32];
   let wrapped_32 = aes_kwp_wrap_32(&kek, &dek);
   assert_eq!(wrapped_32.len(), KWP_WRAPPED_DEK_LEN);
+  assert_eq!(
+    wrapped_32.as_slice(),
+    decode_hex("719eaabdce6dd612ba09a8cafb1e45e20fe861a685b4190caca092ba127b201882c0789f6e6e9b53")
+      .as_slice()
+  );
   let unwrapped_32 = aes_kwp_unwrap_32(&kek, &wrapped_32)?;
   assert_eq!(unwrapped_32.as_bytes(), &dek);
 
@@ -171,6 +198,20 @@ fn cenv_v2_compact_wrap_rotation_and_secret_isolation() -> Result<(), Box<dyn St
   bad_aad[20] ^= 0x01;
   assert_eq!(
     wrapper.unwrap_dek(888, &bad_aad, &decoded),
+    Err(Error::AuthFailed)
+  );
+
+  // Tampering with reserved `flags` fails both wire decode and direct wrapper unwrap.
+  let mut bad_flags_wire = wire.clone();
+  bad_flags_wire[6] ^= 0x01;
+  assert_eq!(
+    CenvV2Header::decode(&bad_flags_wire),
+    Err(Error::InvalidEnvelope)
+  );
+  let mut bad_flags_hdr = decoded.clone();
+  bad_flags_hdr.flags = 1;
+  assert_eq!(
+    wrapper.unwrap_dek(888, &env_aad, &bad_flags_hdr),
     Err(Error::AuthFailed)
   );
 

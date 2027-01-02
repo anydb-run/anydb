@@ -254,7 +254,7 @@ impl PackBuilderV2 {
     }
 
     let mut incompat_flags = opts.incompat_flags;
-    if any_comp || any_enc || base_alg != 0 {
+    if any_comp || any_enc || base_alg != 0 || any_diff_alg {
       incompat_flags |= PACK_INCOMPAT_NEEDLE_ALG;
     }
 

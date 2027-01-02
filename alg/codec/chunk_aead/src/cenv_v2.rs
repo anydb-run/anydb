@@ -78,6 +78,9 @@ impl CenvV2Header {
       return Err(Error::InvalidEnvelope);
     }
     let flags = u16::from_le_bytes([prefix[6], prefix[7]]);
+    if flags != 0 {
+      return Err(Error::InvalidEnvelope);
+    }
     let tenant_id = u64::from_le_bytes([
       prefix[8], prefix[9], prefix[10], prefix[11], prefix[12], prefix[13], prefix[14], prefix[15],
     ]);
@@ -205,14 +208,16 @@ fn derive_scoped_kwp_key(
   tenant_id: u64,
   kek_id: u32,
   enc_key_ver: u32,
+  flags: u16,
   aad: &[u8],
 ) -> Result<Zeroizing<[u8; 32]>, Error> {
   let tenant_bytes = tenant_id.to_le_bytes();
   let kek_bytes = kek_id.to_le_bytes();
   let ver_bytes = enc_key_ver.to_le_bytes();
+  let flag_bytes = flags.to_le_bytes();
   let salt = Salt::new(HKDF_SHA256, &tenant_bytes);
   let prk = salt.extract(master_key);
-  let info: [&[u8]; 4] = [CENV_V2_DOMAIN, &kek_bytes, &ver_bytes, aad];
+  let info: [&[u8]; 5] = [CENV_V2_DOMAIN, &kek_bytes, &ver_bytes, &flag_bytes, aad];
   let okm = prk
     .expand(&info, HKDF_SHA256)
     .map_err(|_| Error::CryptoFailed)?;
@@ -229,11 +234,12 @@ fn wrap_dek_with_master(
   aad: &[u8],
   dek: &[u8; 32],
 ) -> Result<CenvV2Header, Error> {
-  let scoped = derive_scoped_kwp_key(master_key, tenant_id, kek_id, enc_key_ver, aad)?;
+  let flags = 0_u16;
+  let scoped = derive_scoped_kwp_key(master_key, tenant_id, kek_id, enc_key_ver, flags, aad)?;
   let wrapped = aes_kwp_wrap_32(&scoped, dek);
   Ok(CenvV2Header {
     alg_tag: CENV_V2_ALG_AES256_KWP,
-    flags: 0,
+    flags,
     tenant_id,
     kek_id,
     enc_key_ver,
@@ -255,7 +261,14 @@ fn unwrap_dek_with_master(
     .as_slice()
     .try_into()
     .map_err(|_| Error::InvalidEnvelope)?;
-  let scoped = derive_scoped_kwp_key(master_key, tenant_id, env.kek_id, env.enc_key_ver, aad)?;
+  let scoped = derive_scoped_kwp_key(
+    master_key,
+    tenant_id,
+    env.kek_id,
+    env.enc_key_ver,
+    env.flags,
+    aad,
+  )?;
   aes_kwp_unwrap_32(&scoped, wrapped_arr)
 }
 

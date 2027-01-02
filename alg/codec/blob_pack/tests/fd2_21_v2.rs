@@ -103,3 +103,29 @@ fn blpk_v2_needle_alg_flags_content_digest_and_envelope_tail() -> Result<(), Box
   );
   Ok(())
 }
+
+#[test]
+fn blpk_v2_sets_incompat_needle_alg_when_only_later_needle_sets_digest_alg()
+-> Result<(), Box<dyn StdError>> {
+  let mut builder = PackBuilderV2::new(405, 6)?;
+  let digest_only = NeedleAlgFlags::new(0, 0, 1, 0);
+
+  let span0 = builder.push(1, b"needle-zero-raw")?;
+  let span1 = builder.push_encoded(2, 16, b"needle-one-digst", digest_only)?;
+  assert_eq!(span0.alg_flags, NeedleAlgFlags::RAW);
+  assert_eq!(span1.alg_flags, digest_only);
+
+  let raw = builder.finish(PackV2Opts::default())?;
+  let view = PackViewV2::from_bytes(&raw)?;
+  let tr = view.trailer();
+  assert_ne!(tr.incompat_flags & PACK_INCOMPAT_NEEDLE_ALG, 0);
+
+  let (h0, p0) = view.get(1)?.unwrap();
+  assert_eq!(h0.alg_flags, NeedleAlgFlags::RAW);
+  assert_eq!(p0, b"needle-zero-raw");
+
+  let (h1, p1) = view.get(2)?.unwrap();
+  assert_eq!(h1.alg_flags, digest_only);
+  assert_eq!(p1, b"needle-one-digst");
+  Ok(())
+}
