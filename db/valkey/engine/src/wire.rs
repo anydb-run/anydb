@@ -479,15 +479,16 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
           return None;
         }
         let emitted = gate.finish_output(&mut out, before);
-        if let Some(current) = login.as_ref() {
-          usage.prepare(&current.session);
-          usage.add_bytes(read_len, emitted as u64);
-        }
         // Re-check login state so newly authenticated replica sessions pin
         // their generation lease before subsequent pipelined commands run.
         needs_maintain = true;
         batch_now = None;
         if !fits_output_limit(emitted, ctx.max_output) {
+          if let Some(current) = login.as_ref() {
+            usage.prepare(&current.session);
+            usage.add_bytes(read_len, 0);
+          }
+          usage.settle();
           let session = login.as_ref().map(|current| &current.session);
           return reject_oversize(
             &mut stream,
@@ -498,6 +499,10 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
             ctx.io_timeout,
           )
           .await;
+        }
+        if let Some(current) = login.as_ref() {
+          usage.prepare(&current.session);
+          usage.add_bytes(read_len, emitted as u64);
         }
       }
     }

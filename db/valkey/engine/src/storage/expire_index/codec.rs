@@ -187,7 +187,7 @@ pub fn expire_bucket_bounds(head: ValkeyDbHead, bucket: u64) -> (Vec<u8>, Vec<u8
 type MetaKeyParts<'a> = (ValkeyDbHead, &'a [u8]);
 
 /// Extracts the owning [`ValkeyDbHead`] and `k_suffix` from a metadata key.
-pub fn parse_meta_key(meta_key: &[u8]) -> CoreResult<MetaKeyParts<'_>, ExpireReclaimErr> {
+pub(super) fn parse_meta_key(meta_key: &[u8]) -> CoreResult<MetaKeyParts<'_>, ExpireReclaimErr> {
   let (head, rest) = parse_valkey_db_head(meta_key).ok_or(ExpireReclaimErr::Storage)?;
   let (&tag, k_suffix) = rest.split_first().ok_or(ExpireReclaimErr::Storage)?;
   if tag != VALKEY_META_TAG || k_suffix.len() < MIN_META_SUFFIX_LEN {
@@ -227,7 +227,7 @@ pub fn encode_index_key(
 }
 
 /// Decodes and validates one expiry index key relative to its physical DB prefix.
-pub fn decode_index_key<'a>(
+pub(super) fn decode_index_key<'a>(
   prefix: &[u8],
   index_key: &'a [u8],
 ) -> CoreResult<DecodedIndexKey<'a>, ExpireReclaimErr> {

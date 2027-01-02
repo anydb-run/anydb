@@ -397,7 +397,7 @@ pub fn prepare_hello_name(setname: Option<&[u8]>) -> CoreResult<PreparedHelloNam
 }
 
 /// Parsed `CLIENT` subcommand paired with its remaining argument slice.
-type ParsedClientCmd<'a, 'b> = (ClientCmd, &'a [CmdArg<'b>]);
+pub type ParsedClientCmd<'a, 'b> = (ClientCmd, &'a [CmdArg<'b>]);
 
 /// Parses a `CLIENT` command's argument list (excluding the `CLIENT` token).
 pub fn parse_client_cmd<'a, 'b>(

@@ -139,7 +139,7 @@ async fn wire_fixture() -> Result<WireFixture, Box<dyn Error>> {
   })
 }
 
-async fn serve_with<F, Fut>(fixture: WireFixture, refresh: Duration, run: F) -> TestResult
+async fn serve_cfg<F, Fut>(fixture: WireFixture, cfg: ServeCfg, run: F) -> TestResult
 where
   F: FnOnce(SocketAddr) -> Fut,
   Fut: Future<Output = TestResult>,
@@ -152,7 +152,7 @@ where
     Rc::clone(&fixture.plane),
     fixture.store.clone(),
     fixture.store.clone(),
-    ServeCfg::new(1, 1000).with_refresh(refresh),
+    cfg,
     stop.token(),
   );
   let client = async move {
@@ -170,6 +170,14 @@ where
     Either::Left(result) => result,
     Either::Right(()) => Err("wire test timed out".into()),
   }
+}
+
+async fn serve_with<F, Fut>(fixture: WireFixture, refresh: Duration, run: F) -> TestResult
+where
+  F: FnOnce(SocketAddr) -> Fut,
+  Fut: Future<Output = TestResult>,
+{
+  serve_cfg(fixture, ServeCfg::new(1, 1000).with_refresh(refresh), run).await
 }
 
 async fn read_until_match(stream: &mut TcpStream, until: &[u8]) -> Result<String, Box<dyn Error>> {
@@ -289,6 +297,42 @@ fn gv5_49_auth_and_hello_honor_reply_gate_and_meter_bytes() -> TestResult {
       + b"%1\r\n$1\r\nf\r\n$1\r\nv\r\n".len()
       + b"+OK\r\n+PONG\r\n".len()
       + b"*2\r\n$1\r\nf\r\n$1\r\nv\r\n".len()) as u64;
+    let totals = usage_totals(&fixture.store).await?;
+    assert_eq!(
+      totals,
+      if METERING_ENABLED {
+        (expected_in, expected_out)
+      } else {
+        (0, 0)
+      }
+    );
+    TestResult::Ok(())
+  })
+}
+
+#[test]
+fn gv5_49_oversize_hello_meters_error_bytes_not_discarded_reply() -> TestResult {
+  Runtime::new()?.block_on(async {
+    let fixture = wire_fixture().await?;
+    let auth_req = format!("AUTH {} {}\r\n", fixture.resource, fixture.token);
+    let hello_req = b"HELLO 3\r\n";
+    let oversize_err = "-ERR response exceeds output limit\r\n";
+
+    let auth_wire = auth_req.clone();
+    serve_cfg(
+      fixture.clone(),
+      ServeCfg::new(1, 1000).with_output_limit(16),
+      move |addr| async move {
+        let mut stream = connect(addr).await?;
+        send_expect(&mut stream, auth_wire.as_bytes(), "+OK\r\n").await?;
+        send_expect(&mut stream, hello_req, oversize_err).await?;
+        TestResult::Ok(())
+      },
+    )
+    .await?;
+
+    let expected_in = (auth_req.len() + hello_req.len()) as u64;
+    let expected_out = (b"+OK\r\n".len() + oversize_err.len()) as u64;
     let totals = usage_totals(&fixture.store).await?;
     assert_eq!(
       totals,

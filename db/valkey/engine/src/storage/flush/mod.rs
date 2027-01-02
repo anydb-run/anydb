@@ -100,7 +100,7 @@ pub struct FlushTaskTarget {
 
 /// Summary of one bounded retired-database reclaim invocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FlushReclaimOutcome {
+pub struct FlushReclaimOutcome {
   /// Logical database targeted by this invocation.
   pub db: u64,
   /// Retired physical generation targeted by this invocation.
@@ -117,7 +117,7 @@ pub(crate) struct FlushReclaimOutcome {
 
 /// Summary of an atomic single-database `FLUSHDB` generation publication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FlushPublishOutcome {
+pub struct FlushPublishOutcome {
   /// Logical database rotated by this publish.
   pub db: u64,
   /// Previous physical generation queued for reclamation.

@@ -34,9 +34,9 @@ pub use storage::{
     expire_index_end, expire_index_prefix, reclaim_db_expired, reclaim_db_expired_with,
   },
   flush::{
-    FlushMode, FlushReclaimBlock, FlushReclaimCfg, FlushTaskTarget, check_flush_access,
-    exec_flush_db, list_flush_tasks, load_db_slot, parse_flush_mode, publish_flush_db,
-    reclaim_pending_dbs, reclaim_retired_db, resolve_db_head,
+    FlushMode, FlushPublishOutcome, FlushReclaimBlock, FlushReclaimCfg, FlushReclaimOutcome,
+    FlushTaskTarget, check_flush_access, exec_flush_db, list_flush_tasks, load_db_slot,
+    parse_flush_mode, publish_flush_db, reclaim_pending_dbs, reclaim_retired_db, resolve_db_head,
   },
 };
 pub use worker_exec::resolve_active_gen;

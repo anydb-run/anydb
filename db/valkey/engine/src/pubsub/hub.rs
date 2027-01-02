@@ -21,7 +21,7 @@ use super::{
   auth::{channel_visible, pattern_visible},
   frame::PubSubFrame,
   queue::SubQueue,
-  state::{HubState, ScopeTable, SubRecord},
+  state::{HubState, SubRecord},
 };
 use crate::{Access, Failure, cmd::ResolveErr};
 
