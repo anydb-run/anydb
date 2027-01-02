@@ -9,7 +9,7 @@ use core::{cell::Cell, fmt::Display, future::Future};
 use std::{collections::BTreeMap, rc::Rc, time::Duration};
 
 use anydb_kv_compact_spi::{
-  CompactionRange, CompactionsStore, PlanJobOpts, SubcompactionCheckpoint,
+  CompactionRange, CompactionsStore, PlanJobOpts, SubcompactionCheckpoint, encode_anyframe,
 };
 use anydb_kv_compact_worker::{
   CompactionWorker, GcLoopCfg, LocalNotify, LoopCfg, SpaceEntryKind, SpaceKey, SpaceUsageDelta,
@@ -34,6 +34,7 @@ use hio::{
   Runtime, spawn_local,
   time::{sleep, timeout},
 };
+use icode::Encode;
 
 pub(crate) trait ErrCtx<T> {
   fn ctx(self, what: &str) -> Result<T, String>;
@@ -623,6 +624,22 @@ fn m07_r2l7_05_decode_usage_report_rejects_malformed_payloads() {
     reseal_hdr_crc(&mut bad_len);
     let mut trailing = raw.clone();
     trailing.push(0x01);
+
+    #[derive(Encode)]
+    struct ZeroJobUsageWire {
+      job_id: u64,
+      delta_li: Vec<(u8, u64, u64, u64, u64, u64)>,
+    }
+    let zero_job_frame = encode_anyframe(
+      USAGE_REPORT_MAGIC,
+      USAGE_REPORT_VER,
+      &icode::encode(&ZeroJobUsageWire {
+        job_id: 0,
+        delta_li: vec![(1, 10, 100, 4_096, 512, 7)],
+      }),
+    )
+    .ctx("encode zero job_id frame")?;
+
     for (name, payload) in [
       ("truncated", raw[..tail].to_vec()),
       ("empty payload", Vec::new()),
@@ -633,6 +650,7 @@ fn m07_r2l7_05_decode_usage_report_rejects_malformed_payloads() {
       ("corrupted payload crc32c", bad_payload_crc),
       ("overflowing payload_len", bad_len),
       ("trailing bytes", trailing),
+      ("zero job_id inside valid AnyFrame", zero_job_frame),
     ] {
       if !matches!(
         decode_bottommost_usage_report(&payload),

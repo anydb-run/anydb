@@ -6,9 +6,11 @@ use core::error::Error;
 
 use anydb_kv_compact_spi::{
   ANYFRAME_HDR_LEN, AcmpCorruptKind, COMPACTIONS_MAGIC, COMPACTIONS_VER, CheckpointWire,
-  CompactionRange, CompactionsBodyWire, CompactionsRecord, HEADER_LEN, INCOMPAT_CANONICAL_STRICT,
-  JobExtMeta, JobExtWire, JobTierSpec, JobWire, KeyRangeWire, LevelSstWire, OutputSstStatsMeta,
-  OutputSstStatsWire, SubcompactionCheckpoint, TierSpecWire, decode_record, decode_record_detailed,
+  CompactionRange, CompactionsBodyWire, CompactionsRecord, FrameError, HEADER_LEN,
+  INCOMPAT_CANONICAL_STRICT, INCOMPAT_COMPRESSED, INCOMPAT_DETACHED_PAYLOAD, INCOMPAT_ENCRYPTED,
+  INCOMPAT_HAS_EXT_HDR, INCOMPAT_HAS_TLV_TAIL, INCOMPAT_KNOWN_MASK, JobExtMeta, JobExtWire,
+  JobTierSpec, JobWire, KeyRangeWire, LevelSstWire, OutputSstStatsMeta, OutputSstStatsWire,
+  SubcompactionCheckpoint, TierSpecWire, decode_anyframe, decode_record, decode_record_detailed,
   encode_record,
 };
 use anydb_kv_format::{CodecKind, FilterKeyDomain};
@@ -521,5 +523,32 @@ fn df1_22_detailed_rejection_diagnostics() -> TestResult {
     decode_record_detailed(&bad_stats_frame),
     Err(AcmpCorruptKind::InvalidOutputStats)
   );
+
+  // Even when caller allows INCOMPAT_KNOWN_MASK, compressed/encrypted/ext/tlv/detached
+  // incompat bits with zero algorithm nibbles must be rejected as InvalidHeader.
+  for flag in [
+    INCOMPAT_COMPRESSED,
+    INCOMPAT_ENCRYPTED,
+    INCOMPAT_HAS_EXT_HDR,
+    INCOMPAT_HAS_TLV_TAIL,
+    INCOMPAT_DETACHED_PAYLOAD,
+  ] {
+    let forged = wrap_acmp_frame_with(
+      COMPACTIONS_MAGIC,
+      COMPACTIONS_VER,
+      INCOMPAT_CANONICAL_STRICT | flag,
+      &valid[HEADER_LEN..],
+    );
+    assert_eq!(
+      decode_anyframe(
+        &forged,
+        COMPACTIONS_MAGIC,
+        COMPACTIONS_VER,
+        INCOMPAT_KNOWN_MASK,
+        1024 * 1024,
+      ),
+      Err(FrameError::InvalidHeader)
+    );
+  }
   Ok(())
 }

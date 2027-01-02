@@ -11,7 +11,8 @@ use anydb_admin_proto::{
   UDS_FRAME_LEN_PREFIX_BYTE, decode_uds_frame_len, decode_uds_payload, encode_uds_frame,
 };
 use anydb_kv_compact_worker::{
-  GcLoopCfg, LoopCfg, WorkerLoopEvent, load_live_sst_snapshot_from_obj, run_worker_and_gc_loop,
+  GcLoopCfg, LoopCfg, WorkerLoopEvent, decode_bottommost_usage_report,
+  load_live_sst_snapshot_from_obj, run_worker_and_gc_loop,
 };
 use anydb_net::Shutdown;
 use anydb_spi_compact::{CompactErr, CompactionJob};
@@ -392,9 +393,9 @@ fn r2l7_05_real_service_auto_sched_interrupt_reclaim_ausg_and_reopen() -> TestRe
     }
     // Reconciliation may already have consumed the object by the time we see the commit.
     let usage = stall.usage.take();
-    assert!(usage.len() >= 24 && usage.starts_with(b"AUSG"));
-    let crc = u32::from_le_bytes(<[u8; 4]>::try_from(&usage[usage.len() - 4..]).map_err(e2b)?);
-    assert_eq!(crc32c_simd::crc32c(&usage[..usage.len() - 4]), crc);
+    let (decoded_jid, delta_li) = decode_bottommost_usage_report(&usage).map_err(e2b)?;
+    assert_eq!(decoded_jid, jid);
+    assert!(!delta_li.is_empty());
     // Confirm stale epoch cannot publish, SafeGc sweeps obsolete SSTs, and reopen preserves state.
     stall.phase.set(3);
     stop_a.trigger();

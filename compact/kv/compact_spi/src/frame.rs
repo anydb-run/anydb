@@ -1,6 +1,9 @@
 //! Unified 24-byte `AnyFrame v1` persistence envelope codec for compaction coordination objects.
 
-use core::mem::size_of;
+use core::{
+  fmt::{Display, Formatter, Result as FmtResult},
+  mem::size_of,
+};
 
 use anydb_spi_compact::CompactErr;
 use crc32c_simd::crc32c;
@@ -120,6 +123,33 @@ pub enum FrameError {
   PayloadTooLarge,
 }
 
+impl Display for FrameError {
+  fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+    match self {
+      Self::Truncated => f.write_str("anyframe buffer is truncated"),
+      Self::TrailingBytes => f.write_str("trailing bytes after anyframe payload"),
+      Self::HeaderChecksumMismatch { expected, actual } => write!(
+        f,
+        "anyframe header crc32c mismatch: expected {expected:#010x}, got {actual:#010x}"
+      ),
+      Self::PayloadChecksumMismatch { expected, actual } => write!(
+        f,
+        "anyframe payload crc32c mismatch: expected {expected:#010x}, got {actual:#010x}"
+      ),
+      Self::MagicMismatch => f.write_str("anyframe magic mismatch"),
+      Self::UnsupportedVersion { expected, actual } => write!(
+        f,
+        "unsupported anyframe version: expected {expected}, got {actual}"
+      ),
+      Self::UnknownIncompatFlags(bits) => {
+        write!(f, "unsupported anyframe incompat_flags: 0x{bits:04x}")
+      }
+      Self::InvalidHeader => f.write_str("invalid anyframe header invariants"),
+      Self::PayloadTooLarge => f.write_str("anyframe payload exceeds limit"),
+    }
+  }
+}
+
 impl From<FrameError> for CompactErr {
   #[inline]
   fn from(_err: FrameError) -> Self {
@@ -186,7 +216,13 @@ pub fn decode_anyframe<'a>(
   }
   if raw_hdr.comp_and_checksum != 0
     || raw_hdr.enc_alg != 0
-    || (incompat_flags & INCOMPAT_DETACHED_PAYLOAD) != 0
+    || (incompat_flags
+      & (INCOMPAT_COMPRESSED
+        | INCOMPAT_ENCRYPTED
+        | INCOMPAT_HAS_EXT_HDR
+        | INCOMPAT_HAS_TLV_TAIL
+        | INCOMPAT_DETACHED_PAYLOAD))
+      != 0
   {
     return Err(FrameError::InvalidHeader);
   }
