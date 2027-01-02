@@ -143,13 +143,16 @@ pub struct StreamRecord {
   pub group_li: Vec<StreamGroup>,
 }
 
+/// One `(field, value)` pair stored under a path-hash path.
+pub type FieldPair = (Vec<u8>, Vec<u8>);
+
 /// One path group inside a Valkey 9.2 path-hash container.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathHashPath {
   /// Logical path bytes.
   pub path: Vec<u8>,
   /// Ordered `(field, value)` pairs stored under `path`.
-  pub field_li: Vec<(Vec<u8>, Vec<u8>)>,
+  pub field_li: Vec<FieldPair>,
 }
 
 /// Body of one snapshot key.

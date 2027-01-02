@@ -71,12 +71,15 @@ fn map_dump_version(version: u16) -> CoreResult<RdbVersion, DumpError> {
   }
 }
 
+/// Bare object body and resolved [`RdbVersion`] returned by [`verify_dump_trailer`].
+pub type VerifiedDumpPayload<'a> = (&'a [u8], RdbVersion);
+
 /// Validates the version and CRC-64 trailer of one `DUMP` payload, returning
 /// its bare body and resolved [`RdbVersion`].
 ///
 /// Rejects version `0`, reserved foreign versions `12..=79`, versions above
 /// [`DUMP_VERSION`], and CRC-64 mismatches.
-pub fn verify_dump_trailer(payload: &[u8]) -> CoreResult<(&[u8], RdbVersion), DumpError> {
+pub fn verify_dump_trailer(payload: &[u8]) -> CoreResult<VerifiedDumpPayload<'_>, DumpError> {
   let trailer_len = DUMP_VERSION_LEN + DUMP_CHECKSUM_LEN;
   if payload.len() < trailer_len {
     return Err(DumpError::Format);

@@ -29,7 +29,7 @@ pub(super) use codec::{
   STREAM_PEL_TAG, consumer_subkey, cpel_prefix, cpel_subkey, group_subkey, pel_prefix, pel_subkey,
 };
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
-pub(super) use parse::{AckDelPolicy, StreamGroupCmd};
+pub(in crate::storage) use parse::{AckDelPolicy, StreamGroupCmd};
 use parse::{
   DeliveryTimeOpt, parse_xack, parse_xackdel, parse_xautoclaim, parse_xclaim, parse_xgroup_create,
   parse_xgroup_setid,

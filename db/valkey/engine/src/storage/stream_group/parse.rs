@@ -43,7 +43,7 @@ pub(in crate::storage) enum StreamGroupCmd {
 
 /// Deletion reference policy accepted by `XACKDEL`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum AckDelPolicy {
+pub(in crate::storage) enum AckDelPolicy {
   KeepRef,
   DelRef,
   Acked,

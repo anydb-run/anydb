@@ -17,13 +17,13 @@ pub use decode::{
   RdbEntry, RdbItem, RdbLimit, RdbParser, RdbResize, decode_snapshot,
 };
 pub use dump::{
-  DUMP_CHECKSUM_LEN, DUMP_VERSION, DUMP_VERSION_LEN, DumpError, decode_dump_value,
-  encode_dump_value, seal_dump, verify_dump_trailer,
+  DUMP_CHECKSUM_LEN, DUMP_VERSION, DUMP_VERSION_LEN, DumpError, VerifiedDumpPayload,
+  decode_dump_value, encode_dump_value, seal_dump, verify_dump_trailer,
 };
 pub use listpack::{StreamEntryPart, decode_stream_listpack};
 pub use model::{
-  HashField, PathHashPath, SnapshotEntry, SnapshotValue, StreamConsumer, StreamGroup, StreamId,
-  StreamListpack, StreamPending, StreamRecord, ZSetItem,
+  FieldPair, HashField, PathHashPath, SnapshotEntry, SnapshotValue, StreamConsumer, StreamGroup,
+  StreamId, StreamListpack, StreamPending, StreamRecord, ZSetItem,
 };
 pub use str_codec::read_rdb_string_exact;
 pub use write::{
