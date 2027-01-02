@@ -1,10 +1,19 @@
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx};
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, QueryOutcome};
 use anydb_rel_sys::{CronJobRow, CronJobRowKey};
 use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DatabaseId, SchemaId, TenantId};
 
-use super::{ProbeMetric, ProbeStore, TestPlane, TestResult, assert_scan_limit_budget, cell, exec};
+use super::{ProbeMetric, ProbeStore, TestPlane, TestResult, assert_scan_limit_budget, exec};
+
+fn cell(out: &QueryOutcome, row: usize, col: usize) -> String {
+  out
+    .row_li
+    .get(row)
+    .and_then(|r| r.get(col))
+    .and_then(|c| c.as_deref())
+    .map_or_else(String::new, |raw| String::from_utf8_lossy(raw).into_owned())
+}
 
 pub(super) async fn seed_cron_rows(
   engine: &EngineCtx<ProbeStore, TestPlane>,

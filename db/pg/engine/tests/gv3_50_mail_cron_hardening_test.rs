@@ -5,9 +5,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::TimeoutCeiling;
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{
-  AnyDbConfig, EmbedSqlSession, EngineCtx, PgModule, QueryOutcome, auth::try_auth_lookup,
-};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgModule, auth::try_auth_lookup};
 use anydb_rel_sys::GlobalNameRow;
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
@@ -40,15 +38,6 @@ use simple::{exec, try_exec};
 use support::TestPlane;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
-
-fn cell(out: &QueryOutcome, row: usize, col: usize) -> String {
-  out
-    .row_li
-    .get(row)
-    .and_then(|r| r.get(col))
-    .and_then(|c| c.as_deref())
-    .map_or_else(String::new, |raw| String::from_utf8_lossy(raw).into_owned())
-}
 
 async fn setup_engine() -> Result<Rc<support::MockEngine>, Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
