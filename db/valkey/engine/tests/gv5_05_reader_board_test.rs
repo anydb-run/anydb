@@ -4,7 +4,7 @@ use core::{
   cell::Cell,
   future::Future,
   pin::pin,
-  task::{Context, Poll, Waker},
+  task::{Context, Waker},
 };
 use std::{error::Error, rc::Rc};
 
