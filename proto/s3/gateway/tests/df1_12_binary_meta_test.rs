@@ -146,6 +146,17 @@ fn df1_12_sse_c_checksum_version_meta_bytes_reduced_over_45_percent() {
         Vec::new()
       }
     };
+    let vm_raw = match ok_or_fail(
+      kv.get(&version_meta_key(bucket_id, key_name, &vid), None, None)
+        .await,
+      "get vm",
+    ) {
+      Some(v) => v,
+      None => {
+        assert_eq!(bucket_id, 0, "missing ObjectVersionMeta");
+        Vec::new()
+      }
+    };
     let cur: ObjectCurrentRecord = ok_or_fail(icode::decode(&cur_raw), "decode cur");
     assert_ne!(cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA, 0);
     let ex: ObjectExtraMeta = ok_or_fail(icode::decode(&cur.http_meta_raw), "decode extra");

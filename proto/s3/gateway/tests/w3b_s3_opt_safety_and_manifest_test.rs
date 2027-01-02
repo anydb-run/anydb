@@ -79,9 +79,11 @@ async fn start_sse_pack_gateway(
   obj: PackMemObjStore,
 ) -> Result<(SocketAddr, String, Shutdown, hio::JoinHandle<()>), Box<dyn Error>> {
   let sse = SseKeyProvider::with_local_master_key(1, [0x71_u8; 32])?;
-  let mut cfg = S3GatewayCfg::default();
-  cfg.max_skew_secs = None;
-  cfg.sse_key_provider = Some(sse);
+  let cfg = S3GatewayCfg {
+    max_skew_secs: None,
+    sse_key_provider: Some(sse),
+    ..Default::default()
+  };
   let stop = Shutdown::new();
   let bound = bind_s3_gateway("127.0.0.1:0".parse()?, kv, obj, cfg, stop.clone())?;
   let addr = bound.local_addr()?;
