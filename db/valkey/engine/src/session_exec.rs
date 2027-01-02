@@ -17,6 +17,7 @@ use anydb_valkey_proto::{
   RespVersion, put_ok,
 };
 use hio_buf::LocalBufMut;
+use hio_exec::cold_pin;
 use hio_sync::AbortToken;
 pub(crate) use track::{
   post_commit_tx, record_read_tracking, record_tx_reads, record_write_tracking,
@@ -342,7 +343,7 @@ impl Session {
         cpu: &mut io.usage.lua_cpu_ns,
         limits: io.tx_limits,
       };
-      let handled = hio::cold_pin(|| tx::dispatch(self, io.tx, store, &mut dispatch_ctx)).await;
+      let handled = cold_pin(|| tx::dispatch(self, io.tx, store, &mut dispatch_ctx)).await;
       if !matches!(handled, Ok(false)) {
         *io.batch_now = None;
       }
@@ -376,7 +377,7 @@ impl Session {
         } else {
           0
         };
-        let res = hio::cold_pin(|| server::run(self, store, id, args, now)).await;
+        let res = cold_pin(|| server::run(self, store, id, args, now)).await;
         *batch_now = None;
         res?
       }
@@ -407,8 +408,7 @@ impl Session {
         return Ok(());
       }
       CmdId::FlushDb => {
-        let res =
-          hio::cold_pin(|| flush::exec_flush_db_session(store, self, args, None, abort)).await;
+        let res = cold_pin(|| flush::exec_flush_db_session(store, self, args, None, abort)).await;
         *batch_now = None;
         let reply = res?;
         if let Some(handle) = tracking {
@@ -433,7 +433,7 @@ impl Session {
           client_id: io.client_id,
           in_script: false,
         };
-        let res = hio::cold_pin(|| {
+        let res = cold_pin(|| {
           stream_read::exec_stream_read_blocking(&sr_ctx, self, args, abort, refresher)
         })
         .await;
@@ -469,7 +469,7 @@ impl Session {
         let now = resolve_now(batch_now);
         let batch = Batch::begin(store, head, now).await?;
         let res =
-          hio::cold_pin(|| batch.key_scan_cmd(&self.access, scan_cmd, args, abort, cursors)).await;
+          cold_pin(|| batch.key_scan_cmd(&self.access, scan_cmd, args, abort, cursors)).await;
         *batch_now = None;
         batch.finish(false).await?;
         res?
@@ -499,7 +499,7 @@ impl Session {
         if resolved.desc.flags.is_write() {
           script::require_script_write(&self.access)?;
         }
-        let res = hio::cold_pin(|| script::manage(self, id, &args[1..], abort, cpu)).await;
+        let res = cold_pin(|| script::manage(self, id, &args[1..], abort, cpu)).await;
         *batch_now = None;
         res?
       }
@@ -519,7 +519,7 @@ impl Session {
           script::require_script_write(&self.access)?;
         }
         let res =
-          hio::cold_pin(|| script::manage_function(self, store, id, &args[1..], abort, cpu)).await;
+          cold_pin(|| script::manage_function(self, store, id, &args[1..], abort, cpu)).await;
         *batch_now = None;
         res?
       }
@@ -553,8 +553,7 @@ impl Session {
           client_id,
           abort,
         };
-        let res =
-          hio::cold_pin(|| blocking::run_blocking(store, &call, self, args, refresher)).await;
+        let res = cold_pin(|| blocking::run_blocking(store, &call, self, args, refresher)).await;
         *batch_now = None;
         let reply = res?;
         if !matches!(reply, Reply::Null | Reply::NullBulk | Reply::NullArray)
@@ -583,12 +582,11 @@ impl Session {
         let mut batch = Batch::begin(store, head, now).await?;
         let result = if is_script {
           let out =
-            hio::cold_pin(|| meter::cpu_time(script::run(self, &mut batch, id, args, abort), cpu))
-              .await;
+            cold_pin(|| meter::cpu_time(script::run(self, &mut batch, id, args, abort), cpu)).await;
           *batch_now = None;
           out
         } else {
-          hio::cold_pin(|| batch.run_cmd(&self.access, resolved.desc, args, abort)).await
+          cold_pin(|| batch.run_cmd(&self.access, resolved.desc, args, abort)).await
         };
         let reply = finish_batch(batch, result, sink, self.version).await?;
         if let Some(handle) = tracking {

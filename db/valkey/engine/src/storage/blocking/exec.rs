@@ -8,7 +8,7 @@ use anydb_ddl::ValkeyDbHead;
 use anydb_spi_kv::KvStore;
 use anydb_valkey_lua::ScriptReply as Reply;
 use anydb_valkey_proto::CmdArg;
-use hio::{Either, select, time::sleep};
+use hio_exec::{Either, select, sleep};
 use hio_sync::AbortToken;
 
 use super::{

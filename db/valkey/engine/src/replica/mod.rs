@@ -6,7 +6,7 @@ use anydb_valkey_proto::{CmdArg, RespVersion};
 use anydb_valkey_repl::{
   Error, MAX_REPLICA_BUFFER_BYTES, ReplPos, ReplicaAction as Action, ReplicaApply, Result,
 };
-use hio::cold_pin;
+use hio_exec::cold_pin;
 use hio_sync::AbortSource;
 
 use crate::{

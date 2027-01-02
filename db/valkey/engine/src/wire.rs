@@ -7,16 +7,21 @@ use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_valkey_proto::{
   CmdArg, CmdArgLi, CmdLimit, MAX_BULK_LEN, RequestCursor, RequestDecoder, RespVersion, put_noauth,
 };
-use hio::{
-  Either,
-  buf::{AsyncReadRent, AsyncWriteRent},
-  net::{AcceptBackoff, retry_accept_with},
-  select,
-  tcp::{TcpListener, TcpStream},
-  try_spawn_local,
-};
 use hio_buf::{LocalBufMut, SizeClass};
+use hio_exec::{Either, cold_pin, select, try_spawn_local};
+use hio_net::{AcceptBackoff, retry_accept_with};
 use hio_sync::{AbortToken, Semaphore};
+use hio_trait::{AsyncReadRent, AsyncWriteRent, IoResult};
+
+#[cfg(target_os = "linux")]
+type PlatDriver = hio_linux::LinuxDriver;
+#[cfg(target_os = "macos")]
+type PlatDriver = hio_mac::MacDriver;
+#[cfg(target_os = "windows")]
+type PlatDriver = hio_win::WinDriver;
+
+type TcpListener = hio_tcp::TcpListener<PlatDriver>;
+type TcpStream = hio_tcp::TcpStream<PlatDriver>;
 
 use crate::{
   ExecIo, Meter, OUTPUT_WATERMARK, ReplySink, ScanCursors, Session,
@@ -242,7 +247,7 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
         {
           Either::Left(res) => res,
           Either::Right(_) => {
-            // `hio::select` drops the interrupted `read_chunk`; its `PooledBuf`
+            // `hio_exec::select` drops the interrupted `read_chunk`; its `PooledBuf`
             // returns to `READ_POOL` on drop/cancellation without freeing memory.
             input = pool.alloc(SizeClass::K16);
             continue;
@@ -479,7 +484,7 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
           client: &mut client,
           out: &mut out,
         };
-        if hio::cold_pin(|| control(ctx, &mut target, &cmd, auth_class, policy))
+        if cold_pin(|| control(ctx, &mut target, &cmd, auth_class, policy))
           .await
           .is_err()
         {
@@ -539,15 +544,13 @@ fn spawn_conn<P, K, A, S>(
   ctx: &Rc<ConnCtx<P, K>>,
   permit: hio_sync::OwnedSemaphorePermit,
   abort: &AbortToken,
-) -> hio::IoResult<()>
+) -> IoResult<()>
 where
   P: TenantPlaneSpi + 'static,
   K: KvStore + Clone + 'static,
   A: Acceptor<S> + 'static,
   S: AsyncReadRent + AsyncWriteRent + 'static,
 {
-  use hio::cold_pin;
-
   let accept = Rc::clone(accept);
   let ctx = Rc::clone(ctx);
   let task_abort = abort.clone();
@@ -576,7 +579,7 @@ async fn accept_loop<P, K, A, S>(
   tls: bool,
   accept: Rc<A>,
   ctx: Rc<ConnCtx<P, K>>,
-) -> hio::IoResult<()>
+) -> IoResult<()>
 where
   P: TenantPlaneSpi + 'static,
   K: KvStore + Clone + 'static,

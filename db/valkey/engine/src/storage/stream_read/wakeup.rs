@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use anydb_ddl::ValkeyDbHead;
 use anydb_valkey_lua::ScriptReply as Reply;
-use hio::{Either, select, time::sleep};
+use hio_exec::{Either, select, sleep};
 use hio_sync::AbortToken;
 
 use super::super::blocking::{

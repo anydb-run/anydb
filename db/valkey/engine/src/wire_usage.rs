@@ -10,16 +10,12 @@ use anydb_spi_type::EngineId;
 use anydb_usage::{KvUsageStore, boot_epoch_from, channel_pair};
 use anydb_usage_worker::FLUSH_INTERVAL_MS;
 use anydb_valkey_proto::put_error;
-use hio::{
-  Either, ReclaimId,
-  buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
-  select,
-  time::{sleep, try_now_ns},
-  r#trait::ReclaimHook,
-  try_register_reclaim, unregister_reclaim,
+use hio_buf::{BufPool, LocalBufMut, PooledBuf, WriteRentExt};
+use hio_exec::{
+  Either, ReclaimId, select, sleep, try_now_ns, try_register_reclaim, unregister_reclaim,
 };
-use hio_buf::{BufPool, LocalBufMut, PooledBuf};
 use hio_sync::{AbortSource, Semaphore};
+use hio_trait::{AsyncReadRent, AsyncWriteRent, ReclaimHook};
 
 use super::{Acceptor, ConnCtx, OVERSIZE_ERR, ServeSetup, accept_loop};
 use crate::{
