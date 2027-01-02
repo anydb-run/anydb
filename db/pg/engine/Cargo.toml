@@ -153,3 +153,8 @@ required-features = ["pgext"]
 name = "r38_pg_cron_test"
 path = "tests/r38_pg_cron_test.rs"
 required-features = ["cron"]
+
+[[test]]
+name = "la5_60_cron_fence_err_test"
+path = "tests/la5_60_cron_fence_err_test.rs"
+required-features = ["cron"]

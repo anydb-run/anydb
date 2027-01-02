@@ -8,7 +8,7 @@ use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{
   AnyDbConfig, EmbedSqlSession, EngineCtx, PgModule, QueryOutcome, auth::try_auth_lookup,
 };
-use anydb_rel_sys::{CronJobRow, CronJobRowKey, GlobalNameRow};
+use anydb_rel_sys::GlobalNameRow;
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
   RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowRange, ShardKey, decode_static_row_at,
@@ -19,6 +19,8 @@ use anydb_spi_type::{DatabaseId, RowScratch, SchemaId, TenantId};
 use hio::Runtime;
 use hio_exec::try_set_wall_clock_us;
 
+#[cfg(feature = "cron")]
+mod cron_cases;
 #[path = "em1_06/schema.rs"]
 mod mail_schema;
 #[path = "support/probe_store.rs"]
@@ -353,72 +355,8 @@ fn gv3_50_indexed_control_plane_lookups_scan_bounded() -> TestResult {
       .await?;
     }
     fwd_txn.commit().await?;
-    let mut cron_txn = engine
-      .rel_catalog()
-      .begin(
-        tid,
-        DatabaseId::new(1),
-        SchemaId::new(1),
-        sys_table_id::CRON_JOB,
-      )
-      .await?;
-    for idx in 1..=10_000_u64 {
-      CronJobRow::put(
-        &mut cron_txn,
-        &CronJobRow {
-          job_id: idx,
-          tenant_id: tid.get(),
-          name: format!("cjob{idx:05}"),
-          expr: String::from("*/5 * * * *"),
-          tz_offset_sec: 0,
-          action: Vec::new(),
-          enabled: true,
-          next_fire_sec: 0,
-          owner_epoch: 1,
-          lease_until_ms: 0,
-          created_ms: base_ms,
-          updated_ms: base_ms,
-          engine_kind: 1,
-          username: String::from("admin"),
-          db_name: String::new(),
-          command: String::new(),
-        },
-      )
-      .await?;
-    }
-    cron_txn.commit().await?;
-    let mut orphan_txn = engine
-      .rel_catalog()
-      .begin(
-        tid,
-        DatabaseId::new(1),
-        SchemaId::new(1),
-        sys_table_id::CRON_JOB,
-      )
-      .await?;
-    CronJobRow::put(
-      &mut orphan_txn,
-      &CronJobRow {
-        job_id: 10_001,
-        tenant_id: tid.get(),
-        name: String::from("cjob_orphan"),
-        expr: String::from("*/5 * * * *"),
-        tz_offset_sec: 0,
-        action: Vec::new(),
-        enabled: true,
-        next_fire_sec: 0,
-        owner_epoch: 1,
-        lease_until_ms: 0,
-        created_ms: base_ms,
-        updated_ms: base_ms,
-        engine_kind: 1,
-        username: String::new(),
-        db_name: String::new(),
-        command: String::from("SELECT 7"),
-      },
-    )
-    .await?;
-    orphan_txn.commit().await?;
+    #[cfg(feature = "cron")]
+    cron_cases::seed_cron_rows(&engine, tid, base_ms).await?;
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
       try_auth_lookup(org, db, admin)?.identity,
@@ -465,56 +403,8 @@ fn gv3_50_indexed_control_plane_lookups_scan_bounded() -> TestResult {
     .await?;
     assert_scan_limit_budget(&metric, &prefixes)?;
 
-    let before_rows = exec(&mut sess, "SELECT count(*) FROM cron.job").await?;
-    assert_eq!(cell(&before_rows, 0, 0), "10001");
-    metric.reset();
-    let out = exec(
-      &mut sess,
-      "SELECT cron.schedule('cjob05000', '*/5 * * * *', 'SELECT 1')",
-    )
-    .await?;
-    assert_eq!(cell(&out, 0, 0), "5000");
-    assert_scan_limit_budget(&metric, &prefixes)?;
-    metric.reset();
-    let out = exec(
-      &mut sess,
-      "SELECT cron.schedule('cjob05000', '*/5 * * * *', 'SELECT 1')",
-    )
-    .await?;
-    assert_eq!(cell(&out, 0, 0), "5000");
-    assert_scan_limit_budget(&metric, &prefixes)?;
-    let after_same_user = exec(&mut sess, "SELECT count(*) FROM cron.job").await?;
-    assert_eq!(cell(&after_same_user, 0, 0), "10001");
-
-    // An empty-username row is a different owner even with the same job name.
-    metric.reset();
-    let out = exec(
-      &mut sess,
-      "SELECT cron.schedule('cjob_orphan', '*/5 * * * *', 'SELECT 1')",
-    )
-    .await?;
-    assert_eq!(cell(&out, 0, 0), "10002");
-    assert_scan_limit_budget(&metric, &prefixes)?;
-    let after_other_user = exec(&mut sess, "SELECT count(*) FROM cron.job").await?;
-    assert_eq!(cell(&after_other_user, 0, 0), "10002");
-    let txn = engine
-      .rel_catalog()
-      .begin(tid, DatabaseId::new(1), SchemaId::new(1), CronJobRow::TABLE)
-      .await?;
-    let original = CronJobRow::get(
-      &txn,
-      &CronJobRowKey {
-        tenant_id: tid.get(),
-        job_id: 10_001,
-      },
-    )
-    .await?
-    .ok_or("missing orphan cron row")?;
-    let _ = txn.rollback().await;
-    assert_eq!(original.job_id, 10_001);
-    assert_eq!(original.name, "cjob_orphan");
-    assert!(original.username.is_empty());
-    assert_eq!(original.command, "SELECT 7");
+    #[cfg(feature = "cron")]
+    cron_cases::check_cron_scan_budget(&engine, tid, &mut sess, &metric, &prefixes).await?;
     Ok::<(), Box<dyn error::Error>>(())
   }))?;
   Ok(())

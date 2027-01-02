@@ -54,6 +54,13 @@ async fn err_sqlstate(session: &mut MockSession, sql: &str) -> Result<String, St
   }
 }
 
+async fn assert_denied(session: &mut MockSession, sql_li: &[&str]) -> TestResult {
+  for sql in sql_li {
+    assert_eq!(err_sqlstate(session, sql).await?, "42501");
+  }
+  Ok(())
+}
+
 #[test]
 fn non_superuser_cannot_create_c_function_or_manage_extensions() -> TestResult {
   let rt = MockRuntime::new().map_err(|e| e.to_string())?;
@@ -72,34 +79,18 @@ fn non_superuser_cannot_create_c_function_or_manage_extensions() -> TestResult {
       Rc::clone(&engine),
       login(&org_auth, "gv6_c_ext_org", "alice", "main_db").await?,
     );
-    assert_eq!(
-      err_sqlstate(
-        &mut alice,
+    assert_denied(
+      &mut alice,
+      &[
         "CREATE FUNCTION alice_s.evil(int) RETURNS int AS 'libc.so.6', 'getpid' LANGUAGE C",
-      )
-      .await?,
-      "42501"
-    );
-    assert_eq!(
-      err_sqlstate(&mut alice, "CREATE EXTENSION anydb_pgext SCHEMA alice_s").await?,
-      "42501"
-    );
-    assert_eq!(
-      err_sqlstate(&mut alice, "ALTER EXTENSION anydb_pgext SET SCHEMA public").await?,
-      "42501"
-    );
-    assert_eq!(
-      err_sqlstate(&mut alice, "ALTER EXTENSION anydb_pgext UPDATE TO '1.0'").await?,
-      "42501"
-    );
-    assert_eq!(
-      err_sqlstate(&mut alice, "DROP EXTENSION anydb_pgext CASCADE").await?,
-      "42501"
-    );
-    assert_eq!(
-      err_sqlstate(&mut alice, "DROP SCHEMA alice_s CASCADE").await?,
-      "42501"
-    );
+        "CREATE EXTENSION anydb_pgext SCHEMA alice_s",
+        "ALTER EXTENSION anydb_pgext SET SCHEMA public",
+        "ALTER EXTENSION anydb_pgext UPDATE TO '1.0'",
+        "DROP EXTENSION anydb_pgext CASCADE",
+        "DROP SCHEMA alice_s CASCADE",
+      ],
+    )
+    .await?;
 
     exec_all(&mut admin, "DROP EXTENSION anydb_pgext").await?;
     Ok(())
@@ -669,18 +660,13 @@ fn gv6_124_alter_view_rejects_missing_and_unsupported_actions() -> TestResult {
   rt.block_on(Box::pin(async {
     let (_engine, mut admin, _org_auth) = setup_engine("gv6_124_org", "main_db").await?;
     exec_all(&mut admin, "CREATE VIEW v1 AS SELECT 1 AS x").await?;
-    assert_eq!(
-      err_sqlstate(&mut admin, "ALTER VIEW missing_v RENAME TO v2").await?,
-      "42P01"
-    );
-    assert_eq!(
-      err_sqlstate(&mut admin, "ALTER VIEW v1 RENAME COLUMN x TO y").await?,
-      "0A000"
-    );
-    assert_eq!(
-      err_sqlstate(&mut admin, "ALTER VIEW v1 ALTER COLUMN x SET DEFAULT 2").await?,
-      "0A000"
-    );
+    for (sql, expected) in [
+      ("ALTER VIEW missing_v RENAME TO v2", "42P01"),
+      ("ALTER VIEW v1 RENAME COLUMN x TO y", "0A000"),
+      ("ALTER VIEW v1 ALTER COLUMN x SET DEFAULT 2", "0A000"),
+    ] {
+      assert_eq!(err_sqlstate(&mut admin, sql).await?, expected);
+    }
     assert_eq!(
       query_rows(&mut admin, "SELECT x FROM v1").await?,
       vec![vec![String::from("1")]]
