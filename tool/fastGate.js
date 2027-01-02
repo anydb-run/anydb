@@ -399,19 +399,37 @@ const runFastGate = async (opt = {}) => {
   }
 
   const lintScript = join(import.meta.dirname, 'generateLintConfig.js')
-  if (
-    hasLintConfigChange &&
-    !opt.staged &&
-    existsSync(join(anydbDir, 'conf/lints.json')) &&
-    existsSync(lintScript)
-  ) {
-    const { checkLintConfig } = await import(lintScript)
-    const lintRes = await checkLintConfig(anydbDir)
-    for (const v of lintRes.violations) {
+  const lintSpecPresent =
+    readRepoFileText(anydbDir, 'conf/lints.json', opt.staged) !== null
+  if (hasLintConfigChange && lintSpecPresent && existsSync(lintScript)) {
+    try {
+      const { checkLintConfig } = await import(lintScript)
+      const lintOpt = opt.staged
+        ? {
+            readFileText: (rel) => readRepoFileText(anydbDir, rel, true),
+            deletedSet,
+            addedClippyRels: changed
+              .filter(
+                (e) =>
+                  e.status !== 'D' &&
+                  basename(e.path.replaceAll('\\', '/')) === 'clippy.toml'
+              )
+              .map((e) => e.path.replaceAll('\\', '/'))
+          }
+        : {}
+      const lintRes = await checkLintConfig(anydbDir, lintOpt)
+      for (const v of lintRes.violations) {
+        violations.push({
+          kind: v.kind,
+          file: v.file || v.path || 'conf/lints.json',
+          detail: v.detail
+        })
+      }
+    } catch (err) {
       violations.push({
-        kind: v.kind,
-        file: v.file || v.path || 'conf/lints.json',
-        detail: v.detail
+        kind: 'lint_config_error',
+        file: 'conf/lints.json',
+        detail: err?.message ?? String(err)
       })
     }
   }

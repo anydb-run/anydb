@@ -872,11 +872,18 @@
         "secret::{ SECRET_FORMAT_VER, SECRET_HDR_LEN, SECRET_MAGIC, SECRET_OVERHEAD, SecretHeader, SecretScope, open_secret, open_secret_into, open_secret_with, peek_secret_key_ver, seal_secret, seal_secret_into, seal_secret_with_alg, }",
         "zeroize::Zeroizing"
       ],
-      "features": [],
+      "features": [
+        "aead",
+        "coalescer",
+        "default",
+        "envelope",
+        "mp",
+        "secret"
+      ],
       "src_files": 11,
-      "src_lines": 3337,
+      "src_lines": 3437,
       "is_micro_crate": false,
-      "prod_callers_count": 4,
+      "prod_callers_count": 5,
       "dev_callers_count": 0,
       "forbidden_alternatives": []
     },
@@ -6388,7 +6395,7 @@
       "src_files": 2,
       "src_lines": 326,
       "is_micro_crate": true,
-      "prod_callers_count": 6,
+      "prod_callers_count": 7,
       "dev_callers_count": 0,
       "forbidden_alternatives": [
         "custom FixedHash/Hash16/Hash32 hex codecs"

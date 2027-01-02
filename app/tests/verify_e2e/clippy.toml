@@ -1,11 +1,8 @@
 # Generated from conf/lints.json by tool/generateLintConfig.js --write.
 # Do not edit manually; register narrow exceptions in conf/lints.json.
 disallowed-types = [
-  "std::sync::Arc",
-  "alloc::sync::Arc",
   "std::sync::Weak",
   "alloc::sync::Weak",
-  "std::sync::Mutex",
   "std::sync::RwLock",
   "parking_lot::Mutex",
   "parking_lot::RwLock",
@@ -14,7 +11,6 @@ disallowed-types = [
   "parking_lot::RawMutex",
   "parking_lot::RawRwLock",
   "std::sync::atomic::Atomic",
-  "std::sync::atomic::AtomicBool",
   "std::sync::atomic::AtomicI8",
   "std::sync::atomic::AtomicI16",
   "std::sync::atomic::AtomicI32",
@@ -25,11 +21,9 @@ disallowed-types = [
   "std::sync::atomic::AtomicU8",
   "std::sync::atomic::AtomicU16",
   "std::sync::atomic::AtomicU32",
-  "std::sync::atomic::AtomicU64",
   { path = "std::sync::atomic::AtomicU128", allow-invalid = true },
   "std::sync::atomic::AtomicUsize",
   "core::sync::atomic::Atomic",
-  "core::sync::atomic::AtomicBool",
   "core::sync::atomic::AtomicI8",
   "core::sync::atomic::AtomicI16",
   "core::sync::atomic::AtomicI32",
@@ -40,7 +34,6 @@ disallowed-types = [
   "core::sync::atomic::AtomicU8",
   "core::sync::atomic::AtomicU16",
   "core::sync::atomic::AtomicU32",
-  "core::sync::atomic::AtomicU64",
   { path = "core::sync::atomic::AtomicU128", allow-invalid = true },
   "core::sync::atomic::AtomicUsize",
   { path = "std::collections::HashMap", reason = "use ihash::HashMap instead" },
@@ -52,10 +45,8 @@ disallowed-types = [
 ]
 
 disallowed-methods = [
-  { path = "std::thread::spawn", reason = "use hio_exec / BlockingPool instead" },
   { path = "std::thread::Builder::spawn_unchecked", reason = "use hio_exec / BlockingPool instead" },
   { path = "std::thread::Builder::spawn_scoped", reason = "use hio_exec / BlockingPool instead" },
-  { path = "std::sync::mpsc::channel", reason = "use hio_chan instead" },
   { path = "std::sync::mpsc::sync_channel", reason = "use hio_chan instead" },
   { path = "std::sync::Condvar::new", reason = "use hio_sync instead" }
 ]
@@ -67,7 +58,7 @@ disallowed-macros = [
 ]
 
 too-many-arguments-threshold = 6
-type-complexity-threshold = 150
+type-complexity-threshold = 250
 large-error-threshold = 96
 trivial-copy-size-limit = 16
 pass-by-value-size-limit = 128

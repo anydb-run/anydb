@@ -192,16 +192,50 @@ const walkClippyFiles = (root, dir, out = []) => {
   return out
 }
 
-const loadInputs = async (base = DEFAULT_ROOT) => {
+const makeFileOps = (root, opt = {}) => {
+  const deletedSet = opt.deletedSet ?? new Set()
+  const readRel = (rel) => {
+    const norm = rel.replaceAll('\\', '/')
+    if (deletedSet.has(norm)) return null
+    if (typeof opt.readFileText === 'function') return opt.readFileText(norm)
+    const abs = join(root, norm)
+    return existsSync(abs) ? readFileSync(abs, 'utf8') : null
+  }
+  const hasRel = (rel) => {
+    const norm = rel.replaceAll('\\', '/')
+    if (deletedSet.has(norm)) return false
+    if (typeof opt.readFileText === 'function') return readRel(norm) !== null
+    return existsSync(join(root, norm))
+  }
+  return { readRel, hasRel, deletedSet }
+}
+
+const loadInputs = async (base = DEFAULT_ROOT, opt = {}) => {
   const root = resolve(base)
-  const specPath = join(root, 'conf/lints.json')
-  const modulesPath = join(root, 'conf/modules.js')
-  if (!existsSync(specPath)) throw new Error(`找不到模板配置: ${specPath}`)
-  if (!existsSync(modulesPath))
-    throw new Error(`找不到模块清单: ${modulesPath}`)
-  const spec = JSON.parse(readFileSync(specPath, 'utf8'))
-  const modUrl = pathToFileURL(modulesPath).href + `?t=${Date.now()}`
-  const { default: modules } = await import(modUrl)
+  const { readRel } = makeFileOps(root, opt)
+  const specText = readRel('conf/lints.json')
+  if (specText === null) {
+    throw new Error(`找不到模板配置: ${join(root, 'conf/lints.json')}`)
+  }
+  const spec = JSON.parse(specText)
+  let modules
+  if (typeof opt.readFileText === 'function') {
+    const modText = readRel('conf/modules.js')
+    if (modText === null) {
+      throw new Error(`找不到模块清单: ${join(root, 'conf/modules.js')}`)
+    }
+    const dataUrl =
+      'data:text/javascript;base64,' +
+      Buffer.from(modText, 'utf8').toString('base64')
+    ;({ default: modules } = await import(dataUrl))
+  } else {
+    const modulesPath = join(root, 'conf/modules.js')
+    if (!existsSync(modulesPath)) {
+      throw new Error(`找不到模块清单: ${modulesPath}`)
+    }
+    const modUrl = pathToFileURL(modulesPath).href + `?t=${Date.now()}`
+    ;({ default: modules } = await import(modUrl))
+  }
   if (!Array.isArray(modules)) throw new Error('conf/modules.js 必须导出数组')
   return { root, spec, workspaces: ['.', ...modules] }
 }
@@ -286,9 +320,10 @@ const buildExpectedClippyMap = (spec, workspaces) => {
   return map
 }
 
-const validateDeltaRefs = (root, spec, workspaces) => {
+const validateDeltaRefs = (root, spec, workspaces, hasRel = null) => {
   const wsSet = new Set(workspaces)
   const baseThresholds = spec.clippy?.base?.thresholds ?? {}
+  const checkRel = hasRel ?? ((rel) => existsSync(join(root, rel)))
   const errors = []
   const validateClippyDeltaFields = (prefix, dir, delta) => {
     for (const k of Object.keys(delta?.threshold_overrides ?? {})) {
@@ -311,7 +346,7 @@ const validateDeltaRefs = (root, spec, workspaces) => {
         detail: `clippy.package_deltas[${pkgDir}] 与工作区路径重复`
       })
     }
-    if (!existsSync(join(root, pkgDir, 'Cargo.toml'))) {
+    if (!checkRel(targetCargoRel(pkgDir))) {
       errors.push({
         kind: 'dead_delta_link',
         path: pkgDir,
@@ -323,7 +358,7 @@ const validateDeltaRefs = (root, spec, workspaces) => {
   for (const [dir, delta] of Object.entries(
     spec.clippy?.pending_clippy_toml_deltas ?? {}
   )) {
-    if (!existsSync(join(root, dir, 'Cargo.toml'))) {
+    if (!checkRel(targetCargoRel(dir))) {
       errors.push({
         kind: 'dead_delta_link',
         path: dir,
@@ -360,7 +395,7 @@ const validateDeltaRefs = (root, spec, workspaces) => {
   for (const sDir of Object.keys(
     spec.workspace_lints?.standalone_workspaces ?? {}
   )) {
-    if (!existsSync(join(root, sDir, 'Cargo.toml'))) {
+    if (!checkRel(targetCargoRel(sDir))) {
       errors.push({
         kind: 'dead_delta_link',
         path: sDir,
@@ -388,9 +423,11 @@ const targetClippyRel = (dir) =>
 const targetCargoRel = (dir) =>
   dir === '.' ? 'Cargo.toml' : `${dir}/Cargo.toml`
 
-export const checkLintConfig = async (base = DEFAULT_ROOT) => {
-  const { root, spec, workspaces } = await loadInputs(base)
-  const violations = validateDeltaRefs(root, spec, workspaces)
+export const checkLintConfig = async (base = DEFAULT_ROOT, opt = {}) => {
+  const root = resolve(base)
+  const { readRel, hasRel, deletedSet } = makeFileOps(root, opt)
+  const { spec, workspaces } = await loadInputs(root, opt)
+  const violations = validateDeltaRefs(root, spec, workspaces, hasRel)
   const pkgDeltas = spec.clippy?.package_deltas ?? {}
   const pendingClippyDeltas = spec.clippy?.pending_clippy_toml_deltas ?? {}
   const standalones = spec.workspace_lints?.standalone_workspaces ?? {}
@@ -398,8 +435,8 @@ export const checkLintConfig = async (base = DEFAULT_ROOT) => {
   const expectedClippyMap = buildExpectedClippyMap(spec, workspaces)
 
   for (const [rel, expectedText] of expectedClippyMap.entries()) {
-    const abs = join(root, rel)
-    if (!existsSync(abs)) {
+    const actualText = readRel(rel)
+    if (actualText === null) {
       violations.push({
         kind: 'missing_clippy_toml',
         file: rel,
@@ -407,7 +444,6 @@ export const checkLintConfig = async (base = DEFAULT_ROOT) => {
       })
       continue
     }
-    const actualText = readFileSync(abs, 'utf8')
     try {
       const actualParsed = Bun.TOML.parse(actualText)
       const expectedParsed = Bun.TOML.parse(expectedText)
@@ -430,7 +466,23 @@ export const checkLintConfig = async (base = DEFAULT_ROOT) => {
     }
   }
 
-  const foundClippyRels = walkClippyFiles(root, root).sort()
+  const foundSet = new Set(
+    walkClippyFiles(root, root).filter((rel) => !deletedSet.has(rel))
+  )
+  for (const rel of opt.addedClippyRels ?? []) {
+    const norm = rel.replaceAll('\\', '/')
+    if (deletedSet.has(norm)) continue
+    if (
+      norm.startsWith(EXTERNAL + '/') &&
+      !norm.startsWith(EXTERNAL_ADAPTER + '/')
+    ) {
+      continue
+    }
+    if (norm === 'clippy.toml' || norm.endsWith('/clippy.toml')) {
+      foundSet.add(norm)
+    }
+  }
+  const foundClippyRels = [...foundSet].sort()
   const unregisteredClippy = []
   for (const rel of foundClippyRels) {
     if (!expectedClippyMap.has(rel)) {
@@ -445,8 +497,8 @@ export const checkLintConfig = async (base = DEFAULT_ROOT) => {
 
   const checkCargoLints = (relDir, standalone) => {
     const rel = targetCargoRel(relDir)
-    const abs = join(root, rel)
-    if (!existsSync(abs)) {
+    const rawText = readRel(rel)
+    if (rawText === null) {
       violations.push({
         kind: 'missing_cargo_toml',
         file: rel,
@@ -454,7 +506,6 @@ export const checkLintConfig = async (base = DEFAULT_ROOT) => {
       })
       return
     }
-    const rawText = readFileSync(abs, 'utf8')
     let parsed
     try {
       parsed = Bun.TOML.parse(rawText)

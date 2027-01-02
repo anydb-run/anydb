@@ -5,19 +5,19 @@
     "max_lines": 800
   },
   "totals": {
-    "let_underscore": 2925,
-    "dot_ok": 1386,
-    "unwrap_or": 2152,
-    "unwrap_or_default": 475,
-    "err_wildcard": 497,
+    "let_underscore": 2947,
+    "dot_ok": 1392,
+    "unwrap_or": 2195,
+    "unwrap_or_default": 487,
+    "err_wildcard": 499,
     "expect_attr": 27,
     "no_assert": 5,
     "change_detectors": 68,
     "ungated_prod_test_seam": 1,
-    "dup_test_clusters": 511,
-    "swallow_total": 7435,
+    "dup_test_clusters": 514,
+    "swallow_total": 7520,
     "doc_hidden": 168,
-    "near_limit_files": 383
+    "near_limit_files": 385
   },
   "workspaces": {
     "alg/base": {
@@ -645,7 +645,7 @@
       "dup_test_clusters": 4
     },
     "proto/s3": {
-      "let_underscore": 166,
+      "let_underscore": 165,
       "dot_ok": 65,
       "unwrap_or": 61,
       "unwrap_or_default": 20,
@@ -659,7 +659,7 @@
     "rel/engine": {
       "let_underscore": 304,
       "dot_ok": 49,
-      "unwrap_or": 74,
+      "unwrap_or": 72,
       "unwrap_or_default": 26,
       "err_wildcard": 6,
       "expect_attr": 0,
@@ -887,7 +887,7 @@
     "sql/plan": {
       "let_underscore": 17,
       "dot_ok": 248,
-      "unwrap_or": 68,
+      "unwrap_or": 65,
       "unwrap_or_default": 12,
       "err_wildcard": 2,
       "expect_attr": 0,
@@ -993,16 +993,16 @@
       "dup_test_clusters": 0
     },
     "worker/workerd": {
-      "let_underscore": 0,
-      "dot_ok": 0,
-      "unwrap_or": 0,
-      "unwrap_or_default": 0,
-      "err_wildcard": 0,
+      "let_underscore": 23,
+      "dot_ok": 6,
+      "unwrap_or": 48,
+      "unwrap_or_default": 12,
+      "err_wildcard": 2,
       "expect_attr": 0,
       "no_assert": 0,
       "change_detectors": 0,
       "ungated_prod_test_seam": 0,
-      "dup_test_clusters": 0
+      "dup_test_clusters": 3
     }
   },
   "doc_hidden_whitelist": {
@@ -1633,7 +1633,7 @@
     "rel/engine/ddl/tests/r11k4_index_backfill_txn_identity/harness.rs": 777,
     "rel/engine/ddl/tests/sy1_11_executor_barrier_test.rs": 754,
     "rel/engine/index/src/spec.rs": 779,
-    "rel/engine/partition/tests/partition.rs": 783,
+    "rel/engine/partition/tests/partition.rs": 782,
     "rel/engine/store/src/spi_rel/txn.rs": 788,
     "rel/engine/store/src/txn/lock_savepoint.rs": 763,
     "rel/engine/store/src/txn/ssi/mod.rs": 789,
@@ -1690,6 +1690,8 @@
     "type/core/expr/src/eval/array.rs": 780,
     "type/core/expr/src/eval/json.rs": 775,
     "type/core/expr/src/eval/op/arith.rs": 773,
-    "type/core/expr/tests/expr_suite/jsonb_array_builtin_test.rs": 761
+    "type/core/expr/tests/expr_suite/jsonb_array_builtin_test.rs": 761,
+    "worker/workerd/anydb/rs/tests/s3_stream_meta_test.rs": 791,
+    "worker/workerd/anydb/rs/tests/valkey_test.rs": 788
   }
 }

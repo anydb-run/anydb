@@ -380,3 +380,84 @@ fn turbofish_assert_helper() {
     ).toBe(true)
   })
 })
+
+test('fastGate --staged runs checkLintConfig on staged clippy.toml drift and unregistered overrides', async () => {
+  await withGitWorkspace(async ({ anydb, ratchetPath }) => {
+    const { writeLintConfig, renderClippyToml } =
+      await import('./generateLintConfig.js')
+    const miniSpec = {
+      version: 1,
+      clippy: {
+        base: {
+          disallowed_type_groups: {
+            sync_and_locks: ['std::sync::Arc', 'std::sync::Mutex'],
+            parking_lot: ['parking_lot::Mutex'],
+            atomics: ['std::sync::atomic::AtomicUsize'],
+            std_hashes: [
+              { path: 'std::collections::HashMap', reason: 'use ihash' }
+            ]
+          },
+          disallowed_methods: [
+            { path: 'std::thread::Builder::spawn', reason: 'use hio_exec' }
+          ],
+          disallowed_macros: [{ path: 'std::dbg', reason: 'remove' }],
+          thresholds: { 'too-many-arguments-threshold': 6 }
+        },
+        package_deltas: {},
+        pending_deltas: {},
+        pending_clippy_toml_deltas: {}
+      },
+      workspace_lints: {
+        base: {
+          rust: { unsafe_op_in_unsafe_fn: 'deny' },
+          clippy: { disallowed_types: 'deny' }
+        },
+        workspace_deltas: {},
+        standalone_workspaces: {},
+        deferred_lints: {}
+      }
+    }
+    writeText(
+      join(anydb, 'conf/lints.json'),
+      JSON.stringify(miniSpec, null, 2) + '\n'
+    )
+    writeText(
+      join(anydb, 'Cargo.toml'),
+      '[workspace]\nmembers = []\n\n[workspace.lints.rust]\nunsafe_op_in_unsafe_fn = "deny"\n\n[workspace.lints.clippy]\ndisallowed_types = "deny"\n'
+    )
+    writeText(
+      join(anydb, 'alg/hash/Cargo.toml'),
+      '[workspace]\nmembers = ["a"]\n\n[workspace.lints.rust]\nunsafe_op_in_unsafe_fn = "deny"\n\n[workspace.lints.clippy]\ndisallowed_types = "deny"\n'
+    )
+    writeText(
+      join(anydb, 'app/Cargo.toml'),
+      '[workspace]\nmembers = ["srv"]\n\n[workspace.lints.rust]\nunsafe_op_in_unsafe_fn = "deny"\n\n[workspace.lints.clippy]\ndisallowed_types = "deny"\n'
+    )
+    await writeLintConfig(anydb)
+    gitSync(anydb, 'add', '-A')
+    gitSync(anydb, 'commit', '-q', '-m', 'seed lints.json baseline')
+
+    // Stage an unregistered crate override and a tampered app/clippy.toml that drops Arc
+    // (which classifyClippyConfig alone treats as crate_exemption_override).
+    const tampered = renderClippyToml(miniSpec, {
+      exempt_types: ['std::sync::Arc']
+    })
+    writeText(join(anydb, 'app/clippy.toml'), tampered)
+    writeText(join(anydb, 'app/srv/clippy.toml'), tampered)
+    gitSync(anydb, 'add', 'app/clippy.toml', 'app/srv/clippy.toml')
+
+    // Restore clean working tree copy while leaving tampered copy staged in index.
+    await writeLintConfig(anydb)
+    rmSync(join(anydb, 'app/srv/clippy.toml'), { force: true })
+
+    const stagedRes = await runFastGate({
+      anydb,
+      ratchet: ratchetPath,
+      staged: true
+    })
+    expect(stagedRes.ok).toBe(false)
+    const kinds = new Set(stagedRes.violations.map((v) => v.kind))
+    expect(kinds.has('clippy_toml_drift')).toBe(true)
+    expect(kinds.has('unregistered_clippy_toml')).toBe(true)
+  })
+})

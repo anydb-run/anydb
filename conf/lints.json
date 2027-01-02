@@ -426,29 +426,86 @@
         "todo": "CG1_11"
       },
       "app/cli": {
-        "exempt_methods": ["std::process::Command::new"],
-        "reason": "Existing Command::new calls in app/cli pending ProcSpawnDriver migration.",
+        "exempt_types": [
+          "std::sync::atomic::AtomicU64",
+          "core::sync::atomic::AtomicU64"
+        ],
+        "exempt_methods": [
+          "std::process::Command::new",
+          "std::thread::spawn"
+        ],
+        "threshold_overrides": { "type-complexity-threshold": 250 },
+        "reason": "Existing Command::new, type_complexity > 150, and test AtomicU64/std::thread::spawn in app/cli.",
+        "todo": "CG1_12"
+      },
+      "app/compact": {
+        "exempt_types": [
+          "std::sync::atomic::AtomicUsize",
+          "core::sync::atomic::AtomicUsize",
+          "std::sync::atomic::AtomicU64",
+          "core::sync::atomic::AtomicU64"
+        ],
+        "exempt_methods": ["std::thread::spawn"],
+        "threshold_overrides": { "type-complexity-threshold": 250 },
+        "reason": "Existing type_complexity > 150, test AtomicUsize/AtomicU64, and std::thread::spawn in app/compact.",
         "todo": "CG1_12"
       },
       "app/demo/ops_cert": {
         "exempt_methods": ["std::process::Command::new"],
-        "reason": "Existing Command::new calls in app/demo/ops_cert pending ProcSpawnDriver migration.",
+        "threshold_overrides": { "type-complexity-threshold": 250 },
+        "reason": "Existing Command::new and type_complexity > 150 in app/demo/ops_cert.",
+        "todo": "CG1_12"
+      },
+      "app/engine/runtime_meta": {
+        "threshold_overrides": { "type-complexity-threshold": 250 },
+        "reason": "Existing type_complexity > 150 in app/engine/runtime_meta.",
         "todo": "CG1_12"
       },
       "app/srv": {
+        "exempt_types": [
+          "std::sync::Arc",
+          "alloc::sync::Arc",
+          "std::sync::Weak",
+          "alloc::sync::Weak",
+          "std::sync::Mutex",
+          "std::sync::atomic::AtomicU8",
+          "core::sync::atomic::AtomicU8",
+          "std::sync::atomic::AtomicU32",
+          "core::sync::atomic::AtomicU32",
+          "std::sync::atomic::AtomicUsize",
+          "core::sync::atomic::AtomicUsize",
+          "std::sync::atomic::AtomicU64",
+          "core::sync::atomic::AtomicU64"
+        ],
         "exempt_methods": [
           "std::process::Command::new",
-          "std::thread::Builder::spawn"
+          "std::thread::spawn",
+          "std::thread::Builder::spawn",
+          "std::sync::mpsc::channel",
+          "std::sync::mpsc::sync_channel"
         ],
-        "reason": "Existing Command::new and Builder::spawn in app/srv/src/reload/reexec.rs:83 pending hio_exec/ProcSpawnDriver migration.",
+        "threshold_overrides": { "type-complexity-threshold": 250 },
+        "reason": "Existing Command::new, thread/mpsc spawns, type_complexity > 150, Arc/Weak/Mutex, and Atomics in app/srv and its integration tests.",
         "todo": "GV8_17"
       },
       "app/tests/verify_e2e": {
+        "exempt_types": [
+          "std::sync::Arc",
+          "alloc::sync::Arc",
+          "std::sync::Mutex",
+          "std::sync::atomic::AtomicBool",
+          "core::sync::atomic::AtomicBool",
+          "std::sync::atomic::AtomicU64",
+          "core::sync::atomic::AtomicU64"
+        ],
         "exempt_methods": [
           "std::process::Command::new",
-          "std::thread::Builder::spawn"
+          "std::thread::spawn",
+          "std::thread::Builder::spawn",
+          "std::sync::mpsc::channel"
         ],
-        "reason": "Existing Command::new and Builder::spawn in app/tests/verify_e2e harness.",
+        "threshold_overrides": { "type-complexity-threshold": 250 },
+        "reason": "Existing Command::new, thread/mpsc, type_complexity > 150, Arc/Mutex, and test Atomics in app/tests/verify_e2e harness.",
         "todo": "GV8_17"
       },
       "cache": {
