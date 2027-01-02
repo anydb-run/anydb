@@ -286,6 +286,7 @@ fn list_page_ec_step_sets_pre_live_cursor_and_propagates_delete_get_error() -> T
         "pl/item-0019",
       ]
     );
+    let target_ver = resumed.item_li[0].version;
 
     // Conditional delete encountering VersionConflict + subsequent meta get error must propagate
     // the Backend error rather than masking it as VersionConflict.
@@ -295,7 +296,7 @@ fn list_page_ec_step_sets_pre_live_cursor_and_propagates_delete_get_error() -> T
         &keys[16],
         DeleteCond {
           fence: None,
-          match_cond: DeleteMatch::IfVersion(1),
+          match_cond: DeleteMatch::IfVersion(target_ver),
         },
       )
       .await
