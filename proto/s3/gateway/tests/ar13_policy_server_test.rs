@@ -24,9 +24,9 @@ use anydb_s3_gateway::{
   S3UsageAccumulator, bind_s3_gateway,
   error::S3ErrCode,
   meta::{
-    BLOB_KIND_OBJECT, BLOB_KIND_PART, MultipartPartRecord, MultipartUploadRecord, ScopedBlobCoord,
-    bucket_cfg_key, cors_route_key, mp_part_key, mp_part_range, mp_upload_index_bucket_range,
-    mp_upload_index_key, mp_upload_key, push_unique_fence,
+    BLOB_KIND_OBJECT, MultipartPartRecord, MultipartUploadRecord, ScopedBlobCoord, bucket_cfg_key,
+    cors_route_key, mp_part_key, mp_part_range, mp_upload_index_bucket_range, mp_upload_index_key,
+    mp_upload_key, push_unique_fence,
   },
 };
 use anydb_spi_kv::{
@@ -254,13 +254,7 @@ async fn put_kv_batches<B: KvStore>(kv: &B, mut items: Vec<(Vec<u8>, Vec<u8>)>) 
 }
 
 fn part_coord(bucket: u64, upload: u64, number: u32) -> ScopedBlobCoord {
-  ScopedBlobCoord::new(
-    TenantId::ROOT,
-    bucket,
-    BLOB_KIND_PART,
-    &format!("{upload:016x}/{number}"),
-    1,
-  )
+  ScopedBlobCoord::new_part(TenantId::ROOT, bucket, upload, number, 1)
 }
 
 fn part_rec_val(part_number: u32, coord: Option<ScopedBlobCoord>) -> Vec<u8> {

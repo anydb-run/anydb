@@ -15,7 +15,7 @@ use anydb_net::Shutdown;
 use anydb_rel_sys::{CredentialRow, GlobalRouteRow, USAGE_DELTA_SCHEMA, USAGE_META_DELTA_SCHEMA};
 use anydb_s3_gateway::{
   S3ErrCode, S3GatewayCfg, S3UsageBucketKey, S3UsageCounters, S3UsageFlushEntry,
-  auth::{S3ScopedCredReq, provision_s3_scoped_credential},
+  auth::{S3ScopedCredReq, decode_s3_access_key, provision_s3_scoped_credential},
   bind_s3_gateway, provision_s3_credential,
   usage_quota::{accumulate_s3_usage_kv_rows, encode_s3_usage_kv_rows},
 };
@@ -238,17 +238,23 @@ fn gv1_23_cred_id_overflow_fails_explicitly_without_u32_truncation() {
         "raise credential allocator floor above u32::MAX"
       );
 
-      let perm_err = provision_s3_credential(
+      let (perm_ak, perm_rec) = provision_s3_credential(
         &plane,
         &owner_session,
         owner_session.principal_id.get(),
         b"perm-secret",
       )
       .await
-      .expect_err("permanent credential allocation above u32::MAX must fail explicitly");
-      assert_eq!(perm_err.code(), S3ErrCode::InternalError);
+      .expect("FD2_22 permanent credential above u32::MAX must preserve full u64");
+      assert!(perm_rec.credential_id > u64::from(u32::MAX));
+      assert_eq!(
+        decode_s3_access_key(&perm_ak)
+          .expect("decode perm AK2")
+          .credential_id(),
+        perm_rec.credential_id
+      );
 
-      let scoped_err = provision_s3_scoped_credential(
+      let scoped = provision_s3_scoped_credential(
         &plane,
         &owner_session,
         &S3ScopedCredReq {
@@ -262,7 +268,50 @@ fn gv1_23_cred_id_overflow_fails_explicitly_without_u32_truncation() {
         },
       )
       .await
-      .expect_err("scoped credential allocation above u32::MAX must fail explicitly");
+      .expect("FD2_22 scoped credential above u32::MAX must preserve full u64");
+      assert!(scoped.credential_id > u64::from(u32::MAX));
+      assert_eq!(
+        decode_s3_access_key(&scoped.access_key)
+          .expect("decode scoped AK2")
+          .credential_id(),
+        scoped.credential_id
+      );
+
+      assert!(
+        plane
+          .raise_alloc_floor(
+            AllocCategory::Credential,
+            u64::try_from(i64::MAX).expect("i64::MAX") + 1,
+          )
+          .await
+          .is_ok(),
+        "raise credential allocator floor to i64::MAX watermark"
+      );
+      let perm_err = provision_s3_credential(
+        &plane,
+        &owner_session,
+        owner_session.principal_id.get(),
+        b"perm-overflow-secret",
+      )
+      .await
+      .expect_err("permanent credential allocation above i64::MAX must fail explicitly");
+      assert_eq!(perm_err.code(), S3ErrCode::InternalError);
+
+      let scoped_err = provision_s3_scoped_credential(
+        &plane,
+        &owner_session,
+        &S3ScopedCredReq {
+          principal_id: owner_session.principal_id.get(),
+          secret: b"scoped-overflow-secret",
+          bucket: "bucket-a",
+          key_prefix: "",
+          cap_mask: 1,
+          max_object_bytes: 0,
+          ttl_secs: 60,
+        },
+      )
+      .await
+      .expect_err("scoped credential allocation above i64::MAX must fail explicitly");
       assert_eq!(scoped_err.code(), S3ErrCode::InternalError);
     }));
 }

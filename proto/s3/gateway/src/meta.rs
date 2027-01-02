@@ -368,7 +368,7 @@ impl<
   ) -> S3Result<(u64, u32, u64)> {
     let (hlc_ms, hlc_logical) = next_hlc_coords(now, prev_hlc, prev_logical);
     let seq = self
-      .alloc_epoch_id(&self.version_seq_win, b"s3_ver")
+      .alloc_epoch_id(&self.version_seq_win, b"s3_blob")
       .await?;
     Ok((hlc_ms, hlc_logical, seq))
   }

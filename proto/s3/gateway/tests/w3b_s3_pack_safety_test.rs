@@ -27,6 +27,7 @@ use anydb_s3_gateway::{
 use anydb_spi_kv::{
   CdcCursor, CdcPage, CdcSource, CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore,
   KvTxn, LockMode, LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
+  WriteOp,
 };
 use anydb_spi_obj::{ObjKey, ObjStore};
 use anydb_spi_type::{DeadlineMs, Epoch, HlcTs};
@@ -104,8 +105,37 @@ impl KvStore for PackFaultKv {
     batch_get(ks: &[&[u8]], ts: Option<HlcTs>, dl: Option<DeadlineMs>) -> KvResult<Vec<Option<Vec<u8>>>>;
     scan(r: &KeyRange, ts: Option<HlcTs>, dl: Option<DeadlineMs>) -> KvResult<Vec<KvPair>>;
     scan_into(r: &KeyRange, ts: Option<HlcTs>, out: &mut KvBatch, dl: Option<DeadlineMs>) -> KvResult<ScanStatus>;
-    write_batch(f: &[ShardFence], items: &[WriteItem], dl: Option<DeadlineMs>) -> KvResult<HlcTs>;
     delete_range(f: &[ShardFence], s: &[u8], e: &[u8], dl: Option<DeadlineMs>) -> KvResult<u64>;
+  }
+
+  async fn write_batch(
+    &self,
+    f: &[ShardFence],
+    items: &[WriteItem],
+    dl: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
+    let puts_catalog = items.iter().any(|it| {
+      it.key.starts_with(&[OBJ_PREFIX, OBJ_PACK_CATALOG]) && matches!(it.op, WriteOp::Put(_))
+    });
+    let deletes_catalog = items.iter().any(|it| {
+      it.key.starts_with(&[OBJ_PREFIX, OBJ_PACK_CATALOG]) && matches!(it.op, WriteOp::Delete)
+    });
+    let puts_intent = items.iter().any(|it| {
+      it.key.starts_with(&[OBJ_PREFIX, OBJ_WRITE_INTENT]) && matches!(it.op, WriteOp::Put(_))
+    });
+    match self.armed.get() {
+      Some(FaultKind::CatalogUndeterminedRollback) if puts_catalog && !deletes_catalog => {
+        self.armed.set(None);
+        return Err(KvErr::Undetermined);
+      }
+      Some(FaultKind::IntentUndeterminedCommitted) if puts_intent => {
+        self.armed.set(None);
+        self.inner.write_batch(f, items, dl).await?;
+        return Err(KvErr::Undetermined);
+      }
+      _ => {}
+    }
+    self.inner.write_batch(f, items, dl).await
   }
 
   async fn begin(&self, dl: Option<DeadlineMs>) -> KvResult<Self::Txn> {

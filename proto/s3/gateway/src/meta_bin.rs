@@ -69,7 +69,9 @@ impl ScopedBlobCoord {
     sha256_128_domain(1, &buf)
   }
 
-  pub(crate) fn new_part(
+  /// Builds a fixed-size multipart part coordinate using domain-separated binary hashing.
+  #[must_use]
+  pub fn new_part(
     tenant_id: TenantId,
     bucket_id: u64,
     upload_id: u64,

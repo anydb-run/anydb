@@ -241,7 +241,7 @@ async fn fd2_22_23_43_anti_enumeration_sts3_versioning_and_binary_events()
   set_wall_clock_us(1_760_000_000_123_000);
   let p1 = send_signed((addr, &host), "PUT", "/fd2-bkt/v.txt", creds, &[], b"v1").await;
   let p2 = send_signed((addr2, &host2), "PUT", "/fd2-bkt/v.txt", creds, &[], b"v2").await;
-  try_reset_wall_clock();
+  try_reset_wall_clock().expect("reset wall clock");
   assert_eq!((p1.status, p2.status), (200, 200));
   let vid1 = p1.header("x-amz-version-id").ok_or("vid1")?.to_owned();
   let vid2 = p2.header("x-amz-version-id").ok_or("vid2")?.to_owned();

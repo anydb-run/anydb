@@ -544,9 +544,14 @@ async fn st1_20_hundred_thousand_versions_unique_without_global_alloc() {
   let bucket = "st120h-bkt";
   h.make_bucket(bucket).await;
   h.set_versioning(bucket, "Enabled").await;
+  let mut client = probe::KeepAlive::connect(h.server.addr, &h.server.host, h.creds()).await;
+  probe::pin_ms(MS);
+  let warmup = client
+    .request("PUT", &format!("/{bucket}/warmup"), &[], b"w")
+    .await;
+  assert_eq!(warmup.status, 200, "warmup put");
   let baseline = h.kv.global_alloc_ops();
   let mut seen = HashSet::new();
-  let mut client = probe::KeepAlive::connect(h.server.addr, &h.server.host, h.creds()).await;
   let put_target = format!("/{bucket}/hot");
   for i in 0..50_000_u32 {
     probe::pin_ms(MS);
