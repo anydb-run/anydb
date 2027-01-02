@@ -74,15 +74,6 @@ struct WireResumeState {
   scan_crc_state: Option<u32>,
 }
 
-#[derive(Encode, Decode)]
-struct WireResumeStateLegacy {
-  magic: [u8; 4],
-  scan_off: u64,
-  bad_mask: Vec<u8>,
-  crc: u32,
-  seq: u64,
-}
-
 fn state_crc(scan_off: u64, seq: u64, bad_mask: &[u8], scan_crc_state: Option<u32>) -> u32 {
   let extra = if scan_crc_state.is_some() { 5 } else { 0 };
   let mut buf = Vec::with_capacity(16 + bad_mask.len() + extra);
@@ -111,32 +102,18 @@ impl HealResumeState {
   }
 
   fn decode(raw: &[u8], total: usize) -> Option<Self> {
-    if let Ok(wire) = icode::decode::<WireResumeState>(raw) {
-      if wire.magic != STATE_MAGIC || wire.bad_mask.len() != total {
-        return None;
-      }
-      if state_crc(wire.scan_off, wire.seq, &wire.bad_mask, wire.scan_crc_state) != wire.crc {
-        return None;
-      }
-      return Some(Self {
-        scan_off: wire.scan_off,
-        seq: wire.seq,
-        bad_mask: wire.bad_mask.into_iter().map(|b| b != 0).collect(),
-        scan_crc_state: wire.scan_crc_state,
-      });
-    }
-    let legacy: WireResumeStateLegacy = icode::decode(raw).ok()?;
-    if legacy.magic != STATE_MAGIC || legacy.bad_mask.len() != total {
+    let wire: WireResumeState = icode::decode(raw).ok()?;
+    if wire.magic != STATE_MAGIC || wire.bad_mask.len() != total {
       return None;
     }
-    if state_crc(legacy.scan_off, legacy.seq, &legacy.bad_mask, None) != legacy.crc {
+    if state_crc(wire.scan_off, wire.seq, &wire.bad_mask, wire.scan_crc_state) != wire.crc {
       return None;
     }
     Some(Self {
-      scan_off: legacy.scan_off,
-      seq: legacy.seq,
-      bad_mask: legacy.bad_mask.into_iter().map(|b| b != 0).collect(),
-      scan_crc_state: None,
+      scan_off: wire.scan_off,
+      seq: wire.seq,
+      bad_mask: wire.bad_mask.into_iter().map(|b| b != 0).collect(),
+      scan_crc_state: wire.scan_crc_state,
     })
   }
 }

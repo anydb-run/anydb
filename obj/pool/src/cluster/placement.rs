@@ -121,6 +121,38 @@ impl<B, M> ClusterState<B, M> {
     let avg_set_score = (sum / pool.set_li.len() as u64).max(1);
     u64::from(pool.weight).saturating_mul(avg_set_score).max(1)
   }
+
+  fn pick_weighted_pool_idx(&mut self, cands: &[(usize, u64)], total_weight: u64) -> usize {
+    let total_i128 = i128::from(total_weight);
+    let mut chosen_idx = cands[0].0;
+    let mut best_cur = i128::MIN;
+    for &(idx, w) in cands {
+      let slot = &mut self.pool_li[idx].swrr_weight;
+      *slot = (*slot)
+        .clamp(-total_i128, total_i128)
+        .saturating_add(i128::from(w));
+      if *slot > best_cur {
+        best_cur = *slot;
+        chosen_idx = idx;
+      }
+    }
+    self.pool_li[chosen_idx].swrr_weight -= total_i128;
+    chosen_idx
+  }
+
+  fn build_write_target(&mut self, pool_idx: usize, now: Instant) -> PoolResult<WriteTarget> {
+    let (set_idx, set_id) = self
+      .pick_weighted_set_idx(pool_idx, now)
+      .ok_or(PoolErr::EmptyConfig)?;
+    let pool = &self.pool_li[pool_idx];
+    Ok(WriteTarget {
+      pool_id: pool.pool_id,
+      set_id,
+      codec: pool.codec.clone(),
+      pool_idx,
+      set_idx,
+    })
+  }
 }
 
 impl<B, M> PoolCluster<B, M> {
@@ -164,31 +196,8 @@ impl<B, M> PoolCluster<B, M> {
       };
     }
 
-    let total_i128 = i128::from(total_weight);
-    let mut chosen_pool_idx = cands[0].0;
-    let mut best_cur = i128::MIN;
-    for &(idx, w) in &cands {
-      let slot = &mut state.pool_li[idx].swrr_weight;
-      *slot = (*slot)
-        .clamp(-total_i128, total_i128)
-        .saturating_add(i128::from(w));
-      if *slot > best_cur {
-        best_cur = *slot;
-        chosen_pool_idx = idx;
-      }
-    }
-    state.pool_li[chosen_pool_idx].swrr_weight -= total_i128;
-    let (set_idx, set_id) = state
-      .pick_weighted_set_idx(chosen_pool_idx, now)
-      .ok_or(PoolErr::EmptyConfig)?;
-    let pool = &state.pool_li[chosen_pool_idx];
-    Ok(WriteTarget {
-      pool_id: pool.pool_id,
-      set_id,
-      codec: pool.codec.clone(),
-      pool_idx: chosen_pool_idx,
-      set_idx,
-    })
+    let chosen_pool_idx = state.pick_weighted_pool_idx(&cands, total_weight);
+    state.build_write_target(chosen_pool_idx, now)
   }
 
   pub(super) fn select_target_in_pool(&self, pool_id: PoolId) -> PoolResult<WriteTarget> {
@@ -205,17 +214,7 @@ impl<B, M> PoolCluster<B, M> {
       return Err(PoolErr::NoWritablePool);
     }
     let now = now_instant();
-    let (set_idx, set_id) = st
-      .pick_weighted_set_idx(pool_idx, now)
-      .ok_or(PoolErr::EmptyConfig)?;
-    let pool = &st.pool_li[pool_idx];
-    Ok(WriteTarget {
-      pool_id: pool.pool_id,
-      set_id,
-      codec: pool.codec.clone(),
-      pool_idx,
-      set_idx,
-    })
+    st.build_write_target(pool_idx, now)
   }
 
   pub(super) fn select_relocate_target(
@@ -245,30 +244,7 @@ impl<B, M> PoolCluster<B, M> {
     if total_weight == 0 {
       return Err(PoolErr::NoWritablePool);
     }
-    let total_i128 = i128::from(total_weight);
-    let mut chosen_idx = cands[0].0;
-    let mut best_cur = i128::MIN;
-    for &(idx, w) in &cands {
-      let slot = &mut st.pool_li[idx].swrr_weight;
-      *slot = (*slot)
-        .clamp(-total_i128, total_i128)
-        .saturating_add(i128::from(w));
-      if *slot > best_cur {
-        best_cur = *slot;
-        chosen_idx = idx;
-      }
-    }
-    st.pool_li[chosen_idx].swrr_weight -= total_i128;
-    let (set_idx, set_id) = st
-      .pick_weighted_set_idx(chosen_idx, now)
-      .ok_or(PoolErr::EmptyConfig)?;
-    let pool = &st.pool_li[chosen_idx];
-    Ok(WriteTarget {
-      pool_id: pool.pool_id,
-      set_id,
-      codec: pool.codec.clone(),
-      pool_idx: chosen_idx,
-      set_idx,
-    })
+    let chosen_idx = st.pick_weighted_pool_idx(&cands, total_weight);
+    st.build_write_target(chosen_idx, now)
   }
 }

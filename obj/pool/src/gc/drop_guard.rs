@@ -6,7 +6,7 @@ use std::{collections::VecDeque, rc::Rc};
 use anydb_spi_obj::{ObjKey, ObjStore};
 use anydb_spi_type::{PoolId, SetId};
 use hio_exec::{select, sleep, try_spawn_local, yield_now};
-use hio_sync::Notify;
+use hio_sync::{KeyGate, Notify};
 
 use crate::{
   catalog::{GcHandoffKind, PersistedGcHandoff},
@@ -350,6 +350,36 @@ impl<B, M> PoolCluster<B, M> {
 }
 
 impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
+  async fn flush_one_drop_gc_handoff(
+    &self,
+    queue: Rc<RefCell<DropGcQueue>>,
+    key_locks: &KeyGate,
+    key: &ObjKey,
+    handoff: PersistedGcHandoff,
+  ) -> PoolResult<()> {
+    if handoff.chunk_cnt == 0 {
+      return Ok(());
+    }
+    let mut guard = FlushGuard {
+      queue,
+      item: Some(handoff),
+    };
+    let key_slot = key_locks.slot(Rc::<str>::from(key.as_str()));
+    let (_key_guard, _) = key_slot.lock().await;
+    let Some(ref req_handoff) = guard.item else {
+      return Ok(());
+    };
+    // Avoid `enqueue_or_persist_gc_handoff`, which returns `Err` even when handoff succeeded.
+    if let Err(enqueue_err) = self.enqueue_gc_intent(req_handoff.as_gc_req(key)).await {
+      self
+        .persist_gc_handoff(key, req_handoff)
+        .await
+        .map_err(|_| enqueue_err)?;
+    }
+    guard.item = None;
+    Ok(())
+  }
+
   /// Flushes up to `limit` buffered drop-guard GC handoffs to `meta_store`.
   ///
   /// Tries `sys/pool/gc/` first and falls back to `sys/pool/handoff/`; an item is requeued at
@@ -373,28 +403,9 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       let Ok(logical_key) = ObjKey::parse(&handoff.key) else {
         continue;
       };
-      let mut guard = FlushGuard {
-        queue: Rc::clone(&queue),
-        item: Some(handoff),
-      };
-      let key_slot = key_locks.slot(Rc::<str>::from(logical_key.as_str()));
-      let (_key_guard, _) = key_slot.lock().await;
-      let Some(ref req_handoff) = guard.item else {
-        continue;
-      };
-      // Avoid `enqueue_or_persist_gc_handoff`, which returns `Err` even when handoff succeeded.
-      let res = match self
-        .enqueue_gc_intent(req_handoff.as_gc_req(&logical_key))
-        .await
-      {
-        Ok(()) => Ok(()),
-        Err(enqueue_err) => match self.persist_gc_handoff(&logical_key, req_handoff).await {
-          Ok(()) => Ok(()),
-          Err(_) => Err(enqueue_err),
-        },
-      };
-      res?;
-      guard.item = None;
+      self
+        .flush_one_drop_gc_handoff(Rc::clone(&queue), &key_locks, &logical_key, handoff)
+        .await?;
       flushed += 1;
     }
     Ok(flushed)
@@ -410,25 +421,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let Some(handoff) = queue.borrow_mut().take_matching(key.as_str(), version) else {
       return Ok(());
     };
-    if handoff.chunk_cnt == 0 {
-      return Ok(());
-    }
-    let mut guard = FlushGuard {
-      queue,
-      item: Some(handoff),
-    };
-    let key_slot = key_locks.slot(Rc::<str>::from(key.as_str()));
-    let (_key_guard, _) = key_slot.lock().await;
-    let Some(ref req_handoff) = guard.item else {
-      return Ok(());
-    };
-    if let Err(enqueue_err) = self.enqueue_gc_intent(req_handoff.as_gc_req(key)).await {
-      self
-        .persist_gc_handoff(key, req_handoff)
-        .await
-        .map_err(|_| enqueue_err)?;
-    }
-    guard.item = None;
-    Ok(())
+    self
+      .flush_one_drop_gc_handoff(queue, &key_locks, key, handoff)
+      .await
   }
 }

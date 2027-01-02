@@ -170,14 +170,18 @@ where
     let quorum_met = ok_cnt >= needed && is_durable(&confirmed_slots);
     let effective_window = if quorum_met {
       Some(tail_window)
-    } else if !initial_possible && !tail_window.is_zero() {
-      // Bound hung drives when quorum is impossible, while giving fast RPCs ample room under load.
-      Some(tail_window.max(Duration::from_millis(150)))
+    } else if !initial_possible {
+      if tail_window.is_zero() {
+        Some(Duration::ZERO)
+      } else {
+        // Bound hung drives when quorum is impossible, while giving fast RPCs ample room under load.
+        Some(tail_window.max(Duration::from_millis(150)))
+      }
     } else {
       None
     };
     if let Some(window) = effective_window
-      && timer_ready
+      && (window.is_zero() || timer_ready)
     {
       let timed_out = if window.is_zero() {
         true

@@ -1,5 +1,5 @@
 //! Regression tests for `LR2_40` EC-09: multi-window scan persists and restores incremental
-//! CRC32C state across budget pauses, preserves legacy `HLP1` decoding, and skips
+//! CRC32C state across budget pauses, rejects corrupt or short `HLP1` frames, and skips
 //! `HealDeduplicator` insertion whenever CRC coverage is incomplete.
 
 mod common;
@@ -12,32 +12,6 @@ use anydb_spi_obj::{CodecKind, DeleteCond, ObjKey, ObjStore, PutCond};
 use common::SpyMemStore;
 use crc32c_simd::crc32c;
 use ec_stripe::{EcCodec, EcProfile};
-use icode::{Decode, Encode};
-
-#[derive(Encode, Decode)]
-struct LegacyWireResumeState {
-  magic: [u8; 4],
-  scan_off: u64,
-  bad_mask: Vec<u8>,
-  crc: u32,
-  seq: u64,
-}
-
-fn encode_legacy_hlp1(scan_off: u64, seq: u64, bad_mask: &[bool]) -> Vec<u8> {
-  let bad_u8: Vec<u8> = bad_mask.iter().map(|&b| u8::from(b)).collect();
-  let mut crc_buf = Vec::with_capacity(16 + bad_u8.len());
-  crc_buf.extend_from_slice(&scan_off.to_le_bytes());
-  crc_buf.extend_from_slice(&seq.to_le_bytes());
-  crc_buf.extend_from_slice(&bad_u8);
-  let crc = crc32c(&crc_buf);
-  icode::encode(&LegacyWireResumeState {
-    magic: *b"HLP1",
-    scan_off,
-    bad_mask: bad_u8,
-    crc,
-    seq,
-  })
-}
 
 fn sample_payload(len: usize) -> Vec<u8> {
   (0..len).map(|i| ((i * 37 + 13) % 251) as u8).collect()
@@ -262,7 +236,7 @@ async fn lr2_40_ec09_clean_resumed_scan_and_rebuild_pause_keep_dedup() {
 }
 
 #[hio::test]
-async fn lr2_40_ec09_incomplete_crc_and_legacy_hlp1_skip_dedup() {
+async fn lr2_40_ec09_incomplete_crc_skips_dedup_and_rejects_corrupt_hlp1() {
   let profile = EcProfile::new(2, 1, 1024).unwrap();
   let unit = profile.shard_stripe_byte() as u64;
   let payload = sample_payload(4 * profile.stripe_byte as usize);
@@ -300,48 +274,110 @@ async fn lr2_40_ec09_incomplete_crc_and_legacy_hlp1_skip_dedup() {
     "must not insert into HealDeduplicator when CRC state is incomplete"
   );
 
-  // Case 2: legacy 5-field HLP1 state decodes cleanly, repairs missing shard, and skips dedup.
+  // Case 2: short/corrupt HLP1 frames are rejected, forcing a full scan from offset 0.
   let (_, shards2, drives2, keys2) =
-    setup_shards(profile, &payload, "lr2_40_ec09/legacy_hlp1").await;
+    setup_shards(profile, &payload, "lr2_40_ec09/short_hlp1").await;
   drives2[2]
     .delete(&keys2[2], DeleteCond::any())
     .await
     .unwrap();
-  let generation = 106_u64;
-  let state_key = ObjKey::parse(&format!(
-    "sys/heal/stage/{generation:016x}/obj/{}/state",
+  let generation2 = 106_u64;
+  let state_key2 = ObjKey::parse(&format!(
+    "sys/heal/stage/{generation2:016x}/obj/{}/state",
     keys2[0].as_str()
   ))
   .unwrap();
-  let legacy_raw = encode_legacy_hlp1(unit, 1, &[false, false, true]);
-  for idx in [0, 1] {
-    drives2[idx]
-      .put(
-        &state_key,
-        &legacy_raw,
-        PutCond::overwrite().with_codec(CodecKind::Raw),
-      )
-      .await
-      .unwrap();
-  }
   let mut req2 = WindowHealReq {
     drive_li: &drives2,
     shard_key_li: &keys2,
     orig_len: payload.len() as u64,
     stored_crc32c: Some(stored_crc),
-    generation,
+    generation: generation2,
     resume_shard_off: 0,
   };
-  let mut budget2 = HealBudget::new(HealBudgetCfg::default());
-  let report2 = healer
-    .heal_object_windowed_with_budget(&mut req2, wcfg, &mut dedup, &mut budget2)
+  let mut pause_budget = HealBudget::new(HealBudgetCfg {
+    max_scan_byte_per_pass: Some(2 * unit),
+    ..HealBudgetCfg::default()
+  });
+  let paused = healer
+    .heal_object_windowed_with_budget(&mut req2, wcfg, &mut dedup, &mut pause_budget)
     .await
     .unwrap();
-  assert!(report2.checkpoint.completed);
-  assert_eq!(report2.stats.rebuilt_shard, 1);
-  assert_eq!(drives2[2].get(&keys2[2]).await.unwrap().data, shards2[2]);
-  assert!(
-    !dedup.contains(keys2[0].as_str(), req2.generation),
-    "legacy HLP1 without scan_crc_state must not insert into HealDeduplicator"
-  );
+  assert!(paused.stats.paused_for_budget);
+  assert_eq!(paused.checkpoint.scan_shard_off, unit);
+
+  let valid_raw = drives2[0].get(&state_key2).await.unwrap().data;
+  assert!(valid_raw.starts_with(b"HLP1"));
+  assert!(valid_raw.len() > 8);
+
+  // Replace valid state on drive 0 with a short frame and on drive 1 with a truncated frame.
+  let truncated_raw = &valid_raw[..valid_raw.len() - 5];
+  drives2[0]
+    .put(
+      &state_key2,
+      b"HLP1\x01\x02",
+      PutCond::overwrite().with_codec(CodecKind::Raw),
+    )
+    .await
+    .unwrap();
+  drives2[1]
+    .put(
+      &state_key2,
+      truncated_raw,
+      PutCond::overwrite().with_codec(CodecKind::Raw),
+    )
+    .await
+    .unwrap();
+  flip_byte_silently(&drives2[0], &keys2[0], &shards2[0], 17).await;
+
+  req2.resume_shard_off = 0;
+  let mut budget2 = HealBudget::new(HealBudgetCfg::default());
+  let err = healer
+    .heal_object_windowed_with_budget(&mut req2, wcfg, &mut dedup, &mut budget2)
+    .await
+    .unwrap_err();
+  assert_eq!(err, HealErr::Unrecoverable);
+  assert!(!dedup.contains(keys2[0].as_str(), req2.generation));
+
+  // Also verify a CRC-corrupted HLP1 frame is rejected and repairs cleanly from offset 0.
+  let (_, _, drives3, keys3) = setup_shards(profile, &payload, "lr2_40_ec09/corrupt_crc").await;
+  drives3[2]
+    .delete(&keys3[2], DeleteCond::any())
+    .await
+    .unwrap();
+  let generation3 = 107_u64;
+  let state_key3 = ObjKey::parse(&format!(
+    "sys/heal/stage/{generation3:016x}/obj/{}/state",
+    keys3[0].as_str()
+  ))
+  .unwrap();
+  let mut corrupt_raw = valid_raw;
+  let flip_idx = corrupt_raw.len() - 1;
+  corrupt_raw[flip_idx] ^= 0xff;
+  for idx in [0, 1] {
+    drives3[idx]
+      .put(
+        &state_key3,
+        &corrupt_raw,
+        PutCond::overwrite().with_codec(CodecKind::Raw),
+      )
+      .await
+      .unwrap();
+  }
+  let mut req3 = WindowHealReq {
+    drive_li: &drives3,
+    shard_key_li: &keys3,
+    orig_len: payload.len() as u64,
+    stored_crc32c: Some(stored_crc),
+    generation: generation3,
+    resume_shard_off: 0,
+  };
+  let mut budget3 = HealBudget::new(HealBudgetCfg::default());
+  let report3 = healer
+    .heal_object_windowed_with_budget(&mut req3, wcfg, &mut dedup, &mut budget3)
+    .await
+    .unwrap();
+  assert!(report3.checkpoint.completed);
+  assert_eq!(report3.stats.rebuilt_shard, 1);
+  assert!(dedup.contains(keys3[0].as_str(), req3.generation));
 }
