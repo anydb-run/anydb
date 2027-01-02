@@ -1,0 +1,51 @@
+name: Governance
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: governance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fast-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - name: Check Cargo paths and workspace lints inheritance
+        run: bun ./tool/cargoPathCheck.js --local --lints
+      - name: Check R01 layer topology and orphan Rust files
+        run: bun ./tool/topoCheck.js
+      - name: Run zero-cargo fastGate diff check
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            bun ./tool/fastGate.js --diff "origin/${{ github.base_ref }}"
+          elif [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${{ github.event.before }}^{commit}" 2>/dev/null; then
+            bun ./tool/fastGate.js --diff "${{ github.event.before }}"
+          else
+            bun ./tool/fastGate.js --all
+          fi
+      - name: Run zero-cargo tool tests
+        run: |
+          bun test \
+            ./tool/cargoPathCheck.test.js \
+            ./tool/fastGate.test.js \
+            ./tool/init.test.js \
+            ./tool/new.test.js \
+            ./tool/preCommit.test.js \
+            ./tool/sharedCheck.test.js \
+            ./tool/topoCheck.test.js \
+            ./tool/lib/sync.test.js

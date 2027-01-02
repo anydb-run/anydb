@@ -1,5 +1,5 @@
-import write from '@3-/write'
 import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import {
   chmod,
   copyFile,
@@ -9,9 +9,14 @@ import {
   rm,
   symlink
 } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import cargoPathCheck from './lib/cargoPathCheck.js'
+import cargoPathCheck, { LINTS_EXEMPT, SKIP } from './lib/cargoPathCheck.js'
+
+const write = (filePath, text) => {
+  mkdirSync(dirname(filePath), { recursive: true })
+  writeFileSync(filePath, text)
+}
 
 let temp, root
 const module_li = [
@@ -291,4 +296,51 @@ test('CDPATH cannot redirect selected workspaces', async () => {
   const [code, dirs] = run(['--module', 'db/pg'])
   expect(code).toBe(0)
   expect(dirs).toEqual(['db/pg'])
+})
+
+test('GV8_34: SKIP explicitly excludes sh even when materialized as a real directory', async () => {
+  expect(SKIP.has('sh')).toBe(true)
+  put('sh/init', '[workspace]\n[package]\nname = "sh_init"\n')
+  put('sh/quality', '[workspace]\n[package]\nname = "quality_gate"\n')
+  expect(await cargoPathCheck(root)).toEqual(['.', ...module_li])
+})
+
+test('GV8_34: enforces [lints] workspace = true with explicit pgext and workerd wasm exemptions', async () => {
+  expect(LINTS_EXEMPT.has('plugin/pgext')).toBe(true)
+  expect(
+    LINTS_EXEMPT.has('worker/workerd/site/docs-site/content/examples/wasm')
+  ).toBe(true)
+
+  put(
+    'alg/codec',
+    '[workspace]\n[workspace.lints.rust]\nunsafe_op_in_unsafe_fn = "deny"\n'
+  )
+  await expect(cargoPathCheck(root)).rejects.toThrow(
+    'alg/codec/num/Cargo.toml  缺少 [lints] workspace = true'
+  )
+
+  put('alg/codec/num', '[package]\nname = "wire"\n[lints]\nworkspace = true\n')
+  put('plugin/pgext', '[workspace]\n[package]\nname = "anydb_pgext"\n')
+  put(
+    'worker/workerd/site/docs-site/content/examples/wasm',
+    '[package]\nname = "wasm_example"\n'
+  )
+  expect(await cargoPathCheck(root, false, { checkLints: true })).toEqual([
+    '.',
+    ...module_li
+  ])
+
+  await expect(
+    cargoPathCheck(root, false, { checkLints: true })
+  ).resolves.toEqual(['.', ...module_li])
+  put('hio/member', '[package]\nname = "hio_member"\n')
+  await expect(
+    cargoPathCheck(root, false, { checkLints: true })
+  ).rejects.toThrow('hio/member/Cargo.toml  缺少 [lints] workspace = true')
+})
+
+test('GV8_34: local mode exempts missing workerd/anydb/rs member in worker/Cargo.toml', async () => {
+  put('worker', '[workspace]\nmembers = ["workerd/anydb/rs"]\n')
+  await expect(cargoPathCheck(root, false)).rejects.toThrow('缺少独立 workerd')
+  expect(await cargoPathCheck(root, true)).toEqual(['.', ...module_li])
 })

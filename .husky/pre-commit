@@ -1,4 +1,6 @@
-set -x
-cargo +nightly fmt --check || true
+set -e
 bun fmt --staged --write
-command -v codegraph >/dev/null 2>&1 && codegraph sync || true
+bun ./tool/fastGate.js --staged
+if command -v codegraph >/dev/null 2>&1 && [ -e .codegraph ]; then
+  codegraph sync
+fi

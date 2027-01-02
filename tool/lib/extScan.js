@@ -1,35 +1,60 @@
-import read from '@1-/read'
-import walk, { DIR } from '@1-/walk'
 import { $ } from 'bun'
-import { realpath } from 'node:fs/promises'
-import { basename, dirname, relative, resolve, sep } from 'node:path'
+import { access, readdir, readFile, realpath } from 'node:fs/promises'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 
-const SKIP = new Set(['.git', '.codegraph', 'target', 'node_modules', 'issue']),
-  EXTERNAL = '../../../i18n/rs',
+const SKIP = new Set([
+    '.git',
+    '.codegraph',
+    'target',
+    'node_modules',
+    'issue',
+    'sh'
+  ]),
   FORK = 'worker/workerd',
   ADAPTER = FORK + '/anydb/rs',
   localPath = (root, path) => relative(root, path).replaceAll(sep, '/'),
   shared = (root, dir) => /^(alg|hio)(\/|$)/.test(localPath(root, dir)),
   KIND_LI = ['dependencies', 'build-dependencies', 'dev-dependencies'],
+  exists = async (path) => {
+    try {
+      await access(path)
+      return true
+    } catch {
+      return false
+    }
+  },
+  walkManifests = async (root, dir, manifest, workerdRoot) => {
+    let entries
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch (err) {
+      if (err?.code === 'ENOENT') return
+      throw err
+    }
+    const workerdAnydb = join(workerdRoot, 'anydb')
+    for (const entry of entries) {
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        if (SKIP.has(entry.name)) continue
+        if (dir === workerdRoot && entry.name !== 'anydb') continue
+        if (dir === workerdAnydb && entry.name !== 'rs') continue
+        await walkManifests(root, full, manifest, workerdRoot)
+      } else if (entry.isFile() && entry.name === 'Cargo.toml') {
+        try {
+          manifest.set(dir, Bun.TOML.parse(await readFile(full, 'utf8')))
+        } catch (cause) {
+          throw new Error('无法解析 ' + localPath(root, full), { cause })
+        }
+      }
+    }
+  },
   manifestRead = async (root, rel = '.') => {
     const dir = resolve(root, rel)
-    if (!(await Bun.file(resolve(dir, 'Cargo.toml')).exists())) {
+    if (!(await exists(resolve(dir, 'Cargo.toml')))) {
       throw new Error('缺少 ' + rel + '/Cargo.toml')
     }
     const manifest = new Map()
-    await walk(dir, async (type, path) => {
-      if (type === DIR) {
-        if (dirname(path) === resolve(root, FORK))
-          return basename(path) === 'anydb'
-        return !SKIP.has(basename(path))
-      }
-      if (basename(path) !== 'Cargo.toml') return
-      try {
-        manifest.set(dirname(path), Bun.TOML.parse(await read(path)))
-      } catch (cause) {
-        throw new Error('无法解析 ' + localPath(root, path), { cause })
-      }
-    })
+    await walkManifests(root, dir, manifest, resolve(root, FORK))
     return manifest
   },
   workspaceDir = (manifest, dir, pkg) => {
@@ -41,10 +66,14 @@ const SKIP = new Set(['.git', '.codegraph', 'target', 'node_modules', 'issue']),
     }
     return dir
   },
-  catalogRead = async (root, local) => {
+  catalogRead = async (root, local, externalRoot = '') => {
     if (!local.has(resolve(root, 'hio'))) throw new Error('缺少 hio/Cargo.toml')
     const catalog = new Map()
-    for (const manifest of [local, await manifestRead(root, EXTERNAL)]) {
+    const sources = [local]
+    if (externalRoot) {
+      sources.push(await manifestRead(root, externalRoot))
+    }
+    for (const manifest of sources) {
       for (const [dir, { package: pkg }] of manifest) {
         if (!pkg || (manifest === local && !shared(root, dir))) continue
         const prev = catalog.get(pkg.name)
@@ -81,23 +110,23 @@ const order = (a, b) => (a < b ? -1 : a > b ? 1 : 0),
     order(a[SECTION], b[SECTION]) ||
     order(a[ALIAS], b[ALIAS])
 
-const scan = async (root) => {
+const scan = async (root, opt = {}) => {
   const manifest = await manifestRead(root)
-  return scanManifest(root, manifest)
+  return scanManifest(root, manifest, opt.externalRoot ?? '')
 }
 
-const scanManifest = async (root, manifest) => {
-  const catalog = await catalogRead(root, manifest),
+const scanManifest = async (root, manifest, externalRoot = '') => {
+  const catalog = await catalogRead(root, manifest, externalRoot),
     row_li = [],
     file = (dir) => localPath(root, resolve(dir, 'Cargo.toml'))
   for (const [dir, spec] of manifest) {
     const workspace = workspaceDir(manifest, dir, spec.package),
-      shared = manifest.get(workspace)?.workspace?.dependencies,
+      sharedDeps = manifest.get(workspace)?.workspace?.dependencies,
       consumer = file(dir),
-      scan = (dep, section) => {
+      scanDeps = (dep, section) => {
         for (const [alias, entry] of Object.entries(dep ?? {})) {
           const base = entry.workspace ? workspace : dir,
-            value = entry.workspace ? shared?.[alias] : entry
+            value = entry.workspace ? sharedDeps?.[alias] : entry
           if (value == null)
             throw new Error(consumer + ' 缺少工作区依赖 ' + alias)
           const name = value.package ?? alias,
@@ -117,11 +146,11 @@ const scanManifest = async (root, manifest) => {
           ])
         }
       }
-    scan(spec.workspace?.dependencies, 'workspace.dependencies')
-    for (const kind of KIND_LI) scan(spec[kind], kind)
+    scanDeps(spec.workspace?.dependencies, 'workspace.dependencies')
+    for (const kind of KIND_LI) scanDeps(spec[kind], kind)
     for (const [target, group] of Object.entries(spec.target ?? {})) {
       for (const kind of KIND_LI)
-        scan(group[kind], 'target.' + target + '.' + kind)
+        scanDeps(group[kind], 'target.' + target + '.' + kind)
     }
   }
   return row_li.sort(rowOrder)
@@ -161,11 +190,12 @@ const packages = async (root, dir) => {
 }
 
 // Keep the metadata projection independent of the TOML reader and compare multisets.
-export const verify = async (dir) => {
+export const verify = async (dir, opt = {}) => {
   const root = await realpath(dir)
+  const externalRoot = opt.externalRoot ?? ''
   const manifest = await manifestRead(root),
-    rows = await scanManifest(root, manifest),
-    provider = await packages(root, EXTERNAL),
+    rows = await scanManifest(root, manifest, externalRoot),
+    provider = externalRoot ? await packages(root, externalRoot) : [],
     member = new Map()
   for (const [path, spec] of manifest) {
     if (!spec.workspace && path !== resolve(root, ADAPTER)) continue
@@ -265,7 +295,7 @@ export const reexportScan = async (root) => {
       let owner = dirname(path)
       while (owner !== src && !manifest.has(owner)) owner = dirname(owner)
       if (owner !== src) continue
-      const code = (await read(path)).replace(MASK, (s) =>
+      const code = (await readFile(path, 'utf8')).replace(MASK, (s) =>
         s.replace(/[^\n]/g, ' ')
       )
       let line = 1,

@@ -11,7 +11,6 @@ fn simd_level() -> Level {
 }
 
 /// Scalar reference implementation of [`common_prefix_len`] for parity checks and benchmarks.
-#[doc(hidden)]
 #[inline]
 pub fn common_prefix_len_scalar(a: &[u8], b: &[u8]) -> usize {
   let mut idx = 0;

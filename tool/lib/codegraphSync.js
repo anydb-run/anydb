@@ -6,8 +6,22 @@ import {
   writeFileSync
 } from 'node:fs'
 import { basename, join } from 'node:path'
-import cmdRun from './cmdRun.js'
 import { LOG_DIR, ROOT, repoDir } from './repo.js'
+
+const cmdRun = async (cmd_li, cwd) => {
+  const proc = Bun.spawn(cmd_li, {
+    cwd,
+    stdin: 'ignore',
+    stdout: 'pipe',
+    stderr: 'pipe'
+  })
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited
+  ])
+  return [exitCode ?? 1, stdout + stderr]
+}
 
 const LOCK_HINT = 'database is locked',
   SYNC_WAIT_MS = [0, 500, 1500],
@@ -15,13 +29,22 @@ const LOCK_HINT = 'database is locked',
   // codegraph process, so retry it together with the index lock.
   transientFail = (out) => out.includes(LOCK_HINT) || out.trim() === '',
   brokenLinkClean = (cg_dir) => {
-    try {
-      const st = lstatSync(cg_dir)
-      if (st.isSymbolicLink() && !existsSync(cg_dir)) {
+    const st = lstatSync(cg_dir, { throwIfNoEntry: false })
+    if (st && st.isSymbolicLink() && !existsSync(cg_dir)) {
+      try {
         unlinkSync(cg_dir)
         return true
+      } catch (err) {
+        if (err?.code === 'ENOENT') return false
+        throw new Error(
+          '清理失效 .codegraph 软链接失败 (' +
+            cg_dir +
+            '): ' +
+            String(err?.message ?? err),
+          { cause: err }
+        )
       }
-    } catch {}
+    }
     return false
   },
   logPath = (repo, log_dir = LOG_DIR) =>
@@ -85,4 +108,4 @@ const LOCK_HINT = 'database is locked',
     return synced_li
   }
 
-export { codegraphSyncList, codegraphSyncRepo }
+export { brokenLinkClean, codegraphSyncList, codegraphSyncRepo }

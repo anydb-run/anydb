@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { basename, dirname, join, relative, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
+import { findOrphanFiles } from './lib/topoModScan.js'
 
 const ROOT = resolve(import.meta.dirname, '..')
 const SKIP_DIR_SET = new Set([
@@ -13,86 +14,15 @@ const SKIP_DIR_SET = new Set([
 const EXTERNAL = 'worker/workerd'
 
 // R01 repo/layer order (lower rank = lower layer; higher layers may depend on lower layers)
-const LAYER_SPEC_LI = [
-  ['alg/base', 0, 'alg-base'],
-  ['alg/hash', 0, 'alg-hash'],
-  ['alg/struct', 1, 'alg-struct'],
-  ['alg/cache', 1, 'alg-cache'],
-  ['alg/sketch', 1, 'alg-sketch'],
-  ['alg/net', 1, 'alg-net'],
-  ['alg/text', 1, 'alg-text'],
-  ['alg/codec/byte_b64', 1, 'alg-codec'],
-  ['alg/codec/byte_varint', 1, 'alg-codec'],
-  ['alg/codec/civil_date', 1, 'alg-codec'],
-  ['alg/codec/crc32c_simd', 1, 'alg-codec'],
-  ['alg/codec/x509_lite', 1, 'alg-codec'],
-  ['alg/codec', 2, 'alg-codec'],
-  ['alg/dist', 3, 'alg-dist'],
-  ['hio/core', 1, 'hio-core'],
-  ['hio/driver', 2, 'hio-driver'],
-  ['hio/tls', 3, 'hio-tls'],
-  ['hio/net', 4, 'hio-net'],
-  ['hio/rpc', 5, 'hio-rpc'],
-  ['hio/http', 6, 'hio-http'],
-  ['hio', 7, 'hio'],
-  ['spi', 4, 'spi'],
-  ['mock', 4, 'mock'],
-  ['core', 8, 'anydb-type'],
-  ['type', 8, 'anydb-type'],
-  ['obj/common', 5, 'anydb-obj'],
-  ['obj', 8, 'anydb-obj'],
-  ['cache', 5, 'anydb-cache'],
-  ['cluster', 8, 'anydb-cluster'],
-  ['compact', 5, 'anydb-compact'],
-  ['kv', 9, 'anydb-kv'],
-  ['engine/runtime', 12, 'anydb-app'],
-  ['engine', 9, 'anydb-rel'],
-  ['rel', 9, 'anydb-rel'],
-  ['sql', 10, 'anydb-sql'],
-  ['plugin', 9, 'anydb-plugin'],
-  ['net', 9, 'anydb-net'],
-  ['cron', 5, 'anydb-cron'],
-  ['tenant', 10, 'anydb-tenant'],
-  ['worker', 10, 'anydb-worker'],
-  ['mail', 10, 'anydb-mail'],
-  ['dns', 10, 'anydb-dns'],
-  ['proto/s3', 11, 'anydb-s3'],
-  ['proto/mail', 10, 'anydb-mail'],
-  ['proto/dns', 10, 'anydb-dns'],
-  ['db/pg', 11, 'anydb-pg'],
-  ['db/valkey', 11, 'anydb-valkey'],
-  ['app/tests', 13, 'anydb-tests'],
-  ['app/demo', 13, 'anydb-demo'],
-  ['app/dev', 12, 'dev'],
-  ['app', 12, 'anydb-app'],
-  ['tests', 13, 'anydb-tests'],
-  ['demo', 13, 'anydb-demo'],
-  ['dev', 12, 'dev'],
-  ['bench', 14, 'bench']
-]
+const LAYERS_PATH = resolve(import.meta.dirname, '../conf/layers.json')
+const {
+  LAYER_SPEC_LI,
+  FRONTEND_GROUP_SET: FRONTEND_GROUP_LIST,
+  SPI_FORBIDDEN_EXT_SET: SPI_FORBIDDEN_EXT_LIST
+} = JSON.parse(readFileSync(LAYERS_PATH, 'utf8'))
 
-const FRONTEND_GROUP_SET = new Set([
-  'anydb-s3',
-  'anydb-pg',
-  'anydb-valkey',
-  'anydb-mail',
-  'anydb-dns'
-])
-
-const SPI_FORBIDDEN_EXT_SET = new Set([
-  'serde',
-  'serde_json',
-  'sonic-rs',
-  'sonic_rs'
-])
-
-const PATH_ATTR_RE = /\bpath\s*=\s*"([^"]+)"/g
-const INCLUDE_CALL_RE = /^include\s*!\s*\(\s*"([^"]+)"\s*\)/
-const MOD_DECL_RE = /^(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*([;{])/
-const ATTR_START_RE = /^#\s*\[/
-const MACRO_DEF_RE = /^macro_rules\s*!\s*([A-Za-z_][A-Za-z0-9_]*)\s*\{/
-const MACRO_MOD_PARAM_RE = /\bmod\s+\$[A-Za-z_][A-Za-z0-9_]*\s*;/
-const MACRO_CALL_HEAD_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*!\s*\(/
+const FRONTEND_GROUP_SET = new Set(FRONTEND_GROUP_LIST)
+const SPI_FORBIDDEN_EXT_SET = new Set(SPI_FORBIDDEN_EXT_LIST)
 
 const matchLayer = (rel_dir) => {
   for (const [prefix, level, group] of LAYER_SPEC_LI) {
@@ -191,7 +121,9 @@ const collectWorkspaceMeta = (cargo_path_li) => {
     if (!doc.workspace) continue
     const ws_dir = dirname(cargo_path)
     const dep_map = new Map()
-    for (const [alias, spec] of Object.entries(doc.workspace.dependencies ?? {})) {
+    for (const [alias, spec] of Object.entries(
+      doc.workspace.dependencies ?? {}
+    )) {
       if (typeof spec === 'string') {
         dep_map.set(alias, { pkg: alias, path: '' })
       } else if (spec && typeof spec === 'object') {
@@ -286,342 +218,6 @@ const tarjanScc = (nodes, adj) => {
   return scc_li
 }
 
-const readBalancedBracket = (src, start_idx) => {
-  let depth = 0
-  let i = start_idx
-  const n = src.length
-  while (i < n) {
-    const ch = src[i]
-    if (ch === '"') {
-      i++
-      while (i < n && src[i] !== '"') {
-        if (src[i] === '\\') i++
-        i++
-      }
-    } else if (ch === '[') {
-      depth++
-    } else if (ch === ']') {
-      depth--
-      if (depth === 0) return i + 1
-    }
-    i++
-  }
-  return n
-}
-
-const skipStringOrComment = (src, i) => {
-  const n = src.length
-  const ch = src[i]
-  const nx = src[i + 1]
-  if (ch === '/' && nx === '/') {
-    while (i < n && src[i] !== '\n') i++
-    return i
-  }
-  if (ch === '/' && nx === '*') {
-    let depth = 1
-    i += 2
-    while (i < n && depth > 0) {
-      if (src[i] === '/' && src[i + 1] === '*') {
-        depth++
-        i += 2
-      } else if (src[i] === '*' && src[i + 1] === '/') {
-        depth--
-        i += 2
-      } else {
-        i++
-      }
-    }
-    return i
-  }
-  if (ch === 'r' && (nx === '"' || nx === '#')) {
-    let hashes = 0
-    let j = i + 1
-    while (j < n && src[j] === '#') {
-      hashes++
-      j++
-    }
-    if (j < n && src[j] === '"') {
-      const close = '"' + '#'.repeat(hashes)
-      const end = src.indexOf(close, j + 1)
-      return end === -1 ? n : end + close.length
-    }
-  }
-  if (ch === '"') {
-    i++
-    while (i < n && src[i] !== '"') {
-      if (src[i] === '\\') i++
-      i++
-    }
-    return i + 1
-  }
-  if (ch === "'") {
-    if (nx === '\\') {
-      i += 2
-      while (i < n && src[i] !== "'") i++
-      return i + 1
-    }
-    if (i + 2 < n && src[i + 2] === "'") return i + 3
-  }
-  return -1
-}
-
-const readBalancedDelim = (src, start_idx, open_ch, close_ch) => {
-  let depth = 0
-  let i = start_idx
-  const n = src.length
-  while (i < n) {
-    const skipped = skipStringOrComment(src, i)
-    if (skipped !== -1) {
-      i = skipped
-      continue
-    }
-    const ch = src[i]
-    if (ch === open_ch) depth++
-    else if (ch === close_ch) {
-      depth--
-      if (depth === 0) return i + 1
-    }
-    i++
-  }
-  return n
-}
-
-// Lightweight linear scanner for mod declarations, #[path = "..."], include!("..."), and mod-mounting macro_rules!
-const scanRustModRefs = (src) => {
-  const mod_decls = []
-  const includes = []
-  const mod_macros = new Set()
-  const macro_calls = []
-  const mod_stack = []
-  let pending_paths = []
-  let brace_depth = 0
-  let i = 0
-  const n = src.length
-
-  while (i < n) {
-    const ch = src[i]
-    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
-      i++
-      continue
-    }
-    const skipped = skipStringOrComment(src, i)
-    if (skipped !== -1) {
-      i = skipped
-      continue
-    }
-    if (ch === '{') {
-      brace_depth++
-      pending_paths = []
-      i++
-      continue
-    }
-    if (ch === '}') {
-      brace_depth = Math.max(0, brace_depth - 1)
-      while (mod_stack.length > 0 && mod_stack.at(-1).depth > brace_depth) {
-        mod_stack.pop()
-      }
-      pending_paths = []
-      i++
-      continue
-    }
-    if (ch === '#') {
-      const rest = src.slice(i, i + 8)
-      if (ATTR_START_RE.test(rest)) {
-        const bracket_idx = src.indexOf('[', i)
-        if (bracket_idx !== -1) {
-          const end_idx = readBalancedBracket(src, bracket_idx)
-          const attr_text = src.slice(bracket_idx, end_idx)
-          for (const pm of attr_text.matchAll(PATH_ATTR_RE)) {
-            if (pm[1]) pending_paths.push(pm[1])
-          }
-          i = end_idx
-          continue
-        }
-      }
-    }
-    if (ch === 'm' && src.startsWith('macro_rules', i)) {
-      const prev = i > 0 ? src[i - 1] : ' '
-      if (!/[A-Za-z0-9_]/.test(prev)) {
-        const mdm = MACRO_DEF_RE.exec(src.slice(i, i + 160))
-        if (mdm) {
-          const open_idx = src.indexOf('{', i)
-          const end_idx = readBalancedDelim(src, open_idx, '{', '}')
-          const body = src.slice(open_idx, end_idx)
-          if (MACRO_MOD_PARAM_RE.test(body)) mod_macros.add(mdm[1])
-          i = end_idx
-          continue
-        }
-      }
-    }
-    if (ch === 'i' && src.startsWith('include', i)) {
-      const prev = i > 0 ? src[i - 1] : ' '
-      if (!/[A-Za-z0-9_]/.test(prev)) {
-        const im = INCLUDE_CALL_RE.exec(src.slice(i, i + 260))
-        if (im) {
-          includes.push(im[1])
-          i += im[0].length
-          continue
-        }
-      }
-    }
-    if ((ch === 'p' && src.startsWith('pub', i)) || (ch === 'm' && src.startsWith('mod', i))) {
-      const prev = i > 0 ? src[i - 1] : ' '
-      if (!/[A-Za-z0-9_]/.test(prev)) {
-        const mm = MOD_DECL_RE.exec(src.slice(i, i + 160))
-        if (mm) {
-          const name = mm[1]
-          const delim = mm[2]
-          const path_attrs = pending_paths
-          pending_paths = []
-          if (delim === ';') {
-            mod_decls.push({
-              name,
-              path_attrs,
-              mod_chain: mod_stack.map((m) => ({
-                name: m.name,
-                path_attrs: m.path_attrs
-              }))
-            })
-            i += mm[0].length
-            continue
-          }
-          brace_depth++
-          mod_stack.push({ name, path_attrs, depth: brace_depth })
-          i += mm[0].length
-          continue
-        }
-      }
-    }
-    if (/[A-Za-z_]/.test(ch)) {
-      const prev = i > 0 ? src[i - 1] : ' '
-      if (!/[A-Za-z0-9_]/.test(prev)) {
-        const cm = MACRO_CALL_HEAD_RE.exec(src.slice(i, i + 100))
-        if (cm && cm[1] !== 'include' && cm[1] !== 'macro_rules') {
-          const open_idx = i + cm[0].length - 1
-          const end_idx = readBalancedDelim(src, open_idx, '(', ')')
-          const args = src.slice(open_idx + 1, end_idx - 1)
-          macro_calls.push({
-            name: cm[1],
-            args,
-            mod_chain: mod_stack.map((m) => ({
-              name: m.name,
-              path_attrs: m.path_attrs
-            }))
-          })
-          i = end_idx
-          continue
-        }
-      }
-    }
-    // Reset pending #[path] attributes on non-attribute statements/items
-    if (ch === ';') pending_paths = []
-    i++
-  }
-  if (mod_macros.size > 0) {
-    for (const mc of macro_calls) {
-      if (!mod_macros.has(mc.name)) continue
-      for (const part of mc.args.split(',')) {
-        const ident = part.trim()
-        if (/^[a-z_][a-z0-9_]*$/.test(ident)) {
-          mod_decls.push({ name: ident, path_attrs: [], mod_chain: mc.mod_chain })
-        }
-      }
-    }
-  }
-  return { mod_decls, includes }
-}
-
-const findOrphanFiles = (root_dir, crate) => {
-  if (crate.src_files.length === 0) return []
-  const by_abs = new Set(crate.src_files.map((f) => resolve(f)))
-  const visited = new Set()
-  const stack = []
-  for (const ep of crate.entry_rs_paths) {
-    const abs = resolve(ep)
-    if (by_abs.has(abs) && !visited.has(abs)) {
-      visited.add(abs)
-      stack.push({ file_abs: abs, owner_abs: abs })
-    }
-  }
-  if (stack.length === 0) return []
-
-  const resolveCandidates = (file_abs, decl) => {
-    const file_dir = dirname(file_abs)
-    const fname = basename(file_abs)
-    const is_dir_root = fname === 'lib.rs' || fname === 'main.rs' || fname === 'mod.rs'
-    let base_dirs = [is_dir_root ? file_dir : join(file_dir, basename(fname, '.rs'))]
-
-    for (const seg of decl.mod_chain) {
-      const next_dirs = []
-      if (seg.path_attrs.length > 0) {
-        for (const p of seg.path_attrs) {
-          for (const bd of base_dirs) next_dirs.push(resolve(bd, p))
-          next_dirs.push(resolve(file_dir, p))
-        }
-      } else {
-        for (const bd of base_dirs) next_dirs.push(join(bd, seg.name))
-      }
-      base_dirs = next_dirs
-    }
-
-    const cand = []
-    if (decl.path_attrs.length > 0) {
-      for (const p of decl.path_attrs) {
-        for (const bd of base_dirs) cand.push(resolve(bd, p))
-        cand.push(resolve(file_dir, p))
-      }
-    } else {
-      for (const bd of base_dirs) {
-        cand.push(join(bd, `${decl.name}.rs`))
-        cand.push(join(bd, decl.name, 'mod.rs'))
-      }
-    }
-    return cand
-  }
-
-  while (stack.length > 0) {
-    const { file_abs: cur_abs, owner_abs } = stack.pop()
-    let src
-    try {
-      src = readFileSync(cur_abs, 'utf8')
-    } catch {
-      continue
-    }
-    const { mod_decls, includes } = scanRustModRefs(src)
-    for (const decl of mod_decls) {
-      for (const cand of resolveCandidates(owner_abs, decl)) {
-        if (by_abs.has(cand) && !visited.has(cand)) {
-          visited.add(cand)
-          stack.push({ file_abs: cand, owner_abs: cand })
-        }
-      }
-    }
-    const file_dir = dirname(cur_abs)
-    const owner_dir = dirname(owner_abs)
-    for (const inc of includes) {
-      for (const cand of [resolve(file_dir, inc), resolve(owner_dir, inc)]) {
-        if (by_abs.has(cand) && !visited.has(cand)) {
-          visited.add(cand)
-          // include! splices tokens into the owner module file, keeping owner_abs for nested mod resolution
-          stack.push({ file_abs: cand, owner_abs })
-        }
-      }
-    }
-  }
-
-  const orphans = []
-  for (const abs of by_abs) {
-    if (!visited.has(abs)) {
-      orphans.push({
-        crate: crate.name,
-        rel_dir: crate.rel_dir,
-        file: relative(root_dir, abs).replaceAll('\\', '/')
-      })
-    }
-  }
-  return orphans.sort((a, b) => a.file.localeCompare(b.file))
-}
-
 export const topoCheck = (base = ROOT) => {
   const root = resolve(base)
   const cargo_path_li = []
@@ -646,8 +242,12 @@ export const topoCheck = (base = ROOT) => {
     const name = doc.package.name
     const ws_meta = findNearestWorkspace(dir, ws_map)
     const { level, group } = matchLayer(rel_dir)
-    const is_bench = group === 'bench' || rel_dir.includes('/bench/') || name.endsWith('_bench')
-    const is_hio_bench = rel_dir === 'hio/bench' || rel_dir.startsWith('hio/bench/')
+    const is_bench =
+      group === 'bench' ||
+      rel_dir.includes('/bench/') ||
+      name.endsWith('_bench')
+    const is_hio_bench =
+      rel_dir === 'hio/bench' || rel_dir.startsWith('hio/bench/')
     const src_files = []
     collectRsFiles(join(dir, 'src'), src_files)
 
@@ -735,7 +335,11 @@ export const topoCheck = (base = ROOT) => {
           detail: `${c.name}(L${c.level}) -> ${t.name}(L${t.level})`
         })
       }
-      if (t.name === 'hio' && !c.is_hio_bench && (c.is_hio_layer || c.is_alg || c.is_spi)) {
+      if (
+        t.name === 'hio' &&
+        !c.is_hio_bench &&
+        (c.is_hio_layer || c.is_alg || c.is_spi)
+      ) {
         facade_violations.push({
           kind: 'facade_hio_dep',
           from: c.rel_dir,
@@ -757,7 +361,8 @@ export const topoCheck = (base = ROOT) => {
       }
       if (c.is_spi && !t.is_spi && !t.is_alg && t.group !== 'hio-core') {
         const allow_net_tls =
-          c.name === 'anydb_spi_net' && (t.group === 'hio-net' || t.group === 'hio-tls')
+          c.name === 'anydb_spi_net' &&
+          (t.group === 'hio-net' || t.group === 'hio-tls')
         if (!allow_net_tls) {
           violations.push({
             kind: 'spi_dep_violation',
@@ -821,13 +426,16 @@ if (import.meta.main) {
     console.log(
       `拓扑检查完成：crate ${res.crate_count} 个 | 循环 ${res.cycles.length} | R01 违规 ${res.violations.length} | hio 门面违规 ${res.facade_violations.length} | 未挂载孤儿 .rs ${res.orphan_files.length}`
     )
-    for (const e of res.parse_errors) console.log(`- [parse_error] ${e.path}: ${e.err}`)
+    for (const e of res.parse_errors)
+      console.log(`- [parse_error] ${e.path}: ${e.err}`)
     for (const cyc of res.cycles) console.log(`- [cycle] ${cyc.join(' <-> ')}`)
-    for (const v of res.violations) console.log(`- [${v.kind}] ${v.from} -> ${v.to}（${v.detail}）`)
+    for (const v of res.violations)
+      console.log(`- [${v.kind}] ${v.from} -> ${v.to}（${v.detail}）`)
     for (const f of res.facade_violations) {
       console.log(`- [${f.kind}] ${f.from} -> ${f.to}（${f.detail}）`)
     }
-    for (const o of res.orphan_files) console.log(`- [orphan_file] ${o.crate}: ${o.file}`)
+    for (const o of res.orphan_files)
+      console.log(`- [orphan_file] ${o.crate}: ${o.file}`)
   }
   const has_err =
     res.parse_errors.length > 0 ||

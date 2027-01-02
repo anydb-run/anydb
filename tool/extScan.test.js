@@ -1,9 +1,14 @@
-import write from '@3-/write'
 import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import extScan, { dependencyText, reexportScan, verify } from './lib/extScan.js'
+
+const write = (filePath, text) => {
+  mkdirSync(dirname(filePath), { recursive: true })
+  writeFileSync(filePath, text)
+}
 
 const RS = '../../../i18n/rs',
   HIO = 'hio',
@@ -35,7 +40,7 @@ test('nested workspaces own their aliases, including target and optional depende
   )
   put('app', pkg('app') + '[dependencies.x]\nworkspace=true\noptional=true')
   put('a/b/c', pkg('detached') + '[build-dependencies]\next-codec="2"')
-  const row_li = await extScan(root)
+  const row_li = await extScan(root, { externalRoot: RS })
   expect(row_li).toEqual([
     [
       'ext-codec',
@@ -93,7 +98,7 @@ test('nested workspaces own their aliases, including target and optional depende
       'db/pg/Cargo.toml'
     ]
   ])
-  expect(await extScan(root)).toEqual(row_li)
+  expect(await extScan(root, { externalRoot: RS })).toEqual(row_li)
 })
 
 test('只在外仓本地依赖行标出相对路径，区分同名线上引用和工作区继承', async () => {
@@ -106,7 +111,9 @@ test('只在外仓本地依赖行标出相对路径，区分同名线上引用�
       '/codec"}\nhio_buf.workspace=true'
   )
   put('net', pkg('net') + '[dependencies]\next-codec="1"\nhio_buf="2"')
-  expect((await extScan(root)).map(dependencyText)).toEqual([
+  expect(
+    (await extScan(root, { externalRoot: RS })).map(dependencyText)
+  ).toEqual([
     '  app/Cargo.toml  dependencies  codec 1 ⚠️ ' + RS + '/codec',
     '  net/Cargo.toml  dependencies  ext-codec 1 crates.io',
     '  Cargo.toml  workspace.dependencies  hio_buf * ⚠️ ' + HIO + '/kernel/buf',
@@ -123,14 +130,16 @@ test('ignore build output, comments, unrelated sources and local homonyms', asyn
     pkg('app') +
       '[dependencies]\n# hio_buf="1"\next-codec={path="codec"}\nother="1"'
   )
-  expect(await extScan(root)).toEqual([])
+  expect(await extScan(root, { externalRoot: RS })).toEqual([])
 })
 
 test('report invalid manifests and unresolved inheritance', async () => {
   put('app', '[broken')
-  await expect(extScan(root)).rejects.toThrow('app/Cargo.toml')
+  await expect(extScan(root, { externalRoot: RS })).rejects.toThrow(
+    'app/Cargo.toml'
+  )
   put('app', pkg('app') + '[dependencies]\nmissing.workspace=true')
-  await expect(extScan(root)).rejects.toThrow('missing')
+  await expect(extScan(root, { externalRoot: RS })).rejects.toThrow('missing')
 })
 
 test('explicit workspace outside the parent chain supplies source and version', async () => {
@@ -142,7 +151,7 @@ test('explicit workspace outside the parent chain supplies source and version', 
     'app',
     pkg('app') + 'workspace="../pool"\n[dependencies]\nx.workspace=true'
   )
-  const hit = (await extScan(root)).filter(
+  const hit = (await extScan(root, { externalRoot: RS })).filter(
     ([, , file]) => file === 'app/Cargo.toml'
   )
   expect(hit).toEqual([
@@ -162,9 +171,13 @@ test('explicit workspace outside the parent chain supplies source and version', 
 
 test('reject incomplete or ambiguous provider catalogs', async () => {
   put(HIO + '/other', pkg('ext-codec'))
-  await expect(extScan(root)).rejects.toThrow('外部包重名 ext-codec')
+  await expect(extScan(root, { externalRoot: RS })).rejects.toThrow(
+    '外部包重名 ext-codec'
+  )
   await rm(resolve(root, HIO), { recursive: true })
-  await expect(extScan(root)).rejects.toThrow(HIO + '/Cargo.toml')
+  await expect(extScan(root, { externalRoot: RS })).rejects.toThrow(
+    HIO + '/Cargo.toml'
+  )
 })
 
 test('公开转导按消费包识别别名、目标依赖和跨行导入', async () => {
@@ -284,13 +297,13 @@ test('核对嵌套工作区、共享库、运行时适配器和遗漏的独立�
     '.',
     '[workspace]\nmembers=["app"]\nexclude=["db/pg","standalone","kv","worker/workerd","alg","hio"]'
   )
-  const row = await extScan(root)
+  const row = await extScan(root, { externalRoot: RS })
   expect(
     row.filter(([name]) => name === 'local-codec').map((hit) => hit[2])
   ).toEqual(['kv/shard/Cargo.toml', 'worker/workerd/anydb/rs/Cargo.toml'])
-  expect(await verify(root)).toEqual([])
+  expect(await verify(root, { externalRoot: RS })).toEqual([])
   put('standalone', pkg('extra') + '[dependencies]\nhio_buf="1"')
-  expect(await verify(root)).toEqual([
+  expect(await verify(root, { externalRoot: RS })).toEqual([
     [
       JSON.stringify([
         'hio_buf',
@@ -327,5 +340,26 @@ test('同一清单经父工作区路径依赖和子工作区登记时只核对�
   write(resolve(root, 'hio/src/lib.rs'), '')
   put('hio/net', '[workspace]\nmembers=["tcp"]')
   put('.', '[workspace]\nexclude=["hio"]')
-  expect(await verify(root)).toEqual([])
+  expect(await verify(root, { externalRoot: RS })).toEqual([])
+})
+
+test('CG1_04: extScan and reexportScan run offline without ../../../i18n/rs or node_modules', async () => {
+  await rm(resolve(root, RS), { recursive: true, force: true })
+  put('app', pkg('app') + '[dependencies]\nhio_buf = "1"\n')
+  write(join(root, 'app/src/lib.rs'), 'pub use hio_buf::Buf;\n')
+  const rows = await extScan(root)
+  expect(rows).toEqual([
+    [
+      'hio_buf',
+      'hio/kernel/buf',
+      'app/Cargo.toml',
+      'dependencies',
+      'hio_buf',
+      '1',
+      'crates.io',
+      false,
+      'app/Cargo.toml'
+    ]
+  ])
+  expect(await reexportScan(root)).toEqual([['app/src/lib.rs', 1, 'hio_buf']])
 })
