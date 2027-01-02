@@ -19,7 +19,6 @@ struct ObjectExtTail {
   origin_region: u16,
   kek_id: u32,
   wrapped_dek: Vec<u8>,
-  http_meta_raw: Vec<u8>,
 }
 
 impl ObjectExtTail {
@@ -29,14 +28,8 @@ impl ObjectExtTail {
     origin_region: u16,
     kek_id: u32,
     wrapped_dek: &[u8],
-    http_meta_raw: &[u8],
   ) -> Option<Self> {
-    if ext_flags == 0
-      && origin_region == 0
-      && kek_id == 0
-      && wrapped_dek.is_empty()
-      && http_meta_raw.is_empty()
-    {
+    if ext_flags == 0 && origin_region == 0 && kek_id == 0 && wrapped_dek.is_empty() {
       None
     } else {
       Some(Self {
@@ -44,7 +37,6 @@ impl ObjectExtTail {
         origin_region,
         kek_id,
         wrapped_dek: wrapped_dek.to_vec(),
-        http_meta_raw: http_meta_raw.to_vec(),
       })
     }
   }
@@ -78,7 +70,6 @@ macro_rules! impl_metadata_codec {
               origin_region: $tail.origin_region,
               kek_id: $tail.kek_id,
               wrapped_dek: $tail.wrapped_dek,
-              http_meta_raw: $tail.http_meta_raw,
             )?
           }
         }
@@ -110,7 +101,7 @@ macro_rules! impl_metadata_codec {
         fn encode(&mut self, v: &$ty) {
           $(
             let $tail = ObjectExtTail::from_fields(
-              v.ext_flags, v.origin_region, v.kek_id, &v.wrapped_dek, &v.http_meta_raw,
+              v.ext_flags, v.origin_region, v.kek_id, &v.wrapped_dek,
             );
             self.$tail.encode(&$tail);
           )?
@@ -407,6 +398,7 @@ impl_metadata_codec!(
     hlc_physical_ms: u64,
     hlc_logical: u32,
     flags: u8,
+    http_meta_raw: Vec<u8>,
   }
   ext_tail;
 );
@@ -463,6 +455,7 @@ impl_metadata_codec!(
     hlc_physical_ms: u64,
     hlc_logical: u32,
     flags: u8,
+    http_meta_raw: Vec<u8>,
   }
   ext_tail;
 );

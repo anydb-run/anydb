@@ -4,6 +4,8 @@
 mod common;
 #[path = "common/gw_base.rs"]
 mod gw;
+#[path = "os2_02_pack_e2e/pack_store.rs"]
+mod pack_store;
 
 use core::{
   future::Future,
@@ -39,6 +41,7 @@ use anydb_tenant::TenantPlane;
 use common::{HttpResp, send_signed, setup_tenant_owner, xml_tag};
 use crc32c_simd::crc32c;
 use gw::{assert_s3_err, init_plane, start_gateway_with_obj};
+use pack_store::PackMemObjStore;
 
 struct Gw {
   addr: SocketAddr,
@@ -581,10 +584,10 @@ async fn unversioned_blind_spots_and_retired_inline_lock_verification() {
 #[hio::test]
 async fn pack_solo_needle_seals_without_coalesce_delay() {
   let kv = MemKvStore::new();
-  let obj = MemObjStore::new();
+  let obj = PackMemObjStore::default();
   let plane = init_plane(kv.clone()).await;
   plane.bootstrap_root(EngineMask::ALL).await.expect("root");
-  let store = S3Store::new(kv, obj).expect("store");
+  let store = S3Store::new(kv, obj.clone()).expect("store");
 
   // Default 2 ms coalesce_wait must seal a solo 32 KiB needle on first poll with zero timer sleep.
   let fut = pin!(store.submit_packed_needle(700_001, vec![0x99_u8; 32 * 1024]));
@@ -593,6 +596,7 @@ async fn pack_solo_needle_seals_without_coalesce_delay() {
     Poll::Ready(Ok(PackSubmitResult::Packed { pack_id, len, .. })) => {
       assert_ne!(pack_id, 0);
       assert_eq!(len, 32 * 1024);
+      assert_eq!(obj.packed_batch_puts.get(), 1);
     }
     other => panic!("solo needle under default 2ms cfg must seal immediately, got {other:?}"),
   }
