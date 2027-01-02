@@ -588,7 +588,7 @@ impl Replica {
   }
 
   #[inline]
-  pub(super) fn check_inbound_slot(&self, slot: Slot, window: u64) -> InboundSlotStatus {
+  fn check_inbound_slot(&self, slot: Slot, window: u64) -> InboundSlotStatus {
     if slot.0 > MAX_SLOT {
       return InboundSlotStatus::OutOfWindow;
     }

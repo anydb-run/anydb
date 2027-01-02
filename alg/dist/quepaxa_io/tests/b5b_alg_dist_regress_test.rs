@@ -451,7 +451,8 @@ fn cs1_07_propose_finalize_clean_on_pipeline_full_and_cancel_reconfig() -> Void 
   let (a, b, c, d) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
   let mut rep = Replica::new(cfg_for(a, &[a, b, c]))?;
   let mut q = VecDeque::new();
-  let _ = ack_all(&mut rep, rep.add_learner(d)?, &mut q);
+  let learn_acts = rep.add_learner(d)?;
+  let _ = ack_all(&mut rep, learn_acts, &mut q);
   let hb = rep.step(Input::Msg(Envelope {
     from: d,
     to: a,
@@ -467,14 +468,17 @@ fn cs1_07_propose_finalize_clean_on_pipeline_full_and_cancel_reconfig() -> Void 
     let (_, acts) = rep.propose(format!("p-{i}").into_bytes())?;
     let _ = ack_all(&mut rep, acts, &mut q);
   }
-  let _ = ack_all(&mut rep, rep.begin_reconfig(vec![a, b, d])?, &mut q);
-  let _ = ack_all(&mut rep, rep.step(Input::Tick)?, &mut q);
+  let reconf_acts = rep.begin_reconfig(vec![a, b, d])?;
+  let _ = ack_all(&mut rep, reconf_acts, &mut q);
+  let tick_acts = rep.step(Input::Tick)?;
+  let _ = ack_all(&mut rep, tick_acts, &mut q);
   assert!(!rep.is_fenced());
   assert_eq!(rep.cancel_reconfig(), Ok(true));
 
   // cancel_reconfig while WaitingCatchup cleanly aborts pending reconfig.
   let mut rep_c = Replica::new(cfg_for(a, &[a, b, c]))?;
-  let _ = ack_all(&mut rep_c, rep_c.begin_reconfig(vec![a, b, d])?, &mut q);
+  let c_reconf_acts = rep_c.begin_reconfig(vec![a, b, d])?;
+  let _ = ack_all(&mut rep_c, c_reconf_acts, &mut q);
   assert_eq!(rep_c.cancel_reconfig(), Ok(true));
   assert_eq!(rep_c.cancel_reconfig(), Ok(false));
 
@@ -532,11 +536,8 @@ fn cs1_07_propose_finalize_clean_on_pipeline_full_and_cancel_reconfig() -> Void 
       },
     },
   );
-  let _ = ack_all(
-    &mut rep_ep_max,
-    rep_ep_max.step(Input::InstallSnapshot(snap_ep_max))?,
-    &mut q,
-  );
+  let ep_max_inst = rep_ep_max.step(Input::InstallSnapshot(snap_ep_max))?;
+  let _ = ack_all(&mut rep_ep_max, ep_max_inst, &mut q);
   let wrap_cmd = ConfigCmd::Joint {
     cfg_epoch: u64::MAX,
     old_li: vec![a, b, c],
@@ -569,26 +570,21 @@ fn cs1_07_propose_finalize_clean_on_pipeline_full_and_cancel_reconfig() -> Void 
 
   // Periodic drain cooldown + re-arm: candidate within gap triggers drain -> cooldown -> re-arm.
   let mut rep_drain2 = Replica::new(cfg_for(a, &[a, b, c]))?;
-  let _ = ack_all(&mut rep_drain2, rep_drain2.add_learner(d)?, &mut q);
-  let _ = ack_all(
-    &mut rep_drain2,
-    rep_drain2.step(Input::Msg(Envelope {
-      from: d,
-      to: a,
-      msg: Msg::Heartbeat {
-        sender: d,
-        committed_slot: None,
-      },
-    }))?,
-    &mut q,
-  );
+  let drain_learn = rep_drain2.add_learner(d)?;
+  let _ = ack_all(&mut rep_drain2, drain_learn, &mut q);
+  let drain_hb = rep_drain2.step(Input::Msg(Envelope {
+    from: d,
+    to: a,
+    msg: Msg::Heartbeat {
+      sender: d,
+      committed_slot: None,
+    },
+  }))?;
+  let _ = ack_all(&mut rep_drain2, drain_hb, &mut q);
   let (_, hold) = rep_drain2.propose(b"hold".to_vec())?;
   let _ = ack_all(&mut rep_drain2, hold, &mut q);
-  let _ = ack_all(
-    &mut rep_drain2,
-    rep_drain2.begin_reconfig(vec![a, b, d])?,
-    &mut q,
-  );
+  let drain_reconf = rep_drain2.begin_reconfig(vec![a, b, d])?;
+  let _ = ack_all(&mut rep_drain2, drain_reconf, &mut q);
   // During initial drain window (budget=16 ticks), propose is blocked by ReconfigInProgress.
   assert_eq!(
     rep_drain2
@@ -598,17 +594,16 @@ fn cs1_07_propose_finalize_clean_on_pipeline_full_and_cancel_reconfig() -> Void 
   );
   // Advance past drain deadline (17 ticks) -> enters cooldown where propose succeeds again.
   for _ in 0..17 {
-    let _ = ack_all(&mut rep_drain2, rep_drain2.step(Input::Tick)?, &mut q);
+    let t_acts = rep_drain2.step(Input::Tick)?;
+    let _ = ack_all(&mut rep_drain2, t_acts, &mut q);
   }
-  assert_eq!(
-    rep_drain2
-      .propose(b"allowed-in-cooldown".to_vec())
-      .map(|_| ()),
-    Ok(())
-  );
+  let (cool_k, cool_acts) = rep_drain2.propose(b"allowed-in-cooldown".to_vec())?;
+  assert_eq!(cool_k.origin, a);
+  let _ = ack_all(&mut rep_drain2, cool_acts, &mut q);
   // Advance past cooldown (17 more ticks) -> drain window re-arms and blocks propose again.
   for _ in 0..17 {
-    let _ = ack_all(&mut rep_drain2, rep_drain2.step(Input::Tick)?, &mut q);
+    let t_acts = rep_drain2.step(Input::Tick)?;
+    let _ = ack_all(&mut rep_drain2, t_acts, &mut q);
   }
   assert_eq!(
     rep_drain2
@@ -730,26 +725,24 @@ fn gv6_63_pipeline_tuner_adapts_window_on_saturation_and_distress() -> Void {
   let _ = ack_all(&mut rep, a0, &mut q);
   assert_eq!(rep.pipeline_window(), 2);
 
-  let _ = ack_all(
-    &mut rep,
-    rep.step(Input::Msg(Envelope {
-      from: b,
-      to: a,
-      msg: Msg::Decided {
-        slot: Slot(0),
-        proposal: Proposal {
-          priority: LEADER_PRIORITY,
-          key: k0,
-          payload: b"slot-0".to_vec(),
-        },
+  let dec0_acts = rep.step(Input::Msg(Envelope {
+    from: b,
+    to: a,
+    msg: Msg::Decided {
+      slot: Slot(0),
+      proposal: Proposal {
+        priority: LEADER_PRIORITY,
+        key: k0,
+        payload: b"slot-0".to_vec(),
       },
-    }))?,
-    &mut q,
-  );
+    },
+  }))?;
+  let _ = ack_all(&mut rep, dec0_acts, &mut q);
 
   // Advance past unit_tick=2 with no active proposers (no distress), then saturate window=2 -> ramps to 4.
   for _ in 0..2 {
-    let _ = ack_all(&mut rep, rep.step(Input::Tick)?, &mut q);
+    let t_acts = rep.step(Input::Tick)?;
+    let _ = ack_all(&mut rep, t_acts, &mut q);
   }
   let (_, a1) = rep.propose(b"slot-1".to_vec())?;
   let _ = ack_all(&mut rep, a1, &mut q);
@@ -760,7 +753,8 @@ fn gv6_63_pipeline_tuner_adapts_window_on_saturation_and_distress() -> Void {
 
   // Trigger retransmit distress -> further saturation must NOT expand window while distressed.
   for _ in 0..2 {
-    let _ = ack_all(&mut rep, rep.step(Input::Tick)?, &mut q);
+    let t_acts = rep.step(Input::Tick)?;
+    let _ = ack_all(&mut rep, t_acts, &mut q);
   }
   let (_, a3) = rep.propose(b"slot-3".to_vec())?;
   let _ = ack_all(&mut rep, a3, &mut q);

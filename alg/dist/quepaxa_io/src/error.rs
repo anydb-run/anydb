@@ -3,7 +3,7 @@
 use memento_hash::NodeId;
 use thiserror::Error;
 
-use crate::proposal::Slot;
+use crate::proposal::{Slot, ValueKey};
 
 /// Error returned by [`crate::Replica`].
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
@@ -80,7 +80,7 @@ pub enum ConsensusErr {
   },
   /// Same `ValueKey` observed with conflicting payload bytes.
   #[error("conflicting payload bytes for value key {0:?}")]
-  PayloadConflict(crate::proposal::ValueKey),
+  PayloadConflict(ValueKey),
 }
 
 /// Result alias for consensus engine operations.
