@@ -1,7 +1,5 @@
 //! In-flight pack compaction target ownership claims and orphan target sweep.
 
-mod occupancy;
-
 use anydb_base::now_ms;
 use anydb_obj_s3::{
   PackCatalogRecord,
@@ -13,10 +11,12 @@ use anydb_spi_kv::{
 use anydb_spi_obj::{DeleteCond, ObjErr, ObjStore, ObjStreamStore};
 use icode::{Decode, Encode};
 
-use self::occupancy::{
-  SweepTombstone, TargetPackOccupancy, check_target_pack_occupancy, is_target_pack_free_in_txn,
+use super::{
+  retired::{PACK_SCAN_PAGE, RETIRED_PACK_GRACE_MS, next_scan_cursor},
+  target_occupancy::{
+    SweepTombstone, TargetPackOccupancy, check_target_pack_occupancy, is_target_pack_free_in_txn,
+  },
 };
-use super::retired::{PACK_SCAN_PAGE, RETIRED_PACK_GRACE_MS, next_scan_cursor};
 use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   keys::pack_obj_key,

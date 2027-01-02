@@ -10,6 +10,7 @@ use hio::srv::{Response, StatusCode};
 mod compact;
 mod retired;
 mod target;
+mod target_occupancy;
 
 pub(crate) use retired::{next_scan_cursor, retired_pack_intent_key};
 
