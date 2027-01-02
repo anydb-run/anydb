@@ -511,3 +511,93 @@ fn transition_spill_rejects_non_finite_vector() {
   .expect_err("non-finite vector must not encode into a spill segment");
   assert_eq!(err.sqlstate(), "XX000");
 }
+
+#[test]
+fn tcf2_wide_260_plus_columns_preserve_all_null_and_sparse_alignment() {
+  const COL_CNT: usize = 272;
+  const ROW_CNT: usize = 10;
+  let mut rows = Vec::with_capacity(ROW_CNT);
+  for r in 0..ROW_CNT {
+    let mut val_li = Vec::with_capacity(COL_CNT);
+    for c in 0..COL_CNT {
+      let val = if c == 256 || c >= 268 {
+        // Full-null columns at index 256 and trailing tail >= 268.
+        OwnedDatum::Null
+      } else if c == 257 || c == 260 {
+        // Sparse non-null after 256 with cross-byte NULL bitmap (10 rows => 2 bitmap bytes).
+        if (r + c) % 3 == 0 {
+          OwnedDatum::Int4(i32::try_from(r * 1000 + c).unwrap_or(0))
+        } else {
+          OwnedDatum::Null
+        }
+      } else if c == 258 {
+        if r % 2 == 1 {
+          OwnedDatum::Text(LocalHipStr::from(format!("r{r}_c{c}")))
+        } else {
+          OwnedDatum::Null
+        }
+      } else if c % 5 == 0 {
+        OwnedDatum::Null
+      } else if c % 2 == 0 {
+        OwnedDatum::Int8(i64::try_from(r * 1000 + c).unwrap_or(0))
+      } else {
+        OwnedDatum::Text(LocalHipStr::from(format!("v_{r}_{c}")))
+      };
+      val_li.push(val);
+    }
+    rows.push(RowImage::new(val_li));
+  }
+  let budget = rows[..ROW_CNT - 1]
+    .iter()
+    .map(RowImage::approx_byte_cnt)
+    .sum::<usize>()
+    + rows[ROW_CNT - 1].approx_byte_cnt();
+  let mut buffer = TransitionBuffer::new(budget);
+  let mut spill = TestSpill::default();
+  for row in &rows {
+    block_on(Box::pin(buffer.push(&mut spill, row.clone()))).expect("seal wide segment");
+  }
+  assert_eq!(spill.segment_li.len(), 1);
+  let decoded = TransitionBuffer::decode_segment_raw(&spill.segment_li[0]).expect("decode wide");
+  assert_eq!(decoded, rows);
+}
+
+#[test]
+fn tcf2_rejects_oom_bounds_with_zero_or_inflated_col_cnt() {
+  let make_frame = |body: &[u8]| {
+    let mut frame = Vec::with_capacity(5 + body.len() + 4);
+    frame.extend_from_slice(b"TCF2");
+    frame.push(CodecKind::Raw.tag());
+    frame.extend_from_slice(body);
+    let sum = crc32c(&frame);
+    frame.extend_from_slice(&sum.to_le_bytes());
+    frame
+  };
+
+  // 1. 18-byte TCF2 frame with row_cnt = u32::MAX, SEG_FLAG_COLUMNAR(1), col_cnt = 0.
+  let mut zero_col_oom = Vec::new();
+  zero_col_oom.extend_from_slice(&u32::MAX.to_le_bytes());
+  zero_col_oom.push(1);
+  zero_col_oom.extend_from_slice(&0_u32.to_le_bytes());
+  let err = TransitionBuffer::decode_segment_raw(&make_frame(&zero_col_oom))
+    .expect_err("col_cnt == 0 with row_cnt = u32::MAX must fail immediately");
+  assert_eq!(err.sqlstate(), "XX000");
+
+  // 2. Inflated row_cnt * col_cnt exceeding remaining payload bytes.
+  let mut inflated = Vec::new();
+  inflated.extend_from_slice(&100_000_u32.to_le_bytes());
+  inflated.push(1);
+  inflated.extend_from_slice(&1_000_u32.to_le_bytes());
+  inflated.extend_from_slice(&[0_u8; 8]);
+  let err = TransitionBuffer::decode_segment_raw(&make_frame(&inflated))
+    .expect_err("inflated columnar bounds must fail before allocation");
+  assert_eq!(err.sqlstate(), "XX000");
+
+  // 3. Inflated ragged row count exceeding remaining payload bytes.
+  let mut ragged_oom = Vec::new();
+  ragged_oom.extend_from_slice(&u32::MAX.to_le_bytes());
+  ragged_oom.push(0);
+  let err = TransitionBuffer::decode_segment_raw(&make_frame(&ragged_oom))
+    .expect_err("inflated ragged row count must fail before allocation");
+  assert_eq!(err.sqlstate(), "XX000");
+}

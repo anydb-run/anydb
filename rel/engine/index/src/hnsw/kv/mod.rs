@@ -168,6 +168,11 @@ impl<B: KvStore> KvHnswIndex<B> {
     if prefix.is_empty() {
       return Err(Error::InvalidSpec("logical prefix must be non-empty"));
     }
+    if !self.pending_bind.is_empty() || !self.pending.is_empty() {
+      return Err(Error::InvalidSpec(
+        "cannot switch logical prefix with pending bindings or delta nodes",
+      ));
+    }
     let query =
       Rc::get_mut(&mut self.query).ok_or(Error::InvalidSpec("hnsw query handle already shared"))?;
     query.prefix = prefix;

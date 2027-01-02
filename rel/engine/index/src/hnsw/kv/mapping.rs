@@ -107,6 +107,11 @@ impl PendingBind {
     self.seq_end = 0;
   }
 
+  /// Whether no uncommitted handle bindings remain staged.
+  pub(super) fn is_empty(&self) -> bool {
+    self.by_handle.is_empty() && self.by_node.is_empty()
+  }
+
   /// Takes the next locally cached common-handle node identifier, if any remain.
   fn take_seq(&mut self) -> Option<u64> {
     if self.seq_cur < self.seq_end {

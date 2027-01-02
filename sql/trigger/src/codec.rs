@@ -58,6 +58,7 @@ pub(crate) fn encode_segment(row_li: &[RowImage]) -> Result<Vec<u8>, EngineError
   let count = u32::try_from(row_li.len()).map_err(|_| corrupt())?;
   let mut out = Vec::new();
   if let Some(first) = row_li.first()
+    && !first.val_li.is_empty()
     && row_li
       .iter()
       .all(|row| row.val_li.len() == first.val_li.len())
@@ -67,10 +68,6 @@ pub(crate) fn encode_segment(row_li: &[RowImage]) -> Result<Vec<u8>, EngineError
     out.push(SEG_FLAG_COLUMNAR);
     out.extend_from_slice(&col_cnt.to_le_bytes());
     encode_columnar_body(row_li, first.val_li.len(), &mut out)?;
-  } else if row_li.is_empty() {
-    out.extend_from_slice(&0_u32.to_le_bytes());
-    out.push(SEG_FLAG_COLUMNAR);
-    out.extend_from_slice(&0_u32.to_le_bytes());
   } else {
     out.extend_from_slice(&count.to_le_bytes());
     out.push(SEG_FLAG_RAGGED);
@@ -94,7 +91,14 @@ pub(crate) fn decode_segment(raw: &[u8]) -> Result<Vec<RowImage>, EngineError> {
     }
     SEG_FLAG_RAGGED => {
       let remaining = body.len().saturating_sub(offset);
-      let mut rows = Vec::with_capacity(count.min(remaining).min(ROW_HINT_MAX));
+      // Every ragged row consumes at least 4 bytes (`width: u32`).
+      if count
+        .checked_mul(4)
+        .is_none_or(|min_bytes| min_bytes > remaining)
+      {
+        return Err(corrupt());
+      }
+      let mut rows = Vec::with_capacity(count.min(ROW_HINT_MAX));
       for _ in 0..count {
         rows.push(decode_row(&body, &mut offset)?);
       }
@@ -207,23 +211,21 @@ fn decode_columnar_body(
   row_cnt: usize,
   col_cnt: usize,
 ) -> Result<Vec<RowImage>, EngineError> {
-  if row_cnt == 0 {
-    if col_cnt != 0 {
-      return Err(corrupt());
-    }
-    return Ok(Vec::new());
-  }
-  let remaining = body.len().saturating_sub(*offset);
-  let capped_rows = row_cnt.min(ROW_HINT_MAX);
-  if row_cnt > remaining.saturating_mul(8) && col_cnt > 0 {
+  if row_cnt == 0 || col_cnt == 0 {
     return Err(corrupt());
   }
-  let capped_cols = col_cnt.min(VALUE_HINT_MAX);
-  let mut rows: Vec<Vec<OwnedDatum>> = Vec::with_capacity(capped_rows);
-  for _ in 0..row_cnt {
-    rows.push(vec![OwnedDatum::Null; capped_cols]);
-  }
+  let remaining = body.len().saturating_sub(*offset);
   let bitmap_len = row_cnt.div_ceil(8);
+  // Each column requires at least `bitmap_len` bytes plus 1 `col_mode` byte.
+  let min_col_bytes = bitmap_len.checked_add(1).ok_or_else(corrupt)?;
+  let min_total = col_cnt.checked_mul(min_col_bytes).ok_or_else(corrupt)?;
+  if min_total > remaining {
+    return Err(corrupt());
+  }
+  let mut rows: Vec<Vec<OwnedDatum>> = Vec::with_capacity(row_cnt);
+  for _ in 0..row_cnt {
+    rows.push(vec![OwnedDatum::Null; col_cnt]);
+  }
   let mut scratch = [0_u8; 33];
   for col in 0..col_cnt {
     let bm_end = offset.checked_add(bitmap_len).ok_or_else(corrupt)?;
@@ -255,11 +257,8 @@ fn decode_columnar_body(
             return Err(corrupt());
           }
           *offset = end;
-          if col < row.len() {
-            row[col] = val;
-          } else {
-            row.push(val);
-          }
+          let slot = row.get_mut(col).ok_or_else(corrupt)?;
+          *slot = val;
         }
       }
       COL_MODE_TAGGED => {
@@ -269,11 +268,8 @@ fn decode_columnar_body(
           }
           let (val, used) = decode_datum(body, *offset).map_err(codec_error)?;
           *offset = offset.checked_add(used).ok_or_else(corrupt)?;
-          if col < row.len() {
-            row[col] = val;
-          } else {
-            row.push(val);
-          }
+          let slot = row.get_mut(col).ok_or_else(corrupt)?;
+          *slot = val;
         }
       }
       _ => return Err(corrupt()),

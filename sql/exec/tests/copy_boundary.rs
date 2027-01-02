@@ -13,7 +13,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 fn copy_parser_waits_for_unescaped_line_end() -> TestResult {
   for (format, raw) in [
     (CopyFormat::Text, b"a\\\nb\n".as_slice()),
-    (CopyFormat::Csv, b"\r\"a\nb\"\r\n"),
+    (CopyFormat::Csv, b"\"a\nb\"\r\n"),
   ] {
     let config = CopyConfig::new(format);
     let mut parser = CopyParser::new(&config, &[SqlType::Text])?;
@@ -28,6 +28,12 @@ fn copy_parser_waits_for_unescaped_line_end() -> TestResult {
     );
     assert_eq!(pos, raw.len());
   }
+
+  // Hardened CSV parser rejects a stray `\r` before an opening quote.
+  let csv_cfg = CopyConfig::new(CopyFormat::Csv);
+  let mut csv_parser = CopyParser::new(&csv_cfg, &[SqlType::Text])?;
+  let mut pos = 0;
+  assert!(csv_parser.next_row(b"\r\"a\nb\"\r\n", &mut pos).is_err());
   Ok(())
 }
 
