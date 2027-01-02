@@ -69,7 +69,6 @@ pub struct CorsRule {
   /// Headers exposed to browser clients.
   pub expose_headers: Vec<String>,
   /// Preflight cache max-age in seconds.
-  #[icode(default)]
   pub max_age_seconds: Option<u32>,
 }
 
@@ -85,7 +84,6 @@ impl CorsRule {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
 pub struct CorsConfig {
   /// Ordered CORS rules.
-  #[icode(default)]
   pub rules: Vec<CorsRule>,
 }
 
@@ -99,7 +97,6 @@ pub struct PublicAccessBlockConfig {
   /// Reject bucket policies granting public access.
   pub block_public_policy: bool,
   /// Restrict public bucket access via bucket policy.
-  #[icode(default)]
   pub restrict_public_buckets: bool,
 }
 
@@ -109,10 +106,8 @@ pub struct BucketPolicyRecord {
   /// Raw JSON policy text.
   pub policy_json: String,
   /// Whether the policy allows public (`"*"`) principal access.
-  #[icode(default)]
   pub is_public: bool,
   /// Compact 128-bit fingerprint of `policy_json` for O(1) cache verification.
-  #[icode(default)]
   pub policy_hash: u128,
 }
 
@@ -146,10 +141,8 @@ pub struct LifecycleRule {
   /// Noncurrent-version expiration days.
   pub noncurrent_days: Option<u32>,
   /// Abort incomplete multipart upload days after initiation.
-  #[icode(default)]
   pub abort_multipart_days: Option<u32>,
-  /// Whether the persisted filter was verified by the XML parser (legacy records default false).
-  #[icode(default)]
+  /// Whether the persisted filter was verified by the XML parser.
   pub filter_verified: bool,
 }
 
@@ -160,7 +153,6 @@ pub struct LifecycleRule {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
 pub struct LifecycleConfig {
   /// Ordered lifecycle rules.
-  #[icode(default)]
   pub rules: Vec<LifecycleRule>,
 }
 
@@ -172,7 +164,6 @@ pub struct BucketEncryptionConfig {
   /// Optional KMS key identifier.
   pub kms_key_id: String,
   /// Whether bucket key optimization is enabled.
-  #[icode(default)]
   pub bucket_key_enabled: bool,
 }
 
@@ -198,7 +189,6 @@ pub struct ObjectLockConfig {
   /// Optional default retention days.
   pub default_days: Option<u32>,
   /// Optional default retention years.
-  #[icode(default)]
   pub default_years: Option<u32>,
 }
 
@@ -206,7 +196,6 @@ pub struct ObjectLockConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
 pub struct TagSetRecord {
   /// Ordered `(key, value)` pairs.
-  #[icode(default)]
   pub tags: Vec<(String, String)>,
 }
 

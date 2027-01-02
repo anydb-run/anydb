@@ -1,7 +1,10 @@
 //! Persisted retired pack intents and orphan pack sweep.
 
 use anydb_base::now_ms;
-use anydb_obj_s3::key::{OBJ_CLEANUP_PENDING, OBJ_PREFIX};
+use anydb_obj_s3::{
+  PackCatalogRecord,
+  key::{OBJ_CLEANUP_PENDING, OBJ_PREFIX, pack_catalog_key},
+};
 use anydb_spi_kv::{
   CdcSource, KeyRange, KvErr, KvPair, KvStore, KvTxn, ShardFence, WriteCond, WriteItem, WriteOp,
 };
@@ -16,7 +19,6 @@ use crate::{
     BLOB_KIND_OBJECT, FenceSet, OrphanBlob, S3Store, ScopedBlobCoord, WriteIntentRecord,
     WriteIntentState, WriteIntentTarget, push_unique_fence,
   },
-  pack::pack_writer_known_dropped,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
 
@@ -29,7 +31,7 @@ pub(super) const RETIRED_PACK_GRACE_MS: u64 = 120_000;
 /// Concurrent in-flight physical deletes for retired orphan blobs.
 const RETIRED_ORPHAN_DELETE_CONCURRENCY: usize = 8;
 
-fn retired_pack_intent_key(pack_id: u64) -> Vec<u8> {
+pub(crate) fn retired_pack_intent_key(pack_id: u64) -> Vec<u8> {
   let mut key = Vec::with_capacity(3 + 8);
   key.extend_from_slice(&[OBJ_PREFIX, OBJ_CLEANUP_PENDING, CLEANUP_KIND_PACK]);
   key.extend_from_slice(&pack_id.to_be_bytes());
@@ -123,7 +125,7 @@ where
     }
   }
 
-  async fn defer_retired_pack_gc(&self, pack_id: u64) -> S3Result<()> {
+  pub(crate) async fn defer_retired_pack_gc(&self, pack_id: u64) -> S3Result<()> {
     let kv = self.plane.store();
     let key = retired_pack_intent_key(pack_id);
     let fence = kv.shard_fence(&key)?;
@@ -142,8 +144,7 @@ where
     if self.active_pack_reader_cnt(pack_id) > 0 {
       return false;
     }
-    pack_writer_known_dropped(rec.writer_id)
-      || now_ms().saturating_sub(rec.created_ms) >= RETIRED_PACK_GRACE_MS
+    now_ms().saturating_sub(rec.created_ms) >= RETIRED_PACK_GRACE_MS
   }
 
   /// Reclaims an empty retired pack volume once its read leases and grace window clear.
@@ -165,6 +166,13 @@ where
         S3ErrCode::InternalError,
         "invalid retired pack intent target",
       ));
+    }
+    if let Some(cat_raw) = kv.get(&pack_catalog_key(pack_id), None, None).await? {
+      let cat: PackCatalogRecord = icode::decode(&cat_raw)
+        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt PackCatalogRecord"))?;
+      if cat.live_byte > 0 {
+        return self.delete_cleanup_key(&intent_key).await;
+      }
     }
     if !self.retired_pack_reclaimable(&rec, pack_id) {
       return Ok(());

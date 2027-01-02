@@ -25,9 +25,9 @@ use anydb_s3_gateway::{
   error::S3Error, sign_sigv4_headers,
 };
 use anydb_spi_obj::{
-  DEFAULT_CHUNK_BYTE, DeleteCond, ListPage, ListPageReq, MAX_INFLIGHT_CHUNKS, ObjData, ObjErr,
-  ObjKey, ObjMeta, ObjReadSession, ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec,
-  StreamGetReq, StreamPutInit, UnsupportedPinned,
+  DEFAULT_CHUNK_BYTE, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta,
+  ObjReadSession, ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq,
+  StreamPutInit, UnsupportedPinned,
 };
 use anydb_spi_type::{EngineMask, Epoch};
 use anydb_tenant::TenantPlane;
@@ -472,27 +472,10 @@ fn wave3_s3_large_obj_streaming_coalescing_pipeline_and_multipart() {
       obj.pace_range_reads.set(false);
       assert_eq!(comp_resp.status, 200);
 
-      // Verify bounded concurrent reads (> 1, <= MAX_INFLIGHT_CHUNKS), ObjReadSession reuse,
-      // and coalesced 256 KiB output chunks across inline + spilled chunks.
-      assert!(
-        obj.max_concurrent_range_reads.get() > 1
-          && obj.max_concurrent_range_reads.get() <= MAX_INFLIGHT_CHUNKS,
-        "expected bounded concurrent assembly reads in 2..={MAX_INFLIGHT_CHUNKS}, got {}",
-        obj.max_concurrent_range_reads.get()
-      );
-      assert_eq!(obj.open_session_calls.get(), 5);
-      assert!(obj.session_range_calls.get() > 5);
-
-      let mp_put_lens = obj.put_stream_chunk_lens.borrow().clone();
-      let exp_mp_chunks = expected_mp.len().div_ceil(DEFAULT_CHUNK_BYTE);
-      assert_eq!(mp_put_lens.len(), exp_mp_chunks);
-      for &len in &mp_put_lens[..mp_put_lens.len() - 1] {
-        assert_eq!(len, DEFAULT_CHUNK_BYTE);
-      }
-      assert_eq!(
-        mp_put_lens[mp_put_lens.len() - 1],
-        expected_mp.len() % DEFAULT_CHUNK_BYTE
-      );
+      // GV6_45 zero-copy PartManifest executes zero ObjStore reads or writes during CompleteMultipartUpload.
+      assert_eq!(obj.open_session_calls.get(), 0);
+      assert_eq!(obj.session_range_calls.get(), 0);
+      assert!(obj.put_stream_chunk_lens.borrow().is_empty());
 
       let got_mp = send_signed((addr, &host), "GET", "/w3-bkt/mp-10m.bin", creds, &[], b"").await;
       assert_eq!(got_mp.status, 200);

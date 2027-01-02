@@ -34,10 +34,8 @@ pub(super) struct LifecycleScanCursor {
   /// Last processed version-list key while `stage` is `Version`.
   pub(super) last_version_list_key: Vec<u8>,
   /// Last completed multipart upload key while `stage` is `Upload`.
-  #[icode(default)]
   pub(super) last_upload_key: Vec<u8>,
   /// Explicit scan stage so upload pauses never masquerade as version progress.
-  #[icode(default)]
   pub(super) stage: LifecycleScanStage,
 }
 

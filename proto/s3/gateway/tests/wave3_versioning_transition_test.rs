@@ -13,8 +13,8 @@ use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_obj_s3::key::{
-  OBJ_BLOB_ENTRY, OBJ_EXTRA_META, OBJ_OBJECT_CURRENT, OBJ_OBJECT_VERSION, OBJ_PACK_BACKREF,
-  OBJ_PACK_CATALOG, OBJ_PACK_OBJ_REF, OBJ_PREFIX, OBJ_UPPER, OBJ_VERSION_LIST, OBJ_VERSION_META,
+  OBJ_BLOB_ENTRY, OBJ_OBJECT_CURRENT, OBJ_OBJECT_VERSION, OBJ_PACK_CATALOG, OBJ_PACK_OBJ_REF,
+  OBJ_PREFIX, OBJ_UPPER, OBJ_VERSION_LIST, OBJ_VERSION_META,
 };
 use anydb_s3_gateway::{S3GatewayCfg, bind_s3_gateway, meta::version_list_object_range};
 use anydb_spi_kv::{KeyRange, KvStore};
@@ -172,7 +172,6 @@ async fn wave3_unversioned_to_suspended_delete_batch_and_null_vid_cleanup() {
   assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_VERSION_LIST, bid).await, 3);
   assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_OBJECT_VERSION, bid).await, 0);
   assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_VERSION_META, bid).await, 0);
-  assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_EXTRA_META, bid).await, 0);
   assert_eq!(scan_global_sub_cnt(&kv, OBJ_BLOB_ENTRY).await, 3);
   assert_eq!(
     obj
@@ -238,7 +237,6 @@ async fn wave3_unversioned_to_suspended_delete_batch_and_null_vid_cleanup() {
   assert_eq!(scan_key_vl_cnt(&kv, bid, "batch-plain.bin").await, 1);
   assert_eq!(scan_global_sub_cnt(&kv, OBJ_BLOB_ENTRY).await, 1);
   assert_eq!(scan_global_sub_cnt(&kv, OBJ_PACK_CATALOG).await, 0);
-  assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_PACK_BACKREF, bid).await, 0);
   assert_eq!(scan_global_sub_cnt(&kv, OBJ_PACK_OBJ_REF).await, 0);
   let u2 = send_signed((addr, &host), "GET", "/tr-susp?usage", creds, &[], b"").await;
   assert_bucket_usage(&u2, STRIP_BLOB_LEN as u64, 1, "after batch delete");
@@ -470,7 +468,6 @@ async fn wave3_unversioned_to_suspended_lifecycle_expiration_reclaims_pack_and_s
   assert_eq!(scan_key_vl_cnt(&kv, bid, "logs/strip.bin").await, 1);
   assert_eq!(scan_global_sub_cnt(&kv, OBJ_BLOB_ENTRY).await, 0);
   assert_eq!(scan_global_sub_cnt(&kv, OBJ_PACK_CATALOG).await, 0);
-  assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_PACK_BACKREF, bid).await, 0);
   assert_eq!(scan_global_sub_cnt(&kv, OBJ_PACK_OBJ_REF).await, 0);
   assert_eq!(
     obj

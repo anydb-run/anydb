@@ -20,7 +20,7 @@ use anydb_s3_gateway::{
   meta::{
     BLOB_KIND_OBJECT, ChecksumDigest, DEFAULT_BUCKET_NS, ObjectExtraMeta, ObjectVersionMeta,
     ScopedBlobCoord, SseAlg, SseCAlg, StoredVersionId, VersionListEntry, compute_etag_128,
-    etag_bytes_from_halves, extra_meta_key, format_etag_bytes, push_unique_fence, version_list_key,
+    etag_bytes_from_halves, format_etag_bytes, push_unique_fence, version_list_key,
     version_meta_key,
   },
 };
@@ -146,27 +146,6 @@ fn df1_12_sse_c_checksum_version_meta_bytes_reduced_over_45_percent() {
         Vec::new()
       }
     };
-    assert!(
-      ok_or_fail(
-        kv.get(&extra_meta_key(bucket_id, key_name), None, None)
-          .await,
-        "get extra",
-      )
-      .is_none(),
-      "extra_meta_key must not be written when inlined into ObjectCurrentRecord"
-    );
-    let vm_raw = match ok_or_fail(
-      kv.get(&version_meta_key(bucket_id, key_name, &vid), None, None)
-        .await,
-      "get vm",
-    ) {
-      Some(v) => v,
-      None => {
-        assert_eq!(bucket_id, 0, "missing ObjectVersionMeta");
-        Vec::new()
-      }
-    };
-
     let cur: ObjectCurrentRecord = ok_or_fail(icode::decode(&cur_raw), "decode cur");
     assert_ne!(cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA, 0);
     let ex: ObjectExtraMeta = ok_or_fail(icode::decode(&cur.http_meta_raw), "decode extra");
@@ -328,7 +307,7 @@ fn df1_12_full_128bit_etag_without_extra_meta_and_icode_default_compat() {
       format!("{}-1", hex_lower(&md5(&md5(b"part-one-data"))))
     );
 
-    // Strip inline extra metadata and ensure `extra_meta_key` is absent; ObjectCurrentRecord must retain 128-bit ETag + part count.
+    // Verify `HEAD`/`?attributes` retain 128-bit ETag + part count, and stripping inline extra fails closed (`GV8_05`).
     let bucket_res = ok_or_fail(
       plane
         .resource_by_name(tid, DEFAULT_BUCKET_NS, EngineId::S3.get(), "etag-bkt")
@@ -342,20 +321,6 @@ fn df1_12_full_128bit_etag_without_extra_meta_and_icode_default_compat() {
         0
       }
     };
-    let ex_key = extra_meta_key(bucket_id, "mp.bin");
-    assert!(ok_or_fail(kv.get(&ex_key, None, None).await, "get ex").is_none());
-    let cur_key = object_current_key(bucket_id, "mp.bin");
-    let mut mp_cur: ObjectCurrentRecord = ok_or_fail(
-      icode::decode(&ok_or_fail(kv.get(&cur_key, None, None).await, "get cur").unwrap_or_default()),
-      "decode mp cur",
-    );
-    mp_cur.flags &= !ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA;
-    mp_cur.http_meta_raw.clear();
-    let mut fences = Vec::new();
-    ok_or_fail(push_unique_fence(&kv, &mut fences, &cur_key), "fence cur");
-    let mut txn = ok_or_fail(kv.begin(None).await, "begin strip cur");
-    ok_or_fail(txn.put(cur_key, icode::encode(&mp_cur)), "put stripped cur");
-    ok_or_fail(txn.commit(&fences, None).await, "commit stripped cur");
 
     let head = send_signed((addr, &host), "HEAD", "/etag-bkt/mp.bin", creds, &[], b"").await;
     assert_eq!(head.status, 200);
@@ -379,6 +344,22 @@ fn df1_12_full_128bit_etag_without_extra_meta_and_icode_default_compat() {
       Some(expected_mp_etag.as_str())
     );
 
+    let cur_key = object_current_key(bucket_id, "mp.bin");
+    let mut mp_cur: ObjectCurrentRecord = ok_or_fail(
+      icode::decode(&ok_or_fail(kv.get(&cur_key, None, None).await, "get cur").unwrap_or_default()),
+      "decode mp cur",
+    );
+    mp_cur.flags &= !ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA;
+    mp_cur.http_meta_raw.clear();
+    let mut fences = Vec::new();
+    ok_or_fail(push_unique_fence(&kv, &mut fences, &cur_key), "fence cur");
+    let mut txn = ok_or_fail(kv.begin(None).await, "begin strip cur");
+    ok_or_fail(txn.put(cur_key, icode::encode(&mp_cur)), "put stripped cur");
+    ok_or_fail(txn.commit(&fences, None).await, "commit stripped cur");
+    let stripped_head =
+      send_signed((addr, &host), "HEAD", "/etag-bkt/mp.bin", creds, &[], b"").await;
+    assert!(stripped_head.status >= 500, "stripped inline extra must fail closed");
+
     let bad_attr = send_signed(
       (addr, &host),
       "GET",
@@ -390,7 +371,7 @@ fn df1_12_full_128bit_etag_without_extra_meta_and_icode_default_compat() {
     .await;
     assert_s3_err(&bad_attr, 404, "NoSuchKey", "missing attributes");
 
-    // Verify `#[icode(default)]` decodes prefix payload cleanly under the V2 header.
+    // Verify strict zero-`#[icode(default)]` decoding rejects truncated V2 prefix (`GV7_58`).
     let mut short_cur_bytes = icode::encode(&(
       ObjectCurrentRecord::VERSION_V2,
       CoreCurrentPrefix {
@@ -403,21 +384,7 @@ fn df1_12_full_128bit_etag_without_extra_meta_and_icode_default_compat() {
       },
     ));
     assert_eq!(short_cur_bytes[0], ObjectCurrentRecord::VERSION_V2);
-    let decoded_cur: ObjectCurrentRecord =
-      ok_or_fail(icode::decode(&short_cur_bytes), "decode prefix cur");
-    assert_eq!(decoded_cur.version_seq, 9);
-    assert_eq!(decoded_cur.etag, [0x5a_u8; 16]);
-    assert_eq!(decoded_cur.multipart_parts, 3);
-    assert!(decoded_cur.inline_data.is_empty());
-    assert!(decoded_cur.blob_ref.is_none());
-    assert_eq!(decoded_cur.ext_flags, 0);
-    assert_eq!(decoded_cur.hlc_physical_ms, 0);
-    assert_eq!(decoded_cur.hlc_logical, 0);
-    assert_eq!(decoded_cur.origin_region, 0);
-    assert_eq!(decoded_cur.flags, 0);
-    assert_eq!(decoded_cur.kek_id, 0);
-    assert!(decoded_cur.wrapped_dek.is_empty());
-    assert!(decoded_cur.http_meta_raw.is_empty());
+    assert!(icode::decode::<ObjectCurrentRecord>(&short_cur_bytes).is_err());
 
     // Even a prefix shared by both layouts must not admit a V1 object.
     short_cur_bytes[0] = 1;

@@ -6,7 +6,9 @@ use std::net::SocketAddr;
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
-use anydb_s3_gateway::{S3GatewayCfg, bind_s3_gateway, provision_s3_credential, uri_encode};
+use anydb_s3_gateway::{
+  S3GatewayCfg, bind_s3_gateway, meta::parse_version_id, provision_s3_credential, uri_encode,
+};
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::{AuthSession, CapMask, TriggerCtx};
 use anydb_spi_type::{EngineId, EngineMask, PrincipalId, TenantId};
@@ -504,13 +506,11 @@ async fn fd1_02_direct_version_seek_linear_scan_and_interpage_delete() {
   let mut delete_marker_cnt = 0usize;
   for row in &ref_row_li {
     let bytes = row.version_id.as_bytes();
-    assert_eq!(bytes.len(), 41, "version id length: {}", row.version_id);
+    assert_eq!(bytes.len(), 29, "version id length: {}", row.version_id);
     assert_eq!(bytes[0], b'v', "version id prefix: {}", row.version_id);
     assert!(
-      bytes[1..]
-        .iter()
-        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-      "version id must be lowercase hex: {}",
+      parse_version_id(&row.version_id).is_some(),
+      "version id must decode as v2 base64url: {}",
       row.version_id
     );
     match row.key.as_str() {
@@ -693,7 +693,8 @@ async fn fd1_02_direct_version_seek_linear_scan_and_interpage_delete() {
     .header("x-amz-version-id")
     .expect("enabled version id")
     .to_owned();
-  assert_eq!(v_en.len(), 41);
+  assert_eq!(v_en.len(), 29);
+  assert!(parse_version_id(&v_en).is_some());
   let page_en = version_page_row(
     addr,
     &host,

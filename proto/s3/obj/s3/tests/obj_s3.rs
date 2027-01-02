@@ -3,11 +3,11 @@
 use core::fmt::Debug;
 
 use anydb_obj_s3::{
-  BlobRef, BucketRecord, ObjectCurrentRecord, ObjectVersionRecord, PackBackRefRecord,
-  PackCatalogRecord, Placement,
+  BlobRef, BucketRecord, ObjectCurrentRecord, ObjectVersionRecord, PackCatalogRecord, Placement,
+  S3ObjectEventV2,
   key::{
     OBJ_PREFIX, ObjKey, decode_obj_key, object_current_key, object_prefix_bounds,
-    object_version_key, pack_backref_key,
+    object_version_key,
   },
   placement_for,
 };
@@ -24,14 +24,6 @@ fn key_roundtrip_and_placement_boundaries() {
     decoded,
     ObjKey::ObjectCurrent { bucket_id: 42, key } if key == "photos/2025/a.jpg"
   ));
-  assert_eq!(
-    decode_obj_key(&pack_backref_key(42, 7, 9)),
-    Ok(ObjKey::PackBackRef {
-      bucket_id: 42,
-      pack_id: 7,
-      blob_id: 9,
-    })
-  );
   let cat = PackCatalogRecord {
     bucket_id: 42,
     pack_id: 7,
@@ -43,17 +35,23 @@ fn key_roundtrip_and_placement_boundaries() {
     icode::decode::<PackCatalogRecord>(&icode::encode(&cat)).unwrap(),
     cat
   );
-  let backref = PackBackRefRecord {
+  // Zombie 0x23 PackBackRef subdomain must reject decoding.
+  let mut bogus_backref = vec![OBJ_PREFIX, 0x23];
+  bogus_backref.extend_from_slice(&42u64.to_be_bytes());
+  bogus_backref.extend_from_slice(&7u64.to_be_bytes());
+  bogus_backref.extend_from_slice(&9u64.to_be_bytes());
+  assert_eq!(decode_obj_key(&bogus_backref), Err(Error::InvalidKey));
+
+  let ev = S3ObjectEventV2 {
+    version: S3ObjectEventV2::VERSION_V2,
     bucket_id: 42,
-    pack_id: 7,
-    blob_id: 9,
-    object_key: "a".to_owned(),
-    version_seq: 1,
+    bucket: "photos".to_owned(),
+    key: "a.jpg".to_owned(),
+    etag: "0123456789abcdef0123456789abcdef".to_owned(),
+    size_byte: 1024,
+    version_id: Some("v2".to_owned()),
   };
-  assert_eq!(
-    icode::decode::<PackBackRefRecord>(&icode::encode(&backref)).unwrap(),
-    backref
-  );
+  assert_eq!(S3ObjectEventV2::decode_bytes(&ev.encode_bytes()), Ok(ev));
   let (start, end) = object_prefix_bounds(42, "photos/").expect("bounds");
   assert!(start < end);
   let newest = object_version_key(42, "k", 100, 0, 2);
@@ -234,13 +232,9 @@ fn v2_object_current_record_roundtrip_and_rejects_unknown_version() {
       packed: true,
       pool_id: 2,
     }),
-    ext_flags: 0x0f,
     hlc_physical_ms: 1_700_000_010_000,
     hlc_logical: 7,
-    origin_region: 6,
     flags,
-    kek_id: 42,
-    wrapped_dek: vec![1, 2, 3, 4],
     http_meta_raw: vec![9, 8, 7],
   };
   let raw = icode::encode(&rec);
@@ -261,13 +255,9 @@ fn v2_object_version_record_roundtrip_and_rejects_unknown_version() {
     placement: Placement::Inline,
     inline_data: b"payload".to_vec(),
     blob_ref: None,
-    ext_flags: 3,
     hlc_physical_ms: 1_700_000_020_000,
     hlc_logical: 11,
-    origin_region: 5,
     flags,
-    kek_id: 19,
-    wrapped_dek: vec![0xaa, 0xbb],
     http_meta_raw: vec![0xcc],
   };
   let raw = icode::encode(&ver);
@@ -278,15 +268,12 @@ fn v2_object_version_record_roundtrip_and_rejects_unknown_version() {
   assert_eq!(projected.version_seq, 7);
   assert_eq!(projected.hlc_physical_ms, ver.hlc_physical_ms);
   assert_eq!(projected.hlc_logical, ver.hlc_logical);
-  assert_eq!(projected.origin_region, ver.origin_region);
   assert_eq!(projected.flags, ver.flags);
-  assert_eq!(projected.kek_id, ver.kek_id);
-  assert_eq!(projected.wrapped_dek, ver.wrapped_dek);
   assert_eq!(projected.http_meta_raw, ver.http_meta_raw);
 }
 
 #[test]
-fn v1_optional_tail_uses_the_entire_batch() {
+fn strict_fixed_field_batches_roundtrip_without_default_tail() {
   let sparse = BlobRef {
     blob_id: 42,
     len: 128,
@@ -296,7 +283,7 @@ fn v1_optional_tail_uses_the_entire_batch() {
     pool_id: 7,
     ..sparse.clone()
   };
-  assert!(icode::encode(&sparse).len() < icode::encode(&full).len());
+  assert_eq!(icode::encode(&sparse).len(), icode::encode(&full).len());
   let mut buffer = Buffer::new();
   for rows in [
     vec![sparse.clone(), sparse.clone()],
@@ -318,8 +305,7 @@ fn v2_object_extensions_survive_mixed_batches_and_buffer_reuse() {
     ..ObjectVersionRecord::default()
   };
   let full = ObjectVersionRecord {
-    origin_region: 2,
-    wrapped_dek: vec![7, 8, 9],
+    flags: ObjectVersionRecord::OBJECT_FLAG_IS_CURRENT,
     http_meta_raw: vec![6],
     ..sparse.clone()
   };
@@ -364,33 +350,17 @@ fn g01_reserved_zero_fields_round_trip_for_default_records() {
   let decoded = icode::decode::<ObjectCurrentRecord>(&icode::encode(&current)).expect("current");
   assert_eq!(decoded, current);
   assert_eq!(
-    (
-      decoded.ext_flags,
-      decoded.hlc_physical_ms,
-      decoded.hlc_logical,
-      decoded.origin_region,
-      decoded.flags,
-      decoded.kek_id
-    ),
-    (0, 0, 0, 0, 0, 0)
+    (decoded.hlc_physical_ms, decoded.hlc_logical, decoded.flags),
+    (0, 0, 0)
   );
-  assert!(decoded.wrapped_dek.is_empty());
   assert!(decoded.http_meta_raw.is_empty());
 
   let version = ObjectVersionRecord::default();
   let decoded = icode::decode::<ObjectVersionRecord>(&icode::encode(&version)).expect("version");
   assert_eq!(decoded, version);
   assert_eq!(
-    (
-      decoded.ext_flags,
-      decoded.hlc_physical_ms,
-      decoded.hlc_logical,
-      decoded.origin_region,
-      decoded.flags,
-      decoded.kek_id
-    ),
-    (0, 0, 0, 0, 0, 0)
+    (decoded.hlc_physical_ms, decoded.hlc_logical, decoded.flags),
+    (0, 0, 0)
   );
-  assert!(decoded.wrapped_dek.is_empty());
   assert!(decoded.http_meta_raw.is_empty());
 }

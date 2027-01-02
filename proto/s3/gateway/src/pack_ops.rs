@@ -11,7 +11,7 @@ mod compact;
 mod retired;
 mod target;
 
-pub(crate) use retired::next_scan_cursor;
+pub(crate) use retired::{next_scan_cursor, retired_pack_intent_key};
 
 use crate::{
   auth::{CAP_S3_READ, CAP_S3_WRITE, denied, now_ms},
@@ -391,27 +391,15 @@ where
       PackSubmitResult::Packed {
         pack_id, offset, ..
       } => {
-        let guard = match self
-          .arm_packed_write_intent(
+        let guard = self
+          .arm_packed_intent_or_release(
             coord,
             WriteIntentTarget::NewBlob,
             blob_entry_key(blob_id),
             pack_id,
             stored_size,
           )
-          .await
-        {
-          Ok(guard) => guard,
-          Err(err) => {
-            if !self
-              .release_aborted_packed_needle(pack_id, stored_size)
-              .await
-            {
-              log::warn!("s3 failed to persist aborted packed needle release (pack_id={pack_id})");
-            }
-            return Err(err);
-          }
-        };
+          .await?;
         let entry = BlobEntry {
           blob_id,
           blob_coord: coord,
@@ -630,8 +618,11 @@ where
     }
   }
 
-  /// Persists an `Armed` intent carrying the packed needle reclamation pair.
-  pub(crate) async fn arm_packed_write_intent(
+  /// Persists an `Armed` intent for a packed needle and releases the packed
+  /// needle immediately only when the intent write definitely failed pre-commit.
+  /// `KvErr::Undetermined` and `KvErr::AlreadyExists` leave any persisted intent
+  /// row to `sweep_write_intents` so shared pack `live_byte` is never decremented twice.
+  pub(crate) async fn arm_packed_intent_or_release(
     &self,
     coord: ScopedBlobCoord,
     target: WriteIntentTarget,
@@ -657,8 +648,19 @@ where
       op: WriteOp::Put(icode::encode(&rec)),
       cond: WriteCond::IfAbsent,
     };
-    kv.write_batch(&[fence], &[item], None).await?;
-    Ok(guard)
+    match kv.write_batch(&[fence], &[item], None).await {
+      Ok(_) => Ok(guard),
+      Err(err) => {
+        if !matches!(err, KvErr::Undetermined | KvErr::AlreadyExists)
+          && !self
+            .release_aborted_packed_needle(pack_id, packed_len)
+            .await
+        {
+          log::warn!("s3 failed to persist aborted packed needle release (pack_id={pack_id})");
+        }
+        Err(err.into())
+      }
+    }
   }
 
   /// Deletes one armed write intent row after a definite publication failure.

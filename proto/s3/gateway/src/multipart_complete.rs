@@ -12,7 +12,7 @@ use anydb_spi_kv::{CdcSource, KeyVersion, KvErr, KvStore, KvTxn, WriteCond};
 use anydb_spi_obj::{ObjKey, ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask};
 use chunk_aead::{PartSpan, encode_mp_header, encode_mp_index_trailer};
-use crc32c_simd::crc32c;
+use crc32c_simd::{crc32c, crc32c_combine};
 use hio::srv::{Response, StatusCode};
 use hio_exec::join_wave;
 
@@ -24,9 +24,10 @@ use crate::{
   epoch_alloc::{begin_locked_txn, jitter_backoff_sleep, should_retry_after_rollback},
   error::{S3ErrCode, S3Error, S3Result, is_retryable_kv_err, retry_s3_kv},
   meta::{
-    BLOB_KIND_OBJECT, BlobEntry, ObjectExtraMeta, S3Store, ScopedBlobCoord, WriteIntentTarget,
-    blob_entry_key, bucket_lifecycle_lock_key, format_etag_bytes, format_upload_id,
-    mp_upload_index_key, mp_upload_key, parse_upload_id, publication_error, push_unique_fence,
+    BLOB_KIND_OBJECT, BlobEntry, ManifestPartEntry, ObjectExtraMeta, PartManifest, S3Store,
+    ScopedBlobCoord, WriteIntentTarget, blob_entry_key, bucket_lifecycle_lock_key,
+    format_etag_bytes, format_upload_id, mp_upload_index_key, mp_upload_key, parse_upload_id,
+    publication_error, push_unique_fence,
   },
   multipart::apply_sse_headers,
   object::validate_object_key,
@@ -129,7 +130,17 @@ impl<
     .await?;
 
     let is_encrypted = !upload.sse.sse_c_alg().is_none() || !upload.sse.sse_alg().is_none();
-    let (global_hdr, trailer_bytes, expected_stored_len) = if is_encrypted {
+    let has_out_of_line = selected_parts.iter().any(|(p, _)| p.blob_coord.is_some());
+    let inline_sum: u64 = selected_parts
+      .iter()
+      .filter(|(p, _)| p.blob_coord.is_none())
+      .map(|(_, slen)| *slen)
+      .sum();
+    let stored_total: u64 = selected_parts.iter().map(|(_, slen)| *slen).sum();
+    let use_manifest =
+      stored_total > INLINE_MAX_BYTE && has_out_of_line && inline_sum <= INLINE_MAX_BYTE;
+
+    let (global_hdr, trailer_bytes, expected_stored_len) = if is_encrypted && !use_manifest {
       let uid_str = format_upload_id(upload_id);
       let hdr = encode_mp_header(uid_str.as_bytes()).map_err(map_chunk_err)?;
       let mut data_off = hdr.len() as u64;
@@ -171,11 +182,37 @@ impl<
       let total_stored = data_off.saturating_add(trailer.len() as u64);
       (hdr, trailer, total_stored)
     } else {
+      if is_encrypted {
+        let mut out_of_line_hdrs = Vec::new();
+        for (p, stored_len) in &selected_parts {
+          if p.blob_coord.is_some() {
+            out_of_line_hdrs.push((p, *stored_len));
+          } else {
+            self.verify_encrypted_part_header(p, *stored_len).await?;
+          }
+        }
+        if out_of_line_hdrs.len() == 1 {
+          let (p, slen) = out_of_line_hdrs[0];
+          self.verify_encrypted_part_header(p, slen).await?;
+        } else if out_of_line_hdrs.len() > 1 {
+          let hdr_results = join_wave(
+            out_of_line_hdrs
+              .into_iter()
+              .map(|(p, slen)| self.verify_encrypted_part_header(p, slen)),
+            PART_HEAD_CONCURRENCY,
+          )
+          .await;
+          for res in hdr_results {
+            res?;
+          }
+        }
+      }
       (Vec::new(), Vec::new(), total_size)
     };
 
     let sse_dek = if !upload.sse.sse_alg().is_none() {
-      let dek = self.sse_provider.borrow().unwrap_dek(
+      let dek = self.sse_provider.borrow().unwrap_dek_for_tenant(
+        res.tenant_id,
         bucket_id,
         upload.sse.sse_alg(),
         upload.sse.kms_key_id(),
@@ -197,57 +234,96 @@ impl<
     let lock_key = bucket_lifecycle_lock_key(bucket_id);
 
     let commit_res: S3Result<(WriteObjectOutcome, KeyVersion)> = async {
-      let (placement, inline_data, blob_entry, crc, _intent_guard) =
-        if expected_stored_len <= INLINE_MAX_BYTE {
-          let mut assembled = Vec::with_capacity(expected_stored_len as usize);
-          assembled.extend_from_slice(&global_hdr);
-          for (p, stored_len) in &selected_parts {
-            self
-              .read_inline_assembled_part(p, *stored_len, &mut assembled)
-              .await?;
+      let (placement, inline_data, blob_entry, crc, _intent_guard, manifest_opt) = if use_manifest {
+        let mut combined_crc = 0_u32;
+        let mut plain_off = 0_u64;
+        let mut entries = Vec::with_capacity(selected_parts.len());
+        for (p, stored_len) in &selected_parts {
+          let pcrc = if p.crc32c == 0 && p.size_byte > 0 && p.blob_coord.is_none() {
+            crc32c(&p.inline_data)
+          } else {
+            p.crc32c
+          };
+          if !is_encrypted {
+            combined_crc = crc32c_combine(combined_crc, pcrc, p.size_byte);
           }
-          assembled.extend_from_slice(&trailer_bytes);
-          let c = crc32c(&assembled);
-          (Placement::Inline, assembled, None, c, None)
-        } else {
-          let blob_id = self.alloc_blob_id().await?;
-          let coord =
-            ScopedBlobCoord::new(session.tenant_id, bucket_id, BLOB_KIND_OBJECT, key, blob_id);
-          let final_ok = coord.to_obj_key()?;
-          new_obj_key = Some(final_ok.clone());
-          new_coord = Some(coord);
-          let guard = retry_s3_kv(8, || async {
-            self
-              .arm_write_intent(coord, WriteIntentTarget::NewBlob, blob_entry_key(blob_id))
-              .await
+          entries.push(ManifestPartEntry {
+            part_number: p.part_number,
+            plain_off,
+            plain_len: p.size_byte,
+            stored_len: *stored_len,
+            crc32c: pcrc,
+            blob_coord: p.blob_coord,
+            inline_data: if p.blob_coord.is_some() {
+              Vec::new()
+            } else {
+              p.inline_data.clone()
+            },
+          });
+          plain_off = plain_off.saturating_add(p.size_byte);
+        }
+        (
+          Placement::Strip,
+          Vec::new(),
+          None,
+          if is_encrypted { 0 } else { combined_crc },
+          None,
+          Some(PartManifest {
+            upload_id,
+            parts: entries,
+          }),
+        )
+      } else if expected_stored_len <= INLINE_MAX_BYTE {
+        let mut assembled = Vec::with_capacity(expected_stored_len as usize);
+        assembled.extend_from_slice(&global_hdr);
+        for (p, stored_len) in &selected_parts {
+          self
+            .read_inline_assembled_part(p, *stored_len, &mut assembled)
+            .await?;
+        }
+        assembled.extend_from_slice(&trailer_bytes);
+        let c = crc32c(&assembled);
+        (Placement::Inline, assembled, None, c, None, None)
+      } else {
+        let blob_id = self.alloc_blob_id().await?;
+        let coord =
+          ScopedBlobCoord::new(session.tenant_id, bucket_id, BLOB_KIND_OBJECT, key, blob_id);
+        let final_ok = coord.to_obj_key()?;
+        new_obj_key = Some(final_ok.clone());
+        new_coord = Some(coord);
+        let guard = retry_s3_kv(8, || async {
+          self
+            .arm_write_intent(coord, WriteIntentTarget::NewBlob, blob_entry_key(blob_id))
+            .await
+        })
+        .await?;
+        let vcrc = self
+          .assemble_multipart_stream(MultipartStreamSpec {
+            final_ok: &final_ok,
+            is_encrypted,
+            content_type: &upload.content_type,
+            global_hdr,
+            parts: &selected_parts,
+            trailer_bytes,
+            expected_len: expected_stored_len,
           })
           .await?;
-          let vcrc = self
-            .assemble_multipart_stream(MultipartStreamSpec {
-              final_ok: &final_ok,
-              is_encrypted,
-              content_type: &upload.content_type,
-              global_hdr,
-              parts: &selected_parts,
-              trailer_bytes,
-              expected_len: expected_stored_len,
-            })
-            .await?;
-          let entry = BlobEntry {
-            blob_id,
-            blob_coord: coord,
-            ref_cnt: 1,
-            crc32c: vcrc,
-            size_byte: expected_stored_len,
-          };
-          (
-            placement_for(expected_stored_len, true),
-            Vec::new(),
-            Some(entry),
-            vcrc,
-            Some(guard),
-          )
+        let entry = BlobEntry {
+          blob_id,
+          blob_coord: coord,
+          ref_cnt: 1,
+          crc32c: vcrc,
+          size_byte: expected_stored_len,
         };
+        (
+          placement_for(expected_stored_len, true),
+          Vec::new(),
+          Some(entry),
+          vcrc,
+          Some(guard),
+          None,
+        )
+      };
 
       let blob_ref = blob_entry.as_ref().map(|entry| BlobRef {
         blob_id: entry.blob_id,
@@ -257,7 +333,7 @@ impl<
         packed: false,
         pool_id: 0,
       });
-      let extra_rec = ObjectExtraMeta {
+      let mut extra_rec = ObjectExtraMeta {
         crc32c: crc,
         blob_coord: blob_entry.as_ref().map(|e| e.blob_coord),
         content_type: upload.content_type.clone(),
@@ -267,6 +343,9 @@ impl<
         ext_flags: 0,
         hlc_logical: 0,
       };
+      if let Some(manifest) = &manifest_opt {
+        extra_rec.set_part_manifest(Some(manifest.clone()));
+      }
 
       for attempt in 0..32_usize {
         let mut txn = match begin_locked_txn(kv, &[lock_key.as_slice()], &[ukey.as_slice()]).await {
@@ -339,6 +418,15 @@ impl<
           }
         };
 
+        if let Some(manifest) = &manifest_opt
+          && let Err(err) = self
+            .adopt_manifest_blobs_in_txn(&mut txn, &mut fence_li, manifest)
+            .await
+        {
+          should_retry_after_rollback(txn, err, attempt, 32).await?;
+          continue;
+        }
+
         let outcome = match self
           .write_object_records_in_txn(
             &mut txn,
@@ -357,6 +445,7 @@ impl<
               blob_ref: blob_ref.clone(),
               new_blob_entry: blob_entry.clone(),
               extra_rec: extra_rec.clone(),
+              preferred_kek_id: res.default_kek_id,
               sse_dek,
               prev_cur: prev_cur.as_ref(),
               write_cur_cond: WriteCond::None,

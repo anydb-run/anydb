@@ -4,10 +4,7 @@ mod common;
 #[path = "st1_23_snapshot_read/stream_cancel.rs"]
 mod stream_cancel;
 
-use core::{
-  cell::{Cell, RefCell},
-  mem,
-};
+use core::cell::{Cell, RefCell};
 use std::{net::SocketAddr, rc::Rc, time::Duration};
 
 use anydb_mock_kv::{MemKvStore, MemKvTxn};
@@ -16,9 +13,7 @@ use anydb_net::Shutdown;
 use anydb_obj_s3::{ObjectCurrentRecord, key::object_current_key};
 use anydb_s3_gateway::{
   S3GatewayCfg, bind_s3_gateway,
-  meta::{
-    DEFAULT_BUCKET_NS, compute_etag_bytes, extra_meta_key, format_etag_bytes, push_unique_fence,
-  },
+  meta::{DEFAULT_BUCKET_NS, compute_etag_bytes, format_etag_bytes, push_unique_fence},
 };
 use anydb_spi_kv::{
   CdcCursor, CdcPage, CdcSource, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, ScanStatus,
@@ -28,13 +23,6 @@ use anydb_spi_type::{DeadlineMs, EngineId, EngineMask, Epoch, HlcTs, TenantId};
 use anydb_tenant::TenantPlane;
 use common::{HttpResp, send_signed, setup_tenant_owner};
 use hio::{spawn_local, time::sleep};
-
-#[derive(Clone)]
-struct TornPair {
-  cur_key: Vec<u8>,
-  ex_key: Vec<u8>,
-  val_li: Vec<Option<Vec<u8>>>,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LateShardMode {
@@ -50,19 +38,14 @@ struct CrossShardBarrier {
 
 struct WatchedKeys {
   cur_key: Vec<u8>,
-  ex_key: Vec<u8>,
 }
 
-/// KV wrapper that counts split current/extra reads and injects torn or delayed responses.
+/// KV wrapper that counts single-key object reads and injects pinned/unpinned barriers.
 #[derive(Clone)]
 struct SnapshotProbeKv {
   inner: MemKvStore,
   watch: Rc<RefCell<Option<WatchedKeys>>>,
   cur_get_cnt: Rc<Cell<usize>>,
-  ex_get_cnt: Rc<Cell<usize>>,
-  pair_batch_cnt: Rc<Cell<usize>>,
-  torn_hit_cnt: Rc<Cell<usize>>,
-  torn: Rc<RefCell<Option<TornPair>>>,
   barrier: Rc<RefCell<Option<CrossShardBarrier>>>,
 }
 
@@ -72,18 +55,8 @@ impl SnapshotProbeKv {
       inner: MemKvStore::new(),
       watch: Rc::new(RefCell::new(None)),
       cur_get_cnt: Rc::new(Cell::new(0)),
-      ex_get_cnt: Rc::new(Cell::new(0)),
-      pair_batch_cnt: Rc::new(Cell::new(0)),
-      torn_hit_cnt: Rc::new(Cell::new(0)),
-      torn: Rc::new(RefCell::new(None)),
       barrier: Rc::new(RefCell::new(None)),
     }
-  }
-
-  fn is_watched_pair(&self, key_li: &[&[u8]]) -> bool {
-    self.watch.borrow().as_ref().is_some_and(|w| {
-      key_li.len() == 2 && key_li[0] == w.cur_key.as_slice() && key_li[1] == w.ex_key.as_slice()
-    })
   }
 
   fn cur_entered(&self) -> bool {
@@ -118,35 +91,13 @@ impl KvStore for SnapshotProbeKv {
     read_ts: Option<HlcTs>,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
-    if let Some(w) = self.watch.borrow().as_ref() {
-      if key == w.cur_key.as_slice() {
-        self.cur_get_cnt.set(self.cur_get_cnt.get() + 1);
-      } else if key == w.ex_key.as_slice() {
-        self.ex_get_cnt.set(self.ex_get_cnt.get() + 1);
-      }
-    }
-    self.inner.get(key, read_ts, deadline).await
-  }
-
-  fwd_kv! {
-    get_versioned(key: &[u8], read_ts: Option<HlcTs>, deadline: Option<DeadlineMs>) -> KvResult<Option<VersionedVal>>;
-    scan(range: &KeyRange, read_ts: Option<HlcTs>, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>>;
-    scan_into(range: &KeyRange, read_ts: Option<HlcTs>, out: &mut KvBatch, deadline: Option<DeadlineMs>) -> KvResult<ScanStatus>;
-    write_batch(fence_li: &[ShardFence], item_li: &[WriteItem], deadline: Option<DeadlineMs>) -> KvResult<HlcTs>;
-    delete_range(fence_li: &[ShardFence], start: &[u8], end: &[u8], deadline: Option<DeadlineMs>) -> KvResult<u64>;
-  }
-
-  async fn batch_get(
-    &self,
-    key_li: &[&[u8]],
-    read_ts: Option<HlcTs>,
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<Vec<Option<Vec<u8>>>> {
-    let watched = self.is_watched_pair(key_li);
+    let watched = self
+      .watch
+      .borrow()
+      .as_ref()
+      .is_some_and(|w| key == w.cur_key.as_slice());
     if watched {
-      self
-        .pair_batch_cnt
-        .set(self.pair_batch_cnt.get().saturating_add(1));
+      self.cur_get_cnt.set(self.cur_get_cnt.get() + 1);
       let barrier_mode = self
         .barrier
         .borrow()
@@ -157,11 +108,10 @@ impl KvStore for SnapshotProbeKv {
         let pin_ts = match read_ts {
           Some(ts) => ts,
           None => {
-            let fence = self.inner.shard_fence(key_li[0])?;
+            let fence = self.inner.shard_fence(key)?;
             self.inner.write_batch(&[fence], &[], deadline).await?
           }
         };
-        let cur = self.inner.get(key_li[0], Some(pin_ts), deadline).await?;
         if let Some(b) = self.barrier.borrow_mut().as_mut() {
           b.cur_entered = true;
         }
@@ -171,26 +121,23 @@ impl KvStore for SnapshotProbeKv {
           }
           sleep(Duration::from_millis(4)).await;
         }
-        let ex_ts = match mode {
+        let target_ts = match mode {
           LateShardMode::PinnedTs => Some(pin_ts),
           LateShardMode::UnpinnedNone => None,
         };
-        let ex = self.inner.get(key_li[1], ex_ts, deadline).await?;
-        return Ok(vec![cur, ex]);
-      }
-      let torn = self.torn.borrow().clone();
-      if let Some(torn) = torn
-        && key_li.len() == 2
-        && key_li[0] == torn.cur_key.as_slice()
-        && key_li[1] == torn.ex_key.as_slice()
-      {
-        self
-          .torn_hit_cnt
-          .set(self.torn_hit_cnt.get().saturating_add(1));
-        return Ok(torn.val_li);
+        return self.inner.get(key, target_ts, deadline).await;
       }
     }
-    self.inner.batch_get(key_li, read_ts, deadline).await
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  fwd_kv! {
+    get_versioned(key: &[u8], read_ts: Option<HlcTs>, deadline: Option<DeadlineMs>) -> KvResult<Option<VersionedVal>>;
+    batch_get(key_li: &[&[u8]], read_ts: Option<HlcTs>, deadline: Option<DeadlineMs>) -> KvResult<Vec<Option<Vec<u8>>>>;
+    scan(range: &KeyRange, read_ts: Option<HlcTs>, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>>;
+    scan_into(range: &KeyRange, read_ts: Option<HlcTs>, out: &mut KvBatch, deadline: Option<DeadlineMs>) -> KvResult<ScanStatus>;
+    write_batch(fence_li: &[ShardFence], item_li: &[WriteItem], deadline: Option<DeadlineMs>) -> KvResult<HlcTs>;
+    delete_range(fence_li: &[ShardFence], start: &[u8], end: &[u8], deadline: Option<DeadlineMs>) -> KvResult<u64>;
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
@@ -335,54 +282,15 @@ impl Harness {
   fn watch_key(&self, bucket_id: u64, key: &str) {
     *self.kv.watch.borrow_mut() = Some(WatchedKeys {
       cur_key: object_current_key(bucket_id, key),
-      ex_key: extra_meta_key(bucket_id, key),
     });
   }
 
   fn reset_counts(&self) {
     self.kv.cur_get_cnt.set(0);
-    self.kv.ex_get_cnt.set(0);
-    self.kv.pair_batch_cnt.set(0);
-    self.kv.torn_hit_cnt.set(0);
   }
 
   fn assert_inline_single_get(&self, label: &str) {
     assert!(self.kv.cur_get_cnt.get() > 0, "{label}: no cur get()");
-    assert_eq!(self.kv.ex_get_cnt.get(), 0, "{label}: unexpected ex get()");
-    assert_eq!(
-      self.kv.pair_batch_cnt.get(),
-      0,
-      "{label}: unexpected ex batch_get()"
-    );
-  }
-
-  fn assert_batch_only(&self, label: &str) {
-    assert_eq!(self.kv.ex_get_cnt.get(), 0, "{label}: split ex get()");
-    assert!(self.kv.pair_batch_cnt.get() > 0, "{label}: no batch_get");
-  }
-
-  async fn demote_to_legacy_dual_key(&self, bid: u64, key: &str) -> (Vec<u8>, Vec<u8>) {
-    let cur_key = object_current_key(bid, key);
-    let ex_key = extra_meta_key(bid, key);
-    let raw = self
-      .kv
-      .inner
-      .get(&cur_key, None, None)
-      .await
-      .expect("get cur")
-      .expect("cur");
-    let mut cur: ObjectCurrentRecord = icode::decode(&raw).expect("decode cur");
-    cur.flags &= !ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA;
-    let ex_raw = mem::take(&mut cur.http_meta_raw);
-    let cur_raw = icode::encode(&cur);
-    let mut fences = Vec::new();
-    push_unique_fence(&self.kv.inner, &mut fences, &cur_key).expect("f cur");
-    push_unique_fence(&self.kv.inner, &mut fences, &ex_key).expect("f ex");
-    let mut txn = self.kv.inner.begin(None).await.expect("txn");
-    txn.put(cur_key, cur_raw.clone()).expect("put cur");
-    txn.put(ex_key, ex_raw.clone()).expect("put ex");
-    txn.commit(&fences, None).await.expect("commit legacy");
-    (cur_raw, ex_raw)
   }
 
   async fn check_round_set(
@@ -598,34 +506,41 @@ async fn st1_23_torn_current_extra_fails_closed() {
   let bid = h.bucket_id(bucket).await;
   h.watch_key(bid, key);
   let cur_key = object_current_key(bid, key);
-  let ex_key = extra_meta_key(bid, key);
 
-  let body_a = vec![0xAAu8; 64 * 1024];
   let body_b = vec![0xBBu8; 32 * 1024];
   let etag_b = payload_etag(&body_b);
-  assert_eq!(h.call("PUT", &path, &[], &body_a).await.status, 200);
-  let (cur_a, _ex_a) = h.demote_to_legacy_dual_key(bid, key).await;
-
   assert_eq!(h.call("PUT", &path, &[], &body_b).await.status, 200);
-  let (_cur_b, ex_b) = h.demote_to_legacy_dual_key(bid, key).await;
+  let valid_raw = h
+    .kv
+    .inner
+    .get(&cur_key, None, None)
+    .await
+    .expect("get cur")
+    .expect("cur");
+  let mut bad_cur: ObjectCurrentRecord = icode::decode(&valid_raw).expect("decode cur");
+  bad_cur.flags &= !ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA;
+  bad_cur.http_meta_raw.clear();
+  let mut f_vec = Vec::new();
+  push_unique_fence(&h.kv.inner, &mut f_vec, &cur_key).expect("f cur");
+  let mut bad_txn = h.kv.inner.begin(None).await.expect("begin bad");
+  bad_txn
+    .put(cur_key.clone(), icode::encode(&bad_cur))
+    .expect("put bad");
+  bad_txn.commit(&f_vec, None).await.expect("commit bad");
 
-  *h.kv.torn.borrow_mut() = Some(TornPair {
-    cur_key,
-    ex_key,
-    val_li: vec![Some(cur_a), Some(ex_b)],
-  });
-  assert!(h.get(&path).await.status >= 500, "torn GET");
+  assert!(h.get(&path).await.status >= 500, "stripped GET");
   assert!(
     h.get_hdr(&path, "Range", "bytes=3-10").await.status >= 500,
-    "torn Range"
+    "stripped Range"
   );
   assert!(
     h.call("HEAD", &path, &[], b"").await.status >= 500,
-    "torn HEAD"
+    "stripped HEAD"
   );
-  assert!(h.kv.torn_hit_cnt.get() >= 3, "torn hits < 3");
 
-  *h.kv.torn.borrow_mut() = None;
+  let mut rest_txn = h.kv.inner.begin(None).await.expect("begin rest");
+  rest_txn.put(cur_key, valid_raw).expect("put rest");
+  rest_txn.commit(&f_vec, None).await.expect("commit rest");
   let ok = h.get(&path).await;
   assert_eq!((ok.status, resp_etag(&ok).as_str()), (200, etag_b.as_str()));
   assert_eq!(ok.body, body_b);
@@ -713,7 +628,6 @@ async fn st1_23_cross_shard_low_ts_late_arrival_comparison() {
       h.reset_counts();
 
       assert_eq!(h.put(&path, &body_a).await.status, 200);
-      let _ = h.demote_to_legacy_dual_key(bid, &key).await;
       *h.kv.barrier.borrow_mut() = Some(CrossShardBarrier {
         mode,
         cur_entered: false,
@@ -753,8 +667,10 @@ async fn st1_23_cross_shard_low_ts_late_arrival_comparison() {
           412,
           "{tag}: post-B If-Match A"
         );
+      } else if tag == "ifm" {
+        assert_eq!(resp.status, 412, "{tag} unpinned status={}", resp.status);
       } else {
-        assert!(resp.status >= 500, "{tag} unpinned status={}", resp.status);
+        check_body(&resp, &format!("{tag} unpinned"), &b_ver, false, range);
       }
       check_body(
         &h.get(&path).await,
@@ -763,17 +679,7 @@ async fn st1_23_cross_shard_low_ts_late_arrival_comparison() {
         false,
         None,
       );
-      let ex_row = h
-        .kv
-        .inner
-        .get(&extra_meta_key(bid, &key), None, None)
-        .await
-        .expect("check ex");
-      assert!(
-        ex_row.is_none(),
-        "{tag}/{mtag}: overwriting legacy object must delete extra_meta_key"
-      );
-      h.assert_batch_only(&format!("{tag}/{mtag}"));
+      h.assert_inline_single_get(&format!("{tag}/{mtag}"));
     }
   }
   h.stop().await;

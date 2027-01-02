@@ -332,6 +332,10 @@ where
         let _ = txn.rollback().await;
         return Ok(None);
       }
+      if !is_target_pack_free_in_txn(&mut txn, cur.target_pack_id).await? {
+        let _ = txn.rollback().await;
+        return Ok(None);
+      }
       cur.writer_id = 0;
       cur.generation = cur.generation.saturating_add(1);
       cur.created_ms = now_ms();
@@ -462,9 +466,7 @@ where
     if self.active_pack_reader_cnt(rec.target_pack_id) > 0 {
       return Ok(false);
     }
-    if !pack_writer_known_dropped(rec.writer_id)
-      && now_ms().saturating_sub(rec.created_ms) < RETIRED_PACK_GRACE_MS
-    {
+    if now_ms().saturating_sub(rec.created_ms) < RETIRED_PACK_GRACE_MS {
       return Ok(false);
     }
     match self.tombstone_sweep_target(target_key, rec).await? {
@@ -495,34 +497,31 @@ where
         || cur.writer_id != expected.writer_id
         || cur.generation != expected.generation
         || cur.target_pack_id != expected.target_pack_id
-        || !self.compact_target_stale(&cur)
+        || now_ms().saturating_sub(cur.created_ms) < RETIRED_PACK_GRACE_MS
       {
         let _ = txn.rollback().await;
         return Ok(SweepTombstone::Skipped);
       }
-      let cat_key = pack_catalog_key(cur.target_pack_id);
-      let cat_raw = txn.get(&cat_key, None).await?;
-      if let Some(raw) = &cat_raw
-        && let Ok(cat) = icode::decode::<PackCatalogRecord>(raw)
-        && cat.sealed
-      {
-        let mut fence_li = Vec::new();
-        push_unique_fence(kv, &mut fence_li, target_key)?;
-        txn.delete(target_key.to_vec())?;
-        match txn.commit(&fence_li, None).await {
-          Ok(_) => return Ok(SweepTombstone::SealedTargetDropped),
-          Err(KvErr::Conflict) => continue,
-          Err(err) => return Err(err.into()),
+      match check_target_pack_occupancy(&mut txn, cur.target_pack_id).await? {
+        TargetPackOccupancy::Sealed => {
+          let mut fence_li = Vec::new();
+          push_unique_fence(kv, &mut fence_li, target_key)?;
+          txn.delete(target_key.to_vec())?;
+          match txn.commit(&fence_li, None).await {
+            Ok(_) => return Ok(SweepTombstone::SealedTargetDropped),
+            Err(KvErr::Conflict) => continue,
+            Err(err) => return Err(err.into()),
+          }
         }
+        TargetPackOccupancy::Referenced => {
+          let _ = txn.rollback().await;
+          return Ok(SweepTombstone::Skipped);
+        }
+        TargetPackOccupancy::Free => {}
       }
-      let (rs, re) = pack_obj_ref_pack_range(cur.target_pack_id);
-      if !txn
-        .scan(&KeyRange::forward(rs, re, 1), None)
-        .await?
-        .is_empty()
-      {
+      if !is_target_pack_free_in_txn(&mut txn, cur.target_pack_id).await? {
         let _ = txn.rollback().await;
-        return Ok(SweepTombstone::Skipped);
+        return Ok(None);
       }
       cur.writer_id = 0;
       cur.generation = cur.generation.saturating_add(1);
@@ -607,6 +606,17 @@ where
       if cat.sealed {
         return self.drop_sealed_tombstone_target(target_key, rec).await;
       }
+      if cat.live_byte > 0 {
+        return Ok(false);
+      }
+    }
+    let (rs, re) = pack_obj_ref_pack_range(rec.target_pack_id);
+    if !kv
+      .scan(&KeyRange::forward(rs, re, 1), None, None)
+      .await?
+      .is_empty()
+    {
+      return Ok(false);
     }
     let target_obj_key = pack_obj_key(rec.target_pack_id)?;
     match self
@@ -653,10 +663,19 @@ where
           let _ = txn.rollback().await;
           return Ok(false);
         };
-        if cat.sealed {
+        if cat.sealed || cat.live_byte > 0 {
           let _ = txn.rollback().await;
           return Ok(false);
         }
+      }
+      let (rs, re) = pack_obj_ref_pack_range(rec.target_pack_id);
+      if !txn
+        .scan(&KeyRange::forward(rs, re, 1), None)
+        .await?
+        .is_empty()
+      {
+        let _ = txn.rollback().await;
+        return Ok(false);
       }
       let mut fence_li = Vec::new();
       push_unique_fence(kv, &mut fence_li, target_key)?;
@@ -679,4 +698,42 @@ enum SweepTombstone {
   Tombstoned(PackCompactTargetRecord),
   SealedTargetDropped,
   Skipped,
+}
+
+enum TargetPackOccupancy {
+  Free,
+  Sealed,
+  Referenced,
+}
+
+async fn check_target_pack_occupancy<T: KvTxn>(
+  txn: &mut T,
+  target_pack_id: u64,
+) -> S3Result<TargetPackOccupancy> {
+  let cat_key = pack_catalog_key(target_pack_id);
+  if let Some(raw) = txn.get(&cat_key, None).await?
+    && let Ok(cat) = icode::decode::<PackCatalogRecord>(&raw)
+  {
+    return Ok(if cat.sealed {
+      TargetPackOccupancy::Sealed
+    } else {
+      TargetPackOccupancy::Referenced
+    });
+  }
+  let (rs, re) = pack_obj_ref_pack_range(target_pack_id);
+  if !txn
+    .scan(&KeyRange::forward(rs, re, 1), None)
+    .await?
+    .is_empty()
+  {
+    return Ok(TargetPackOccupancy::Referenced);
+  }
+  Ok(TargetPackOccupancy::Free)
+}
+
+async fn is_target_pack_free_in_txn<T: KvTxn>(txn: &mut T, target_pack_id: u64) -> S3Result<bool> {
+  Ok(matches!(
+    check_target_pack_occupancy(txn, target_pack_id).await?,
+    TargetPackOccupancy::Free
+  ))
 }

@@ -5,7 +5,7 @@ use core::{
   mem::take,
 };
 
-use anydb_obj_s3::{BlobRef, ObjectCurrentRecord, key::object_current_key};
+use anydb_obj_s3::{BlobRef, ObjectCurrentRecord, S3ObjectEventV2, key::object_current_key};
 use anydb_spi_kv::{CdcSource, KeyVersion, KvErr, KvStore, KvTxn, WriteCond};
 use anydb_spi_obj::{
   ChecksumAlg, DEFAULT_CHUNK_BYTE, MAX_SMALL_OBJ_BYTE, ObjKey, ObjStore, ObjStreamStore,
@@ -55,23 +55,6 @@ pub(crate) fn validate_object_key(key: &str) -> S3Result<()> {
   Ok(())
 }
 
-fn push_json_escaped(out: &mut String, raw: &str) {
-  use core::fmt::Write as _;
-  for ch in raw.chars() {
-    match ch {
-      '"' => out.push_str("\\\""),
-      '\\' => out.push_str("\\\\"),
-      '\n' => out.push_str("\\n"),
-      '\r' => out.push_str("\\r"),
-      '\t' => out.push_str("\\t"),
-      c if c.is_control() => {
-        let _ = write!(out, "\\u{:04x}", c as u32);
-      }
-      c => out.push(c),
-    }
-  }
-}
-
 pub(crate) fn build_event_payload(
   bucket_id: u64,
   bucket: &str,
@@ -80,22 +63,16 @@ pub(crate) fn build_event_payload(
   size_byte: u64,
   version_id: Option<&str>,
 ) -> Vec<u8> {
-  use core::fmt::Write as _;
-  let mut out = String::with_capacity(64 + bucket.len() + key.len() + etag.len());
-  let _ = write!(out, "{{\"bucket_id\":{bucket_id},\"bucket\":\"");
-  push_json_escaped(&mut out, bucket);
-  out.push_str("\",\"key\":\"");
-  push_json_escaped(&mut out, key);
-  out.push_str("\",\"etag\":\"");
-  push_json_escaped(&mut out, etag);
-  let _ = write!(out, "\",\"size\":{size_byte}");
-  if let Some(vid) = version_id {
-    out.push_str(",\"version_id\":\"");
-    push_json_escaped(&mut out, vid);
-    out.push('"');
+  S3ObjectEventV2 {
+    version: S3ObjectEventV2::VERSION_V2,
+    bucket_id,
+    bucket: bucket.to_owned(),
+    key: key.to_owned(),
+    etag: etag.to_owned(),
+    size_byte,
+    version_id: version_id.map(str::to_owned),
   }
-  out.push('}');
-  out.into_bytes()
+  .encode_bytes()
 }
 
 impl<
@@ -495,6 +472,7 @@ impl<
               blob_ref,
               new_blob_entry,
               extra_rec,
+              preferred_kek_id: res.default_kek_id,
               sse_dek,
               prev_cur: prev_cur.as_ref(),
               write_cur_cond: cond,

@@ -1,17 +1,20 @@
 //! S3 request target routing, percent encoding, and tenant credential lookup.
 
-use core::{fmt::Write as _, net::IpAddr, num::NonZeroU64};
+mod ak2;
 
+use core::{net::IpAddr, num::NonZeroU64};
+
+pub use ak2::{
+  S3AccessKeyId, decode_s3_access_key, encode_s3_access_key, encode_s3_access_key_u64,
+};
 pub(crate) use anydb_base::now_ms;
 use anydb_base::now_us;
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_tenant::{AuthSession, CapMask, TenantGate, TriggerCtx};
 use anydb_spi_type::{EngineId, PrincipalId, TenantId};
 use anydb_tenant::{
-  ACCESS_KEY_LEN, AccessKeyId, CAP_TENANT_ADMIN, CredentialRecord, Error as TenantError,
-  PrincipalRecord, TenantPlane,
+  CAP_TENANT_ADMIN, CredentialRecord, Error as TenantError, PrincipalRecord, TenantPlane,
 };
-use byte_hex::decode_hex_array;
 use hio::srv::Method;
 use hio_http_base::grammar::split_port;
 
@@ -32,8 +35,6 @@ pub const CAP_S3_DELETE: u64 = 1 << 2;
 pub const CAP_S3_ADMIN: u64 = 1 << 3;
 /// Combined S3 capability bits.
 pub const CAP_S3_ALL: u64 = CAP_S3_READ | CAP_S3_WRITE | CAP_S3_DELETE | CAP_S3_ADMIN;
-
-const ACCESS_KEY_PREFIX: &str = "AK";
 
 /// Parsed S3 request target (`bucket`, optional `key`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,45 +239,7 @@ pub fn parse_s3_target(
   Ok(parse_s3_route(host_header, raw_path, base_domain)?.target)
 }
 
-/// Encodes a self-routing S3 Access Key ID embedding `tenant_id` and checksum.
-#[must_use]
-pub fn encode_s3_access_key(tenant_id: TenantId, seq: u32) -> String {
-  let ak = AccessKeyId::encode(tenant_id, seq);
-  let mut out = String::with_capacity(ACCESS_KEY_PREFIX.len() + ak.as_bytes().len() * 2);
-  out.push_str(ACCESS_KEY_PREFIX);
-  for &b in ak.as_bytes() {
-    let _ = write!(out, "{b:02X}");
-  }
-  out
-}
-
-/// Encodes a self-routing S3 Access Key ID from a 64-bit `credential_id`, failing if it overflows `u32`.
-pub(crate) fn encode_s3_access_key_u64(tenant_id: TenantId, cred_id: u64) -> S3Result<String> {
-  let seq = u32::try_from(cred_id).map_err(|_| {
-    S3Error::new(
-      S3ErrCode::InternalError,
-      "allocated credential id exceeds S3 access key range",
-    )
-  })?;
-  Ok(encode_s3_access_key(tenant_id, seq))
-}
-
-/// Decodes a self-routing S3 Access Key ID (`AK<32hex>` or `<32hex>`) and validates its checksum.
-#[must_use]
-pub fn decode_s3_access_key(raw: &str) -> Option<AccessKeyId> {
-  let hex_part = if let Some(rest) = raw.strip_prefix("AK").or_else(|| raw.strip_prefix("ak")) {
-    rest
-  } else {
-    raw
-  };
-  if hex_part.len() != ACCESS_KEY_LEN * 2 {
-    return None;
-  }
-  let bytes = decode_hex_array::<ACCESS_KEY_LEN>(hex_part.as_bytes())?;
-  AccessKeyId::from_raw(&bytes)
-}
-
-/// Issues a self-routing S3 Access Key ID and persists its `CredentialRow` for `principal_id`.
+/// Issues a self-routing `AK2` S3 Access Key ID and persists its `CredentialRow` for `principal_id`.
 pub async fn provision_s3_credential<S: KvStore + Clone>(
   plane: &TenantPlane<S>,
   caller: &AuthSession,
@@ -308,7 +271,7 @@ pub async fn provision_s3_credential<S: KvStore + Clone>(
     ));
   }
   let cred_id = plane.alloc_global(b"credential_id").await?;
-  let access_key = encode_s3_access_key_u64(caller.tenant_id, cred_id)?;
+  let access_key = encode_s3_access_key_u64(caller.tenant_id, cred_id);
   let now = now_ms();
   let record = CredentialRecord {
     credential_id: cred_id,
@@ -463,56 +426,59 @@ struct CredentialLookup {
 }
 
 /// Resolves `access_key` to its owning tenant, principal, kind, and raw verifier bytes.
+/// Uses constant error shapes before credential verification to eliminate tenant/principal/key enumeration side-channels.
 async fn lookup_s3_credential<S: KvStore + CdcSource + Clone>(
   plane: &TenantPlane<S>,
   access_key: &str,
 ) -> S3Result<CredentialLookup> {
+  let invalid_ak = || S3Error::new(S3ErrCode::InvalidAccessKeyId, "invalid S3 access key");
   let (tenant_id, lookup_key) = if let Some(ak) = decode_s3_access_key(access_key) {
-    let tid = ak.tenant_id().ok_or_else(|| {
-      S3Error::new(
-        S3ErrCode::InvalidAccessKeyId,
-        "invalid tenant id in access key",
-      )
-    })?;
+    let tid = ak.tenant_id().ok_or_else(invalid_ak)?;
     (tid, access_key)
   } else if let Some((principal, tenant_route)) = access_key.rsplit_once('@') {
     if principal.is_empty() || tenant_route.is_empty() {
-      return Err(S3Error::new(
-        S3ErrCode::InvalidAccessKeyId,
-        "malformed compound access key",
-      ));
+      return Err(invalid_ak());
     }
     let tid = plane
       .resolve_tenant_name(tenant_route)
       .await?
-      .ok_or_else(|| {
-        S3Error::new(
-          S3ErrCode::InvalidAccessKeyId,
-          "unknown tenant in access key",
-        )
-      })?;
+      .ok_or_else(invalid_ak)?;
     (tid, principal)
   } else {
     let Some(tid) = plane.resolve_s3_access_key_tenant(access_key).await? else {
-      return Err(S3Error::new(
-        S3ErrCode::InvalidAccessKeyId,
-        "unknown S3 access key",
-      ));
+      return Err(invalid_ak());
     };
     (tid, access_key)
   };
 
-  // Preserve InvalidAccessKeyId on missing/retired tenants without paying an
-  // uncached load_tenant KV round-trip on warm cached requests.
   if let Err(err) = refresh_tenant_state_raw(plane, tenant_id).await {
     return Err(match err {
-      TenantError::NotFound => S3Error::new(
-        S3ErrCode::InvalidAccessKeyId,
-        "access key tenant does not exist",
-      ),
+      TenantError::NotFound => invalid_ak(),
       other => S3Error::from(other),
     });
   }
+  // Verify credential record and owner existence before exposing tenant gate state
+  // so forged AK2 ids cannot probe whether an arbitrary tenant_id exists or is suspended.
+  let Some(record) = plane
+    .credential_by_key(tenant_id, EngineId::S3, lookup_key)
+    .await?
+  else {
+    return Err(invalid_ak());
+  };
+  let CredentialRecord {
+    principal_id,
+    kind,
+    secret: verifier,
+    enabled,
+    expires_ms,
+    ..
+  } = record;
+  if !enabled {
+    return Err(invalid_ak());
+  }
+  let Some(principal) = plane.get_principal(tenant_id, principal_id).await? else {
+    return Err(invalid_ak());
+  };
   let gate = match plane.check_gate_fresh(tenant_id) {
     Ok(gate) => gate,
     Err(_) => check_gate_fresh_synced(plane, tenant_id).await?,
@@ -523,45 +489,13 @@ async fn lookup_s3_credential<S: KvStore + CdcSource + Clone>(
       "S3 engine disabled or tenant suspended",
     ));
   }
-
-  let Some(record) = plane
-    .credential_by_key(tenant_id, EngineId::S3, lookup_key)
-    .await?
-  else {
-    return Err(S3Error::new(
-      S3ErrCode::InvalidAccessKeyId,
-      "unknown or disabled S3 access key",
-    ));
-  };
-  let CredentialRecord {
-    principal_id,
-    kind,
-    secret: verifier,
-    enabled,
-    expires_ms,
-    ..
-  } = record;
   let now = now_ms();
-  if !enabled {
-    return Err(S3Error::new(
-      S3ErrCode::InvalidAccessKeyId,
-      "unknown or disabled S3 access key",
-    ));
-  }
   if expires_ms.is_some_and(|exp| now >= exp) {
-    let msg = if kind == CRED_KIND_SCOPED {
-      "scoped S3 credential expired"
-    } else {
-      "S3 credential expired"
-    };
-    return Err(S3Error::new(S3ErrCode::AccessDenied, msg));
-  }
-  let Some(principal) = plane.get_principal(tenant_id, principal_id).await? else {
     return Err(S3Error::new(
-      S3ErrCode::InvalidAccessKeyId,
-      "credential owner principal missing",
+      S3ErrCode::AccessDenied,
+      "S3 credential expired",
     ));
-  };
+  }
   if !principal.enabled {
     return Err(denied("S3 principal is disabled"));
   }

@@ -15,7 +15,7 @@ use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_obj_s3::{
   ObjectCurrentRecord,
-  key::{OBJ_EXTRA_META, OBJ_OBJECT_CURRENT, OBJ_PREFIX, OBJ_VERSION_LIST, object_current_key},
+  key::{OBJ_OBJECT_CURRENT, OBJ_PREFIX, OBJ_VERSION_LIST, object_current_key},
 };
 use anydb_s3_gateway::{S3ErrCode, S3Error, S3GatewayCfg, bind_s3_gateway};
 use anydb_spi_kv::{
@@ -94,7 +94,6 @@ struct ContentionTxn {
   wrote_obj_cur: bool,
   wrote_cur_via_put: bool,
   wrote_ver_list: bool,
-  wrote_extra_meta: bool,
 }
 
 impl ContentionTxn {
@@ -109,8 +108,6 @@ impl ContentionTxn {
       self.wrote_obj_cur = true;
     } else if key.starts_with(&[OBJ_PREFIX, OBJ_VERSION_LIST]) {
       self.wrote_ver_list = true;
-    } else if key.starts_with(&[OBJ_PREFIX, OBJ_EXTRA_META]) {
-      self.wrote_extra_meta = true;
     }
   }
 }
@@ -251,7 +248,6 @@ impl KvStore for ContentionKv {
       wrote_obj_cur: false,
       wrote_cur_via_put: false,
       wrote_ver_list: false,
-      wrote_extra_meta: false,
     })
   }
 

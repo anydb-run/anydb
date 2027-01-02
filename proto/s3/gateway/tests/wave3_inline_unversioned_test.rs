@@ -17,20 +17,18 @@ use std::net::SocketAddr;
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_s3::{
-  BlobRef, ObjectCurrentRecord, ObjectVersionRecord, Placement, S3BucketAdapter,
+  BlobRef, ObjectCurrentRecord, Placement, S3BucketAdapter,
   key::{
-    OBJ_EXTRA_META, OBJ_OBJECT_CURRENT, OBJ_OBJECT_VERSION, OBJ_PACK_CATALOG, OBJ_PREFIX,
-    OBJ_VERSION_LIST, OBJ_VERSION_META, bucket_object_range, object_current_key,
-    object_version_key, version_list_object_range,
+    OBJ_OBJECT_CURRENT, OBJ_OBJECT_VERSION, OBJ_PACK_CATALOG, OBJ_PREFIX, OBJ_VERSION_LIST,
+    OBJ_VERSION_META, bucket_object_range, object_current_key, version_list_object_range,
   },
 };
 use anydb_s3_gateway::{
   PackSubmitResult, S3ErrCode, S3Store,
   meta::{
     BLOB_KIND_OBJECT, BlobEntry, DEFAULT_BUCKET_NS, ObjectExtraMeta, ObjectLockMeta,
-    ObjectVersionMeta, RETENTION_COMPLIANCE, ScopedBlobCoord, StoredVersionId, VersionListEntry,
-    blob_entry_key, compute_etag_bytes, extra_meta_key, push_unique_fence, version_list_key,
-    version_meta_key,
+    RETENTION_COMPLIANCE, ScopedBlobCoord, StoredVersionId, VersionListEntry, blob_entry_key,
+    compute_etag_bytes, push_unique_fence, version_list_key,
   },
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
@@ -155,7 +153,6 @@ async fn unversioned_two_key_writes_and_overwrite_cleans_version_list() {
 
   assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_OBJECT_CURRENT, bid).await, 4);
   assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_VERSION_LIST, bid).await, 4);
-  assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_EXTRA_META, bid).await, 0);
   assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_OBJECT_VERSION, bid).await, 0);
   assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_VERSION_META, bid).await, 0);
 
@@ -202,7 +199,7 @@ async fn unversioned_two_key_writes_and_overwrite_cleans_version_list() {
       .contains(&format!("<Size>{}</Size>", pack_v2.len()))
   );
 
-  // Suspended versioning still skips 0x30 while keeping 0x11 and 0x35.
+  // Suspended versioning keeps 0x11 and 0x35 while still inlining extra metadata.
   gw.put_ok("/sus-bkt", b"").await;
   gw.put_ok(
     "/sus-bkt?versioning",
@@ -211,7 +208,6 @@ async fn unversioned_two_key_writes_and_overwrite_cleans_version_list() {
   .await;
   gw.put_ok("/sus-bkt/s.txt", b"sus-v1").await;
   let sbid = bucket_id(&plane, tid, "sus-bkt").await;
-  assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_EXTRA_META, sbid).await, 0);
   assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_OBJECT_VERSION, sbid).await, 1);
   assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_VERSION_META, sbid).await, 1);
 
@@ -220,7 +216,7 @@ async fn unversioned_two_key_writes_and_overwrite_cleans_version_list() {
 }
 
 #[hio::test]
-async fn dual_mode_legacy_fallback_and_overwrite_cleanup() {
+async fn strict_inline_extra_required_and_overwrite_cleanup() {
   let kv = MemKvStore::new();
   let obj = MemObjStore::new();
   let plane = init_plane(kv.clone()).await;
@@ -241,149 +237,93 @@ async fn dual_mode_legacy_fallback_and_overwrite_cleanup() {
     .expect("leg")
     .resource_id;
 
-  // Seed legacy 5-key out-of-line object (no OBJECT_FLAG_INLINE_EXTRA) + legacy inline without 0x30.
-  let leg_body = vec![0x7a_u8; 32 * 1024];
-  let leg_etag = compute_etag_bytes(&leg_body);
+  // Missing `OBJECT_FLAG_INLINE_EXTRA` must fail closed (`GV8_05`, no 0x30 fallback).
+  let bad_body = vec![0x7a_u8; 32 * 1024];
+  let bad_etag = compute_etag_bytes(&bad_body);
   let blob_id = 900_001_u64;
   let hlc_ms = 1_700_000_001_000_u64;
   let seq = 42_u64;
-  let coord = ScopedBlobCoord::new(tid, bid, BLOB_KIND_OBJECT, "legacy.bin", blob_id);
+  let coord = ScopedBlobCoord::new(tid, bid, BLOB_KIND_OBJECT, "bad.bin", blob_id);
   let ok = coord.to_obj_key().expect("obj key");
   obj
-    .put(&ok, &leg_body, PutCond::if_absent())
+    .put(&ok, &bad_body, PutCond::if_absent())
     .await
-    .expect("put leg blob");
+    .expect("put blob");
   let entry = BlobEntry {
     blob_id,
     blob_coord: coord,
     ref_cnt: 1,
-    crc32c: crc32c(&leg_body),
-    size_byte: leg_body.len() as u64,
+    crc32c: crc32c(&bad_body),
+    size_byte: bad_body.len() as u64,
   };
   let bref = BlobRef {
     blob_id,
     pack_id: 0,
     offset: 0,
-    len: leg_body.len() as u64,
+    len: bad_body.len() as u64,
     packed: false,
     pool_id: 0,
   };
+  let cur = ObjectCurrentRecord {
+    version_seq: seq,
+    size_byte: bad_body.len() as u64,
+    etag: bad_etag,
+    placement: Placement::Pack,
+    updated_ms: hlc_ms,
+    blob_ref: Some(bref),
+    hlc_physical_ms: hlc_ms,
+    flags: ObjectCurrentRecord::OBJECT_FLAG_IS_CURRENT,
+    ..ObjectCurrentRecord::default()
+  };
+  let vl = VersionListEntry {
+    flags: VersionListEntry::pack_flags(false, true),
+    size_byte: bad_body.len() as u64,
+    etag: bad_etag,
+    multipart_parts: 0,
+  };
+
+  put_kv_row(&kv, blob_entry_key(blob_id), icode::encode(&entry)).await;
+  put_kv_row(&kv, object_current_key(bid, "bad.bin"), icode::encode(&cur)).await;
+  put_kv_row(
+    &kv,
+    version_list_key(bid, "bad.bin", hlc_ms, 0, seq),
+    icode::encode(&vl),
+  )
+  .await;
+
+  let fail_get = send_signed((addr, &host), "GET", "/leg-bkt/bad.bin", creds, &[], b"").await;
+  assert!(
+    fail_get.status >= 500,
+    "missing OBJECT_FLAG_INLINE_EXTRA must fail closed, got {}",
+    fail_get.status
+  );
+
+  // Valid 2-key object with inline ObjectExtraMeta succeeds for GET/CopyObject and overwrites cleanly.
   let ex = ObjectExtraMeta {
     crc32c: entry.crc32c,
     blob_coord: Some(coord),
     content_type: String::from("application/octet-stream"),
     ..ObjectExtraMeta::default()
   };
-  let cur = ObjectCurrentRecord {
-    version_seq: seq,
-    size_byte: leg_body.len() as u64,
-    etag: leg_etag,
-    placement: Placement::Pack,
-    updated_ms: hlc_ms,
-    blob_ref: Some(bref.clone()),
-    hlc_physical_ms: hlc_ms,
-    flags: ObjectCurrentRecord::OBJECT_FLAG_IS_CURRENT,
-    ..ObjectCurrentRecord::default()
-  };
-  let ver = ObjectVersionRecord {
-    size_byte: leg_body.len() as u64,
-    etag: leg_etag,
-    is_current: true,
-    placement: Placement::Pack,
-    blob_ref: Some(bref),
-    hlc_physical_ms: hlc_ms,
-    flags: ObjectVersionRecord::OBJECT_FLAG_IS_CURRENT,
-    ..ObjectVersionRecord::default()
-  };
-  let vl = VersionListEntry {
-    flags: VersionListEntry::pack_flags(false, true),
-    size_byte: leg_body.len() as u64,
-    etag: leg_etag,
-    multipart_parts: 0,
-  };
-  let mut vm = ObjectVersionMeta {
-    hlc_ms,
-    hlc_logical: 0,
-    seq,
-    flags: ObjectVersionMeta::pack_flags(false, true),
-    extra: None,
-  };
-  vm.set_stripped_extra(ex.clone());
+  let mut valid_cur = cur;
+  valid_cur.flags |= ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA;
+  valid_cur.http_meta_raw = icode::encode(&ex);
+  put_kv_row(
+    &kv,
+    object_current_key(bid, "bad.bin"),
+    icode::encode(&valid_cur),
+  )
+  .await;
+  let got_ok = send_signed((addr, &host), "GET", "/leg-bkt/bad.bin", creds, &[], b"").await;
+  assert_eq!(got_ok.status, 200);
+  assert_eq!(got_ok.body, bad_body);
 
-  put_kv_row(&kv, blob_entry_key(blob_id), icode::encode(&entry)).await;
-  put_kv_row(
-    &kv,
-    object_current_key(bid, "legacy.bin"),
-    icode::encode(&cur),
-  )
-  .await;
-  put_kv_row(&kv, extra_meta_key(bid, "legacy.bin"), icode::encode(&ex)).await;
-  put_kv_row(
-    &kv,
-    object_version_key(bid, "legacy.bin", hlc_ms, 0, seq),
-    icode::encode(&ver),
-  )
-  .await;
-  put_kv_row(
-    &kv,
-    version_list_key(bid, "legacy.bin", hlc_ms, 0, seq),
-    icode::encode(&vl),
-  )
-  .await;
-  put_kv_row(
-    &kv,
-    version_meta_key(bid, "legacy.bin", "null"),
-    icode::encode(&vm),
-  )
-  .await;
-
-  // Legacy inline object without 0x30 row must remain readable via validate_current_extra_pair.
-  let leg_in_body = b"legacy-inline-no-extra".to_vec();
-  let leg_in_etag = compute_etag_bytes(&leg_in_body);
-  let leg_in_cur = ObjectCurrentRecord {
-    version_seq: 43,
-    size_byte: leg_in_body.len() as u64,
-    etag: leg_in_etag,
-    placement: Placement::Inline,
-    updated_ms: hlc_ms + 1,
-    inline_data: leg_in_body.clone(),
-    hlc_physical_ms: hlc_ms + 1,
-    flags: ObjectCurrentRecord::OBJECT_FLAG_IS_CURRENT,
-    ..ObjectCurrentRecord::default()
-  };
-  let leg_in_vl = VersionListEntry {
-    flags: VersionListEntry::pack_flags(false, true),
-    size_byte: leg_in_body.len() as u64,
-    etag: leg_in_etag,
-    multipart_parts: 0,
-  };
-  put_kv_row(
-    &kv,
-    object_current_key(bid, "leg-in.txt"),
-    icode::encode(&leg_in_cur),
-  )
-  .await;
-  put_kv_row(
-    &kv,
-    version_list_key(bid, "leg-in.txt", hlc_ms + 1, 0, 43),
-    icode::encode(&leg_in_vl),
-  )
-  .await;
-
-  let got_leg = send_signed((addr, &host), "GET", "/leg-bkt/legacy.bin", creds, &[], b"").await;
-  assert_eq!(got_leg.status, 200);
-  assert_eq!(got_leg.body, leg_body);
-  let got_in = send_signed((addr, &host), "GET", "/leg-bkt/leg-in.txt", creds, &[], b"").await;
-  assert_eq!(got_in.status, 200);
-  assert_eq!(got_in.body, leg_in_body);
-
-  // CopyObject from legacy source works via fallback.
   let cp = send_signed(
     (addr, &host),
     "PUT",
     "/leg-bkt/copied.bin",
     creds,
-    &[("x-amz-copy-source", "/leg-bkt/legacy.bin")],
+    &[("x-amz-copy-source", "/leg-bkt/bad.bin")],
     b"",
   )
   .await;
@@ -392,15 +332,14 @@ async fn dual_mode_legacy_fallback_and_overwrite_cleanup() {
     send_signed((addr, &host), "GET", "/leg-bkt/copied.bin", creds, &[], b"")
       .await
       .body,
-    leg_body
+    bad_body
   );
 
-  // Overwriting legacy 5-key object cleans up 0x30, 0x11, 0x35, and old 0x36.
   assert_eq!(
     send_signed(
       (addr, &host),
       "PUT",
-      "/leg-bkt/legacy.bin",
+      "/leg-bkt/bad.bin",
       creds,
       &[],
       b"new-inline"
@@ -409,12 +348,9 @@ async fn dual_mode_legacy_fallback_and_overwrite_cleanup() {
     .status,
     200
   );
-  kv_absent(&kv, &extra_meta_key(bid, "legacy.bin")).await;
-  kv_absent(&kv, &version_meta_key(bid, "legacy.bin", "null")).await;
-  kv_absent(&kv, &object_version_key(bid, "legacy.bin", hlc_ms, 0, seq)).await;
-  kv_absent(&kv, &version_list_key(bid, "legacy.bin", hlc_ms, 0, seq)).await;
+  kv_absent(&kv, &version_list_key(bid, "bad.bin", hlc_ms, 0, seq)).await;
   assert_eq!(
-    send_signed((addr, &host), "GET", "/leg-bkt/legacy.bin", creds, &[], b"")
+    send_signed((addr, &host), "GET", "/leg-bkt/bad.bin", creds, &[], b"")
       .await
       .body,
     b"new-inline"
@@ -443,7 +379,6 @@ async fn unversioned_blind_spots_and_retired_inline_lock_verification() {
   let got_tag = gw.req("GET", "/bs-bkt/a-tag.txt?tagging", &[], b"").await;
   assert_eq!(got_tag.status, 200);
   assert!(got_tag.body_str().contains("<Value>v</Value>"));
-  assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_EXTRA_META, bid).await, 0);
   assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_VERSION_META, bid).await, 0);
 
   // 2. ?versionId=null read and ListObjectVersions ?version-id-marker=null fallback to cur_key.
@@ -540,7 +475,6 @@ async fn unversioned_blind_spots_and_retired_inline_lock_verification() {
   });
   lcur.http_meta_raw = icode::encode(&lex);
   put_kv_row(&kv, lkey, icode::encode(&lcur)).await;
-  assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_EXTRA_META, lbid).await, 0);
   assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_VERSION_META, lbid).await, 0);
 
   let blobs_before = obj

@@ -28,6 +28,7 @@ use crate::{
   },
   error::{S3ErrCode, S3Error, S3Result, retry_s3_kv},
   multipart_copy::{inflight_register_writer, inflight_unregister_writer},
+  object_version::next_hlc_coords,
   pack::{PackBatchState, pack_register_writer, pack_unregister_writer},
   policy_cache::{PolicyCache, evict_principal_names_for_plane},
   policy_eval::{
@@ -70,7 +71,6 @@ pub struct MultipartUploadRecord {
   /// Sparse optional attributes (`user_meta`, tags, HTTP standard headers, object lock).
   pub opt: Option<ObjectOptMeta>,
   /// Creation timestamp in epoch ms.
-  #[icode(default)]
   pub created_ms: u64,
 }
 
@@ -94,7 +94,6 @@ pub struct MultipartPartRecord {
   /// Upload timestamp in epoch ms.
   pub updated_ms: u64,
   /// Inline payload for parts `<= INLINE_MAX_BYTE`.
-  #[icode(default)]
   pub inline_data: Vec<u8>,
 }
 
@@ -138,7 +137,6 @@ pub struct BlobEntry {
   /// Castagnoli CRC32C checksum of the blob bytes.
   pub crc32c: u32,
   /// Payload byte length.
-  #[icode(default)]
   pub size_byte: u64,
 }
 
@@ -215,10 +213,8 @@ pub struct BucketNotificationBinding {
   /// Bucket name.
   pub bucket: String,
   /// Trigger rule ids owned by this bucket instance.
-  #[icode(default)]
   pub rule_ids: Vec<u64>,
   /// Canonical notification rule declarations owned by this bucket instance.
-  #[icode(default)]
   pub decl_li: Vec<BucketNotifyDecl>,
 }
 
@@ -264,11 +260,21 @@ pub fn validate_current_extra_pair(
   ex: Option<&ObjectExtraMeta>,
 ) -> S3Result<()> {
   match ex {
-    Some(extra) => validate_blob_placement(
-      cur.placement,
-      cur.blob_ref.as_ref(),
-      extra.blob_coord.as_ref(),
-    ),
+    Some(extra) => {
+      if let Some(manifest) = extra.part_manifest() {
+        return manifest.validate(
+          cur.placement == Placement::Strip,
+          cur.size_byte,
+          cur.blob_ref.is_some(),
+          extra.blob_coord.is_some(),
+        );
+      }
+      validate_blob_placement(
+        cur.placement,
+        cur.blob_ref.as_ref(),
+        extra.blob_coord.as_ref(),
+      )
+    }
     None if cur.placement == Placement::Inline => Ok(()),
     None => Err(internal_err(
       "missing ObjectExtraMeta for out-of-line object",
@@ -293,6 +299,8 @@ pub struct S3Store<B: KvStore, O, S = NoopUsageSink, L = NoopQuotaLease> {
   pub(crate) blob_id_win: RefCell<EpochAllocWindow>,
   /// Per-core epoch window for `s3_upload` ids.
   pub(crate) upload_id_win: RefCell<EpochAllocWindow>,
+  /// Per-core epoch window for monotonic `s3_ver` version sequence ids.
+  pub(crate) version_seq_win: RefCell<EpochAllocWindow>,
   /// Per-store identity recorded on persistent write intents.
   pub(crate) writer_id: u64,
 }
@@ -345,6 +353,7 @@ impl<
       pack_acc: RefCell::new(PackBatchState::default()),
       blob_id_win: RefCell::new(EpochAllocWindow::default()),
       upload_id_win: RefCell::new(EpochAllocWindow::default()),
+      version_seq_win: RefCell::new(EpochAllocWindow::default()),
       writer_id,
     })
   }
@@ -402,6 +411,20 @@ impl<
   /// Allocates a unique `s3_upload` identifier from the per-core epoch window.
   pub(crate) async fn alloc_upload_id(&self) -> S3Result<u64> {
     self.alloc_epoch_id(&self.upload_id_win, b"s3_upload").await
+  }
+
+  /// Allocates a cluster-unique `s3_ver` sequence and advances `(hlc_ms, hlc_logical)`.
+  pub(crate) async fn alloc_version_coords(
+    &self,
+    now: u64,
+    prev_hlc: u64,
+    prev_logical: u32,
+  ) -> S3Result<(u64, u32, u64)> {
+    let (hlc_ms, hlc_logical) = next_hlc_coords(now, prev_hlc, prev_logical);
+    let seq = self
+      .alloc_epoch_id(&self.version_seq_win, b"s3_ver")
+      .await?;
+    Ok((hlc_ms, hlc_logical, seq))
   }
 
   pub(crate) fn evaluate_loaded_policy(
@@ -727,7 +750,7 @@ impl<
     }
   }
 
-  /// Loads `ObjectCurrentRecord` and optional `ObjectExtraMeta` (inline `0x10` or legacy `0x30` fallback).
+  /// Loads `ObjectCurrentRecord` and required inline `ObjectExtraMeta` in one KV point read.
   pub(crate) async fn load_current_object(
     &self,
     bucket_id: u64,
@@ -743,33 +766,14 @@ impl<
       return Ok(None);
     };
     let cur: ObjectCurrentRecord = decode_meta(&cur_raw, "corrupt ObjectCurrentRecord")?;
-    if (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0 {
-      let ex: ObjectExtraMeta = decode_meta(&cur.http_meta_raw, "corrupt ObjectExtraMeta")?;
-      validate_current_extra_pair(&cur, Some(&ex))?;
-      return Ok(Some((cur, Some(ex))));
+    if (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) == 0 {
+      return Err(internal_err(
+        "ObjectCurrentRecord missing inline ObjectExtraMeta flag",
+      ));
     }
-    let ex_key = extra_meta_key(bucket_id, key);
-    let val_li = retry_s3_kv(8, || async {
-      kv.batch_get(&[cur_key.as_slice(), ex_key.as_slice()], None, None)
-        .await
-        .map_err(S3Error::from)
-    })
-    .await?;
-    let Some(cur_raw) = val_li.first().and_then(Option::as_deref) else {
-      return Ok(None);
-    };
-    let cur: ObjectCurrentRecord = decode_meta(cur_raw, "corrupt ObjectCurrentRecord")?;
-    let ex = if (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0 {
-      Some(decode_meta(&cur.http_meta_raw, "corrupt ObjectExtraMeta")?)
-    } else {
-      val_li
-        .get(1)
-        .and_then(Option::as_deref)
-        .map(|raw| decode_meta(raw, "corrupt ObjectExtraMeta"))
-        .transpose()?
-    };
-    validate_current_extra_pair(&cur, ex.as_ref())?;
-    Ok(Some((cur, ex)))
+    let ex: ObjectExtraMeta = decode_meta(&cur.http_meta_raw, "corrupt ObjectExtraMeta")?;
+    validate_current_extra_pair(&cur, Some(&ex))?;
+    Ok(Some((cur, Some(ex))))
   }
 }
 

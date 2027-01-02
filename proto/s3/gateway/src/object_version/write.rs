@@ -11,7 +11,7 @@ use anydb_spi_tenant::AuthSession;
 use anydb_tenant::ResourceRecord;
 use hio::srv::Response;
 
-use super::{ExtractedHeaders, denied, enforce_delete_lock, internal, next_version_coords};
+use super::{ExtractedHeaders, denied, enforce_delete_lock, internal};
 use crate::{
   bucket_cfg::{
     BucketEncryptionConfig, BucketVersioningState, CFG_ENCRYPTION, CFG_OBJECT_LOCK, CFG_VERSIONING,
@@ -22,7 +22,7 @@ use crate::{
   meta::{
     BlobEntry, ChecksumDigest, GatewayTxnSink, ObjStatDelta, ObjectExtraMeta, ObjectVersionMeta,
     OrphanBlob, S3Store, SseAlg, SseCAlg, SseMeta, StoredVersionId, VersionListEntry,
-    blob_entry_key, bucket_cfg_key, decode_version_list_parts, extra_meta_key, push_unique_fence,
+    blob_entry_key, bucket_cfg_key, decode_version_list_parts, push_unique_fence,
     validate_blob_placement, version_list_key, version_list_object_range, version_meta_key,
   },
   multipart::apply_sse_headers,
@@ -46,6 +46,7 @@ pub(crate) struct WriteObjectSpec<'a> {
   pub blob_ref: Option<BlobRef>,
   pub new_blob_entry: Option<BlobEntry>,
   pub extra_rec: ObjectExtraMeta,
+  pub preferred_kek_id: u32,
   pub sse_dek: Option<[u8; 32]>,
   pub prev_cur: Option<&'a ObjectCurrentRecord>,
   pub write_cur_cond: anydb_spi_kv::WriteCond,
@@ -242,6 +243,7 @@ impl<
       blob_ref,
       new_blob_entry,
       extra_rec,
+      preferred_kek_id: bucket_kek_id,
       sse_dek,
       prev_cur,
       write_cur_cond,
@@ -276,18 +278,27 @@ impl<
       }
     }
 
-    let (hlc_ms, hlc_logical, next_seq) = next_version_coords(now, prev_hlc, prev_logical)?;
+    let (hlc_ms, hlc_logical, next_seq) = self
+      .alloc_version_coords(now, prev_hlc, prev_logical)
+      .await?;
     let new_bytes = i64::try_from(size_byte).unwrap_or(i64::MAX);
     let meta_unit = i64::try_from(key.len()).unwrap_or(0).saturating_add(64);
     let mut delta_logical_bytes = new_bytes;
     let mut delta_obj_cnt = 1i64;
 
     let prev_cur_ex = match prev_cur {
-      Some(pc) if (pc.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0 => Some(
-        icode::decode::<ObjectExtraMeta>(&pc.http_meta_raw)
-          .map_err(|_| internal("corrupt ObjectExtraMeta"))?,
-      ),
-      _ => None,
+      Some(pc) => {
+        if (pc.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) == 0 {
+          return Err(internal(
+            "ObjectCurrentRecord missing inline ObjectExtraMeta flag",
+          ));
+        }
+        Some(
+          icode::decode::<ObjectExtraMeta>(&pc.http_meta_raw)
+            .map_err(|_| internal("corrupt ObjectExtraMeta"))?,
+        )
+      }
+      None => None,
     };
     let prev_is_unv_or_null = prev_cur.is_some_and(|pc| {
       prev_cur_ex.as_ref().is_some_and(|ex| {
@@ -302,9 +313,7 @@ impl<
     let stored_version = match versioning {
       BucketVersioningState::Unversioned | BucketVersioningState::Suspended => {
         // Replace any existing `"null"` version and release its blob if unreferenced.
-        let check_null_vm = versioning == BucketVersioningState::Suspended
-          || prev_cur
-            .is_some_and(|pc| (pc.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) == 0);
+        let check_null_vm = versioning == BucketVersioningState::Suspended;
         let null_vm_key = version_meta_key(bucket_id, key, "null");
         let raw_vm_opt = if check_null_vm {
           txn.get(&null_vm_key, None).await?
@@ -335,13 +344,17 @@ impl<
               delta_obj_cnt = 0;
             }
             let vctx = Some((bucket_id, key, old_vm.seq));
-            let (orphan, dec_delta) = self
-              .dec_blob_ref_for_version_in_txn(txn, fence_li, old_ver.blob_ref.as_ref(), vctx)
+            let (orphans, dec_delta) = self
+              .dec_object_blobs_in_txn(
+                txn,
+                fence_li,
+                old_ver.blob_ref.as_ref(),
+                old_vm.extra.as_ref().and_then(|e| e.part_manifest()),
+                vctx,
+              )
               .await?;
             stat_delta.merge(dec_delta);
-            if let Some(ok) = orphan {
-              orphan_blobs.push(ok);
-            }
+            orphan_blobs.extend(orphans);
           }
           txn.delete(old_vk)?;
           let old_vlk = version_list_key(
@@ -363,13 +376,17 @@ impl<
           delta_logical_bytes = new_bytes.saturating_sub(old_b);
           delta_obj_cnt = 0;
           let vctx = Some((bucket_id, key, pc.version_seq));
-          let (orphan, dec_delta) = self
-            .dec_blob_ref_for_version_in_txn(txn, fence_li, pc.blob_ref.as_ref(), vctx)
+          let (orphans, dec_delta) = self
+            .dec_object_blobs_in_txn(
+              txn,
+              fence_li,
+              pc.blob_ref.as_ref(),
+              prev_cur_ex.as_ref().and_then(|e| e.part_manifest()),
+              vctx,
+            )
             .await?;
           stat_delta.merge(dec_delta);
-          if let Some(ok) = orphan {
-            orphan_blobs.push(ok);
-          }
+          orphan_blobs.extend(orphans);
           let old_hlc_ms = if pc.hlc_physical_ms != 0 {
             pc.hlc_physical_ms
           } else {
@@ -398,7 +415,10 @@ impl<
     if let Some(dek_bytes) = sse_dek {
       let sse_alg = extra_rec.sse.sse_alg();
       let kms_key_id = extra_rec.sse.kms_key_id().to_owned();
-      let wrapped = self.sse_provider.borrow().wrap_dek(
+      let preferred_kek_id = self.effective_kek_id(session.tenant_id, bucket_kek_id);
+      let wrapped = self.sse_provider.borrow().wrap_dek_for_tenant(
+        session.tenant_id.get(),
+        preferred_kek_id,
         bucket_id,
         sse_alg,
         &kms_key_id,
@@ -448,6 +468,7 @@ impl<
             blob_ref: pc.blob_ref.clone(),
             hlc_physical_ms: prev_hlc,
             hlc_logical: pc.hlc_logical,
+            http_meta_raw: pc_ex.part_manifest().map(icode::encode).unwrap_or_default(),
             ..ObjectVersionRecord::default()
           };
           push_unique_fence(kv, fence_li, &pvk)?;
@@ -490,26 +511,16 @@ impl<
       updated_ms: hlc_ms,
       inline_data,
       blob_ref: blob_ref.clone(),
-      ext_flags: 0,
       hlc_physical_ms: hlc_ms,
       hlc_logical,
       flags: ObjectCurrentRecord::OBJECT_FLAG_IS_CURRENT
         | ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA,
       http_meta_raw,
-      ..ObjectCurrentRecord::default()
     };
 
     let cur_key = object_current_key(bucket_id, key);
     push_unique_fence(kv, fence_li, &cur_key)?;
     txn.put_cond(cur_key, icode::encode(&cur_rec), write_cur_cond)?;
-
-    if prev_cur.is_some_and(|pc| (pc.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) == 0) {
-      let ex_key = extra_meta_key(bucket_id, key);
-      if txn.get(&ex_key, None).await?.is_some() {
-        push_unique_fence(kv, fence_li, &ex_key)?;
-        txn.delete(ex_key)?;
-      }
-    }
 
     let is_null_version = !matches!(stored_version, StoredVersionId::Assigned { .. });
     let vlist = VersionListEntry {
@@ -523,6 +534,10 @@ impl<
     txn.put(vl_key, icode::encode(&vlist))?;
 
     if versioning != BucketVersioningState::Unversioned {
+      let ver_manifest_raw = extra_rec
+        .part_manifest()
+        .map(icode::encode)
+        .unwrap_or_default();
       let ver_rec = ObjectVersionRecord {
         size_byte,
         etag,
@@ -532,11 +547,10 @@ impl<
         // Keep inline_data solely in ObjectCurrentRecord while current to avoid 2x KV write amp.
         inline_data: Vec::new(),
         blob_ref,
-        ext_flags: 0,
         hlc_physical_ms: hlc_ms,
         hlc_logical,
         flags: ObjectVersionRecord::OBJECT_FLAG_IS_CURRENT,
-        ..ObjectVersionRecord::default()
+        http_meta_raw: ver_manifest_raw,
       };
       let ver_key = object_version_key(bucket_id, key, hlc_ms, hlc_logical, next_seq);
       push_unique_fence(kv, fence_li, &ver_key)?;

@@ -32,10 +32,9 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result, retry_s3_kv},
   meta::{
     BucketNotificationBinding, DEFAULT_BUCKET_NS, S3Store, bucket_cfg_key, bucket_cfg_range,
-    bucket_lifecycle_lock_key, extra_meta_bucket_range, mp_part_bucket_range,
-    mp_upload_bucket_range, mp_upload_index_bucket_range, notify_route_key,
-    object_version_bucket_range, pack_backref_bucket_range, quota_lease_bucket_range,
-    version_list_bucket_range, version_meta_bucket_range,
+    bucket_lifecycle_lock_key, mp_part_bucket_range, mp_upload_bucket_range,
+    mp_upload_index_bucket_range, notify_route_key, object_version_bucket_range,
+    quota_lease_bucket_range, version_list_bucket_range, version_meta_bucket_range,
   },
   policy_eval::CallerSession,
   usage_quota::{QuotaScopeKey, S3QuotaLeaseSpi, S3UsageSink, USAGE_HOUR_MS},
@@ -317,23 +316,17 @@ impl<
           ));
         }
         let (obj_s, obj_e) = bucket_object_range(res.resource_id);
-        let (ex_s, ex_e) = extra_meta_bucket_range(res.resource_id);
         let (vm_s, vm_e) = version_meta_bucket_range(res.resource_id);
         let (vl_s, vl_e) = version_list_bucket_range(res.resource_id);
         let r_obj = KeyRange::forward(obj_s, obj_e, 1);
-        let r_ex = KeyRange::forward(ex_s, ex_e, 1);
         let r_vm = KeyRange::forward(vm_s, vm_e, 1);
         let r_vl = KeyRange::forward(vl_s, vl_e, 1);
-        let ((obj_pairs, ex_pairs), (vm_pairs, vl_pairs)) = try_join(
-          try_join(kv.scan(&r_obj, None, None), kv.scan(&r_ex, None, None)),
+        let (obj_pairs, (vm_pairs, vl_pairs)) = try_join(
+          kv.scan(&r_obj, None, None),
           try_join(kv.scan(&r_vm, None, None), kv.scan(&r_vl, None, None)),
         )
         .await?;
-        if !obj_pairs.is_empty()
-          || !ex_pairs.is_empty()
-          || !vm_pairs.is_empty()
-          || !vl_pairs.is_empty()
-        {
+        if !obj_pairs.is_empty() || !vm_pairs.is_empty() || !vl_pairs.is_empty() {
           return Err(S3Error::new(
             S3ErrCode::BucketNotEmpty,
             "the bucket you tried to delete is not empty",
@@ -426,21 +419,16 @@ impl<
         .await?;
     }
     let (ov_s, ov_e) = object_version_bucket_range(bucket_id);
-    let (pb_s, pb_e) = pack_backref_bucket_range(bucket_id);
     let (ui_s, ui_e) = mp_upload_index_bucket_range(bucket_id);
     let (ql_s, ql_e) = quota_lease_bucket_range(bucket_id);
     let (cu_s, cu_e) = cleanup_upload_bucket_range(bucket_id);
     let r_ov = KeyRange::forward(ov_s, ov_e, 1);
-    let r_pb = KeyRange::forward(pb_s, pb_e, 1);
     let r_ui = KeyRange::forward(ui_s, ui_e, 1);
     let r_ql = KeyRange::forward(ql_s, ql_e, 1);
     let r_cu = KeyRange::forward(cu_s, cu_e, 1);
-    let (((ov_p, pb_p), (ui_p, ql_p)), cu_p) = try_join(
-      try_join(
-        try_join(kv.scan(&r_ov, None, None), kv.scan(&r_pb, None, None)),
-        try_join(kv.scan(&r_ui, None, None), kv.scan(&r_ql, None, None)),
-      ),
-      kv.scan(&r_cu, None, None),
+    let ((ov_p, ui_p), (ql_p, cu_p)) = try_join(
+      try_join(kv.scan(&r_ov, None, None), kv.scan(&r_ui, None, None)),
+      try_join(kv.scan(&r_ql, None, None), kv.scan(&r_cu, None, None)),
     )
     .await?;
     if !ov_p.is_empty() {
@@ -449,7 +437,6 @@ impl<
         .await?;
     }
     for (present, range) in [
-      (!pb_p.is_empty(), pack_backref_bucket_range(bucket_id)),
       (!ui_p.is_empty(), mp_upload_index_bucket_range(bucket_id)),
       (!ql_p.is_empty(), quota_lease_bucket_range(bucket_id)),
       (!cu_p.is_empty(), cleanup_upload_bucket_range(bucket_id)),

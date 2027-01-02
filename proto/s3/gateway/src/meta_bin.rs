@@ -1,24 +1,33 @@
 //! Compact binary S3 metadata types, ETag helpers, and on-demand path formatting (`DF1_12`).
 
+mod manifest;
+
 use core::fmt::Write as _;
 
 use anydb_base::crypto::md5;
 use anydb_spi_obj::ObjKey;
 use anydb_spi_type::TenantId;
-use byte_hex::encode_hex_slice;
 use icode::{Decode, Encode};
-use itoa::Buffer;
+use sha2::{Digest, Sha256};
 
-use crate::{
-  checksum::base64_encode,
-  error::{S3Error, S3Result},
-  version_id::StoredVersionId,
-};
+pub use self::manifest::{ManifestPartEntry, PartManifest};
+use crate::{checksum::base64_encode, error::S3Result, version_id::StoredVersionId};
 
 /// `ScopedBlobCoord::kind` for single-object payloads (`"o"`).
 pub const BLOB_KIND_OBJECT: u8 = 0;
 /// `ScopedBlobCoord::kind` for multipart part payloads (`"mp"`).
 pub const BLOB_KIND_PART: u8 = 1;
+
+fn sha256_128_domain(domain: u8, bytes: &[u8]) -> [u8; 16] {
+  let mut h = Sha256::new();
+  h.update([domain]);
+  h.update(bytes);
+  let digest = h.finalize();
+  [
+    digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14], digest[15],
+  ]
+}
 
 /// Fixed-layout binary coordinate for an out-of-line `ObjStore` blob (`ObjKey` assembled on demand).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Encode, Decode)]
@@ -29,7 +38,7 @@ pub struct ScopedBlobCoord {
   pub bucket_id: u64,
   /// Blob namespace kind (`0` = `"o"`, `1` = `"mp"`).
   pub kind: u8,
-  /// 128-bit `ihash::hash128` of logical key or `{upload_id}/{part_number}`.
+  /// Truncated 128-bit domain-separated SHA-256 of logical key or binary `(upload_id, part_number)`.
   pub key_hash: [u8; 16],
   /// Monotonic `s3_blob` sequence number.
   pub ver: u64,
@@ -43,24 +52,17 @@ impl ScopedBlobCoord {
       tenant_id: tenant_id.get(),
       bucket_id,
       kind,
-      key_hash: ihash::hash128(logical_key.as_bytes()).to_be_bytes(),
+      key_hash: sha256_128_domain(0, logical_key.as_bytes()),
       ver,
     }
   }
 
-  /// Hash the stored logical name without allocating a temporary string.
+  /// Hashes binary `(upload_id, part_number)` under domain tag `1` without string formatting.
   pub(crate) fn part_hash(upload_id: u64, part_number: u32) -> [u8; 16] {
-    const CAP: usize = 16 + 1 + 10;
-
-    // Fixed layout: 16 lowercase hex digits, `'/'`, then the decimal part number.
-    let mut buf = [0_u8; CAP];
-    let _ = encode_hex_slice(&upload_id.to_be_bytes(), &mut buf[..16]);
-    buf[16] = b'/';
-    let mut digits = Buffer::new();
-    let part = digits.format(part_number).as_bytes();
-    let len = 17 + part.len();
-    buf[17..len].copy_from_slice(part);
-    ihash::hash128(&buf[..len]).to_be_bytes()
+    let mut buf = [0_u8; 12];
+    buf[..8].copy_from_slice(&upload_id.to_be_bytes());
+    buf[8..12].copy_from_slice(&part_number.to_be_bytes());
+    sha256_128_domain(1, &buf)
   }
 
   pub(crate) fn new_part(
@@ -298,16 +300,16 @@ pub enum SseMeta {
   /// No encryption.
   #[default]
   None = 0,
-  /// `SSE-S3` (`AES256`) carrying serialized `chunk_aead::EnvelopeHeader`.
+  /// `SSE-S3` (`AES256`) carrying serialized `CENV v2` header.
   Aes256 {
-    /// Serialized `chunk_aead::EnvelopeHeader` containing `key_ver` and wrapped 32-byte DEK.
+    /// Serialized `CENV v2` envelope containing `kek_id`, `tenant_id`, and wrapped 32-byte DEK.
     env: Vec<u8>,
   } = 1,
-  /// `SSE-KMS` (`aws:kms`) carrying KMS key id and serialized `chunk_aead::EnvelopeHeader`.
+  /// `SSE-KMS` (`aws:kms`) carrying KMS key id and serialized `CENV v2` header.
   AwsKms {
     /// KMS key identifier.
     key_id: String,
-    /// Serialized `chunk_aead::EnvelopeHeader` containing `key_ver` and wrapped 32-byte DEK.
+    /// Serialized `CENV v2` envelope containing `kek_id`, `tenant_id`, and wrapped 32-byte DEK.
     env: Vec<u8>,
   } = 2,
   /// Customer-provided encryption key (`SSE-C`) storing algorithm + raw 16-byte key MD5.
@@ -366,7 +368,7 @@ impl SseMeta {
     }
   }
 
-  /// Serialized `chunk_aead::EnvelopeHeader` bytes (`None` unless `Aes256` or `AwsKms`).
+  /// Serialized `CENV v2` envelope bytes (`None` unless `Aes256` or `AwsKms`).
   #[must_use]
   pub fn envelope_bytes(&self) -> Option<&[u8]> {
     match self {
@@ -470,7 +472,7 @@ impl ObjectUserAttrs {
   }
 }
 
-/// Grouped optional headers, custom attributes, and Object Lock state omitted (`None`) when all unset.
+/// Grouped optional headers, custom attributes, Object Lock, and multipart manifest (`None` when all unset).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
 pub struct ObjectOptMeta {
   /// Custom `x-amz-meta-*` user headers and tags.
@@ -479,13 +481,19 @@ pub struct ObjectOptMeta {
   pub std_headers: Option<HttpStdHeaders>,
   /// Object Lock retention & legal hold.
   pub lock: Option<ObjectLockMeta>,
+  /// Zero-copy multipart manifest (`None` for non-manifest objects).
+  pub part_manifest: Option<PartManifest>,
 }
 
 impl ObjectOptMeta {
   /// Returns `None` when all nested optional blocks are absent.
   #[must_use]
   pub fn into_non_empty(self) -> Option<Self> {
-    if self.attrs.is_none() && self.std_headers.is_none() && self.lock.is_none() {
+    if self.attrs.is_none()
+      && self.std_headers.is_none()
+      && self.lock.is_none()
+      && self.part_manifest.is_none()
+    {
       None
     } else {
       Some(self)
@@ -523,10 +531,8 @@ pub struct ObjectExtraMeta {
   /// Unified server-side encryption metadata (`None` / `Aes256` / `AwsKms` / `SseC`).
   pub sse: SseMeta,
   /// Version kind (`EX_VER_MASK`) and forward-compatible trailing flags.
-  #[icode(default)]
   pub ext_flags: u8,
   /// HLC logical counter for versioned objects (`0` for unversioned/`"null"`).
-  #[icode(default)]
   pub hlc_logical: u32,
 }
 
@@ -542,8 +548,20 @@ impl ObjectExtraMeta {
       attrs: attrs.into_non_empty(),
       std_headers: std_headers.into_non_empty(),
       lock: lock.into_non_empty(),
+      part_manifest: None,
     }
     .into_non_empty()
+  }
+
+  /// Borrows the zero-copy [`PartManifest`] when present.
+  #[must_use]
+  pub fn part_manifest(&self) -> Option<&PartManifest> {
+    self.opt_ref().and_then(|o| o.part_manifest.as_ref())
+  }
+
+  /// Replaces the zero-copy [`PartManifest`] while collapsing empty `opt` back to `None`.
+  pub fn set_part_manifest(&mut self, manifest: Option<PartManifest>) {
+    self.mutate_opt(|o| o.part_manifest = manifest);
   }
 
   /// Stores 2-bit version kind inside `ext_flags` and the HLC logical counter.

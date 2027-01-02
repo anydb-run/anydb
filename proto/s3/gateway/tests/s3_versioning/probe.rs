@@ -16,7 +16,7 @@ use anydb_rel_sys::OutboxEntry;
 use anydb_s3_gateway::{
   S3GatewayCfg, SigV4SignReq, bind_s3_gateway,
   checksum::SseKeyProvider,
-  meta::{OBJ_EXTRA_META, OBJ_VERSION_META},
+  meta::{OBJ_VERSION_META, parse_version_id},
   provision_s3_credential, sign_sigv4_headers,
   sigv4::sha256_hex,
 };
@@ -102,7 +102,7 @@ fn note_key_alloc(alloc_ops: &Cell<usize>, key: &[u8]) {
 }
 
 fn is_object_meta_key(key: &[u8]) -> bool {
-  key.len() >= 2 && key[0] == OBJ_PREFIX && (key[1] == OBJ_EXTRA_META || key[1] == OBJ_VERSION_META)
+  key.len() >= 2 && key[0] == OBJ_PREFIX && key[1] == OBJ_VERSION_META
 }
 
 /// Transaction wrapper used by [`ProbeKvStore`].
@@ -510,18 +510,14 @@ pub fn vid(resp: &HttpResp) -> String {
   resp.header("x-amz-version-id").expect(&ctx).to_owned()
 }
 
-/// Parses the `hlc_ms` timestamp prefix out of a `v{ms:016x}{logical}{seq}` version id.
+/// Parses the `hlc_ms` timestamp prefix out of a v2 `v<28-b64url>` version id.
 pub fn parse_vid_ms(version_id: &str) -> u64 {
   let bytes = version_id.as_bytes();
-  assert_eq!(bytes.len(), 41, "version id {version_id} must be 41 bytes");
+  assert_eq!(bytes.len(), 29, "version id {version_id} must be 29 bytes");
   assert_eq!(bytes[0], b'v', "version id {version_id} must start with v");
-  assert!(
-    bytes[1..]
-      .iter()
-      .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-    "version id {version_id} must be lowercase hex"
-  );
-  u64::from_str_radix(&version_id[1..17], 16).expect("version id ms prefix")
+  parse_version_id(version_id)
+    .unwrap_or_else(|| panic!("invalid v2 version id {version_id}"))
+    .0
 }
 
 /// Asserts the version id timestamp lies inside the pinned `[ms, hi]` window.

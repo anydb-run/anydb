@@ -179,27 +179,15 @@ where
       PackSubmitResult::Packed {
         pack_id, offset, ..
       } => {
-        let intent_guard = match self
-          .arm_packed_write_intent(
+        let intent_guard = self
+          .arm_packed_intent_or_release(
             coord,
             WriteIntentTarget::NewBlob,
             blob_entry_key(blob_id),
             pack_id,
             stored_size,
           )
-          .await
-        {
-          Ok(guard) => guard,
-          Err(err) => {
-            if !self
-              .release_aborted_packed_needle(pack_id, stored_size)
-              .await
-            {
-              log::warn!("s3 failed to persist aborted packed needle release (pack_id={pack_id})");
-            }
-            return Err(err);
-          }
-        };
+          .await?;
         let entry = BlobEntry {
           blob_id,
           blob_coord: coord,

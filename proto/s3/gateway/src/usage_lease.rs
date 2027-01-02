@@ -60,9 +60,7 @@ struct QuotaLeaseRecord {
   active_grants: Vec<PersistedLeaseGrant>,
   // Baseline from the last live-usage scan. Adding it to the active grants keeps
   // `observed_committed + granted` equal to live usage plus unspent local credit.
-  #[icode(default)]
   observed_committed_bytes: u64,
-  #[icode(default)]
   observed_committed_objs: u64,
 }
 

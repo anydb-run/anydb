@@ -14,14 +14,14 @@ use anydb_mock_kv::MemKvStore;
 use anydb_net::Shutdown;
 use anydb_obj_s3::{
   INLINE_MAX_BYTE, ObjectCurrentRecord, PACK_MAX_BYTE, PackCatalogRecord, Placement,
-  key::{object_current_key, pack_backref_key, pack_catalog_key},
+  key::{object_current_key, pack_catalog_key, pack_obj_ref_bucket_blob_range},
 };
 use anydb_s3_gateway::{
   S3GatewayCfg, S3Store, bind_s3_gateway,
   checksum::{SseKeyProvider, base64_encode},
   meta::{BlobEntry, blob_entry_key},
 };
-use anydb_spi_kv::KvStore;
+use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_obj::{ObjErr, ObjKey, ObjStore};
 use anydb_spi_type::{EngineId, EngineMask, TenantId};
 use anydb_tenant::TenantPlane;
@@ -404,11 +404,19 @@ async fn os2_02_pack_zero_copy_copy_delete_and_overwrite_accounting() {
     assert_eq!(got.status, 200, "GET {bkt}/{key} failed");
     assert_eq!(sha256(&got.body), sha256(&payload));
   }
-  let src_backref = pack_backref_key(src_bid, pack_id, blob_id);
-  let held = h.kv.get(&src_backref, None, None).await.expect("kv");
-  assert!(held.is_some(), "copy still holds a source backref");
+  let (s_src, e_src) = pack_obj_ref_bucket_blob_range(pack_id, blob_id, src_bid);
+  let held = h
+    .kv
+    .scan(
+      &KeyRange::forward(s_src.clone(), e_src.clone(), 8),
+      None,
+      None,
+    )
+    .await
+    .expect("kv");
+  assert!(!held.is_empty(), "copy still holds a source pack_obj_ref");
 
-  // 4. Deleting the same-bucket copy drops the source backref but keeps live_byte.
+  // 4. Deleting the same-bucket copy drops the source pack_obj_ref but keeps live_byte.
   assert_eq!(
     req(addr, "DELETE", "/src-bkt/same.bin", creds, &[], b"")
       .await
@@ -418,8 +426,12 @@ async fn os2_02_pack_zero_copy_copy_delete_and_overwrite_accounting() {
   let entry = load_blob_entry(&h.kv, blob_id).await.expect("entry");
   assert_eq!(entry.ref_cnt, 1);
   assert_eq!(live_byte_of(&h.kv, pack_id).await, live);
-  let held = h.kv.get(&src_backref, None, None).await.expect("kv");
-  assert!(held.is_none(), "source backref must be released");
+  let held = h
+    .kv
+    .scan(&KeyRange::forward(s_src, e_src, 8), None, None)
+    .await
+    .expect("kv");
+  assert!(held.is_empty(), "source pack_obj_ref must be released");
 
   // 5. Deleting the last reference zeroes live_byte and retires the pack volume.
   let deletes_before = h.obj.deletes.get();
@@ -431,9 +443,13 @@ async fn os2_02_pack_zero_copy_copy_delete_and_overwrite_accounting() {
   );
   assert!(load_blob_entry(&h.kv, blob_id).await.is_none());
   assert!(load_catalog(&h.kv, pack_id).await.is_none());
-  let dst_backref = pack_backref_key(dst_bid, pack_id, blob_id);
-  let held = h.kv.get(&dst_backref, None, None).await.expect("kv");
-  assert!(held.is_none());
+  let (s_dst, e_dst) = pack_obj_ref_bucket_blob_range(pack_id, blob_id, dst_bid);
+  let held = h
+    .kv
+    .scan(&KeyRange::forward(s_dst, e_dst, 8), None, None)
+    .await
+    .expect("kv");
+  assert!(held.is_empty());
   expire_retired_pack_intents(&h.kv).await;
   let sweeper = S3Store::new(h.kv.clone(), h.obj.clone()).expect("sweeper");
   sweeper.flush_retired_packs().await.expect("flush retired");

@@ -13,16 +13,16 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   meta::{ChecksumDigest, SseCAlg},
 };
+pub use crate::{
+  sse_crypto::{
+    CenvV2Header, SseEnvScope, SseKeyProvider, aes256_kwp_unwrap_slice, aes256_kwp_wrap_slice,
+    open_sse_c_stored, seal_sse_c_chunked, sse_part_aad, ssec_object_aad,
+  },
+  xml::parse_http_or_iso_secs,
+};
 pub(crate) use crate::{
   sse_crypto::{SSEC_CHUNK_BYTE, chunked_sealed_total_len, map_chunk_err, sse_object_aad},
   ssec_mp::{ChunkedOpenReq, decode_and_check_chunk_header, open_chunked_stored_checked},
-};
-pub use crate::{
-  sse_crypto::{
-    SseEnvScope, SseKeyProvider, open_sse_c_stored, seal_sse_c_chunked, sse_part_aad,
-    ssec_object_aad,
-  },
-  xml::parse_http_or_iso_secs,
 };
 
 /// Encodes `bytes` as standard padded RFC 4648 Base64.

@@ -717,18 +717,41 @@ pub fn parse_quota_xml(raw: &[u8]) -> S3Result<(u64, u64)> {
     "missing <QuotaConfiguration>",
     "Quota XML must be UTF-8",
   )?;
-  let max_bytes = match first_tag_text(text, "MaxLogicalBytes")? {
-    Some(s) if !s.is_empty() => s
+  let children = direct_child_tags(text)?;
+  let mut seen_bytes = false;
+  let mut seen_objs = false;
+  let mut seen_incarnation = false;
+  for name in children {
+    match name.as_str() {
+      "MaxLogicalBytes" if !seen_bytes => seen_bytes = true,
+      "MaxObjectCount" if !seen_objs => seen_objs = true,
+      "Incarnation" if !seen_incarnation => seen_incarnation = true,
+      "MaxLogicalBytes" | "MaxObjectCount" | "Incarnation" => {
+        return Err(malformed("duplicate QuotaConfiguration element"));
+      }
+      _ => return Err(malformed("unknown element in QuotaConfiguration")),
+    }
+  }
+  let max_bytes_raw = first_tag_text(text, "MaxLogicalBytes")?
+    .filter(|s| !s.is_empty())
+    .ok_or_else(|| invalid_arg("missing or empty MaxLogicalBytes"))?;
+  let max_bytes = max_bytes_raw
+    .parse::<u64>()
+    .map_err(|_| invalid_arg("invalid MaxLogicalBytes"))?;
+  let max_objs_raw = first_tag_text(text, "MaxObjectCount")?
+    .filter(|s| !s.is_empty())
+    .ok_or_else(|| invalid_arg("missing or empty MaxObjectCount"))?;
+  let max_objs = max_objs_raw
+    .parse::<u64>()
+    .map_err(|_| invalid_arg("invalid MaxObjectCount"))?;
+  if seen_incarnation {
+    let inc_raw = first_tag_text(text, "Incarnation")?
+      .filter(|s| !s.is_empty())
+      .ok_or_else(|| invalid_arg("empty Incarnation"))?;
+    let _ = inc_raw
       .parse::<u64>()
-      .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid MaxLogicalBytes"))?,
-    _ => 0,
-  };
-  let max_objs = match first_tag_text(text, "MaxObjectCount")? {
-    Some(s) if !s.is_empty() => s
-      .parse::<u64>()
-      .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid MaxObjectCount"))?,
-    _ => 0,
-  };
+      .map_err(|_| invalid_arg("invalid Incarnation"))?;
+  }
   Ok((max_bytes, max_objs))
 }
 

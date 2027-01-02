@@ -1,6 +1,11 @@
 //! Shared version identifier types and HTTP/XML version id formatting.
 
+use byte_b64::{decode_url, encode_url};
 use icode::{Decode, Encode};
+
+const VERSION_ID_WIRE_V2: u8 = 2;
+const VERSION_ID_RAW_LEN: usize = 1 + 8 + 4 + 8;
+const VERSION_ID_B64_LEN: usize = 28;
 
 use crate::meta_bin::{
   EX_VER_MASK, ObjectExtraMeta, VM_FLAG_DELETE_MARKER, VM_FLAG_NULL_VERSION, format_etag_bytes,
@@ -16,10 +21,8 @@ pub struct ObjectVersionMeta {
   /// Monotonic sequence used in `object_version_key`.
   pub seq: u64,
   /// Bitflags (`VM_FLAG_DELETE_MARKER`, `VM_FLAG_NULL_VERSION`) + forward-compatible flags.
-  #[icode(default)]
   pub flags: u8,
   /// Extended object metadata (`None` for delete markers).
-  #[icode(default)]
   pub extra: Option<ObjectExtraMeta>,
 }
 
@@ -90,7 +93,6 @@ pub struct VersionListEntry {
   /// Multipart part count (`0` for non-multipart).
   pub multipart_parts: u32,
   /// Bitflags (`VM_FLAG_DELETE_MARKER`, `VM_FLAG_NULL_VERSION`) + forward-compatible flags.
-  #[icode(default)]
   pub flags: u8,
 }
 
@@ -193,27 +195,34 @@ impl StoredVersionId {
   }
 }
 
-/// Formats an assigned S3 version id string at the HTTP/XML boundary.
+/// Formats a versioned v2 external S3 version id (`"v"` + unpadded 28-char URL-safe base64).
 #[must_use]
 pub(crate) fn format_version_id(hlc_ms: u64, hlc_logical: u32, seq: u64) -> String {
-  format!("v{hlc_ms:016x}{hlc_logical:08x}{seq:016x}")
+  let mut raw = [0_u8; VERSION_ID_RAW_LEN];
+  raw[0] = VERSION_ID_WIRE_V2;
+  raw[1..9].copy_from_slice(&hlc_ms.to_be_bytes());
+  raw[9..13].copy_from_slice(&hlc_logical.to_be_bytes());
+  raw[13..21].copy_from_slice(&seq.to_be_bytes());
+  let mut out = String::with_capacity(1 + VERSION_ID_B64_LEN);
+  out.push('v');
+  out.push_str(&encode_url(&raw));
+  out
 }
 
-/// Parses a canonical 41-char lowercase hex `"v{16hex}{8hex}{16hex}"` S3 version id.
+/// Decodes a canonical v2 external S3 version id (`"v<28-b64url>"`), rejecting legacy or corrupt tokens.
 #[must_use]
 pub(crate) fn parse_version_id(raw: &str) -> Option<(u64, u32, u64)> {
-  let bytes = raw.as_bytes();
-  if bytes.len() != 41
-    || bytes[0] != b'v'
-    || !bytes[1..]
-      .iter()
-      .all(|&b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-  {
+  let body = raw.strip_prefix('v')?;
+  if body.len() != VERSION_ID_B64_LEN {
     return None;
   }
-  let hlc_ms = u64::from_str_radix(raw.get(1..17)?, 16).ok()?;
-  let hlc_logical = u32::from_str_radix(raw.get(17..25)?, 16).ok()?;
-  let seq = u64::from_str_radix(raw.get(25..41)?, 16).ok()?;
+  let decoded = decode_url(body.as_bytes()).ok()?;
+  if decoded.len() != VERSION_ID_RAW_LEN || decoded[0] != VERSION_ID_WIRE_V2 {
+    return None;
+  }
+  let hlc_ms = u64::from_be_bytes(decoded[1..9].try_into().ok()?);
+  let hlc_logical = u32::from_be_bytes(decoded[9..13].try_into().ok()?);
+  let seq = u64::from_be_bytes(decoded[13..21].try_into().ok()?);
   Some((hlc_ms, hlc_logical, seq))
 }
 

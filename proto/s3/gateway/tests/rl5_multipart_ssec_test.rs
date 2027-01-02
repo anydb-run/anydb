@@ -541,7 +541,7 @@ async fn rl5_05_ssec_multipart_binary_search_range_and_corrupt_guard() {
     obj.range_read_calls.get()
   );
 
-  // Corrupt SSECMP01 blob (truncated < 38B / corrupt CRC) must return 500 InternalError without panic.
+  // Corrupt part-0 CHKAEAD1 blob (corrupt tag & truncated header) must return 500 InternalError without panic.
   let cur_raw = kv
     .get(&object_current_key(bucket_id, "big-ssec.bin"), None, None)
     .await
@@ -549,14 +549,15 @@ async fn rl5_05_ssec_multipart_binary_search_range_and_corrupt_guard() {
     .expect("cur");
   let cur: ObjectCurrentRecord = icode::decode(&cur_raw).expect("decode cur");
   let meta: ObjectExtraMeta = icode::decode(&cur.http_meta_raw).expect("decode meta");
-  let ok = meta
+  let manifest = meta.part_manifest().expect("part_manifest");
+  let ok = manifest.parts[0]
     .blob_coord
     .expect("coord")
     .to_obj_key()
     .expect("obj_key");
   let orig = obj.inner.get(&ok).await.expect("orig").data;
 
-  // 1) Corrupt trailing SSECIDX1 CRC (write via put_stream since blob exceeds 4 MiB Put limit).
+  // 1) Corrupt trailing AEAD tag byte of part 0.
   let mut bad_crc = orig.clone();
   let last = bad_crc.len() - 1;
   bad_crc[last] ^= 0xff;
@@ -591,11 +592,11 @@ async fn rl5_05_ssec_multipart_binary_search_range_and_corrupt_guard() {
     500
   );
 
-  // 2) Truncated < 38B CHKMP001 container (just magic + 4 bytes).
+  // 2) Truncated < 64B CHKAEAD1 header (just magic + 4 bytes).
   assert!(obj.inner.delete(&ok, DeleteCond::any()).await.expect("del"));
   obj
     .inner
-    .put(&ok, b"CHKMP001\x01\x00\x00\x00", PutCond::if_absent())
+    .put(&ok, b"CHKAEAD1\x01\x00\x00\x00", PutCond::if_absent())
     .await
     .expect("put short");
   assert_eq!(

@@ -37,7 +37,6 @@ pub struct S3BucketQuotaCfg {
   /// Maximum live object version count (`0` = unlimited).
   pub max_object_count: u64,
   /// Bucket resource incarnation bound to this quota row.
-  #[icode(default)]
   pub incarnation: u64,
 }
 

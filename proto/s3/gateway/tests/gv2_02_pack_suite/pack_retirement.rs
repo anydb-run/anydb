@@ -510,6 +510,8 @@ async fn gv3_03_crashed_unsealed_target_is_reaped_by_sweep() -> Result<(), Box<d
   assert!(load_catalog(&kv, old_pack_id).await.is_some());
 
   let fresh = S3Store::new(kv.clone(), obj.clone())?;
+  assert_eq!(fresh.flush_retired_packs().await?, 0);
+  assert_eq!(expire_compact_targets(&kv).await?, 1);
   assert!(fresh.flush_retired_packs().await? >= 1);
   assert!(matches!(obj.head(&orphan_key).await, Err(ObjErr::NotFound)));
   assert!(load_catalog(&kv, old_pack_id).await.is_some());
@@ -584,6 +586,8 @@ async fn gv3_03_final_commit_crash_recovery_reclaims_persisted_old_pack()
   drop(compactor);
 
   let fresh = S3Store::new(kv.clone(), obj.clone())?;
+  assert_eq!(fresh.flush_retired_packs().await?, 0);
+  expire_retired_pack_intents(&kv).await;
   assert!(fresh.flush_retired_packs().await? >= 1);
   assert!(matches!(
     obj.head(&pack_vol_key(old_pack_id)).await,

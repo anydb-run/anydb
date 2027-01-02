@@ -9,10 +9,7 @@ use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_s3::{
   S3BucketAdapter,
-  key::{
-    OBJ_OBJECT_CURRENT, OBJ_OBJECT_VERSION, OBJ_PACK_BACKREF, OBJ_PREFIX, OBJ_UPPER,
-    cleanup_bucket_key,
-  },
+  key::{OBJ_OBJECT_CURRENT, OBJ_OBJECT_VERSION, OBJ_PREFIX, OBJ_UPPER, cleanup_bucket_key},
 };
 use anydb_s3_gateway::{S3ErrCode, S3Store};
 use anydb_spi_kv::{KeyRange, KvStore};
@@ -28,11 +25,9 @@ const LOCK_BASE_SEC: u64 = 1_767_225_600;
 const RET_UNTIL_ISO: &str = "2026-01-01T00:05:00Z";
 const AFTER_EXPIRY_SEC: u64 = 1_767_226_000;
 const LARGE_BLOB_LEN: usize = 32 * 1024;
-const BUCKET_SUBDOMAINS: [u8; 10] = [
+const BUCKET_SUBDOMAINS: [u8; 8] = [
   OBJ_OBJECT_CURRENT,
   OBJ_OBJECT_VERSION,
-  OBJ_PACK_BACKREF,
-  0x30,
   0x31,
   0x32,
   0x34,

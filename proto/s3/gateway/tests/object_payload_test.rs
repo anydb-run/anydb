@@ -1,12 +1,12 @@
-//! End-to-end test verifying JSON escaping of S3 bucket notification outbox payloads.
+//! End-to-end test verifying binary `S3ObjectEventV2` S3 bucket notification outbox payloads (`FD2_43`).
 
+use anydb_obj_s3::S3ObjectEventV2;
 use anydb_spi_rel::RowKeyAad;
 use anydb_spi_type::KeyspaceId;
 mod common;
 
 use core::{
   pin::pin,
-  str::from_utf8,
   task::{Context, Poll, Waker},
 };
 
@@ -24,7 +24,7 @@ use common::{send_signed, setup_tenant_owner};
 use hio::spawn_local;
 
 #[hio::test]
-async fn event_payload_escapes_json_special_chars_end_to_end() {
+async fn event_payload_preserves_special_chars_in_v2_binary_end_to_end() {
   let kv = MemKvStore::new();
   let obj = MemObjStore::new();
   let plane = TenantPlane::new(kv.clone()).expect("plane");
@@ -113,17 +113,24 @@ async fn event_payload_escapes_json_special_chars_end_to_end() {
     }
   }
   let payload = found.expect("missing put outbox entry");
-  let text = from_utf8(&payload).expect("utf8 json");
+  let ev = S3ObjectEventV2::decode_bytes(&payload).expect("decode v2 event");
   let res = plane
     .resource_by_name(_tid, "default", EngineId::S3.get(), "bkt")
     .await
     .expect("lookup")
     .expect("bucket");
-  let expected = format!(
-    r#"{{"bucket_id":{},"bucket":"bkt","key":"dir/a\"b\\c\nd.txt","etag":"{etag}","size":5}}"#,
-    res.resource_id
+  assert_eq!(
+    ev,
+    S3ObjectEventV2 {
+      version: S3ObjectEventV2::VERSION_V2,
+      bucket_id: res.resource_id,
+      bucket: String::from("bkt"),
+      key: String::from("dir/a\"b\\c\nd.txt"),
+      etag,
+      size_byte: 5,
+      version_id: None,
+    }
   );
-  assert_eq!(text, expected);
 
   stop.trigger();
   let _ = srv.await;

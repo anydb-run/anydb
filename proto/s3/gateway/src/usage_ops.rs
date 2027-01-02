@@ -1,5 +1,7 @@
 //! `S3Store` quota enforcement, snapshot-consistent seeding fence, and `?quota`/`?usage` endpoints.
 
+mod part_quota;
+
 use anydb_base::{MetaUsageDelta, RawUsageDelta};
 use anydb_obj_s3::{ObjectCurrentRecord, key::object_current_key};
 use anydb_spi_kv::{CdcSource, KeyRange, KeyVersion, KvStore, KvTxn, ShardFence, WriteCond};
@@ -9,6 +11,7 @@ use anydb_spi_type::TenantId;
 use anydb_tenant::ResourceRecord;
 use hio::srv::{Response, StatusCode};
 use hio_exec::try_join;
+pub(crate) use part_quota::PartQuotaReq;
 
 use crate::{
   auth::{CAP_S3_ADMIN, CAP_S3_READ, check_gate_fresh_synced},

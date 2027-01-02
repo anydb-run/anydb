@@ -1,7 +1,8 @@
 //! S3 multipart upload lifecycle (`?uploads`, `?partNumber=&uploadId=`, abort).
 
+mod abort;
+
 use anydb_base::crypto::ct_eq;
-use anydb_obj_s3::key::cleanup_upload_key;
 use anydb_spi_kv::{
   CdcSource, KeyVersion, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond, WriteItem,
   WriteOp,
@@ -13,6 +14,7 @@ use hio::srv::{Ctx, Response, StatusCode};
 
 use crate::{
   auth::{CAP_S3_WRITE, denied, now_ms},
+  bucket_cfg::BucketVersioningState,
   checksum::{
     S3ChecksumAlg, SseEnvScope, apply_checksum_header, base64_encode, parse_sse_c_headers,
     sse_part_aad,
@@ -29,7 +31,7 @@ use crate::{
   multipart_complete::CompleteMultipartMaxBytesReq,
   multipart_copy::InflightBlobGuard,
   object::validate_object_key,
-  object_stream::{IngestStreamReq, IngestedPayload, StreamBlobTarget},
+  object_stream::{IngestStreamReq, IngestedPayload, StreamBlobTarget, StreamQuotaCtx},
   object_version::extract_put_headers,
   sigv4_chunked::ReqPayloadStream,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
@@ -376,12 +378,18 @@ impl<
       .ensure_supported(hdrs.sse_alg, &hdrs.sse_kms_key_id)?;
     let upload_id = self.alloc_upload_id().await?;
     let (eff_kms_key_id, sse_env) = if !hdrs.sse_alg.is_none() {
-      let (_, eff_id, env) = self.sse_provider.borrow().generate_and_wrap_dek(
-        res.resource_id,
-        hdrs.sse_alg,
-        &hdrs.sse_kms_key_id,
-        SseEnvScope::MultipartUpload { key, upload_id },
-      )?;
+      let preferred_kek_id = self.effective_kek_id(session.tenant_id, res.default_kek_id);
+      let (_, eff_id, env) = self
+        .sse_provider
+        .borrow()
+        .generate_and_wrap_dek_for_tenant(
+          res.tenant_id,
+          preferred_kek_id,
+          res.resource_id,
+          hdrs.sse_alg,
+          &hdrs.sse_kms_key_id,
+          SseEnvScope::MultipartUpload { key, upload_id },
+        )?;
       (eff_id, env)
     } else {
       (String::new(), Vec::new())
@@ -529,7 +537,8 @@ impl<
         ));
       }
       if !up.sse.sse_alg().is_none() {
-        let dek = self.sse_provider.borrow().unwrap_dek(
+        let dek = self.sse_provider.borrow().unwrap_dek_for_tenant(
+          res.tenant_id,
           bucket_id,
           up.sse.sse_alg(),
           up.sse.kms_key_id(),
@@ -571,7 +580,13 @@ impl<
           kms_key_id: up.sse.kms_key_id(),
           content_type: &up.content_type,
           max_body_len,
-          quota: None,
+          quota: Some(StreamQuotaCtx {
+            session,
+            res: &res,
+            versioning: BucketVersioningState::Unversioned,
+            key,
+            known_prev: None,
+          }),
         },
         payload,
       )
@@ -582,6 +597,7 @@ impl<
       blob_coord,
       new_ok,
       _intent_guard,
+      _part_quota_guard,
       crc,
       size_byte,
       stored_byte,
@@ -595,12 +611,13 @@ impl<
         stored_size,
         etag,
         checksum,
-        ..
+        quota_guard,
       } => (
         data,
         None,
         None,
         None,
+        quota_guard,
         crc32c,
         plain_size,
         stored_size,
@@ -615,6 +632,7 @@ impl<
         stored_size,
         etag,
         checksum,
+        quota_guard,
         intent_guard,
         ..
       } => (
@@ -622,6 +640,7 @@ impl<
         Some(coord),
         Some(obj_key),
         Some(intent_guard),
+        quota_guard,
         crc32c,
         plain_size,
         stored_size,
@@ -656,117 +675,5 @@ impl<
       up.sse.sse_c_alg(),
       up.sse.sse_c_key_md5(),
     ))
-  }
-
-  /// `DELETE /{bucket}/{key}?uploadId={id}` — aborts an active multipart upload and deletes part blobs.
-  pub async fn abort_multipart_upload(
-    &self,
-    session: &AuthSession,
-    bucket: &str,
-    key: &str,
-    upload_id_raw: &str,
-  ) -> S3Result<Response> {
-    validate_object_key(key)?;
-    let upload_id = parse_upload_id(upload_id_raw)?;
-    let res = retry_s3_kv(8, || async {
-      self
-        .authorize_object(
-          session,
-          bucket,
-          key,
-          "s3:AbortMultipartUpload",
-          CapMask::from_raw(CAP_S3_WRITE),
-        )
-        .await
-    })
-    .await?;
-    let bucket_id = res.resource_id;
-    let kv = self.plane.store();
-    let lock_key = bucket_lifecycle_lock_key(bucket_id);
-    let ukey = mp_upload_key(bucket_id, upload_id);
-    let idx_key = mp_upload_index_key(bucket_id, key, upload_id);
-
-    let cleanup_key = cleanup_upload_key(bucket_id, upload_id);
-    let mut committed = false;
-    for attempt in 0..32_usize {
-      let mut txn = match begin_locked_txn(kv, &[lock_key.as_slice()], &[ukey.as_slice()]).await {
-        Ok(t) => t,
-        Err(err) if err.is_retryable() && attempt < 31 => {
-          jitter_backoff_sleep(attempt).await;
-          continue;
-        }
-        Err(err) => return Err(err),
-      };
-      if let Err(err) = self.check_locked_bucket(session, &res).await {
-        should_retry_after_rollback(txn, err, attempt, 32).await?;
-        continue;
-      }
-      let latest = match txn.get(&ukey, None).await {
-        Ok(val) => val,
-        Err(err) => {
-          should_retry_after_rollback(txn, err.into(), attempt, 32).await?;
-          continue;
-        }
-      };
-      let Some(raw) = latest else {
-        let _ = txn.rollback().await;
-        return Err(S3Error::new(
-          S3ErrCode::NoSuchUpload,
-          "multipart upload does not exist",
-        ));
-      };
-      let rec: MultipartUploadRecord = icode::decode(&raw)
-        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartUploadRecord"))?;
-      if rec.key != key {
-        let _ = txn.rollback().await;
-        return Err(S3Error::new(
-          S3ErrCode::NoSuchUpload,
-          "uploadId does not match object key",
-        ));
-      }
-      let mut fence_li = Vec::new();
-      push_unique_fence(kv, &mut fence_li, &ukey)?;
-      push_unique_fence(kv, &mut fence_li, &idx_key)?;
-      push_unique_fence(kv, &mut fence_li, &cleanup_key)?;
-      txn.delete(ukey.clone())?;
-      txn.delete(idx_key.clone())?;
-      txn.put(cleanup_key.clone(), Vec::new())?;
-      match txn.commit(&fence_li, None).await {
-        Ok(_) => {
-          committed = true;
-          break;
-        }
-        Err(err) if is_retryable_kv_err(&err) && attempt < 31 => {
-          jitter_backoff_sleep(attempt).await;
-        }
-        Err(err) => return Err(err.into()),
-      }
-    }
-    if !committed {
-      return Err(S3Error::retryable_unavailable(
-        "concurrent abort multipart conflict",
-      ));
-    }
-
-    match self
-      .drain_multipart_parts_in_batches(bucket_id, upload_id)
-      .await
-    {
-      Ok(()) => {
-        if let Err(err) = self.delete_cleanup_marker(&cleanup_key).await {
-          log::warn!(
-            "deferred cleanup marker deletion for aborted upload {upload_id}: {}",
-            err.message()
-          );
-        }
-      }
-      Err(err) => {
-        log::warn!(
-          "post-abort part drain failed for upload {upload_id}, marker retained: {}",
-          err.message()
-        );
-      }
-    }
-    Ok(Response::new(StatusCode::NO_CONTENT))
   }
 }

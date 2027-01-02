@@ -4,10 +4,8 @@ use core::{pin::pin, time::Duration};
 
 use anydb_base::now_ms;
 use anydb_obj_s3::{
-  ObjectCurrentRecord, ObjectVersionRecord, PackBackRefRecord, PackCatalogRecord,
-  key::{
-    object_current_key, object_version_key, pack_backref_key, pack_catalog_key, pack_catalog_range,
-  },
+  ObjectCurrentRecord, ObjectVersionRecord, PackCatalogRecord,
+  key::{object_current_key, object_version_key, pack_catalog_key, pack_catalog_range},
 };
 use anydb_spi_kv::{CdcSource, KeyRange, KvErr, KvStore, KvTxn, ShardFence};
 use anydb_spi_obj::{
@@ -65,11 +63,20 @@ where
   S: S3UsageSink + 'static,
   L: S3QuotaLeaseSpi + 'static,
 {
-  async fn delete_uncommitted_pack_volume(&self, pack_key: &ObjKey, pack_id: u64) {
-    if let Err(err) = self.obj.delete(pack_key, DeleteCond::any()).await
-      && !matches!(err, ObjErr::NotFound)
+  async fn delete_uncommitted_pack_volume(&self, pack_key: &ObjKey, pack_id: u64) -> bool {
+    if self.active_pack_reader_cnt(pack_id) > 0 {
+      return false;
+    }
+    match self
+      .obj
+      .delete_empty_pack(pack_key, DeleteCond::any())
+      .await
     {
-      log::warn!("s3 failed removing uncommitted compacted pack {pack_id}: {err}");
+      Ok(_) | Err(ObjErr::NotFound) => true,
+      Err(err) => {
+        log::warn!("s3 failed removing uncommitted compacted pack {pack_id}: {err}");
+        false
+      }
     }
   }
 
@@ -85,7 +92,9 @@ where
       .await
     {
       Ok(Some(tombstone_generation)) => {
-        self.delete_uncommitted_pack_volume(pack_key, pack_id).await;
+        if !self.delete_uncommitted_pack_volume(pack_key, pack_id).await {
+          return;
+        }
         if let Err(err) = self
           .delete_compact_target(old_pack_id, pack_id, tombstone_generation)
           .await
@@ -537,17 +546,6 @@ where
               continue;
             }
             batch_live.insert(blob_id, u64::from(needle.len));
-            let old_back = pack_backref_key(bucket_id, old_pack_id, blob_id);
-            if let Some(back_raw) = txn.get(&old_back, None).await? {
-              let mut back: PackBackRefRecord = icode::decode(&back_raw)
-                .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt PackBackRefRecord"))?;
-              back.pack_id = new_pack_id;
-              let new_back = pack_backref_key(bucket_id, new_pack_id, blob_id);
-              push_unique_fence(kv, &mut fence_li, &old_back)?;
-              txn.delete(old_back)?;
-              push_unique_fence(kv, &mut fence_li, &new_back)?;
-              txn.put(new_back, icode::encode(&back))?;
-            }
             let new_ref = pack_obj_ref_key(new_pack_id, blob_id, bucket_id, version_seq, &key);
             push_unique_fence(kv, &mut fence_li, &new_ref)?;
             txn.put(new_ref, pair.val.clone())?;
@@ -694,6 +692,7 @@ where
             break;
           }
           Err(KvErr::Conflict | KvErr::KeyLocked) => continue,
+          Err(KvErr::Undetermined) => return Err(KvErr::Undetermined.into()),
           Err(err) => {
             if !any_batch_committed {
               self

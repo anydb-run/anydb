@@ -580,9 +580,9 @@ pub(crate) async fn authenticate_sigv4_stream_or_anon<G, S: KvStore + CdcSource 
   )))
 }
 
-const SCOPED_WIRE_MAGIC: [u8; 4] = *b"STS2";
-const SCOPED_TOKEN_TAG: &str = "STS2";
-const SCOPED_TOKEN_DOMAIN: &[u8] = b"anydb-s3-sts2-scope-v1";
+const SCOPED_WIRE_MAGIC: [u8; 4] = *b"STS3";
+const SCOPED_TOKEN_TAG: &str = "STS3";
+const SCOPED_TOKEN_DOMAIN: &[u8] = b"anydb-s3-sts3-scope-v1";
 const MAX_SCOPED_TTL_SECS: u64 = 604_800;
 
 fn invalid_argument(msg: &str) -> S3Error {
@@ -713,7 +713,7 @@ pub async fn provision_s3_scoped_credential<S: KvStore + Clone>(
     ));
   }
   let cred_id = debug_cold_pin(|| plane.alloc_global(b"credential_id")).await?;
-  let access_key = encode_s3_access_key_u64(caller.tenant_id, cred_id)?;
+  let access_key = encode_s3_access_key_u64(caller.tenant_id, cred_id);
   let now = now_ms();
   let expires_ms = now.saturating_add(req.ttl_secs.saturating_mul(1000));
   let mac = scoped_token_mac(&ScopedTokenInput {

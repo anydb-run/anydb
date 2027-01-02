@@ -22,12 +22,12 @@ use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_obj_s3::{
   ObjectCurrentRecord, PackCatalogRecord,
-  key::{object_current_key, pack_backref_key, pack_catalog_key},
+  key::{object_current_key, pack_catalog_key, pack_obj_ref_bucket_blob_range},
 };
 use anydb_s3_gateway::{
   PackSubmitResult, S3ErrCode, S3GatewayCfg, S3Store, bind_s3_gateway, checksum::SseKeyProvider,
 };
-use anydb_spi_kv::KvStore;
+use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_obj::{
   DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
   ObjStreamStore, PackSealResult, PackWriteItem, PackedNeedleRef, PutCond, RangeSpec, StreamGetReq,
@@ -668,17 +668,14 @@ async fn os2_02_pack_copy_object_vs_compaction_race() {
   let copied_bref = copied.blob_ref.expect("copied bref");
   assert!(copied_bref.packed);
   assert_eq!(copied_bref.pack_id, new_pack);
+  let (s_ref, e_ref) = pack_obj_ref_bucket_blob_range(new_pack, copied_bref.blob_id, dst_bid);
   assert!(
-    h.kv
-      .get(
-        &pack_backref_key(dst_bid, new_pack, copied_bref.blob_id),
-        None,
-        None
-      )
+    !h.kv
+      .scan(&KeyRange::forward(s_ref, e_ref, 8), None, None)
       .await
       .expect("kv")
-      .is_some(),
-    "PackBackRef must point to new_pack"
+      .is_empty(),
+    "PackObjRef must point to new_pack"
   );
   let new_cat = load_catalog(&h.kv, new_pack).await.expect("new catalog");
   assert_eq!(new_cat.live_byte, 20 * 1024);

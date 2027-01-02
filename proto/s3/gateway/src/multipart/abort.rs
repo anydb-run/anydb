@@ -1,0 +1,139 @@
+//! S3 `AbortMultipartUpload` handler (`DELETE /{bucket}/{key}?uploadId={id}`).
+
+use anydb_obj_s3::key::cleanup_upload_key;
+use anydb_spi_kv::{CdcSource, KvStore};
+use anydb_spi_obj::{ObjStore, ObjStreamStore};
+use anydb_spi_tenant::{AuthSession, CapMask};
+use hio::srv::{Response, StatusCode};
+
+use crate::{
+  auth::CAP_S3_WRITE,
+  epoch_alloc::{begin_locked_txn, jitter_backoff_sleep, should_retry_after_rollback},
+  error::{S3ErrCode, S3Error, S3Result, is_retryable_kv_err, retry_s3_kv},
+  meta::{
+    MultipartUploadRecord, S3Store, bucket_lifecycle_lock_key, mp_upload_index_key, mp_upload_key,
+    parse_upload_id, push_unique_fence,
+  },
+  object::validate_object_key,
+  usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
+};
+
+impl<
+  B: KvStore + CdcSource + Clone + 'static,
+  O: ObjStore + ObjStreamStore + Clone + 'static,
+  S: S3UsageSink + 'static,
+  L: S3QuotaLeaseSpi + 'static,
+> S3Store<B, O, S, L>
+{
+  /// `DELETE /{bucket}/{key}?uploadId={id}` — aborts an active multipart upload and deletes part blobs.
+  pub async fn abort_multipart_upload(
+    &self,
+    session: &AuthSession,
+    bucket: &str,
+    key: &str,
+    upload_id_raw: &str,
+  ) -> S3Result<Response> {
+    validate_object_key(key)?;
+    let upload_id = parse_upload_id(upload_id_raw)?;
+    let res = retry_s3_kv(8, || async {
+      self
+        .authorize_object(
+          session,
+          bucket,
+          key,
+          "s3:AbortMultipartUpload",
+          CapMask::from_raw(CAP_S3_WRITE),
+        )
+        .await
+    })
+    .await?;
+    let bucket_id = res.resource_id;
+    let kv = self.plane.store();
+    let lock_key = bucket_lifecycle_lock_key(bucket_id);
+    let ukey = mp_upload_key(bucket_id, upload_id);
+    let idx_key = mp_upload_index_key(bucket_id, key, upload_id);
+
+    let cleanup_key = cleanup_upload_key(bucket_id, upload_id);
+    let mut committed = false;
+    for attempt in 0..32_usize {
+      let mut txn = match begin_locked_txn(kv, &[lock_key.as_slice()], &[ukey.as_slice()]).await {
+        Ok(t) => t,
+        Err(err) if err.is_retryable() && attempt < 31 => {
+          jitter_backoff_sleep(attempt).await;
+          continue;
+        }
+        Err(err) => return Err(err),
+      };
+      if let Err(err) = self.check_locked_bucket(session, &res).await {
+        should_retry_after_rollback(txn, err, attempt, 32).await?;
+        continue;
+      }
+      let latest = match txn.get(&ukey, None).await {
+        Ok(val) => val,
+        Err(err) => {
+          should_retry_after_rollback(txn, err.into(), attempt, 32).await?;
+          continue;
+        }
+      };
+      let Some(raw) = latest else {
+        let _ = txn.rollback().await;
+        return Err(S3Error::new(
+          S3ErrCode::NoSuchUpload,
+          "multipart upload does not exist",
+        ));
+      };
+      let rec: MultipartUploadRecord = icode::decode(&raw)
+        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartUploadRecord"))?;
+      if rec.key != key {
+        let _ = txn.rollback().await;
+        return Err(S3Error::new(
+          S3ErrCode::NoSuchUpload,
+          "uploadId does not match object key",
+        ));
+      }
+      let mut fence_li = Vec::new();
+      push_unique_fence(kv, &mut fence_li, &ukey)?;
+      push_unique_fence(kv, &mut fence_li, &idx_key)?;
+      push_unique_fence(kv, &mut fence_li, &cleanup_key)?;
+      txn.delete(ukey.clone())?;
+      txn.delete(idx_key.clone())?;
+      txn.put(cleanup_key.clone(), Vec::new())?;
+      match txn.commit(&fence_li, None).await {
+        Ok(_) => {
+          committed = true;
+          break;
+        }
+        Err(err) if is_retryable_kv_err(&err) && attempt < 31 => {
+          jitter_backoff_sleep(attempt).await;
+        }
+        Err(err) => return Err(err.into()),
+      }
+    }
+    if !committed {
+      return Err(S3Error::retryable_unavailable(
+        "concurrent abort multipart conflict",
+      ));
+    }
+
+    match self
+      .drain_multipart_parts_in_batches(bucket_id, upload_id)
+      .await
+    {
+      Ok(()) => {
+        if let Err(err) = self.delete_cleanup_marker(&cleanup_key).await {
+          log::warn!(
+            "deferred cleanup marker deletion for aborted upload {upload_id}: {}",
+            err.message()
+          );
+        }
+      }
+      Err(err) => {
+        log::warn!(
+          "post-abort part drain failed for upload {upload_id}, marker retained: {}",
+          err.message()
+        );
+      }
+    }
+    Ok(Response::new(StatusCode::NO_CONTENT))
+  }
+}

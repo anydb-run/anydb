@@ -36,6 +36,7 @@ use crate::{
   object_copy::parse_copy_source,
   pack_ops::decode_packed_intent_pair,
   ssec_copy::ReencryptSourceReq,
+  usage_ops::PartQuotaReq,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   writer_lifecycle::WriterLifecycleTracker,
   xml_version::render_copy_part_result,
@@ -95,13 +96,10 @@ pub struct WriteIntentRecord {
   /// Identity of the writer that registered the intent.
   pub writer_id: u64,
   /// Write-intent key of the publication blob paired with a retired or replaced target.
-  #[icode(default)]
   pub paired_key: Vec<u8>,
   /// KV key of the live row referencing `coord` (`BlobEntry` row or part row).
-  #[icode(default)]
   pub ref_key: Vec<u8>,
   /// Registration timestamp in epoch ms.
-  #[icode(default)]
   pub created_ms: u64,
 }
 
@@ -404,7 +402,8 @@ impl<
         "SSE-C headers cannot be added to an unencrypted multipart upload",
       ));
     } else if !up.sse.sse_alg().is_none() {
-      let dek = self.sse_provider.borrow().unwrap_dek(
+      let dek = self.sse_provider.borrow().unwrap_dek_for_tenant(
+        dst_res.tenant_id,
         dst_bucket_id,
         up.sse.sse_alg(),
         up.sse.kms_key_id(),
@@ -420,6 +419,7 @@ impl<
     };
 
     let src_cipher = self.resolve_read_cipher(
+      src_res.tenant_id,
       src_res.resource_id,
       &src_key,
       &src_cur,
@@ -435,6 +435,16 @@ impl<
       Some((start, end)) => end - start + 1,
       None => src_cur.size_byte,
     };
+    let _part_quota_guard = self
+      .reserve_part_write_quota(PartQuotaReq {
+        session,
+        res: &dst_res,
+        key: dst_key,
+        upload_id,
+        part_number,
+        new_part_size: size_byte,
+      })
+      .await?;
     let dst_aad = dst_enc_key.as_ref().map(|_| {
       sse_part_aad(
         dst_bucket_id,
@@ -573,7 +583,22 @@ impl<
   /// Whether a live KV row still names the intent's blob.
   async fn blob_referenced(&self, rec: &WriteIntentRecord) -> S3Result<bool> {
     if rec.ref_key.is_empty() {
-      return Ok(false);
+      if rec.state == WriteIntentState::Revoked
+        && rec.target == WriteIntentTarget::RetiredBlob
+        && rec.paired_key.is_empty()
+      {
+        return Ok(false);
+      }
+      log::warn!(
+        "s3 write intent missing ref_key (target={:?}, state={:?}, ver={})",
+        rec.target,
+        rec.state,
+        rec.coord.ver
+      );
+      return Err(S3Error::new(
+        S3ErrCode::InternalError,
+        "write intent missing required ref_key",
+      ));
     }
     let Some(raw) = self.plane.store().get(&rec.ref_key, None, None).await? else {
       return Ok(false);
@@ -671,8 +696,9 @@ impl<
       return Ok(false);
     };
     Ok(
-      icode::decode::<WriteIntentRecord>(&raw)
-        .is_ok_and(|paired| !matches!(paired.state, WriteIntentState::Revoked)),
+      icode::decode::<WriteIntentRecord>(&raw).map_or(true, |paired| {
+        !matches!(paired.state, WriteIntentState::Revoked)
+      }),
     )
   }
 
@@ -682,12 +708,25 @@ impl<
       return Ok(false);
     };
     let Ok(rec) = icode::decode::<WriteIntentRecord>(&cur.val) else {
-      log::warn!("s3 discarding corrupt write intent row");
-      return delete_intent_version(kv, key, cur.version).await;
+      log::warn!("s3 preserving corrupt write intent row");
+      return Err(S3Error::new(
+        S3ErrCode::InternalError,
+        "corrupt write intent record",
+      ));
     };
     if write_intent_key(&rec.coord) != key {
-      log::warn!("s3 discarding miskeyed write intent row");
-      return delete_intent_version(kv, key, cur.version).await;
+      log::warn!("s3 preserving miskeyed write intent row");
+      return Err(S3Error::new(
+        S3ErrCode::InternalError,
+        "miskeyed write intent record",
+      ));
+    }
+    if rec.state != WriteIntentState::Revoked && rec.ref_key.is_empty() {
+      log::warn!("s3 preserving write intent missing ref_key");
+      return Err(S3Error::new(
+        S3ErrCode::InternalError,
+        "write intent missing required ref_key",
+      ));
     }
     match rec.state {
       WriteIntentState::Revoked => self.finish_revoked_intent(key, &rec, cur.version).await,

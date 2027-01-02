@@ -153,6 +153,30 @@ impl<
 
       let mut copy_dedup_bytes = 0_u64;
       if !spec.needs_reencrypt
+        && let Some(manifest) = state.src_ex_opt.as_ref().and_then(|e| e.part_manifest())
+      {
+        match self
+          .ref_copy_manifest_in_txn(&mut txn, &mut fence_li, manifest)
+          .await
+        {
+          Ok(Some(blob_bytes)) => copy_dedup_bytes = blob_bytes,
+          Ok(None) => {
+            let _ = txn.rollback().await;
+            if attempt < 31 {
+              reload_src = true;
+              continue;
+            }
+            return Err(S3Error::new(
+              S3ErrCode::NoSuchKey,
+              "source multipart blob missing",
+            ));
+          }
+          Err(err) => {
+            should_retry_after_rollback(txn, err, attempt, 32).await?;
+            continue;
+          }
+        }
+      } else if !spec.needs_reencrypt
         && let Some(bref) = &state.src_cur.blob_ref
       {
         match self
@@ -179,7 +203,7 @@ impl<
       }
 
       let mut dst_extra = if spec.replace_meta {
-        ObjectExtraMeta {
+        let mut ex = ObjectExtraMeta {
           content_type: spec.dst_hdrs.content_type.clone(),
           opt: ObjectExtraMeta::build_opt(
             ObjectUserAttrs {
@@ -196,9 +220,19 @@ impl<
             ObjectLockMeta::default(),
           ),
           ..ObjectExtraMeta::default()
+        };
+        if !spec.needs_reencrypt
+          && let Some(manifest) = state.src_ex_opt.as_ref().and_then(|e| e.part_manifest())
+        {
+          ex.set_part_manifest(Some(manifest.clone()));
         }
+        ex
       } else if let Some(ex) = state.src_ex_opt.as_ref() {
-        ex.clone()
+        let mut cloned = ex.clone();
+        if spec.needs_reencrypt {
+          cloned.set_part_manifest(None);
+        }
+        cloned
       } else {
         ObjectExtraMeta {
           content_type: String::from("application/octet-stream"),
@@ -266,6 +300,7 @@ impl<
             blob_ref,
             new_blob_entry: new_blob_for_write,
             extra_rec: dst_extra,
+            preferred_kek_id: spec.dst_res.default_kek_id,
             sse_dek: spec.dst_sse_dek,
             prev_cur: prev_dst.as_ref(),
             write_cur_cond: WriteCond::None,

@@ -27,7 +27,6 @@ use crate::{
   object::{check_read_preconditions, validate_object_key},
   object_version::{WriteObjectOutcome, extract_put_headers},
   pack_ops::PackedCopyReq,
-  ssec_copy::CopyPlainSource,
   usage_ops::{WriteQuotaReq, WriteUsageCommit},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml::render_copy_object,
@@ -179,6 +178,7 @@ impl<
       .await?;
 
     let src_cipher = self.resolve_read_cipher(
+      src_res.tenant_id,
       src_res.resource_id,
       &src_key,
       &src_cur,
@@ -219,28 +219,15 @@ impl<
         sse_c_key_md5,
         intent_guard,
       ) = if needs_reencrypt {
-        let mut source = if src_cur.blob_ref.as_ref().is_some_and(|b| b.packed) {
-          let plain = self
-            .read_packed_plain_for_copy(
-              &src_cur,
-              src_ex_opt.as_ref(),
-              src_res.resource_id,
-              &src_key,
-              src_cipher.as_ref(),
-            )
-            .await?;
-          CopyPlainSource::Inline(plain)
-        } else {
-          self
-            .prepare_reencrypt_source(
-              src_res.resource_id,
-              &src_key,
-              &src_cur,
-              src_ex_opt.as_ref(),
-              src_cipher,
-            )
-            .await?
-        };
+        let mut source = self
+          .prepare_reencrypt_source(
+            src_res.resource_id,
+            &src_key,
+            &src_cur,
+            src_ex_opt.as_ref(),
+            src_cipher,
+          )
+          .await?;
         let p_size = src_cur.size_byte;
         let dst_stored_len = if dst_cipher.is_some() {
           chunked_sealed_total_len(p_size, SSEC_CHUNK_BYTE as u32)?

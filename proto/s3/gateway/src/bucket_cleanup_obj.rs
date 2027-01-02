@@ -4,7 +4,7 @@ use core::cell::Cell;
 
 use anydb_base::hio_ctrl::cas_backoff_wait_ns;
 use anydb_obj_s3::{
-  ObjectCurrentRecord, ObjectVersionRecord,
+  ObjectCurrentRecord, ObjectVersionRecord, Placement,
   key::{ObjKey as S3MetaKey, bucket_object_range, decode_obj_key},
 };
 use anydb_spi_kv::{CdcSource, KeyRange, KvErr, KvStore, KvTxn};
@@ -15,9 +15,9 @@ use crate::{
   bucket_cleanup::{DELETE_BATCH_LIMIT, consume_page_budget, has_page_budget},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    FenceSet, ObjStatDelta, ObjectExtraMeta, ObjectVersionMeta, OrphanBlob, S3Store,
-    WriteIntentRecord, WriteIntentState, WriteIntentTarget, extra_meta_bucket_range,
-    object_version_bucket_range, object_version_range, version_meta_bucket_range, write_intent_key,
+    FenceSet, ObjStatDelta, ObjectExtraMeta, ObjectVersionMeta, OrphanBlob, PartManifest, S3Store,
+    WriteIntentRecord, WriteIntentState, WriteIntentTarget, object_version_bucket_range,
+    object_version_range, version_meta_bucket_range, write_intent_key,
   },
   multipart_copy::coord_from_obj_key,
   object_version::enforce_delete_lock,
@@ -32,14 +32,12 @@ type CleanupPrepResult = S3Result<Option<(FenceSet, Vec<OrphanBlobItem>, ObjStat
 #[derive(Debug, Clone, Copy)]
 enum LockScanKind {
   ObjectCurrent,
-  ExtraMeta,
   VersionMeta,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum RetiredLockStage {
   ObjectCurrent(Vec<u8>),
-  ExtraMeta(Vec<u8>),
   VersionMeta(Vec<u8>),
   Verified,
 }
@@ -102,14 +100,13 @@ impl<
           LockScanKind::ObjectCurrent => {
             let cur: ObjectCurrentRecord = icode::decode(&pair.val)
               .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))?;
-            if (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0 {
-              let ex: ObjectExtraMeta = icode::decode(&cur.http_meta_raw)
-                .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?;
-              enforce_delete_lock(false, Some(&ex), now)?;
+            if (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) == 0 {
+              return Err(S3Error::new(
+                S3ErrCode::InternalError,
+                "ObjectCurrentRecord missing inline ObjectExtraMeta flag",
+              ));
             }
-          }
-          LockScanKind::ExtraMeta => {
-            let ex: ObjectExtraMeta = icode::decode(&pair.val)
+            let ex: ObjectExtraMeta = icode::decode(&cur.http_meta_raw)
               .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?;
             enforce_delete_lock(false, Some(&ex), now)?;
           }
@@ -141,7 +138,6 @@ impl<
   ) -> S3Result<bool> {
     let now = now_ms();
     let (cur_base, cur_end) = bucket_object_range(bucket_id);
-    let (ex_base, ex_end) = extra_meta_bucket_range(bucket_id);
     let (vm_base, vm_end) = version_meta_bucket_range(bucket_id);
     let mut stage = {
       let guard = self.retired_lock_state.borrow();
@@ -170,7 +166,7 @@ impl<
         });
         return Ok(false);
       }
-      stage = RetiredLockStage::ExtraMeta(ex_base);
+      stage = RetiredLockStage::VersionMeta(vm_base);
     }
     let vm_start = match stage {
       RetiredLockStage::Verified => return Ok(true),
@@ -179,28 +175,6 @@ impl<
           S3ErrCode::InternalError,
           "unexpected retired lock stage",
         ));
-      }
-      RetiredLockStage::ExtraMeta(start) => {
-        if let Some(next) = self
-          .scan_lock_range(
-            start,
-            LockScanSpec {
-              end: ex_end,
-              should_stop,
-              rem_pages,
-              kind: LockScanKind::ExtraMeta,
-              now,
-            },
-          )
-          .await?
-        {
-          *self.retired_lock_state.borrow_mut() = Some(RetiredLockCheck {
-            bucket_id,
-            stage: RetiredLockStage::ExtraMeta(next),
-          });
-          return Ok(false);
-        }
-        vm_base
       }
       RetiredLockStage::VersionMeta(start) => start,
     };
@@ -297,7 +271,7 @@ impl<
           if should_stop() {
             return Ok(None);
           }
-          let (blob_ref, ctx_key, ctx_seq) = if is_version {
+          let (blob_ref, manifest_opt, ctx_key, ctx_seq) = if is_version {
             let ver: ObjectVersionRecord = icode::decode(&pair.val)
               .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionRecord"))?;
             let (key, seq) = match decode_obj_key(&pair.key) {
@@ -309,11 +283,28 @@ impl<
                 ));
               }
             };
-            (ver.blob_ref, key, seq)
+            let manifest_opt = (ver.blob_ref.is_none()
+              && ver.placement == Placement::Strip
+              && !ver.http_meta_raw.is_empty())
+            .then(|| icode::decode::<PartManifest>(&ver.http_meta_raw))
+            .transpose()
+            .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt PartManifest"))?;
+            (ver.blob_ref, manifest_opt, key, seq)
           } else {
             let cur: ObjectCurrentRecord = icode::decode(&pair.val)
               .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))?;
-            if cur.blob_ref.is_some() {
+            let cur_manifest = if (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0
+              && cur.blob_ref.is_none()
+              && cur.placement == Placement::Strip
+            {
+              icode::decode::<ObjectExtraMeta>(&cur.http_meta_raw)
+                .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?
+                .part_manifest()
+                .cloned()
+            } else {
+              None
+            };
+            if cur.blob_ref.is_some() || cur_manifest.is_some() {
               let S3MetaKey::ObjectCurrent { key: obj_key, .. } = decode_obj_key(&pair.key)
                 .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrent key"))?
               else {
@@ -328,25 +319,26 @@ impl<
                 .await?
                 .is_empty()
               {
-                (cur.blob_ref, obj_key, cur.version_seq)
+                (cur.blob_ref, cur_manifest, obj_key, cur.version_seq)
               } else {
-                (None, String::new(), 0)
+                (None, None, String::new(), 0)
               }
             } else {
-              (None, String::new(), 0)
+              (None, None, String::new(), 0)
             }
           };
           let version_ctx = (!ctx_key.is_empty()).then_some((bucket_id, ctx_key.as_str(), ctx_seq));
-          let (orphan, dec_delta) = self
-            .dec_blob_ref_for_version_in_txn(
+          let (orphans, dec_delta) = self
+            .dec_object_blobs_in_txn(
               &mut txn,
               &mut fence_li,
               blob_ref.as_ref(),
+              manifest_opt.as_ref(),
               version_ctx,
             )
             .await?;
           stat_delta.merge(dec_delta);
-          if let Some(blob) = orphan {
+          for blob in orphans {
             let ikey = if let Some(coord) = coord_from_obj_key(blob.obj_key()) {
               let ikey = write_intent_key(&coord);
               let rec = WriteIntentRecord {

@@ -1,15 +1,14 @@
 //! Gateway-side `b'o'` keyspace re-exports and HTTP/KV helper functions.
 
 pub use anydb_obj_s3::key::{
-  OBJ_BUCKET_CFG, OBJ_CORS_ROUTE, OBJ_EXTRA_META, OBJ_MP_PART, OBJ_VERSION_LIST, OBJ_VERSION_META,
-  blob_entry_key, bucket_cfg_key, bucket_cfg_range, bucket_lifecycle_lock_key,
-  cors_route_bucket_range, cors_route_key, decode_cors_route_tenant, decode_mp_part_num,
-  decode_mp_upload_index_key, decode_pack_obj_ref_key, decode_version_list_key,
-  decode_version_list_parts, extra_meta_bucket_range, extra_meta_key, mp_part_bucket_range,
-  mp_part_key, mp_part_range, mp_upload_bucket_range, mp_upload_index_bucket_range,
-  mp_upload_index_key, mp_upload_index_key_end, mp_upload_index_prefix_bounds, mp_upload_key,
-  notify_route_key, object_version_bucket_range, object_version_range, pack_backref_bucket_range,
-  pack_obj_ref_bucket_blob_range, pack_obj_ref_key, pack_obj_ref_pack_range,
+  OBJ_BUCKET_CFG, OBJ_CORS_ROUTE, OBJ_MP_PART, OBJ_VERSION_LIST, OBJ_VERSION_META, blob_entry_key,
+  bucket_cfg_key, bucket_cfg_range, bucket_lifecycle_lock_key, cors_route_bucket_range,
+  cors_route_key, decode_cors_route_tenant, decode_mp_part_num, decode_mp_upload_index_key,
+  decode_pack_obj_ref_key, decode_version_list_key, decode_version_list_parts,
+  mp_part_bucket_range, mp_part_key, mp_part_range, mp_upload_bucket_range,
+  mp_upload_index_bucket_range, mp_upload_index_key, mp_upload_index_key_end,
+  mp_upload_index_prefix_bounds, mp_upload_key, notify_route_key, object_version_bucket_range,
+  object_version_range, pack_obj_ref_bucket_blob_range, pack_obj_ref_key, pack_obj_ref_pack_range,
   quota_lease_bucket_range, version_list_bucket_range, version_list_key, version_list_object_range,
   version_list_prefix_bounds, version_meta_bucket_range, version_meta_key,
 };

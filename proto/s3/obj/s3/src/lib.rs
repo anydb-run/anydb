@@ -10,10 +10,10 @@ mod notify;
 
 pub use anydb_spi_obj::S3BucketAdapter;
 pub use error::{Error, Result};
-pub use key::{OBJ_PACK_CATALOG, pack_backref_pack_range, pack_catalog_key, pack_catalog_range};
+pub use key::{OBJ_PACK_CATALOG, pack_catalog_key, pack_catalog_range};
 pub use model::{
   BlobRef, BucketRecord, INLINE_MAX_BYTE, ObjectCurrentRecord, ObjectVersionRecord, PACK_MAX_BYTE,
-  PackBackRefRecord, PackCatalogRecord, Placement, placement_for,
+  PackCatalogRecord, Placement, placement_for,
 };
 pub use notify::{
   BucketEventReq, BucketNotifyDecl, BucketNotifyDeclConfig, BucketRegisterCtx,
@@ -22,6 +22,6 @@ pub use notify::{
   EVENT_OBJECT_CREATED_COMPLETE_MULTIPART, EVENT_OBJECT_CREATED_COPY, EVENT_OBJECT_CREATED_POST,
   EVENT_OBJECT_CREATED_PUT, EVENT_OBJECT_REMOVED, EVENT_OBJECT_REMOVED_DELETE,
   EVENT_OBJECT_REMOVED_DELETE_MARKER_CREATED, NotifyTargetKind, S3_LITERAL_RULE_PREFIX,
-  S3KeyFilter, encode_s3_literal_pattern, ensure_bucket_resource, lookup_bucket_resource,
-  stage_bucket_event, unregister_bucket_rules,
+  S3KeyFilter, S3ObjectEventV2, encode_s3_literal_pattern, ensure_bucket_resource,
+  lookup_bucket_resource, stage_bucket_event, unregister_bucket_rules,
 };

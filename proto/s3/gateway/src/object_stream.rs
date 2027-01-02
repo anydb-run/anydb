@@ -31,7 +31,7 @@ use crate::{
   sha256_stream::PayloadDigestAcc,
   sigv4_chunked::ReqPayloadStream,
   ssec_mp::StreamMpWriteReq,
-  usage_ops::WriteQuotaReq,
+  usage_ops::{PartQuotaReq, WriteQuotaReq},
   usage_quota::{QuotaReservation, S3QuotaLeaseSpi, S3UsageSink},
 };
 
@@ -210,6 +210,7 @@ impl<
 
   pub(crate) fn resolve_read_cipher(
     &self,
+    tenant_id: u64,
     bucket_id: u64,
     key: &str,
     cur: &ObjectCurrentRecord,
@@ -226,20 +227,26 @@ impl<
     };
     match ex.map(|e| &e.sse) {
       Some(SseMeta::Aes256 { env }) => {
-        let dek =
-          self
-            .sse_provider
-            .borrow()
-            .unwrap_dek(bucket_id, SseAlg::Aes256, "", scope, env)?;
+        let dek = self.sse_provider.borrow().unwrap_dek_for_tenant(
+          tenant_id,
+          bucket_id,
+          SseAlg::Aes256,
+          "",
+          scope,
+          env,
+        )?;
         let aad = sse_object_aad(bucket_id, key, SseAlg::Aes256, "");
         Ok(Some((*dek.as_bytes(), aad)))
       }
       Some(SseMeta::AwsKms { key_id, env }) => {
-        let dek =
-          self
-            .sse_provider
-            .borrow()
-            .unwrap_dek(bucket_id, SseAlg::AwsKms, key_id, scope, env)?;
+        let dek = self.sse_provider.borrow().unwrap_dek_for_tenant(
+          tenant_id,
+          bucket_id,
+          SseAlg::AwsKms,
+          key_id,
+          scope,
+          env,
+        )?;
         let aad = sse_object_aad(bucket_id, key, SseAlg::AwsKms, key_id);
         Ok(Some((*dek.as_bytes(), aad)))
       }
@@ -283,18 +290,38 @@ impl<
   async fn reserve_stream_quota(
     &self,
     qctx: &StreamQuotaCtx<'_>,
+    target: &StreamBlobTarget<'_>,
     new_size: u64,
   ) -> S3Result<Option<QuotaReservation<L>>> {
-    self
-      .reserve_object_write_quota(WriteQuotaReq {
-        session: qctx.session,
-        res: qctx.res,
-        versioning: qctx.versioning,
-        key: qctx.key,
-        known_prev: qctx.known_prev,
-        new_size,
-      })
-      .await
+    match target {
+      StreamBlobTarget::Object { .. } => {
+        self
+          .reserve_object_write_quota(WriteQuotaReq {
+            session: qctx.session,
+            res: qctx.res,
+            versioning: qctx.versioning,
+            key: qctx.key,
+            known_prev: qctx.known_prev,
+            new_size,
+          })
+          .await
+      }
+      StreamBlobTarget::Part {
+        upload_id,
+        part_number,
+      } => {
+        self
+          .reserve_part_write_quota(PartQuotaReq {
+            session: qctx.session,
+            res: qctx.res,
+            key: qctx.key,
+            upload_id: *upload_id,
+            part_number: *part_number,
+            new_part_size: new_size,
+          })
+          .await
+      }
+    }
   }
 
   /// Streams a request payload into inline storage or `ObjStreamStore::put_stream` in O(chunk) memory.
@@ -327,7 +354,7 @@ impl<
     }
     // Reserve declared-length quota before confirming `100 Continue` or reading body bytes.
     let pre_quota = match (&quota_ctx, declared_len) {
-      (Some(qctx), Some(d)) => match self.reserve_stream_quota(qctx, d).await? {
+      (Some(qctx), Some(d)) => match self.reserve_stream_quota(qctx, &target, d).await? {
         Some(guard) => PreflightQuota::Reserved(guard),
         None => PreflightQuota::QuotaUnconfigured,
       },
@@ -381,7 +408,7 @@ impl<
         PreflightQuota::Reserved(guard) => Some(guard),
         PreflightQuota::QuotaUnconfigured => None,
         PreflightQuota::Unchecked => match &quota_ctx {
-          Some(qctx) => self.reserve_stream_quota(qctx, plain_size).await?,
+          Some(qctx) => self.reserve_stream_quota(qctx, &target, plain_size).await?,
           None => None,
         },
       };
@@ -527,7 +554,7 @@ impl<
             self.reclaim_aborted_blob(Some(coord), Some(ok)).await;
             return Err(err);
           }
-          match self.reserve_stream_quota(qctx, plain_size).await {
+          match self.reserve_stream_quota(qctx, &target, plain_size).await {
             Ok(guard) => guard,
             Err(err) => {
               self.reclaim_aborted_blob(Some(coord), Some(ok)).await;

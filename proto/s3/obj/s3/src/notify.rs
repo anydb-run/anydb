@@ -589,3 +589,42 @@ pub async fn unregister_bucket_rules<T: RelIndex>(
   }
   Ok(deleted_cnt)
 }
+
+/// Canonical binary S3 object event payload v2 (`FD2_43`), eliminating ad-hoc JSON assembly.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+pub struct S3ObjectEventV2 {
+  /// Wire format version tag (must equal [`Self::VERSION_V2`]).
+  pub version: u8,
+  /// Numeric bucket resource identifier.
+  pub bucket_id: u64,
+  /// Logical bucket name.
+  pub bucket: String,
+  /// Logical object key.
+  pub key: String,
+  /// Formatted entity tag string (empty for delete events).
+  pub etag: String,
+  /// Object logical byte size.
+  pub size_byte: u64,
+  /// Optional external HTTP version id (`None` when unversioned).
+  pub version_id: Option<String>,
+}
+
+impl S3ObjectEventV2 {
+  /// Explicit wire version tag for S3 object event payloads.
+  pub const VERSION_V2: u8 = 2;
+
+  /// Encodes this v2 event payload into canonical binary bytes.
+  #[must_use]
+  pub fn encode_bytes(&self) -> Vec<u8> {
+    icode::encode(self)
+  }
+
+  /// Decodes a strict v2 event payload, rejecting unknown versions or truncated records.
+  pub fn decode_bytes(raw: &[u8]) -> Result<Self> {
+    let ev: Self = icode::decode(raw).map_err(|_| Error::Decode)?;
+    if ev.version != Self::VERSION_V2 {
+      return Err(Error::Decode);
+    }
+    Ok(ev)
+  }
+}

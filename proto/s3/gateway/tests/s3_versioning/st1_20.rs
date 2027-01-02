@@ -2,6 +2,7 @@
 
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
+use anydb_obj_s3::S3ObjectEventV2;
 use anydb_s3_gateway::checksum::SseKeyProvider;
 
 use crate::{
@@ -387,18 +388,19 @@ async fn st1_20_suspended_null_delete_after_enable_emits_event_version_id() {
   expect_status(&del, 204, "delete null version");
   assert_eq!(del.header("x-amz-version-id"), Some("null"));
   let source = format!("s3/{bucket}/hist-null");
-  let mut delete_payloads = Vec::new();
+  let mut delete_versions = Vec::new();
   for (path, kind, payload) in outbox_payloads(h.kv.inner(), h.cred.tid).await {
     if path != source || kind != "delete" {
       continue;
     }
-    delete_payloads.push(String::from_utf8(payload).expect("utf8 payload"));
+    let ev = S3ObjectEventV2::decode_bytes(&payload).expect("decode v2 event");
+    delete_versions.push(ev.version_id);
   }
   assert!(
-    delete_payloads
+    delete_versions
       .iter()
-      .any(|p| p.contains("\"version_id\":\"null\"")),
-    "missing null delete payload: {delete_payloads:?}"
+      .any(|vid| vid.as_deref() == Some("null")),
+    "missing null delete payload: {delete_versions:?}"
   );
   h.stop().await;
 }
@@ -466,32 +468,36 @@ async fn st1_20_sse_and_events_report_version_ids() {
   assert_eq!(by_b.body, b"secret-two");
 
   let source = format!("s3/{bucket}/secret.bin");
-  let mut put_payloads = Vec::new();
-  let mut delete_payloads = Vec::new();
+  let mut put_versions = Vec::new();
+  let mut delete_versions = Vec::new();
   for (path, kind, payload) in outbox_payloads(h.kv.inner(), h.cred.tid).await {
     if path != source {
       continue;
     }
-    let text = String::from_utf8(payload).expect("utf8 payload");
+    let ev = S3ObjectEventV2::decode_bytes(&payload).expect("decode v2 event");
     if kind == "put" {
-      put_payloads.push(text);
+      put_versions.push(ev.version_id);
     } else if kind == "delete" {
-      delete_payloads.push(text);
+      delete_versions.push(ev.version_id);
     }
   }
-  let a_field = format!("\"version_id\":\"{a}\"");
-  let b_field = format!("\"version_id\":\"{new_id}\"");
   assert!(
-    put_payloads.iter().any(|p| p.contains(&a_field)),
-    "missing put A payload: {put_payloads:?}"
+    put_versions
+      .iter()
+      .any(|vid| vid.as_deref() == Some(a.as_str())),
+    "missing put A payload: {put_versions:?}"
   );
   assert!(
-    put_payloads.iter().any(|p| p.contains(&b_field)),
-    "missing put B payload: {put_payloads:?}"
+    put_versions
+      .iter()
+      .any(|vid| vid.as_deref() == Some(new_id.as_str())),
+    "missing put B payload: {put_versions:?}"
   );
   assert!(
-    delete_payloads.iter().any(|p| p.contains(&a_field)),
-    "missing delete A payload: {delete_payloads:?}"
+    delete_versions
+      .iter()
+      .any(|vid| vid.as_deref() == Some(a.as_str())),
+    "missing delete A payload: {delete_versions:?}"
   );
   h.stop().await;
 }

@@ -18,12 +18,12 @@ use crate::{
   meta::{
     ObjStatDelta, ObjectExtraMeta, ObjectVersionMeta, OrphanBlob, S3Store, StoredVersionId,
     VersionListEntry, WriteIntentRecord, WriteIntentState, WriteIntentTarget,
-    bucket_lifecycle_lock_key, decode_version_list_parts, extra_meta_key, format_version_id,
-    format_version_id_for, push_unique_fence, version_list_key, version_list_object_range,
-    version_meta_key, write_intent_key,
+    bucket_lifecycle_lock_key, decode_version_list_parts, format_version_id, format_version_id_for,
+    push_unique_fence, version_list_key, version_list_object_range, version_meta_key,
+    write_intent_key,
   },
   multipart_copy::coord_from_obj_key,
-  object_version::{enforce_delete_lock, next_version_coords},
+  object_version::enforce_delete_lock,
   usage_ops::UsageDeltaSummary,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
@@ -152,7 +152,6 @@ impl<
   ) -> S3Result<bool> {
     let kv = self.plane.store();
     let cur_key = object_current_key(bucket_id, key);
-    let ex_key = extra_meta_key(bucket_id, key);
     let lock_key = bucket_lifecycle_lock_key(bucket_id);
     for _ in 0..LIFECYCLE_CONFLICT_RETRIES {
       let mut txn = kv.begin(None).await?;
@@ -174,34 +173,32 @@ impl<
         let _ = txn.rollback().await;
         return Ok(false);
       }
-      let inline_extra = (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0;
-      let ex = if inline_extra {
-        Some(
-          icode::decode::<ObjectExtraMeta>(&cur.http_meta_raw)
-            .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?,
-        )
-      } else {
-        match txn.get(&ex_key, None).await? {
-          Some(eraw) => Some(
-            icode::decode::<ObjectExtraMeta>(&eraw)
-              .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?,
-          ),
-          None => None,
-        }
-      };
+      if (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) == 0 {
+        let _ = txn.rollback().await;
+        return Err(S3Error::new(
+          S3ErrCode::InternalError,
+          "ObjectCurrentRecord missing inline ObjectExtraMeta flag",
+        ));
+      }
+      let ex = Some(
+        icode::decode::<ObjectExtraMeta>(&cur.http_meta_raw)
+          .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?,
+      );
       if enforce_delete_lock(false, ex.as_ref(), eval_now_ms).is_err() {
         let _ = txn.rollback().await;
         return Ok(false);
       }
       let mut fence_li = Vec::new();
-      let mut orphan_li = Vec::new();
       let vctx = Some((bucket_id, key, cur.version_seq));
-      let (orphan, stat_delta) = self
-        .dec_blob_ref_for_version_in_txn(&mut txn, &mut fence_li, cur.blob_ref.as_ref(), vctx)
+      let (orphan_li, stat_delta) = self
+        .dec_object_blobs_in_txn(
+          &mut txn,
+          &mut fence_li,
+          cur.blob_ref.as_ref(),
+          ex.as_ref().and_then(|e| e.part_manifest()),
+          vctx,
+        )
         .await?;
-      if let Some(ok) = orphan {
-        orphan_li.push(ok);
-      }
       let cur_hlc_ms = if cur.hlc_physical_ms != 0 {
         cur.hlc_physical_ms
       } else {
@@ -212,26 +209,8 @@ impl<
         push_unique_fence(kv, &mut fence_li, &vl_key)?;
         txn.delete(vl_key)?;
       }
-      if !inline_extra {
-        let vmk = version_meta_key(bucket_id, key, "null");
-        if let Some(vm_raw) = txn.get(&vmk, None).await? {
-          let vm: ObjectVersionMeta = icode::decode(&vm_raw)
-            .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionMeta"))?;
-          let vk = object_version_key(bucket_id, key, vm.hlc_ms, vm.hlc_logical, vm.seq);
-          if txn.get(&vk, None).await?.is_some() {
-            push_unique_fence(kv, &mut fence_li, &vk)?;
-            txn.delete(vk)?;
-          }
-          push_unique_fence(kv, &mut fence_li, &vmk)?;
-          txn.delete(vmk)?;
-        }
-      }
       push_unique_fence(kv, &mut fence_li, &cur_key)?;
       txn.delete(cur_key.clone())?;
-      if !inline_extra && ex.is_some() {
-        push_unique_fence(kv, &mut fence_li, &ex_key)?;
-        txn.delete(ex_key.clone())?;
-      }
       let usage_delta = delete_usage_delta(key, cur.size_byte);
       let retired_orphans =
         self.stage_retired_intents_in_txn(kv, &mut txn, &mut fence_li, orphan_li, eval_now_ms)?;
@@ -334,7 +313,6 @@ impl<
     } = req;
     let kv = self.plane.store();
     let cur_key = object_current_key(bucket_id, key);
-    let ex_key = extra_meta_key(bucket_id, key);
     let prev_vid = format_version_id_for(prev_is_null, prev_hlc, prev_logical, expected_seq);
     let prev_vmk = version_meta_key(bucket_id, key, &prev_vid);
     let lock_key = bucket_lifecycle_lock_key(bucket_id);
@@ -359,28 +337,23 @@ impl<
         let _ = txn.rollback().await;
         return Ok(false);
       }
-      let inline_extra = (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0;
-      let inline_ex = if inline_extra {
-        Some(
-          icode::decode::<ObjectExtraMeta>(&cur.http_meta_raw)
-            .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?,
-        )
-      } else {
-        None
-      };
+      if (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) == 0 {
+        let _ = txn.rollback().await;
+        return Err(S3Error::new(
+          S3ErrCode::InternalError,
+          "ObjectCurrentRecord missing inline ObjectExtraMeta flag",
+        ));
+      }
+      let inline_ex = Some(
+        icode::decode::<ObjectExtraMeta>(&cur.http_meta_raw)
+          .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?,
+      );
       let extra_for_lock = if let Some(vm_raw) = txn.get(&prev_vmk, None).await? {
         let vm: ObjectVersionMeta = icode::decode(&vm_raw)
           .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionMeta"))?;
         vm.extra
-      } else if inline_ex.is_some() {
-        inline_ex.clone()
-      } else if let Some(eraw) = txn.get(&ex_key, None).await? {
-        Some(
-          icode::decode::<ObjectExtraMeta>(&eraw)
-            .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?,
-        )
       } else {
-        None
+        inline_ex.clone()
       };
       if enforce_delete_lock(false, extra_for_lock.as_ref(), eval_now_ms).is_err() {
         let _ = txn.rollback().await;
@@ -415,6 +388,10 @@ impl<
             blob_ref: cur.blob_ref.clone(),
             hlc_physical_ms: prev_hlc,
             hlc_logical: prev_logical,
+            http_meta_raw: cur_ex
+              .part_manifest()
+              .map(icode::encode)
+              .unwrap_or_default(),
             ..ObjectVersionRecord::default()
           };
           push_unique_fence(kv, &mut fence_li, &pvk)?;
@@ -451,18 +428,17 @@ impl<
             usage_delta = delete_usage_delta(key, old_ver.size_byte);
           }
           let vctx = Some((bucket_id, key, expected_seq));
-          let (orphan, dec_delta) = self
-            .dec_blob_ref_for_version_in_txn(
+          let (orphans, dec_delta) = self
+            .dec_object_blobs_in_txn(
               &mut txn,
               &mut fence_li,
               old_ver.blob_ref.as_ref(),
+              extra_for_lock.as_ref().and_then(|e| e.part_manifest()),
               vctx,
             )
             .await?;
           stat_delta.merge(dec_delta);
-          if let Some(ok) = orphan {
-            orphan_li.push(ok);
-          }
+          orphan_li.extend(orphans);
           push_unique_fence(kv, &mut fence_li, &old_vk)?;
           txn.delete(old_vk)?;
         } else {
@@ -471,13 +447,17 @@ impl<
             usage_delta = delete_usage_delta(key, cur.size_byte);
           }
           let vctx = Some((bucket_id, key, expected_seq));
-          let (orphan, dec_delta) = self
-            .dec_blob_ref_for_version_in_txn(&mut txn, &mut fence_li, cur.blob_ref.as_ref(), vctx)
+          let (orphans, dec_delta) = self
+            .dec_object_blobs_in_txn(
+              &mut txn,
+              &mut fence_li,
+              cur.blob_ref.as_ref(),
+              inline_ex.as_ref().and_then(|e| e.part_manifest()),
+              vctx,
+            )
             .await?;
           stat_delta.merge(dec_delta);
-          if let Some(ok) = orphan {
-            orphan_li.push(ok);
-          }
+          orphan_li.extend(orphans);
         }
         let old_vlk = version_list_key(bucket_id, key, prev_hlc, prev_logical, expected_seq);
         push_unique_fence(kv, &mut fence_li, &old_vlk)?;
@@ -489,13 +469,10 @@ impl<
       }
       push_unique_fence(kv, &mut fence_li, &cur_key)?;
       txn.delete(cur_key.clone())?;
-      if !inline_extra && txn.get(&ex_key, None).await?.is_some() {
-        push_unique_fence(kv, &mut fence_li, &ex_key)?;
-        txn.delete(ex_key.clone())?;
-      }
 
-      let (hlc_ms, hlc_logical, next_seq) =
-        next_version_coords(eval_now_ms, prev_hlc, prev_logical)?;
+      let (hlc_ms, hlc_logical, next_seq) = self
+        .alloc_version_coords(eval_now_ms, prev_hlc, prev_logical)
+        .await?;
       let is_null_version = versioning != BucketVersioningState::Enabled;
       let dm_vid = if is_null_version {
         String::from("null")
@@ -649,13 +626,17 @@ impl<
           usage_delta = delete_usage_delta(key, ver.size_byte);
         }
         let vctx = Some((bucket_id, key, seq));
-        let (orphan, dec_delta) = self
-          .dec_blob_ref_for_version_in_txn(&mut txn, &mut fence_li, ver.blob_ref.as_ref(), vctx)
+        let (orphans, dec_delta) = self
+          .dec_object_blobs_in_txn(
+            &mut txn,
+            &mut fence_li,
+            ver.blob_ref.as_ref(),
+            vm.extra.as_ref().and_then(|e| e.part_manifest()),
+            vctx,
+          )
           .await?;
         stat_delta.merge(dec_delta);
-        if let Some(ok) = orphan {
-          orphan_li.push(ok);
-        }
+        orphan_li.extend(orphans);
         push_unique_fence(kv, &mut fence_li, &vk)?;
         txn.delete(vk.clone())?;
       }

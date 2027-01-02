@@ -19,8 +19,8 @@ use anydb_obj_s3::{
 use anydb_s3_gateway::{
   S3Store,
   meta::{
-    MultipartPartRecord, OBJ_BUCKET_CFG, OBJ_EXTRA_META, OBJ_MP_PART, ObjectExtraMeta,
-    bucket_cfg_range, bucket_lifecycle_lock_key, cors_route_key, mp_part_key, parse_upload_id,
+    MultipartPartRecord, OBJ_BUCKET_CFG, OBJ_MP_PART, ObjectExtraMeta, bucket_cfg_range,
+    bucket_lifecycle_lock_key, cors_route_key, mp_part_key, parse_upload_id,
   },
 };
 use anydb_spi_kv::{
@@ -117,7 +117,7 @@ impl KvTxn for PublishTxn {
       k.as_slice(),
       [
         OBJ_PREFIX,
-        OBJ_OBJECT_CURRENT | OBJ_EXTRA_META | OBJ_MP_PART | OBJ_BUCKET_CFG,
+        OBJ_OBJECT_CURRENT | OBJ_MP_PART | OBJ_BUCKET_CFG,
         ..
       ]
     );
@@ -130,7 +130,7 @@ impl KvTxn for PublishTxn {
       k.as_slice(),
       [
         OBJ_PREFIX,
-        OBJ_OBJECT_CURRENT | OBJ_EXTRA_META | OBJ_MP_PART | OBJ_BUCKET_CFG,
+        OBJ_OBJECT_CURRENT | OBJ_MP_PART | OBJ_BUCKET_CFG,
         ..
       ]
     );

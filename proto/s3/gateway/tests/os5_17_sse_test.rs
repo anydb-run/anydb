@@ -29,7 +29,7 @@ use anydb_s3_gateway::{
 use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_spi_obj::{DeleteCond, ListPageReq, ObjStore, PutCond};
 use anydb_spi_type::EngineId;
-use chunk_aead::{CHUNK_MAGIC, MP_MAGIC};
+use chunk_aead::CHUNK_MAGIC;
 use common::{send_signed, setup_tenant_owner, xml_tag};
 use gw::{assert_s3_err, init_plane, ok_or_fail, start_gateway};
 use hio::{Runtime, spawn_local};
@@ -532,14 +532,21 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
     .unwrap_or_default();
     let mp_cur: ObjectCurrentRecord = ok_or_fail(icode_decode(&mp_cur_raw), "decode mp cur");
     let mp_ex: ObjectExtraMeta = ok_or_fail(icode_decode(&mp_cur.http_meta_raw), "decode mp extra");
-    let mp_ok = ok_or_fail(
-      mp_ex.blob_coord.unwrap_or_default().to_obj_key(),
-      "mp obj key",
+    let manifest = ok_or_fail(
+      mp_ex.part_manifest().ok_or("missing part_manifest"),
+      "mp part_manifest",
     );
-    let mp_blob = ok_or_fail(obj.get(&mp_ok).await, "get mp blob").data;
-    assert!(mp_blob.starts_with(MP_MAGIC));
-    assert!(!mp_blob.windows(20).any(|w| w == b"MP-SECRET-PART-ONE!!"));
-    assert!(!mp_blob.windows(20).any(|w| w == b"MP-SECRET-PART-TWO!!"));
+    assert_eq!(manifest.parts.len(), 2);
+    for entry in &manifest.parts {
+      let part_ok = ok_or_fail(
+        entry.blob_coord.unwrap_or_default().to_obj_key(),
+        "mp part obj key",
+      );
+      let part_blob = ok_or_fail(obj.get(&part_ok).await, "get mp part blob").data;
+      assert!(part_blob.starts_with(CHUNK_MAGIC));
+      assert!(!part_blob.windows(20).any(|w| w == b"MP-SECRET-PART-ONE!!"));
+      assert!(!part_blob.windows(20).any(|w| w == b"MP-SECRET-PART-TWO!!"));
+    }
 
     let mut mp_expected = mp_p1.clone();
     mp_expected.extend_from_slice(&mp_p2);

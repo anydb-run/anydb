@@ -1,23 +1,23 @@
 //! Streaming chunked-AEAD copy source reader and bounded-memory re-encryption writer.
 
-use core::{cell::RefCell, mem};
+mod source;
+
+use core::cell::RefCell;
 
 use anydb_base::crypto::Md5;
 use anydb_obj_s3::{ObjectCurrentRecord, Placement};
 use anydb_spi_kv::{CdcSource, KvStore};
-use anydb_spi_obj::{
-  ChecksumAlg, DEFAULT_CHUNK_BYTE, ObjErr, ObjKey, ObjResult, ObjStore, ObjStreamStore,
-  StreamPutInit,
-};
-use chunk_aead::{ChunkCfg, ChunkCoalescer, ChunkHeader, PartSpan};
+use anydb_spi_obj::{ChecksumAlg, ObjErr, ObjResult, ObjStore, ObjStreamStore, StreamPutInit};
+use chunk_aead::{ChunkCfg, ChunkCoalescer};
 use crc32c_simd::{Crc32cHasher, crc32c};
 
+pub(crate) use self::source::CopyPlainSource;
 use crate::{
-  checksum::{ChunkedOpenReq, map_chunk_err, open_chunked_stored_checked, sse_part_aad},
+  checksum::{ChunkedOpenReq, map_chunk_err, open_chunked_stored_checked},
   error::{S3ErrCode, S3Error, S3Result},
-  meta::{ObjectExtraMeta, S3Store, SseAlg, etag_halves_from_bytes},
+  meta::{ObjectExtraMeta, S3Store, SseAlg, etag_halves_from_bytes, format_upload_id},
   object_stream::put_cond_for_payload,
-  ssec_mp::{SsecChunkSpanReq, SsecObjLayout, read_range_checked_with, read_ssec_chunk_span},
+  ssec_mp::SsecObjLayout,
   staged_stream::StagedChunkStream,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
@@ -29,223 +29,6 @@ pub(crate) struct ReencryptSourceReq<'a> {
   pub(crate) src_ex: Option<&'a ObjectExtraMeta>,
   pub(crate) src_cipher: Option<([u8; 32], Vec<u8>)>,
   pub(crate) range_bounds: Option<(u64, u64)>,
-}
-
-pub(crate) enum CopyPlainSource {
-  Inline(Vec<u8>),
-  PlainObj {
-    obj_key: ObjKey,
-    end_excl: u64,
-    off: u64,
-    expected_crc: Option<u32>,
-    crc_acc: Crc32cHasher,
-  },
-  EncryptedChunked {
-    obj_key: ObjKey,
-    enc_key: [u8; 32],
-    base_aad: Vec<u8>,
-    hdr: ChunkHeader,
-    range_start: u64,
-    range_end: u64,
-    next_idx: u64,
-    end_idx_excl: u64,
-  },
-  EncryptedMultipart {
-    obj_key: ObjKey,
-    enc_key: [u8; 32],
-    bucket_id: u64,
-    key: String,
-    sse_alg: SseAlg,
-    kms_key_id: String,
-    upload_id: String,
-    spans: Vec<PartSpan>,
-    range_start: u64,
-    range_end: u64,
-    span_idx: usize,
-    part_hdr: Option<ChunkHeader>,
-    chunk_idx: u64,
-  },
-}
-
-impl CopyPlainSource {
-  pub(crate) async fn next_plain_chunk<B, O, S, L>(
-    &mut self,
-    store: &S3Store<B, O, S, L>,
-  ) -> S3Result<Option<Vec<u8>>>
-  where
-    B: KvStore + CdcSource + Clone + 'static,
-    O: ObjStore + ObjStreamStore + Clone + 'static,
-    S: S3UsageSink + 'static,
-    L: S3QuotaLeaseSpi + 'static,
-  {
-    match self {
-      Self::Inline(buf) => {
-        if buf.is_empty() {
-          Ok(None)
-        } else {
-          Ok(Some(mem::take(buf)))
-        }
-      }
-      Self::PlainObj {
-        obj_key,
-        end_excl,
-        off,
-        expected_crc,
-        crc_acc,
-      } => {
-        if *off >= *end_excl {
-          return Ok(None);
-        }
-        let step = (*end_excl - *off).min(DEFAULT_CHUNK_BYTE as u64);
-        let len = u32::try_from(step)
-          .map_err(|_| S3Error::new(S3ErrCode::InternalError, "copy source chunk overflow"))?;
-        let chunk = read_range_checked_with(
-          &store.obj,
-          obj_key,
-          *off,
-          len,
-          "short read on plaintext copy source",
-        )
-        .await?;
-        *off = off.saturating_add(len as u64);
-        if let Some(exp) = expected_crc {
-          crc_acc.update(&chunk);
-          if *off >= *end_excl && mem::replace(crc_acc, Crc32cHasher::new()).finalize() != *exp {
-            return Err(S3Error::new(
-              S3ErrCode::InternalError,
-              "copy source payload failed CRC32C integrity check",
-            ));
-          }
-        }
-        Ok(Some(chunk))
-      }
-      Self::EncryptedChunked {
-        obj_key,
-        enc_key,
-        base_aad,
-        hdr,
-        range_start,
-        range_end,
-        next_idx,
-        end_idx_excl,
-      } => {
-        if *next_idx >= *end_idx_excl {
-          return Ok(None);
-        }
-        let idx = *next_idx;
-        *next_idx += 1;
-        let c = u64::from(hdr.chunk_plain_len);
-        let chunk_start = idx.saturating_mul(c);
-        let chunk_end = chunk_start
-          .saturating_add(c)
-          .min(hdr.plain_len)
-          .saturating_sub(1);
-        let p_start = chunk_start.max(*range_start);
-        let p_end = chunk_end.min(*range_end);
-        let mut plain_chunk = Vec::new();
-        read_ssec_chunk_span(
-          &store.obj,
-          &SsecChunkSpanReq {
-            obj_key,
-            ssec_key: enc_key,
-            aad: base_aad,
-            data_off: 0,
-            hdr: *hdr,
-            p_start,
-            p_end,
-          },
-          &mut plain_chunk,
-        )
-        .await?;
-        Ok(Some(plain_chunk))
-      }
-      Self::EncryptedMultipart {
-        obj_key,
-        enc_key,
-        bucket_id,
-        key,
-        sse_alg,
-        kms_key_id,
-        upload_id,
-        spans,
-        range_start,
-        range_end,
-        span_idx,
-        part_hdr,
-        chunk_idx,
-      } => {
-        while *span_idx < spans.len() {
-          let span = spans[*span_idx];
-          if span.plain_off > *range_end {
-            *span_idx = spans.len();
-            break;
-          }
-          if span.plain_len == 0 {
-            *span_idx += 1;
-            *part_hdr = None;
-            *chunk_idx = 0;
-            continue;
-          }
-          let span_rel_start = range_start.saturating_sub(span.plain_off);
-          let span_rel_end = range_end
-            .saturating_sub(span.plain_off)
-            .min(span.plain_len - 1);
-          let hdr = match *part_hdr {
-            Some(h) => h,
-            None => {
-              let h = store.load_part_chunk_header(obj_key, &span).await?;
-              let c = u64::from(h.chunk_plain_len);
-              *chunk_idx = span_rel_start / c;
-              *part_hdr = Some(h);
-              h
-            }
-          };
-          let c = u64::from(hdr.chunk_plain_len);
-          let end_chunk_excl = (span_rel_end / c).saturating_add(1);
-          if *chunk_idx >= end_chunk_excl {
-            *span_idx += 1;
-            *part_hdr = None;
-            *chunk_idx = 0;
-            continue;
-          }
-          let idx = *chunk_idx;
-          *chunk_idx += 1;
-          let chunk_start = idx.saturating_mul(c);
-          let chunk_end = chunk_start
-            .saturating_add(c)
-            .min(span.plain_len)
-            .saturating_sub(1);
-          let p_start = chunk_start.max(span_rel_start);
-          let p_end = chunk_end.min(span_rel_end);
-          let part_aad = sse_part_aad(
-            *bucket_id,
-            key,
-            *sse_alg,
-            kms_key_id,
-            upload_id,
-            span.part_num,
-          );
-          let mut plain_chunk = Vec::new();
-          read_ssec_chunk_span(
-            &store.obj,
-            &SsecChunkSpanReq {
-              obj_key,
-              ssec_key: enc_key,
-              aad: &part_aad,
-              data_off: span.data_off,
-              hdr,
-              p_start,
-              p_end,
-            },
-            &mut plain_chunk,
-          )
-          .await?;
-          return Ok(Some(plain_chunk));
-        }
-        Ok(None)
-      }
-    }
-  }
 }
 
 async fn poll_copy_chunk<B, O, S, L>(
@@ -314,6 +97,28 @@ impl<
       src_cipher,
       range_bounds,
     } = req;
+    let slice_plain = |plain: Vec<u8>| -> S3Result<CopyPlainSource> {
+      let sliced = match range_bounds {
+        Some((start, end)) => {
+          let s = usize::try_from(start)
+            .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "copy source range invalid"))?;
+          let e = usize::try_from(end)
+            .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "copy source range invalid"))?;
+          plain
+            .get(s..=e)
+            .ok_or_else(|| S3Error::new(S3ErrCode::InvalidArgument, "copy source range invalid"))?
+            .to_vec()
+        }
+        None => plain,
+      };
+      Ok(CopyPlainSource::Inline(sliced))
+    };
+    if src_cur.blob_ref.as_ref().is_some_and(|b| b.packed) {
+      let plain = self
+        .read_packed_plain_for_copy(src_cur, src_ex, src_bucket_id, src_key, src_cipher.as_ref())
+        .await?;
+      return slice_plain(plain);
+    }
     let sse_alg = src_ex.map_or(SseAlg::None, |e| e.sse.sse_alg());
     let kms_key_id = src_ex.map_or("", |e| e.sse.kms_key_id()).to_owned();
     if src_cur.placement == Placement::Inline {
@@ -342,20 +147,7 @@ impl<
         }
         src_cur.inline_data.clone()
       };
-      let sliced = match range_bounds {
-        Some((start, end)) => {
-          let s = usize::try_from(start)
-            .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "copy source range invalid"))?;
-          let e = usize::try_from(end)
-            .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "copy source range invalid"))?;
-          plain
-            .get(s..=e)
-            .ok_or_else(|| S3Error::new(S3ErrCode::InvalidArgument, "copy source range invalid"))?
-            .to_vec()
-        }
-        None => plain,
-      };
-      return Ok(CopyPlainSource::Inline(sliced));
+      return slice_plain(plain);
     }
     let extra = src_ex.ok_or_else(|| {
       S3Error::new(
@@ -363,6 +155,54 @@ impl<
         "missing source ObjectExtraMeta for out-of-line copy",
       )
     })?;
+    if let Some(manifest) = extra.part_manifest() {
+      if src_cur.size_byte == 0 {
+        return Ok(CopyPlainSource::Inline(Vec::new()));
+      }
+      let (range_start, range_end) = match range_bounds {
+        Some((start, end)) => {
+          if start > end || end >= src_cur.size_byte {
+            return Err(S3Error::new(
+              S3ErrCode::InvalidArgument,
+              "copy source range out of object bounds",
+            ));
+          }
+          (start, end)
+        }
+        None => (0, src_cur.size_byte - 1),
+      };
+      let first_idx = manifest
+        .parts
+        .partition_point(|p| p.plain_off.saturating_add(p.plain_len) <= range_start);
+      let mut matching = Vec::new();
+      for entry in manifest.parts.iter().skip(first_idx) {
+        if entry.plain_off > range_end {
+          break;
+        }
+        if entry.plain_len > 0 {
+          matching.push(entry.clone());
+        }
+      }
+      let expected_crc = (range_bounds.is_none() && src_cipher.is_none() && extra.crc32c != 0)
+        .then_some(extra.crc32c);
+      return Ok(CopyPlainSource::Manifest {
+        entries: matching,
+        bucket_id: src_bucket_id,
+        key: src_key.to_owned(),
+        sse_alg,
+        kms_key_id,
+        upload_id: format_upload_id(manifest.upload_id),
+        enc_key: src_cipher.map(|(k, _)| k),
+        range_start,
+        range_end,
+        idx: 0,
+        off_in_part: 0,
+        part_hdr: None,
+        chunk_idx: 0,
+        expected_crc,
+        crc_acc: Crc32cHasher::new(),
+      });
+    }
     let coord = extra.blob_coord.ok_or_else(|| {
       S3Error::new(
         S3ErrCode::InternalError,

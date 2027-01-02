@@ -17,7 +17,7 @@ use crate::{
   error::S3Result,
   meta::{
     FenceSet, ObjStatDelta, ObjectExtraMeta, ObjectVersionMeta, OrphanBlob, S3Store,
-    StoredVersionId, extra_meta_key, version_list_key, version_meta_key,
+    StoredVersionId, version_list_key, version_meta_key,
   },
   object_version::enforce_delete_lock,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
@@ -60,26 +60,11 @@ impl<
     fences: &mut FenceSet,
     vcache: &mut BatchVersionCache,
     spec: &DeleteCtx<'_>,
-    clean_legacy_ex: bool,
   ) -> S3Result<()> {
     let kv = self.plane.store();
     let cur_key = object_current_key(spec.bucket_id, spec.key);
-    let ex_key = extra_meta_key(spec.bucket_id, spec.key);
     let next_row = vcache.peek_latest(txn, spec.bucket_id, spec.key).await?;
     fences.push(kv, &cur_key)?;
-    if clean_legacy_ex {
-      let prev_legacy_ex = match txn.get(&cur_key, None).await? {
-        Some(raw) => {
-          let cur: ObjectCurrentRecord = icode::decode(&raw).map_err(|_| dec_cur_err())?;
-          (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) == 0
-        }
-        None => false,
-      };
-      if prev_legacy_ex && txn.get(&ex_key, None).await?.is_some() {
-        fences.push(kv, &ex_key)?;
-        txn.delete(ex_key)?;
-      }
-    }
     if let Some(row) = next_row.filter(|r| !r.is_dm) {
       if let Some((next_ver, mut next_vm)) = self
         .load_promoted_version(txn, spec.bucket_id, spec.key, &row)
@@ -107,19 +92,17 @@ impl<
   ) -> S3Result<DeleteOutcome> {
     let kv = self.plane.store();
     let cur_key = object_current_key(spec.bucket_id, spec.key);
-    let ex_key = extra_meta_key(spec.bucket_id, spec.key);
     let Some(raw) = txn.get(&cur_key, None).await? else {
       return Ok(DeleteOutcome::default());
     };
     let cur: ObjectCurrentRecord = icode::decode(&raw).map_err(|_| dec_cur_err())?;
-    let inline_extra = (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0;
-    let ex = if inline_extra {
-      Some(icode::decode::<ObjectExtraMeta>(&cur.http_meta_raw).map_err(|_| dec_ex_err())?)
-    } else if let Some(eraw) = txn.get(&ex_key, None).await? {
-      Some(icode::decode::<ObjectExtraMeta>(&eraw).map_err(|_| dec_ex_err())?)
-    } else {
-      None
-    };
+    if (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) == 0 {
+      return Err(super::internal_err(
+        "ObjectCurrentRecord missing inline ObjectExtraMeta flag",
+      ));
+    }
+    let ex_val = icode::decode::<ObjectExtraMeta>(&cur.http_meta_raw).map_err(|_| dec_ex_err())?;
+    let ex = Some(ex_val);
     if spec.versioning != BucketVersioningState::Unversioned {
       let is_unv = ex.as_ref().is_some_and(|e| {
         matches!(
@@ -141,33 +124,11 @@ impl<
         fences,
         (orphan_li, &mut stat_delta),
         cur.blob_ref.as_ref(),
+        ex.as_ref().and_then(|e| e.part_manifest()),
         vctx,
       )
       .await?;
-    if !inline_extra && ex.is_some() {
-      fences.push(kv, &ex_key)?;
-      txn.delete(ex_key)?;
-    }
 
-    let mut deleted_vl = false;
-    if !inline_extra && spec.versioning == BucketVersioningState::Unversioned {
-      let null_vm_key = version_meta_key(spec.bucket_id, spec.key, "null");
-      if let Some(vm_raw) = txn.get(&null_vm_key, None).await? {
-        let vm: ObjectVersionMeta = icode::decode(&vm_raw).map_err(|_| dec_vm_err())?;
-        let vk = object_version_key(spec.bucket_id, spec.key, vm.hlc_ms, vm.hlc_logical, vm.seq);
-        fences.push(kv, &vk)?;
-        if txn.get(&vk, None).await?.is_some() {
-          txn.delete(vk)?;
-        }
-        let vlk = version_list_key(spec.bucket_id, spec.key, vm.hlc_ms, vm.hlc_logical, vm.seq);
-        fences.push(kv, &vlk)?;
-        txn.delete(vlk.clone())?;
-        vcache.mark_deleted(spec.key, vlk);
-        fences.push(kv, &null_vm_key)?;
-        txn.delete(null_vm_key)?;
-        deleted_vl = true;
-      }
-    }
     let cur_vlk = version_list_key(
       spec.bucket_id,
       spec.key,
@@ -183,17 +144,15 @@ impl<
         .await?
         .is_none_or(|row| row.vlk == cur_vlk)
     };
-    if !deleted_vl {
-      fences.push(kv, &cur_vlk)?;
-      txn.delete(cur_vlk.clone())?;
-      vcache.mark_deleted(spec.key, cur_vlk);
-    }
+    fences.push(kv, &cur_vlk)?;
+    txn.delete(cur_vlk.clone())?;
+    vcache.mark_deleted(spec.key, cur_vlk);
     if spec.versioning == BucketVersioningState::Unversioned {
       fences.push(kv, &cur_key)?;
       txn.delete(cur_key)?;
     } else if was_latest {
       self
-        .promote_or_clear_current(txn, fences, vcache, spec, false)
+        .promote_or_clear_current(txn, fences, vcache, spec)
         .await?;
     }
     let event_vid = (spec.versioning != BucketVersioningState::Unversioned).then_some("null");

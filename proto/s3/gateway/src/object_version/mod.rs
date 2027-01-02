@@ -2,9 +2,6 @@
 
 mod write;
 
-use std::cell::Cell;
-
-use anydb_base::crypto::random_fill;
 use hio::srv::Ctx;
 pub(crate) use write::*;
 
@@ -17,13 +14,6 @@ use crate::{
 };
 
 const MAX_USER_META_BYTES: usize = 2048;
-const INSTANCE_COUNTER_BITS: u32 = 28;
-const INSTANCE_COUNTER_MASK: u64 = (1_u64 << INSTANCE_COUNTER_BITS) - 1;
-const INSTANCE_EPOCH_MASK: u64 = (1_u64 << (64 - INSTANCE_COUNTER_BITS)) - 1;
-const INSTANCE_RNG_ERR: &str = "CSPRNG unavailable for version instance id";
-thread_local! {
-  static WRITE_INSTANCE_STATE: Cell<u64> = const { Cell::new(0) };
-}
 
 pub(super) fn internal(msg: &'static str) -> S3Error {
   S3Error::new(S3ErrCode::InternalError, msg)
@@ -37,44 +27,16 @@ pub(super) fn denied(msg: &'static str) -> S3Error {
   S3Error::new(S3ErrCode::AccessDenied, msg)
 }
 
-fn roll_instance_epoch(prev_bits: u64) -> S3Result<u64> {
-  let mut buf = [0u8; 8];
-  random_fill(&mut buf).map_err(|_| internal(INSTANCE_RNG_ERR))?;
-  let epoch = ((u64::from_be_bytes(buf) >> INSTANCE_COUNTER_BITS) & INSTANCE_EPOCH_MASK).max(1);
-  let bits = epoch << INSTANCE_COUNTER_BITS;
-  if prev_bits == 0 || bits != prev_bits {
-    return Ok(bits);
-  }
-  Ok((epoch.wrapping_add(1) & INSTANCE_EPOCH_MASK).max(1) << INSTANCE_COUNTER_BITS)
-}
-
-pub(crate) fn next_write_instance_seq() -> S3Result<u64> {
-  WRITE_INSTANCE_STATE.with(|state| {
-    let cur = state.get();
-    let next = if cur == 0 || (cur & INSTANCE_COUNTER_MASK) == INSTANCE_COUNTER_MASK {
-      roll_instance_epoch(cur & !INSTANCE_COUNTER_MASK)?.saturating_add(1)
-    } else {
-      cur.saturating_add(1)
-    };
-    state.set(next);
-    Ok(next)
-  })
-}
-
-pub(crate) fn next_version_coords(
-  now: u64,
-  prev_hlc: u64,
-  prev_logical: u32,
-) -> S3Result<(u64, u32, u64)> {
-  let (hlc_ms, hlc_logical) = if now > prev_hlc {
+/// Advances hybrid logical clock `(hlc_ms, hlc_logical)` deterministically without
+/// thread-local random epoch generation (`FD2_23`).
+pub(crate) const fn next_hlc_coords(now: u64, prev_hlc: u64, prev_logical: u32) -> (u64, u32) {
+  if now > prev_hlc {
     (now, 0)
   } else if prev_logical < u32::MAX {
     (prev_hlc, prev_logical + 1)
   } else {
     (prev_hlc.saturating_add(1), 0)
-  };
-  let seq = next_write_instance_seq()?;
-  Ok((hlc_ms, hlc_logical, seq))
+  }
 }
 
 pub(crate) struct ExtractedHeaders {

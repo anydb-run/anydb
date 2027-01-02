@@ -1,8 +1,8 @@
 //! Packed needle reference maintenance and blob-ref accounting inside KV transactions.
 
 use anydb_obj_s3::{
-  BlobRef, ObjectCurrentRecord, PackBackRefRecord, PackCatalogRecord,
-  key::{OBJ_CLEANUP_PENDING, OBJ_PREFIX, pack_backref_key, pack_catalog_key},
+  BlobRef, ObjectCurrentRecord, PackCatalogRecord,
+  key::{OBJ_CLEANUP_PENDING, OBJ_PREFIX, pack_catalog_key},
 };
 use anydb_spi_kv::{
   CdcSource, KeyRange, KvErr, KvPair, KvStore, KvTxn, LockMode, LockWaitPolicy, ShardFence,
@@ -14,10 +14,10 @@ use super::{AbortRestoreGuard, PackBatchState, PackRefWrite, internal};
 use crate::{
   epoch_alloc::jitter_backoff_sleep,
   error::{S3ErrCode, S3Error, S3Result, is_retryable_kv_err},
-  keys::{pack_obj_key, pack_obj_ref_bucket_blob_range, pack_obj_ref_key},
+  keys::{pack_obj_key, pack_obj_ref_key},
   meta::{
-    BlobEntry, FenceSink, ObjStatDelta, ObjectExtraMeta, OrphanBlob, S3Store, blob_entry_key,
-    push_unique_fence,
+    BlobEntry, FenceSink, ObjStatDelta, ObjectExtraMeta, OrphanBlob, PartManifest, S3Store,
+    blob_entry_key, push_unique_fence,
   },
   pack_ops::next_scan_cursor,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
@@ -81,7 +81,7 @@ where
   S: S3UsageSink + 'static,
   L: S3QuotaLeaseSpi + 'static,
 {
-  /// Writes the pack back-reference and packed object-reference rows of one version inside `txn`.
+  /// Writes the packed object-reference row of one version inside `txn`.
   ///
   /// Deliberately leaves `PackCatalogRecord.live_byte` untouched so zero-copy
   /// `CopyObject` never inflates the live-byte accounting of a shared needle.
@@ -100,16 +100,6 @@ where
       bref,
     } = req;
     let kv = self.plane.store();
-    let back = PackBackRefRecord {
-      bucket_id,
-      pack_id: bref.pack_id,
-      blob_id: bref.blob_id,
-      object_key: key.to_owned(),
-      version_seq,
-    };
-    let back_key = pack_backref_key(bucket_id, bref.pack_id, bref.blob_id);
-    push_unique_fence(kv, fence_li, &back_key)?;
-    txn.put(back_key, icode::encode(&back))?;
     let ref_key = pack_obj_ref_key(bref.pack_id, bref.blob_id, bucket_id, version_seq, key);
     push_unique_fence(kv, fence_li, &ref_key)?;
     let mut val = [0u8; 12];
@@ -135,19 +125,8 @@ where
       && let Some((bucket_id, key, version_seq)) = version_ctx
     {
       let ref_key = pack_obj_ref_key(bref.pack_id, bref.blob_id, bucket_id, version_seq, key);
-      let (bs, be) = pack_obj_ref_bucket_blob_range(bref.pack_id, bref.blob_id, bucket_id);
-      let shared = txn
-        .scan(&KeyRange::forward(bs, be, 2), None)
-        .await?
-        .iter()
-        .any(|pair| pair.key != ref_key);
       fence_li.push_key(kv, &ref_key)?;
       txn.delete(ref_key)?;
-      if !shared {
-        let back_key = pack_backref_key(bucket_id, bref.pack_id, bref.blob_id);
-        fence_li.push_key(kv, &back_key)?;
-        txn.delete(back_key)?;
-      }
     }
     let bkey = blob_entry_key(bref.blob_id);
     let Some(raw) = txn.get(&bkey, None).await? else {
@@ -198,6 +177,112 @@ where
     }
     txn.put(cat_key, icode::encode(&cat))?;
     Ok((None, delta))
+  }
+
+  /// Registers `BlobEntry` ownership inside `txn` for every out-of-line part in `manifest`.
+  pub(crate) async fn adopt_manifest_blobs_in_txn(
+    &self,
+    txn: &mut B::Txn,
+    fence_li: &mut Vec<ShardFence>,
+    manifest: &PartManifest,
+  ) -> S3Result<()> {
+    let kv = self.plane.store();
+    for entry in &manifest.parts {
+      let Some(coord) = entry.blob_coord else {
+        continue;
+      };
+      let bkey = blob_entry_key(coord.ver);
+      push_unique_fence(kv, fence_li, &bkey)?;
+      if let Some(raw) = txn.get(&bkey, None).await? {
+        let mut existing: BlobEntry =
+          icode::decode(&raw).map_err(|_| internal("corrupt BlobEntry"))?;
+        existing.ref_cnt = existing.ref_cnt.saturating_add(1);
+        txn.put(bkey, icode::encode(&existing))?;
+      } else {
+        let rec = BlobEntry {
+          blob_id: coord.ver,
+          blob_coord: coord,
+          ref_cnt: 1,
+          crc32c: entry.crc32c,
+          size_byte: entry.stored_len,
+        };
+        txn.put(bkey, icode::encode(&rec))?;
+      }
+    }
+    Ok(())
+  }
+
+  /// Increments `BlobEntry.ref_cnt` for every out-of-line part shared by a zero-copy `PartManifest`.
+  pub(crate) async fn ref_copy_manifest_in_txn(
+    &self,
+    txn: &mut B::Txn,
+    fence_li: &mut Vec<ShardFence>,
+    manifest: &PartManifest,
+  ) -> S3Result<Option<u64>> {
+    let mut total = 0_u64;
+    for entry in &manifest.parts {
+      let Some(coord) = entry.blob_coord else {
+        continue;
+      };
+      let bref = BlobRef {
+        blob_id: coord.ver,
+        pack_id: 0,
+        offset: 0,
+        len: entry.stored_len,
+        packed: false,
+        pool_id: 0,
+      };
+      let Some(bytes) = self.ref_copy_blob_in_txn(txn, fence_li, &bref).await? else {
+        return Ok(None);
+      };
+      total = total.saturating_add(bytes);
+    }
+    Ok(Some(total))
+  }
+
+  /// Decrements blob reference counts for either a single `BlobRef` or all parts of a `PartManifest`.
+  pub(crate) async fn dec_object_blobs_in_txn<F: FenceSink>(
+    &self,
+    txn: &mut B::Txn,
+    fence_li: &mut F,
+    blob_ref: Option<&BlobRef>,
+    manifest: Option<&PartManifest>,
+    version_ctx: Option<(u64, &str, u64)>,
+  ) -> S3Result<(Vec<OrphanBlob>, ObjStatDelta)> {
+    let mut orphans = Vec::new();
+    let mut total_delta = ObjStatDelta::default();
+    if blob_ref.is_some() {
+      let (orphan, delta) = self
+        .dec_blob_ref_for_version_in_txn(txn, fence_li, blob_ref, version_ctx)
+        .await?;
+      total_delta.merge(delta);
+      if let Some(blob) = orphan {
+        orphans.push(blob);
+      }
+    }
+    if let Some(m) = manifest {
+      for entry in &m.parts {
+        let Some(coord) = entry.blob_coord else {
+          continue;
+        };
+        let bref = BlobRef {
+          blob_id: coord.ver,
+          pack_id: 0,
+          offset: 0,
+          len: entry.stored_len,
+          packed: false,
+          pool_id: 0,
+        };
+        let (orphan, delta) = self
+          .dec_blob_ref_for_version_in_txn(txn, fence_li, Some(&bref), version_ctx)
+          .await?;
+        total_delta.merge(delta);
+        if let Some(blob) = orphan {
+          orphans.push(blob);
+        }
+      }
+    }
+    Ok((orphans, total_delta))
   }
 
   /// Reloads the source object version during a non-reencrypting copy retry.

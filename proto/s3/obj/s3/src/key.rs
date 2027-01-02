@@ -16,12 +16,8 @@ pub const OBJ_UPPER: u8 = b'p';
 pub const OBJ_OBJECT_CURRENT: u8 = 0x10;
 /// `ObjectVersion` subdomain: `(bucket_id, object_key, hlc, seq)`.
 pub const OBJ_OBJECT_VERSION: u8 = 0x11;
-/// `PackBackRef` subdomain: `(bucket_id, pack_id, blob_id)`.
-pub const OBJ_PACK_BACKREF: u8 = 0x23;
 /// Global `PackCatalog` subdomain: `(pack_id)`.
 pub const OBJ_PACK_CATALOG: u8 = 0x24;
-/// Gateway KV `b'o'` subdomain for per-object extended metadata (`(bucket_id, key)`).
-pub const OBJ_EXTRA_META: u8 = 0x30;
 /// Gateway KV `b'o'` subdomain for active multipart uploads (`(bucket_id, upload_id)`).
 pub const OBJ_MP_UPLOAD: u8 = 0x31;
 /// Gateway KV `b'o'` subdomain for uploaded multipart parts (`(bucket_id, upload_id, part_num)`).
@@ -80,15 +76,6 @@ pub enum ObjKey {
     /// Monotonic per-object sequence.
     seq: u64,
   },
-  /// Reverse pointer from a packed blob to its live object row.
-  PackBackRef {
-    /// Owning bucket id.
-    bucket_id: u64,
-    /// Pack volume id.
-    pack_id: u64,
-    /// Blob id inside the pack.
-    blob_id: u64,
-  },
   /// Global live-byte catalogue row of one pack volume.
   PackCatalog {
     /// Pack volume id.
@@ -127,16 +114,6 @@ pub fn object_version_key(
     .finish()
 }
 
-/// Encodes a `PackBackRef` key.
-#[must_use]
-pub fn pack_backref_key(bucket_id: u64, pack_id: u64, blob_id: u64) -> Vec<u8> {
-  KeyEncoder::from_sink(head(OBJ_PACK_BACKREF))
-    .u64(bucket_id)
-    .u64(pack_id)
-    .u64(blob_id)
-    .finish()
-}
-
 /// Encodes a global `PackCatalog` key.
 #[must_use]
 pub fn pack_catalog_key(pack_id: u64) -> Vec<u8> {
@@ -149,17 +126,6 @@ pub fn pack_catalog_key(pack_id: u64) -> Vec<u8> {
 #[must_use]
 pub fn pack_catalog_range() -> ObjKeyBounds {
   let start = head(OBJ_PACK_CATALOG);
-  let end = prefix_end(&start).unwrap_or_else(|| vec![OBJ_UPPER]);
-  (start, end)
-}
-
-/// Half-open bounds covering `PackBackRef` rows of `(bucket_id, pack_id)`.
-#[must_use]
-pub fn pack_backref_pack_range(bucket_id: u64, pack_id: u64) -> ObjKeyBounds {
-  let start = KeyEncoder::from_sink(head(OBJ_PACK_BACKREF))
-    .u64(bucket_id)
-    .u64(pack_id)
-    .finish();
   let end = prefix_end(&start).unwrap_or_else(|| vec![OBJ_UPPER]);
   (start, end)
 }
@@ -187,11 +153,6 @@ pub fn decode_obj_key(raw: &[u8]) -> Result<ObjKey> {
       hlc_physical_ms: cursor.u64_desc().map_err(|_| Error::Decode)?,
       hlc_logical: cursor.u32_desc().map_err(|_| Error::Decode)?,
       seq: cursor.u64_desc().map_err(|_| Error::Decode)?,
-    },
-    OBJ_PACK_BACKREF => ObjKey::PackBackRef {
-      bucket_id: cursor.u64().map_err(|_| Error::Decode)?,
-      pack_id: cursor.u64().map_err(|_| Error::Decode)?,
-      blob_id: cursor.u64().map_err(|_| Error::Decode)?,
     },
     OBJ_PACK_CATALOG => ObjKey::PackCatalog {
       pack_id: cursor.u64().map_err(|_| Error::Decode)?,
@@ -299,21 +260,6 @@ fn bucket_sub_range(kind: u8, bucket_id: u64) -> ObjKeyBounds {
   let start = KeyEncoder::from_sink(head(kind)).u64(bucket_id).finish();
   let end = prefix_end(&start).unwrap_or_else(|| vec![OBJ_UPPER]);
   (start, end)
-}
-
-/// Encodes `ObjectExtraMeta` key.
-#[must_use]
-pub fn extra_meta_key(bucket_id: u64, key: &str) -> Vec<u8> {
-  KeyEncoder::from_sink(head(OBJ_EXTRA_META))
-    .u64(bucket_id)
-    .bytes(key.as_bytes())
-    .finish()
-}
-
-/// Half-open bounds covering all `ObjectExtraMeta` rows of `bucket_id`.
-#[must_use]
-pub fn extra_meta_bucket_range(bucket_id: u64) -> ObjKeyBounds {
-  bucket_sub_range(OBJ_EXTRA_META, bucket_id)
 }
 
 /// Encodes `MultipartUploadRecord` key.
@@ -568,12 +514,6 @@ pub fn object_version_range(bucket_id: u64, key: &str) -> ObjKeyBounds {
 #[must_use]
 pub fn object_version_bucket_range(bucket_id: u64) -> ObjKeyBounds {
   bucket_sub_range(OBJ_OBJECT_VERSION, bucket_id)
-}
-
-/// Half-open bounds covering all `PackBackRef` rows of `bucket_id`.
-#[must_use]
-pub fn pack_backref_bucket_range(bucket_id: u64) -> ObjKeyBounds {
-  bucket_sub_range(OBJ_PACK_BACKREF, bucket_id)
 }
 
 /// Encodes a packed blob object reference key `(pack_id, blob_id, bucket_id, version_seq, key)`.

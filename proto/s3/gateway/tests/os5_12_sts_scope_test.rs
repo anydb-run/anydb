@@ -200,8 +200,8 @@ fn sts_scoped_upload_scope_and_rejections() {
   rt.block_on(Box::pin(async {
     let env = setup_scoped_env().await;
     let cred = env.provision(CAP_S3_WRITE, 2048, 60).await;
-    assert!(cred.access_key.starts_with("AK"));
-    assert!(cred.security_token.starts_with("STS2."));
+    assert!(cred.access_key.starts_with("AK2"));
+    assert!(cred.security_token.starts_with("STS3."));
     assert_eq!(cred.bucket, SCOPED_BUCKET);
     assert_eq!(cred.key_prefix, SCOPED_PREFIX);
 

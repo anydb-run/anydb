@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 mod ref_ops;
 
 use anydb_obj_s3::{BlobRef, PackCatalogRecord, key::pack_catalog_key};
-use anydb_spi_kv::{CdcSource, KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_spi_kv::{CdcSource, KvErr, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_spi_obj::{
   DeleteCond, MAX_SMALL_OBJ_BYTE, ObjErr, ObjStore, ObjStreamStore, PackWriteItem, PackedNeedleRef,
   PutCond,
@@ -25,7 +25,8 @@ pub(crate) use crate::pack_ingest::{
 use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   keys::pack_obj_key,
-  meta::S3Store,
+  meta::{FenceSet, S3Store},
+  pack_ops::retired_pack_intent_key,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   writer_lifecycle::WriterLifecycleTracker,
 };
@@ -513,6 +514,10 @@ where
         return;
       }
     };
+    if let Err(err) = self.defer_retired_pack_gc(pack_id).await {
+      self.fail_pack_chunk(items, in_flight, err);
+      return;
+    }
     let write_li: Vec<PackWriteItem<'_>> = items
       .iter()
       .map(|item| PackWriteItem {
@@ -528,6 +533,15 @@ where
     let seal = match seal_res {
       Ok(seal) => seal,
       Err(ObjErr::Protocol(_)) => {
+        if let Err(del_err) = self
+          .delete_cleanup_key(&retired_pack_intent_key(pack_id))
+          .await
+        {
+          log::warn!(
+            "s3 failed clearing pre-armed retired pack intent {pack_id}: {}",
+            del_err.message()
+          );
+        }
         let done = items
           .into_iter()
           .map(|item| (item.id, Ok(PackSubmitResult::Unsupported(item.data))));
@@ -547,14 +561,28 @@ where
       live_byte: seal.live_bytes,
       sealed: true,
     };
-    if let Err(err) = self.write_pack_catalog_row(seal.pack_id, &cat).await {
-      if let Err(del_err) = self.obj.delete(&pack_key, DeleteCond::any()).await
-        && !matches!(del_err, ObjErr::NotFound)
-      {
-        log::warn!(
-          "s3 failed rolling back uncommitted pack volume {}: {del_err}",
-          seal.pack_id
-        );
+    if let Err((err, undetermined)) = self.write_pack_catalog_row(seal.pack_id, &cat).await {
+      if !undetermined {
+        match self.obj.delete(&pack_key, DeleteCond::any()).await {
+          Ok(_) | Err(ObjErr::NotFound) => {
+            if let Err(del_err) = self
+              .delete_cleanup_key(&retired_pack_intent_key(seal.pack_id))
+              .await
+            {
+              log::warn!(
+                "s3 failed clearing rolled-back pack intent {}: {}",
+                seal.pack_id,
+                del_err.message()
+              );
+            }
+          }
+          Err(del_err) => {
+            log::warn!(
+              "s3 failed rolling back uncommitted pack volume {}: {del_err}",
+              seal.pack_id
+            );
+          }
+        }
       }
       self.fail_pack_chunk(items, in_flight, err);
       return;
@@ -606,18 +634,39 @@ where
     wake_li
   }
 
-  async fn write_pack_catalog_row(&self, pack_id: u64, rec: &PackCatalogRecord) -> S3Result<()> {
+  async fn write_pack_catalog_row(
+    &self,
+    pack_id: u64,
+    rec: &PackCatalogRecord,
+  ) -> Result<(), (S3Error, bool)> {
     let kv = self.plane.store();
     let key = pack_catalog_key(pack_id);
-    let fence = kv.shard_fence(&key)?;
-    let item = WriteItem {
-      key,
-      op: WriteOp::Put(icode::encode(rec)),
-      cond: WriteCond::IfAbsent,
-    };
-    match kv.write_batch(&[fence], &[item], None).await {
+    let intent_key = retired_pack_intent_key(pack_id);
+    let mut fence_li = FenceSet::new();
+    if let Err(err) = fence_li.push(kv, &key) {
+      return Err((err, false));
+    }
+    if let Err(err) = fence_li.push(kv, &intent_key) {
+      return Err((err, false));
+    }
+    let items = [
+      WriteItem {
+        key,
+        op: WriteOp::Put(icode::encode(rec)),
+        cond: WriteCond::IfAbsent,
+      },
+      WriteItem {
+        key: intent_key,
+        op: WriteOp::Delete,
+        cond: WriteCond::None,
+      },
+    ];
+    match kv.write_batch(fence_li.as_slice(), &items, None).await {
       Ok(_) => Ok(()),
-      Err(err) => Err(err.into()),
+      Err(err) => {
+        let undetermined = err == KvErr::Undetermined;
+        Err((err.into(), undetermined))
+      }
     }
   }
 }

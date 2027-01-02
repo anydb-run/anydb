@@ -28,11 +28,11 @@ use crate::{
   bucket_cfg::{CFG_CORS_ROUTE, CFG_NOTIFICATION},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    BucketNotificationBinding, MultipartPartRecord, S3Store, bucket_cfg_key, bucket_cfg_range,
-    bucket_lifecycle_lock_key, cors_route_key, extra_meta_bucket_range, mp_part_bucket_range,
+    BucketNotificationBinding, MultipartPartRecord, S3Store, blob_entry_key, bucket_cfg_key,
+    bucket_cfg_range, bucket_lifecycle_lock_key, cors_route_key, mp_part_bucket_range,
     mp_part_range, mp_upload_bucket_range, mp_upload_index_bucket_range, notify_route_key,
-    pack_backref_bucket_range, push_unique_fence, quota_lease_bucket_range,
-    version_list_bucket_range, version_meta_bucket_range,
+    push_unique_fence, quota_lease_bucket_range, version_list_bucket_range,
+    version_meta_bucket_range,
   },
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
@@ -300,8 +300,6 @@ impl<
       return Ok(RetiredBucketSweep::Paused);
     }
     for range in [
-      pack_backref_bucket_range(bucket_id),
-      extra_meta_bucket_range(bucket_id),
       version_meta_bucket_range(bucket_id),
       version_list_bucket_range(bucket_id),
       mp_upload_index_bucket_range(bucket_id),
@@ -563,8 +561,10 @@ impl<
         return Ok(true);
       }
       let batch_len = parts.len();
-      // Delete part blobs before removing KV tracking rows so transient ObjStore errors keep cleanup recoverable.
+      // Collect part metadata first and preserve any part blobs already adopted by a PartManifest.
       let mut del_keys = Vec::with_capacity(batch_len);
+      let mut delete_candidates = Vec::new();
+      let mut bkeys = Vec::new();
       for p in parts {
         if should_stop() {
           return Ok(false);
@@ -579,14 +579,24 @@ impl<
         };
         part.check_scope(bucket_id, upload_id.map(|uid| (uid, p.key.as_slice())))?;
         if let Some(coord) = part.blob_coord {
-          let key = coord.to_obj_key()?;
-          if let Err(err) = self.obj.delete(&key, DeleteCond::any()).await
-            && !matches!(err, ObjErr::NotFound)
-          {
-            return Err(err.into());
-          }
+          bkeys.push(blob_entry_key(coord.ver));
+          delete_candidates.push(coord);
         }
         del_keys.push(p.key);
+      }
+      if !delete_candidates.is_empty() {
+        let key_refs: Vec<&[u8]> = bkeys.iter().map(Vec::as_slice).collect();
+        let entries = kv.batch_get(&key_refs, None, None).await?;
+        for (coord, entry_opt) in delete_candidates.into_iter().zip(entries) {
+          if entry_opt.is_none() {
+            let key = coord.to_obj_key()?;
+            if let Err(err) = self.obj.delete(&key, DeleteCond::any()).await
+              && !matches!(err, ObjErr::NotFound)
+            {
+              return Err(err.into());
+            }
+          }
+        }
       }
       commit_delete_keys(kv, del_keys).await?;
       if batch_len < DELETE_BATCH_LIMIT {

@@ -10,7 +10,7 @@ use std::rc::Rc;
 use anydb_mock_kv::{MemKvStore, MemKvTxn};
 use anydb_obj_s3::{
   INLINE_MAX_BYTE, PACK_MAX_BYTE,
-  key::{OBJ_EXTRA_META, OBJ_OBJECT_VERSION, OBJ_PREFIX, OBJ_VERSION_META, OBJ_WRITE_INTENT},
+  key::{OBJ_OBJECT_VERSION, OBJ_PREFIX, OBJ_VERSION_META, OBJ_WRITE_INTENT},
 };
 use anydb_s3_gateway::{CAP_S3_READ, provision_s3_credential};
 use anydb_spi_kv::{
@@ -42,11 +42,7 @@ impl RttCounters {
     self.max_concurrent_reads.set(0);
   }
 
-  fn note_key(&self, key: &[u8]) {
-    if key.starts_with(&[OBJ_PREFIX, OBJ_EXTRA_META]) {
-      self.extra_meta_reads.set(self.extra_meta_reads.get() + 1);
-    }
-  }
+  fn note_key(&self, _key: &[u8]) {}
 
   fn enter_read(&self) -> ReadFlightGuard<'_> {
     let cur = self.in_flight_reads.get() + 1;
@@ -364,7 +360,7 @@ async fn put_skips_extra_meta_reads_and_overlaps_commit_checks() {
       "inline GET/HEAD {key} must not read ObjectExtraMeta"
     );
   }
-  for sub in [OBJ_EXTRA_META, OBJ_OBJECT_VERSION, OBJ_VERSION_META] {
+  for sub in [OBJ_OBJECT_VERSION, OBJ_VERSION_META] {
     let rows = ok_or_fail(
       metered
         .scan(

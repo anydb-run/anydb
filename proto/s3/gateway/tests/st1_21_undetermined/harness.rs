@@ -13,8 +13,8 @@ use anydb_obj_s3::{
 use anydb_s3_gateway::{
   S3Store,
   meta::{
-    MultipartPartRecord, OBJ_EXTRA_META, OBJ_MP_PART, OBJ_WRITE_INTENT, ObjectExtraMeta,
-    WriteIntentRecord, mp_part_key, parse_upload_id,
+    MultipartPartRecord, OBJ_MP_PART, OBJ_WRITE_INTENT, ObjectExtraMeta, WriteIntentRecord,
+    mp_part_key, parse_upload_id,
   },
 };
 use anydb_spi_kv::{
@@ -67,14 +67,7 @@ fn is_intent_key(key: &[u8]) -> bool {
 }
 
 fn is_publish_put(key: &[u8]) -> bool {
-  matches!(
-    key,
-    [
-      OBJ_PREFIX,
-      OBJ_OBJECT_CURRENT | OBJ_EXTRA_META | OBJ_MP_PART,
-      ..
-    ]
-  )
+  matches!(key, [OBJ_PREFIX, OBJ_OBJECT_CURRENT | OBJ_MP_PART, ..])
 }
 
 /// One-shot publication faults.

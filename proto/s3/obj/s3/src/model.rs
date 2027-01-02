@@ -12,76 +12,32 @@ pub const INLINE_MAX_BYTE: u64 = 16 * 1024;
 /// Packed payload ceiling (1 MiB).
 pub const PACK_MAX_BYTE: u64 = 1024 * 1024;
 
-/// Compact trailing extension fields omitted from the wire when all empty.
-#[derive(Default, Encode, Decode)]
-struct ObjectExtTail {
-  ext_flags: u32,
-  origin_region: u16,
-  kek_id: u32,
-  wrapped_dek: Vec<u8>,
-}
-
-impl ObjectExtTail {
-  /// Returns `None` when every extension field is zero or empty.
-  fn from_fields(
-    ext_flags: u32,
-    origin_region: u16,
-    kek_id: u32,
-    wrapped_dek: &[u8],
-  ) -> Option<Self> {
-    if ext_flags == 0 && origin_region == 0 && kek_id == 0 && wrapped_dek.is_empty() {
-      None
-    } else {
-      Some(Self {
-        ext_flags,
-        origin_region,
-        kek_id,
-        wrapped_dek: wrapped_dek.to_vec(),
-      })
-    }
-  }
-}
-
 macro_rules! impl_metadata_codec {
   (
     $ty:ident, $version:ident;
-    req { $( $rfield:ident : $rty:ty ),* $(,)? }
-    opt { $( $ofield:ident : $oty:ty ),* $(,)? }
-    $( $tail:ident; )?
+    $( $field:ident : $fty:ty ),* $(,)?
   ) => {
     const _: () = {
-      const REQUIRED: usize = [$(stringify!($rfield)),*].len();
+      const FIELDS: usize = [$(stringify!($field)),*].len();
 
-      #[derive(Default, Decode)]
+      #[derive(Decode)]
       struct Inner {
-        $( $rfield: $rty, )*
-        $( #[icode(default)] $ofield: $oty, )*
-        $( #[icode(default)] $tail: Option<ObjectExtTail>, )?
+        $( $field: $fty, )*
       }
 
       impl From<Inner> for $ty {
         fn from(v: Inner) -> Self {
-          $( let $tail = v.$tail.unwrap_or_default(); )?
           Self {
-            $( $rfield: v.$rfield, )*
-            $( $ofield: v.$ofield, )*
-            $(
-              ext_flags: $tail.ext_flags,
-              origin_region: $tail.origin_region,
-              kek_id: $tail.kek_id,
-              wrapped_dek: $tail.wrapped_dek,
-            )?
+            $( $field: v.$field, )*
           }
         }
       }
 
       #[derive(Default)]
       pub struct Enc {
+        any: bool,
         ver: <u8 as Encode>::Enc,
-        $( $rfield: <$rty as Encode>::Enc, )*
-        $( $ofield: <$oty as Encode>::Enc, )*
-        $( $tail: <Option<ObjectExtTail> as Encode>::Enc, )?
-        field_count: usize,
+        $( $field: <$fty as Encode>::Enc, )*
       }
 
       impl Encode for $ty {
@@ -92,53 +48,23 @@ macro_rules! impl_metadata_codec {
         #[inline(always)]
         fn reserve(&mut self, n: usize) {
           self.ver.reserve(n);
-          $( Encoder::<$rty>::reserve(&mut self.$rfield, n); )*
-          $( Encoder::<$oty>::reserve(&mut self.$ofield, n); )*
-          $( Encoder::<Option<ObjectExtTail>>::reserve(&mut self.$tail, n); )?
+          $( Encoder::<$fty>::reserve(&mut self.$field, n); )*
         }
 
         #[inline(always)]
         fn encode(&mut self, v: &$ty) {
-          $(
-            let $tail = ObjectExtTail::from_fields(
-              v.ext_flags, v.origin_region, v.kek_id, &v.wrapped_dek,
-            );
-            self.$tail.encode(&$tail);
-          )?
-          // All rows in a columnar batch share a single field count.
-          let optional = [$(v.$ofield != <$oty>::default(),)* $($tail.is_some())?]
-            .iter().rposition(|&present| present).map_or(0, |i| i + 1);
-          self.field_count = self.field_count.max(REQUIRED + optional);
+          self.any = true;
           self.ver.encode(&$ty::$version);
-          $( self.$rfield.encode(&v.$rfield); )*
-          $( self.$ofield.encode(&v.$ofield); )*
+          $( self.$field.encode(&v.$field); )*
         }
 
         fn collect(&mut self, out: &mut Out) {
-          let count = mem::take(&mut self.field_count);
-          if count == 0 {
+          if !mem::take(&mut self.any) {
             return;
           }
           self.ver.collect(out);
-          let node = out.node(count);
-          $( Encoder::<$rty>::collect(&mut self.$rfield, out); )*
-          let mut index = REQUIRED;
-          $(
-            index += 1;
-            if index <= count {
-              Encoder::<$oty>::collect(&mut self.$ofield, out);
-            } else {
-              // Omitted default columns must not leak into a later batch.
-              self.$ofield = Default::default();
-            }
-          )*
-          $(
-            if count > index {
-              Encoder::<Option<ObjectExtTail>>::collect(&mut self.$tail, out);
-            } else {
-              self.$tail = Default::default();
-            }
-          )?
+          let node = out.node(FIELDS);
+          $( Encoder::<$fty>::collect(&mut self.$field, out); )*
           out.node_end(node);
         }
       }
@@ -243,24 +169,20 @@ impl BucketRecord {
 
 impl_metadata_codec!(
   BucketRecord, VERSION_V1;
-  req {
-    bucket_id: u64,
-    org_id: u64,
-    namespace: String,
-    bucket_name: String,
-    incarnation: u64,
-    created_ms: u64,
-  }
-  opt {
-    updated_ms: u64,
-    home_region: u16,
-    jurisdiction_tag: u8,
-    jurisdiction_custom: u8,
-    location_hint: u8,
-    default_consistency: u8,
-    repl_policy_ver: u64,
-    default_kek_id: u32,
-  }
+  bucket_id: u64,
+  org_id: u64,
+  namespace: String,
+  bucket_name: String,
+  incarnation: u64,
+  created_ms: u64,
+  updated_ms: u64,
+  home_region: u16,
+  jurisdiction_tag: u8,
+  jurisdiction_custom: u8,
+  location_hint: u8,
+  default_consistency: u8,
+  repl_policy_ver: u64,
+  default_kek_id: u32,
 );
 
 /// Reference to bytes stored in a pack or striped extent.
@@ -287,16 +209,12 @@ impl BlobRef {
 
 impl_metadata_codec!(
   BlobRef, VERSION_V1;
-  req {
-    blob_id: u64,
-    pack_id: u64,
-    offset: u64,
-    len: u64,
-  }
-  opt {
-    packed: bool,
-    pool_id: u32,
-  }
+  blob_id: u64,
+  pack_id: u64,
+  offset: u64,
+  len: u64,
+  packed: bool,
+  pool_id: u32,
 );
 
 /// Current object metadata pointer row (`bucket_id` and `key` reside exclusively in the KV key).
@@ -318,21 +236,13 @@ pub struct ObjectCurrentRecord {
   pub inline_data: Vec<u8>,
   /// Pack or strip reference for non-inline payloads.
   pub blob_ref: Option<BlobRef>,
-  /// Forward-compatible optional trailing flags.
-  pub ext_flags: u32,
   /// HLC physical millisecond timestamp (`0` or aligned with `updated_ms` in Phase 1).
   pub hlc_physical_ms: u64,
   /// HLC logical counter (`0` in Phase 1).
   pub hlc_logical: u32,
-  /// Phase-2 origin region identifier (`0` in Phase 1).
-  pub origin_region: u16,
   /// Object metadata bit flags (`OBJECT_FLAG_*`).
   pub flags: u8,
-  /// Phase-2 KEK identifier (`0` in Phase 1).
-  pub kek_id: u32,
-  /// Phase-2 wrapped DEK bytes (empty in Phase 1).
-  pub wrapped_dek: Vec<u8>,
-  /// Phase-2 compact HTTP metadata payload (empty in Phase 1).
+  /// Compact inline `ObjectExtraMeta` payload.
   pub http_meta_raw: Vec<u8>,
 }
 
@@ -370,13 +280,9 @@ impl ObjectCurrentRecord {
       updated_ms,
       inline_data: ver.inline_data,
       blob_ref: ver.blob_ref,
-      ext_flags: ver.ext_flags,
       hlc_physical_ms: ver.hlc_physical_ms,
       hlc_logical: ver.hlc_logical,
-      origin_region: ver.origin_region,
       flags: ver.flags,
-      kek_id: ver.kek_id,
-      wrapped_dek: ver.wrapped_dek,
       http_meta_raw: ver.http_meta_raw,
     }
   }
@@ -384,23 +290,18 @@ impl ObjectCurrentRecord {
 
 impl_metadata_codec!(
   ObjectCurrentRecord, VERSION_V2;
-  req {
-    version_seq: u64,
-    size_byte: u64,
-    etag: [u8; 16],
-    multipart_parts: u32,
-    placement: Placement,
-    updated_ms: u64,
-  }
-  opt {
-    inline_data: Vec<u8>,
-    blob_ref: Option<BlobRef>,
-    hlc_physical_ms: u64,
-    hlc_logical: u32,
-    flags: u8,
-    http_meta_raw: Vec<u8>,
-  }
-  ext_tail;
+  version_seq: u64,
+  size_byte: u64,
+  etag: [u8; 16],
+  multipart_parts: u32,
+  placement: Placement,
+  updated_ms: u64,
+  inline_data: Vec<u8>,
+  blob_ref: Option<BlobRef>,
+  hlc_physical_ms: u64,
+  hlc_logical: u32,
+  flags: u8,
+  http_meta_raw: Vec<u8>,
 );
 
 /// Immutable object version row stored latest-first (`bucket_id`, `key`, `hlc`, and `seq` reside in the KV key).
@@ -420,21 +321,13 @@ pub struct ObjectVersionRecord {
   pub inline_data: Vec<u8>,
   /// Pack or strip reference.
   pub blob_ref: Option<BlobRef>,
-  /// Forward-compatible optional trailing flags.
-  pub ext_flags: u32,
   /// HLC physical millisecond timestamp (`0` in Phase 1 or aligned with version HLC).
   pub hlc_physical_ms: u64,
   /// HLC logical counter (`0` in Phase 1).
   pub hlc_logical: u32,
-  /// Phase-2 origin region identifier (`0` in Phase 1).
-  pub origin_region: u16,
   /// Object metadata bit flags (`OBJECT_FLAG_*`).
   pub flags: u8,
-  /// Phase-2 KEK identifier (`0` in Phase 1).
-  pub kek_id: u32,
-  /// Phase-2 wrapped DEK bytes (empty in Phase 1).
-  pub wrapped_dek: Vec<u8>,
-  /// Phase-2 compact HTTP metadata payload (empty in Phase 1).
+  /// Compact inline metadata payload.
   pub http_meta_raw: Vec<u8>,
 }
 
@@ -442,22 +335,17 @@ object_metadata!(ObjectVersionRecord);
 
 impl_metadata_codec!(
   ObjectVersionRecord, VERSION_V2;
-  req {
-    size_byte: u64,
-    etag: [u8; 16],
-    multipart_parts: u32,
-    is_current: bool,
-    placement: Placement,
-  }
-  opt {
-    inline_data: Vec<u8>,
-    blob_ref: Option<BlobRef>,
-    hlc_physical_ms: u64,
-    hlc_logical: u32,
-    flags: u8,
-    http_meta_raw: Vec<u8>,
-  }
-  ext_tail;
+  size_byte: u64,
+  etag: [u8; 16],
+  multipart_parts: u32,
+  is_current: bool,
+  placement: Placement,
+  inline_data: Vec<u8>,
+  blob_ref: Option<BlobRef>,
+  hlc_physical_ms: u64,
+  hlc_logical: u32,
+  flags: u8,
+  http_meta_raw: Vec<u8>,
 );
 
 /// Pack volume catalogue row tracking live bytes.
@@ -472,22 +360,5 @@ pub struct PackCatalogRecord {
   /// Live referenced bytes.
   pub live_byte: u64,
   /// Sealed flag.
-  #[icode(default)]
   pub sealed: bool,
-}
-
-/// Reverse pointer from a packed blob to its live object row.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
-pub struct PackBackRefRecord {
-  /// Owning bucket id.
-  pub bucket_id: u64,
-  /// Pack volume id.
-  pub pack_id: u64,
-  /// Blob id inside the pack.
-  pub blob_id: u64,
-  /// Object key referencing the blob.
-  pub object_key: String,
-  /// Object version sequence referencing the blob.
-  #[icode(default)]
-  pub version_seq: u64,
 }
