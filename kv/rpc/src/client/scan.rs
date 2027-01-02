@@ -23,6 +23,7 @@ struct CachedPrefixOverride {
 /// Cached sorted prefix-override index and default shard targets for one topology version.
 pub(super) struct ScanTargetCache {
   ver: TopoVer,
+  hint_gen: u64,
   shard_count: u32,
   self_node: NodeId,
   prefixes: Vec<CachedPrefixOverride>,
@@ -32,7 +33,9 @@ pub(super) struct ScanTargetCache {
 
 impl ScanTargetCache {
   fn matches(&self, router: &ClusterRouter) -> bool {
-    self.ver == router.topo().ver()
+    let topo = router.topo();
+    self.ver == topo.ver()
+      && self.hint_gen == topo.hint_gen()
       && self.shard_count == router.shard_count()
       && self.self_node == router.self_node()
   }
@@ -65,6 +68,7 @@ impl ScanTargetCache {
     let base_targets = build_static_base_targets(router, shard_count, now);
     Self {
       ver: topo.ver(),
+      hint_gen: topo.hint_gen(),
       shard_count,
       self_node: router.self_node(),
       prefixes,
@@ -113,10 +117,12 @@ fn build_static_base_targets(
   let mut targets = Vec::with_capacity(shard_count as usize);
   for sid in 0..shard_count {
     let shard = ShardId(u64::from(sid));
-    let has_expiring_override = topo.match_shard_override(shard, DeadlineMs(0))
-      != topo.match_shard_override(shard, DeadlineMs(u64::MAX));
-    let has_expiring_hint = topo.match_shard_hint(shard, DeadlineMs(0))
-      != topo.match_shard_hint(shard, DeadlineMs(u64::MAX));
+    let has_expiring_override = topo
+      .peek_shard_override(shard, now)
+      .is_some_and(|ov| ov.expire_ms.is_some());
+    let has_expiring_hint = topo
+      .peek_shard_hint(shard, now)
+      .is_some_and(|hint| hint.expire_ms.is_some());
     if has_expiring_override || has_expiring_hint {
       return None;
     }

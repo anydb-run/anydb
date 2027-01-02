@@ -389,3 +389,36 @@ async fn gv10_28_wal_dedup_bounds_keys_and_bytes_symmetrically() {
   reopen_bytes.close().await.unwrap();
   let _ = fs::remove_dir_all(&dir_bytes);
 }
+
+#[hio::test]
+async fn gv10_28_single_frame_over_16mib_within_max_frame_byte_roundtrips_cleanly() {
+  let dir = make_tmp_dir("gv10_28_18m");
+  let id = WalIdentity::new(28, 3).unwrap();
+  let mut log = HioFsDurableLog::open_bound(current_driver(), dir.clone(), id)
+    .await
+    .unwrap();
+  assert!(log.load().await.unwrap().is_empty());
+
+  let big_payload_len = 18 * 1024 * 1024;
+  let big_prop = make_prop(1, 0x5A, big_payload_len);
+  log
+    .append_batch(slice::from_ref(&PersistRecord::Decided {
+      slot: Slot(0),
+      proposal: big_prop.clone(),
+    }))
+    .await
+    .unwrap();
+  log.close().await.unwrap();
+
+  let mut reopen = HioFsDurableLog::open_bound(current_driver(), dir.clone(), id)
+    .await
+    .unwrap();
+  let recs = reopen.load().await.unwrap();
+  assert_eq!(recs.len(), 1);
+  let PersistRecord::Decided { proposal, .. } = &recs[0] else {
+    panic!("expected Decided");
+  };
+  assert_eq!(proposal.payload, big_prop.payload);
+  reopen.close().await.unwrap();
+  let _ = fs::remove_dir_all(&dir);
+}

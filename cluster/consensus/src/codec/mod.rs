@@ -469,7 +469,8 @@ pub(crate) fn try_decode_wal_frame(
   })?;
   let record_payload = &frame.payload[WAL_EXT_HDR_LEN..];
   let wire: Vec<WireRecord> =
-    icode::decode_exact(record_payload).map_err(|e| DriverErr::Codec(e.to_string().into()))?;
+    icode::decode_exact_with_budget(record_payload, MAX_FRAME_BYTE, MAX_FRAME_BYTE)
+      .map_err(|e| DriverErr::Codec(e.to_string().into()))?;
   let mut records = Vec::with_capacity(wire.len());
   for item in wire {
     records.push(from_wire_record(item, dedup)?);
