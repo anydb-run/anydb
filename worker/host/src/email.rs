@@ -75,7 +75,7 @@ impl<E: EmailBinding, S: KvStore + Clone> EmailHostAdapter<E, S> {
     let send_cnt = vec![0; binding_li.len()];
     Self {
       inner,
-      rel: trigger_error_rel_engine(store),
+      rel: build_rel_engine(store),
       tenant_id,
       binding_li,
       max_depth: DEFAULT_MAX_DEPTH,

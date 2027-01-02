@@ -27,18 +27,10 @@ const MASK32_PAIR: [u64; 4] = [
   0xFFFF_FFFF_FFFF_FFFF,
 ];
 
-/// Returns the active SIMD dispatch level (`Level::new()` under `std`,
-/// compile-time `Level::baseline()` otherwise).
+/// Returns the active SIMD dispatch level (`Level::baseline()` under `no_std`).
 #[inline(always)]
 pub(crate) fn simd_level() -> Level {
-  #[cfg(feature = "std")]
-  {
-    Level::new()
-  }
-  #[cfg(not(feature = "std"))]
-  {
-    Level::baseline()
-  }
+  Level::try_detect().unwrap_or_else(Level::baseline)
 }
 
 /// Evaluates a 64-column band dot product using SIMD when an aligned-length

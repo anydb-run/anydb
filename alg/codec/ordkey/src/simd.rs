@@ -5,14 +5,7 @@ use fearless_simd::{Level, Simd, SimdBase, SimdMask, dispatch, u8x16, u8x32};
 /// Returns the active `fearless_simd` dispatch level.
 #[inline(always)]
 pub(crate) fn simd_level() -> Level {
-  #[cfg(feature = "std")]
-  {
-    Level::new()
-  }
-  #[cfg(not(feature = "std"))]
-  {
-    Level::baseline()
-  }
+  Level::try_detect().unwrap_or_else(Level::baseline)
 }
 
 /// Scalar reference search for the first occurrence of `needle` in `src`.
@@ -71,11 +64,11 @@ fn invert_copy_impl<S: Simd>(simd: S, src: &[u8], dst: &mut [u8]) {
   let (src64, src_rem64) = src.as_chunks::<64>();
   let (dst64, dst_rem64) = dst.as_chunks_mut::<64>();
   for (s, d) in src64.iter().zip(dst64.iter_mut()) {
-    if let ([s0, s1], [d0, d1]) = (s.as_chunks::<32>().0, d.as_chunks_mut::<32>().0) {
-      let v0 = u8x32::load_array_ref(simd, s0) ^ all_ones32;
-      v0.store_array(d0);
-      let v1 = u8x32::load_array_ref(simd, s1) ^ all_ones32;
-      v1.store_array(d1);
+    let (sc, _) = s.as_chunks::<32>();
+    let (dc, _) = d.as_chunks_mut::<32>();
+    for (s32, d32) in sc.iter().zip(dc.iter_mut()) {
+      let v = u8x32::load_array_ref(simd, s32) ^ all_ones32;
+      v.store_array(d32);
     }
   }
 
@@ -149,6 +142,15 @@ pub fn last_non_byte(src: &[u8], skip: u8) -> Option<usize> {
   }
   let level = simd_level();
   dispatch!(level, simd => last_non_byte_impl(simd, src, skip))
+}
+
+/// Finds the first index of `needle` inside `src` using an already-dispatched SIMD token.
+#[inline(always)]
+pub(crate) fn first_byte_with<S: Simd>(simd: S, src: &[u8], needle: u8) -> Option<usize> {
+  if src.len() < 16 {
+    return first_byte_scalar(src, needle);
+  }
+  first_byte_impl(simd, src, needle)
 }
 
 /// Finds the first index of `needle` inside `src` using `fearless_simd`.

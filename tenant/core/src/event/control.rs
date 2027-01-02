@@ -1,11 +1,7 @@
 //! Self-service trigger rule queries, dead-letter inspection/replay, and
 //! sanitized certificate control-plane event emission (`SO1_06`).
 
-use core::{
-  cmp::{Ordering, Reverse},
-  fmt::Write as _,
-};
-use std::collections::BinaryHeap;
+use core::{cmp::Reverse, fmt::Write as _};
 
 use anydb_base::write_escaped_json_str;
 use anydb_rel_sys::{
@@ -15,13 +11,13 @@ use anydb_rel_sys::{
 use anydb_spi_kv::{KvStore, KvTxn, ShardFence};
 use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, ProtoResult};
 use anydb_spi_rel::{
-  RelAutoId, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowRange, ShardKey,
+  IndexRange, RelAutoId, RelIndex, RelRow, RelStaticTable, RelTxn, ShardKey, try_encode_spi_key_col,
 };
 use anydb_spi_tenant::{
   AuthSession, DEFAULT_MAX_DEPTH, EventInputRef, HARD_MAX_DEPTH, MAX_INLINE_PAYLOAD_BYTE,
   TenantErr, TriggerCtx,
 };
-use anydb_spi_type::{ColId, EngineId, RowScratch, TenantId, normalize_fn_module_path};
+use anydb_spi_type::{ColId, Datum, EngineId, IndexId, TenantId, normalize_fn_module_path};
 
 use super::{
   RULE_SCOPE_SELF, RULE_SCOPE_SUBTREE, commit_rule_txn, compute_rule_flags,
@@ -30,47 +26,14 @@ use super::{
 };
 use crate::{
   error::{Error, Result},
-  key::{decode_row_buf, insert_only},
+  key::insert_only,
   model::ERR_LOOP_DEPTH_EXCEEDED,
   plane::{TenantPlane, now_ms, push_unique_fence},
 };
 
 const MAX_FINGERPRINT_LEN: usize = 128;
 const MAX_ERROR_PAGE: usize = 1024;
-
-struct ErrorCandidate {
-  row: TriggerErrorRecord,
-}
-
-impl ErrorCandidate {
-  #[inline]
-  fn key(&self) -> (u64, u64) {
-    (self.row.occurred_ms, self.row.error_id)
-  }
-}
-
-impl PartialEq for ErrorCandidate {
-  #[inline]
-  fn eq(&self, other: &Self) -> bool {
-    self.key() == other.key()
-  }
-}
-
-impl Eq for ErrorCandidate {}
-
-impl PartialOrd for ErrorCandidate {
-  #[inline]
-  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-    Some(self.cmp(other))
-  }
-}
-
-impl Ord for ErrorCandidate {
-  #[inline]
-  fn cmp(&self, other: &Self) -> Ordering {
-    self.key().cmp(&other.key())
-  }
-}
+const IDX_TRIGGER_ERROR_TENANT_OCCURRED: IndexId = IndexId::new(1);
 
 /// Supported certificate lifecycle event kinds emitted under `sys/cert/<domain_norm>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -347,68 +310,44 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     Ok(row)
   }
 
-  /// Scans read-only `trigger_error` dead-letter rows for `tenant_id`, ordered newest first.
+  /// Lists `trigger_error` dead-letter rows for `tenant_id` via reverse scan
+  /// on `idx_trigger_error_tenant_occurred`, ordered newest first.
   pub async fn list_trigger_errors(
     &self,
     tenant_id: TenantId,
     limit: usize,
   ) -> Result<Vec<TriggerErrorRecord>> {
-    let (out, _) = self.list_trigger_errors_bounded(tenant_id, limit).await?;
-    Ok(out)
-  }
-
-  /// Scans read-only `trigger_error` rows while retaining at most `limit + 1`
-  /// heap candidates, returning the newest rows and the peak candidate count.
-  #[doc(hidden)]
-  pub async fn list_trigger_errors_bounded(
-    &self,
-    tenant_id: TenantId,
-    limit: usize,
-  ) -> Result<(Vec<TriggerErrorRecord>, usize)> {
     let max_rows = limit.clamp(1, MAX_ERROR_PAGE);
     let txn = self.begin_rel(tenant_id, TriggerErrorRecord::TABLE).await?;
     let shard = ShardKey::from_u64(tenant_id.get());
     let mut start = Vec::new();
-    let mut batch = RowBatch::new();
-    let mut scratch = RowScratch::new();
-    let mut heap: BinaryHeap<Reverse<ErrorCandidate>> = BinaryHeap::new();
-    let mut peak_candidates = 0_usize;
-    loop {
-      let range = RowRange::forward(shard.clone(), start.clone(), Vec::new(), MAX_ERROR_PAGE);
-      let mut scan = txn.scan(TriggerErrorRecord::TABLE, &range).await?;
-      let mut page_rows = 0_usize;
-      let mut last_handle: Option<Vec<u8>> = None;
-      while scan.next_batch(&mut batch, MAX_ERROR_PAGE).await? > 0 {
-        for raw in batch.iter() {
-          page_rows += 1;
-          last_handle = Some(raw.handle.to_vec());
-          let row: TriggerErrorRecord = decode_row_buf(raw, &mut scratch)?;
-          heap.push(Reverse(ErrorCandidate { row }));
-          if heap.len() > peak_candidates {
-            peak_candidates = heap.len();
-          }
-          if heap.len() > max_rows {
-            heap.pop();
-          }
-        }
+    try_encode_spi_key_col(&[Datum::Uint8(tenant_id.get())], &mut start)?;
+    let end =
+      ordkey::prefix_end(&start).ok_or(Error::InvalidRow("unbounded trigger_error index range"))?;
+    let handle_li = RelIndex::range(
+      &txn,
+      TriggerErrorRecord::TABLE,
+      IDX_TRIGGER_ERROR_TENANT_OCCURRED,
+      &IndexRange {
+        shard,
+        start,
+        end,
+        reverse: true,
+        limit: max_rows,
+      },
+    )
+    .await?;
+    let mut out = Vec::with_capacity(handle_li.len());
+    for handle in handle_li {
+      let mut pk = TriggerErrorRecordKey::decode(handle.as_slice())?;
+      pk.tenant_id = tenant_id.get();
+      if let Some(row) = TriggerErrorRecord::get(&txn, &pk).await? {
+        out.push(row);
       }
-      drop(scan);
-      if page_rows < MAX_ERROR_PAGE {
-        break;
-      }
-      let Some(mut next_start) = last_handle else {
-        break;
-      };
-      next_start.push(0);
-      start = next_start;
     }
     txn.rollback().await?;
-    let mut out: Vec<TriggerErrorRecord> = heap
-      .into_iter()
-      .map(|Reverse(candidate)| candidate.row)
-      .collect();
     out.sort_unstable_by_key(|row| Reverse((row.occurred_ms, row.error_id)));
-    Ok((out, peak_candidates))
+    Ok(out)
   }
 
   /// Stages a sanitized certificate lifecycle event inside an existing transaction sink.

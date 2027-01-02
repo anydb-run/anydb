@@ -16,9 +16,11 @@
 
 use alloc::{borrow::Cow, vec::Vec};
 
+use fearless_simd::{Simd, dispatch};
+
 use crate::{
   error::Error,
-  simd::{first_byte, first_zero, invert_copy_scalar},
+  simd::{first_byte_with, first_zero, invert_copy_scalar, simd_level},
   sink::KeySink,
 };
 
@@ -44,18 +46,24 @@ fn extend_inverted(mut run: &[u8], buf: &mut [u8; INV_CHUNK], out: &mut impl Key
   }
 }
 
-/// Appends the unterminated zero-escaped ascending representation of `src`.
-///
-/// Suitable for constructing prefix lower bounds passed into `prefix_bounds`.
-pub fn encode_bytes_prefix(src: &[u8], out: &mut impl KeySink) {
+#[inline]
+fn encode_bytes_prefix_with<S: Simd>(simd: S, src: &[u8], out: &mut impl KeySink) {
   out.reserve(src.len());
   let mut rem = src;
-  while let Some(pos) = first_zero(rem) {
+  while let Some(pos) = first_byte_with(simd, rem, 0) {
     out.extend_from_slice(&rem[..pos]);
     out.extend_from_slice(&[ESC_BYTE, ESC_DATA]);
     rem = &rem[pos + 1..];
   }
   out.extend_from_slice(rem);
+}
+
+/// Appends the unterminated zero-escaped ascending representation of `src`.
+///
+/// Suitable for constructing prefix lower bounds passed into `prefix_bounds`.
+pub fn encode_bytes_prefix(src: &[u8], out: &mut impl KeySink) {
+  let level = simd_level();
+  dispatch!(level, simd => encode_bytes_prefix_with(simd, src, out));
 }
 
 /// Appends the ascending field terminator (`[0x00, 0x00]`).
@@ -66,13 +74,16 @@ pub fn encode_bytes_term(out: &mut impl KeySink) {
 
 /// Returns the exact number of bytes produced by `encode_bytes_prefix(src, ...)`.
 pub fn encoded_bytes_prefix_len(src: &[u8]) -> usize {
-  let mut len = src.len();
-  let mut rem = src;
-  while let Some(pos) = first_zero(rem) {
-    len += 1;
-    rem = &rem[pos + 1..];
-  }
-  len
+  let level = simd_level();
+  dispatch!(level, simd => {
+    let mut len = src.len();
+    let mut rem = src;
+    while let Some(pos) = first_byte_with(simd, rem, 0) {
+      len += 1;
+      rem = &rem[pos + 1..];
+    }
+    len
+  })
 }
 
 /// Returns the exact number of bytes produced by `encode_bytes(src, ...)`.
@@ -104,12 +115,17 @@ pub struct BytesFrame<'a> {
 impl<'a> BytesFrame<'a> {
   /// Validates one ascending byte frame at the start of `raw` without allocating.
   pub fn parse(raw: &'a [u8]) -> Result<Self, Error> {
+    let level = simd_level();
+    dispatch!(level, simd => Self::parse_with(simd, raw))
+  }
+
+  fn parse_with<S: Simd>(simd: S, raw: &'a [u8]) -> Result<Self, Error> {
     let mut offset = 0usize;
     let mut decoded_len = 0usize;
     let mut no_escapes = true;
     loop {
       let rem = raw.get(offset..).ok_or(Error::Truncated)?;
-      let pos = first_zero(rem).ok_or(Error::Truncated)?;
+      let pos = first_byte_with(simd, rem, 0).ok_or(Error::Truncated)?;
       decoded_len = decoded_len.checked_add(pos).ok_or(Error::Truncated)?;
       let esc_pos = offset + pos;
       let next = *raw.get(esc_pos + 1).ok_or(Error::Truncated)?;
@@ -205,17 +221,23 @@ pub fn scan_bytes_len(raw: &[u8]) -> Result<(usize, usize), Error> {
   Ok((frame.decoded_len(), frame.consumed()))
 }
 
-/// Appends the unterminated bitwise-complement representation of `src`.
-pub fn encode_bytes_desc_prefix(src: &[u8], out: &mut impl KeySink) {
+#[inline]
+fn encode_bytes_desc_prefix_with<S: Simd>(simd: S, src: &[u8], out: &mut impl KeySink) {
   out.reserve(src.len());
   let mut rem = src;
   let mut buf = [0u8; INV_CHUNK];
-  while let Some(pos) = first_zero(rem) {
+  while let Some(pos) = first_byte_with(simd, rem, 0) {
     extend_inverted(&rem[..pos], &mut buf, out);
     out.extend_from_slice(&[DESC_ESC_BYTE, DESC_ESC_DATA]);
     rem = &rem[pos + 1..];
   }
   extend_inverted(rem, &mut buf, out);
+}
+
+/// Appends the unterminated bitwise-complement representation of `src`.
+pub fn encode_bytes_desc_prefix(src: &[u8], out: &mut impl KeySink) {
+  let level = simd_level();
+  dispatch!(level, simd => encode_bytes_desc_prefix_with(simd, src, out));
 }
 
 /// Appends a terminated, prefix-free, strictly order-reversing encoding of `src`.
@@ -225,7 +247,8 @@ pub fn encode_bytes_desc(src: &[u8], out: &mut impl KeySink) {
   out.extend_from_slice(&[DESC_ESC_BYTE, DESC_ESC_TERM]);
 }
 
-fn decode_bytes_tail_into(
+fn decode_bytes_tail_with<S: Simd>(
+  simd: S,
   raw: &[u8],
   mut offset: usize,
   out: &mut Vec<u8>,
@@ -235,7 +258,7 @@ fn decode_bytes_tail_into(
       out.clear();
       return Err(Error::Truncated);
     };
-    let Some(pos) = first_zero(rem) else {
+    let Some(pos) = first_byte_with(simd, rem, 0) else {
       out.clear();
       return Err(Error::Truncated);
     };
@@ -265,7 +288,8 @@ fn decode_bytes_tail_into(
 /// Returns `bytes_consumed` and clears `out` on error while preserving its capacity.
 pub fn decode_bytes_into(raw: &[u8], out: &mut Vec<u8>) -> Result<usize, Error> {
   out.clear();
-  decode_bytes_tail_into(raw, 0, out)
+  let level = simd_level();
+  dispatch!(level, simd => decode_bytes_tail_with(simd, raw, 0, out))
 }
 
 /// Strictly decodes one ascending byte field from the start of `raw`, borrowing
@@ -282,7 +306,9 @@ pub fn decode_bytes_cow(raw: &[u8]) -> Result<(Cow<'_, [u8]>, usize), Error> {
       let mut out = Vec::with_capacity(pos + 16);
       out.extend_from_slice(&raw[..pos]);
       out.push(0x00);
-      let consumed = decode_bytes_tail_into(raw, pos + 2, &mut out)?;
+      let level = simd_level();
+      let consumed =
+        dispatch!(level, simd => decode_bytes_tail_with(simd, raw, pos + 2, &mut out))?;
       Ok((Cow::Owned(out), consumed))
     }
     _ => Err(Error::InvalidEscape),
@@ -305,35 +331,38 @@ pub fn decode_bytes(raw: &[u8]) -> Result<(Vec<u8>, usize), Error> {
 /// Returns `bytes_consumed` and clears `out` on error while preserving its capacity.
 pub fn decode_bytes_desc_into(raw: &[u8], out: &mut Vec<u8>) -> Result<usize, Error> {
   out.clear();
-  let mut offset = 0usize;
-  let mut buf = [0u8; INV_CHUNK];
-  loop {
-    let Some(rem) = raw.get(offset..) else {
-      out.clear();
-      return Err(Error::Truncated);
-    };
-    let Some(pos) = first_byte(rem, DESC_ESC_BYTE) else {
-      out.clear();
-      return Err(Error::Truncated);
-    };
-    extend_inverted(&rem[..pos], &mut buf, out);
-    let esc_pos = offset + pos;
-    let Some(&next) = raw.get(esc_pos + 1) else {
-      out.clear();
-      return Err(Error::Truncated);
-    };
-    match next {
-      DESC_ESC_TERM => return Ok(esc_pos + 2),
-      DESC_ESC_DATA => {
-        out.push(0x00);
-        offset = esc_pos + 2;
-      }
-      _ => {
+  let level = simd_level();
+  dispatch!(level, simd => {
+    let mut offset = 0usize;
+    let mut buf = [0u8; INV_CHUNK];
+    loop {
+      let Some(rem) = raw.get(offset..) else {
         out.clear();
-        return Err(Error::InvalidEscape);
+        return Err(Error::Truncated);
+      };
+      let Some(pos) = first_byte_with(simd, rem, DESC_ESC_BYTE) else {
+        out.clear();
+        return Err(Error::Truncated);
+      };
+      extend_inverted(&rem[..pos], &mut buf, out);
+      let esc_pos = offset + pos;
+      let Some(&next) = raw.get(esc_pos + 1) else {
+        out.clear();
+        return Err(Error::Truncated);
+      };
+      match next {
+        DESC_ESC_TERM => return Ok(esc_pos + 2),
+        DESC_ESC_DATA => {
+          out.push(0x00);
+          offset = esc_pos + 2;
+        }
+        _ => {
+          out.clear();
+          return Err(Error::InvalidEscape);
+        }
       }
     }
-  }
+  })
 }
 
 /// Strictly decodes one descending byte field from the start of `raw`.

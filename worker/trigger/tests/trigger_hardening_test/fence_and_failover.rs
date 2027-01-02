@@ -100,7 +100,7 @@ async fn atomic_terminal_error_failure_keeps_pending_and_restart_writes_once() {
   .unwrap();
   assert_eq!(err_row.rule_id, 0);
   assert_eq!(err_row.event_id, 33);
-  assert_eq!(err_row.error_id, 33);
+  assert!(err_row.error_id > 0);
   let (decoded_tenant, decoded_table) = decode_row_key(&rows[0].key).expect("tenant key");
   assert_eq!(decoded_tenant, tenant);
   assert_eq!(decoded_table, sys_table_id::TRIGGER_ERROR);

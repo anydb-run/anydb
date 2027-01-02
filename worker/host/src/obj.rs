@@ -486,27 +486,23 @@ impl ReclaimHook for MetaCacheCell {
 
 pub(crate) type DynChunkFuture<'a> =
   Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, ObjErr>> + 'a>>;
-pub(crate) type DynChunkReader<'a> = Box<dyn FnMut() -> DynChunkFuture<'a> + 'a>;
 pub(crate) type DynPutStreamFuture<'a> =
   Pin<Box<dyn Future<Output = Result<ObjMeta, ObjErr>> + 'a>>;
+pub(crate) type StreamPutFn<S> = for<'a> fn(
+  &'a S,
+  StreamPutInit,
+  &'a mut (dyn FnMut() -> DynChunkFuture<'a> + 'a),
+) -> DynPutStreamFuture<'a>;
 
-pub(crate) trait ObjStreamOps {
-  fn put_stream<'a>(
-    &'a self,
-    init: StreamPutInit,
-    next_chunk: DynChunkReader<'a>,
-  ) -> DynPutStreamFuture<'a>;
-}
-
-impl<S: ObjStreamStore + 'static> ObjStreamOps for S {
-  fn put_stream<'a>(
-    &'a self,
-    init: StreamPutInit,
-    next_chunk: DynChunkReader<'a>,
-  ) -> DynPutStreamFuture<'a> {
-    let reader = Rc::new(RefCell::new(next_chunk));
-    Box::pin(async move {
-      <Self as ObjStreamStore>::put_stream(self, init, || {
+pub(crate) fn stream_put_impl<'a, S: ObjStreamStore>(
+  store: &'a S,
+  init: StreamPutInit,
+  next_chunk: &'a mut (dyn FnMut() -> DynChunkFuture<'a> + 'a),
+) -> DynPutStreamFuture<'a> {
+  let reader = Rc::new(RefCell::new(next_chunk));
+  Box::pin(async move {
+    store
+      .put_stream(init, || {
         let reader = Rc::clone(&reader);
         async move {
           let fut = {
@@ -517,8 +513,7 @@ impl<S: ObjStreamStore + 'static> ObjStreamOps for S {
         }
       })
       .await
-    })
-  }
+  })
 }
 
 #[inline]
@@ -741,7 +736,7 @@ pub(crate) fn resolve_obj_key(scope_prefix: Option<&str>, raw: &str) -> WorkerRe
 
 pub(crate) async fn put_stream_payload<S: ObjStore, F, Fut>(
   store: &S,
-  stream_ops: Option<&Rc<dyn ObjStreamOps>>,
+  stream_put: Option<StreamPutFn<S>>,
   obj_key: &ObjKey,
   cond: PutCond,
   mut next_chunk: F,
@@ -750,17 +745,17 @@ where
   F: FnMut() -> Fut,
   Fut: Future<Output = WorkerResult<Option<Vec<u8>>>>,
 {
-  let meta = if let Some(ops) = stream_ops {
+  let meta = if let Some(put_fn) = stream_put {
     let init = StreamPutInit::new(obj_key.clone(), cond);
-    let reader: DynChunkReader<'_> = Box::new(move || {
+    let mut reader = move || -> DynChunkFuture<'_> {
       let fut = next_chunk();
       Box::pin(async move {
         fut
           .await
           .map_err(|err| ObjErr::InvalidArg(err.to_string().into()))
       })
-    });
-    ops.put_stream(init, reader).await
+    };
+    put_fn(store, init, &mut reader).await
   } else {
     let mut assembled = Vec::new();
     while let Some(chunk) = next_chunk().await? {

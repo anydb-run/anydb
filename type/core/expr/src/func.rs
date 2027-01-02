@@ -279,6 +279,7 @@ func_table! {
   ArrayContained => "array_contained", [SqlType::AnyArray, SqlType::AnyArray], SqlType::Bool, false;
   ArrayOverlap => "array_overlap", [SqlType::AnyArray, SqlType::AnyArray], SqlType::Bool, false;
   ArrayConcat => "array_cat", [SqlType::AnyArray, SqlType::AnyArray], SqlType::AnyArray, false;
+  ByteaConcat => "byteacat", [SqlType::Bytea, SqlType::Bytea], SqlType::Bytea, false;
   ArrayAppend => "array_append", [SqlType::AnyArray, SqlType::AnyElement], SqlType::AnyArray, false;
   ArrayAnyEq => "array_any_eq", [SqlType::AnyElement, SqlType::AnyArray], SqlType::Bool, false;
   ArrayAnyOp => "array_any_op", [SqlType::AnyElement, SqlType::AnyArray, SqlType::Int4], SqlType::Bool, false;
@@ -295,6 +296,7 @@ func_table! {
   Trunc => "trunc", [SqlType::Float8], SqlType::Float8, true;
   Sqrt => "sqrt", [SqlType::Float8], SqlType::Float8, false;
   Power => "power", [SqlType::Float8, SqlType::Float8], SqlType::Float8, false;
+  NumericPower => "__numeric_power", [SqlType::Numeric, SqlType::Numeric], SqlType::Numeric, false;
   Pow => "pow", [SqlType::Float8, SqlType::Float8], SqlType::Float8, false;
   Exp => "exp", [SqlType::Float8], SqlType::Float8, false;
   Ln => "ln", [SqlType::Float8], SqlType::Float8, false;

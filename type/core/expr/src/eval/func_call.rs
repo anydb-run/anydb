@@ -10,7 +10,7 @@ use uuid::Uuid;
 use super::oracle;
 use super::{
   EvalCtx, array, fts, json, math, op,
-  op::{as_f64, as_i64, as_text},
+  op::{as_bytea, as_f64, as_i64, as_text},
   text, time, vector,
 };
 #[cfg(feature = "mariadb")]
@@ -199,9 +199,14 @@ pub(crate) fn call<'a>(
     FuncId::UuidV4 | FuncId::GenRandomUuid => Ok(Datum::Uuid(Uuid::new_v4())),
     FuncId::UuidV7 => Ok(Datum::Uuid(Uuid::now_v7())),
     FuncId::Crc32 => {
-      let value = crc32fast::hash(as_text(arg(arg_li, 0, id)?)?.as_bytes());
+      let value = crc32c_simd::crc32_ieee(as_text(arg(arg_li, 0, id)?)?.as_bytes());
       Ok(Datum::Int4(value as i32))
     }
+    FuncId::ByteaConcat => op::bytea_concat(
+      as_bytea(arg(arg_li, 0, id)?)?,
+      as_bytea(arg(arg_li, 1, id)?)?,
+      ctx,
+    ),
     FuncId::Abs
     | FuncId::Mod
     | FuncId::Ceil
@@ -211,6 +216,7 @@ pub(crate) fn call<'a>(
     | FuncId::Trunc
     | FuncId::Sqrt
     | FuncId::Power
+    | FuncId::NumericPower
     | FuncId::Pow
     | FuncId::Exp
     | FuncId::Ln

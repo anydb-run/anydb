@@ -12,7 +12,8 @@ mod secret;
 mod socket;
 mod valkey;
 
-pub use bridge::{KvErrorSink, ObjHostAdapter, ObjR2Meta};
+pub use anydb_worker_trigger::SysErrorSink as KvErrorSink;
+pub use bridge::{ObjHostAdapter, ObjR2Meta};
 pub use chunk_aead::Zeroizing;
 pub use egress::{EgressDeadline, EgressPolicy};
 pub use email::{

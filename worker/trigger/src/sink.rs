@@ -4,7 +4,7 @@ use std::{cmp::Ordering, collections::BinaryHeap};
 
 use anydb_rel_sys::{
   ActiveTenantHub, OUTBOX_SCHEMA, OutboxEntry, OutboxEnvelope, TRIGGER_ERROR_SCHEMA,
-  TriggerErrorRecord,
+  TriggerErrorRecord, TriggerErrorRecordKey,
 };
 use anydb_spi_kv::{KvErr, KvStore};
 use anydb_spi_rel::{
@@ -15,7 +15,7 @@ use anydb_spi_type::{
   DatabaseId, EngineId, KeyspaceId, RowKeyAad, RowScratch, SchemaId, TableId, TenantId,
 };
 use anydb_spi_worker::{ErrorRecord, ErrorSink, FnPath, TriggerEvent, WorkerErr, WorkerResult};
-use anydb_store::{KvRelEngine, rel_table_range};
+use anydb_store::{KvRelEngine, KvRelTxn, rel_table_range};
 use hlc_clock::HlcTs;
 
 use crate::{
@@ -90,7 +90,8 @@ pub(crate) fn outbox_shard_probe(
 /// outbox handles on the same core without global per-thread state.
 pub type OutboxTenantHub = ActiveTenantHub;
 
-pub(crate) fn build_rel_engine<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
+/// Builds a [`KvRelEngine`] pre-registered with `outbox` and `trigger_error` schemas.
+pub fn build_rel_engine<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
   let rel = KvRelEngine::new(store);
   rel.register_static_table(&OUTBOX_SCHEMA);
   rel.register_table(OUTBOX_SCHEMA.to_table_meta());
@@ -255,13 +256,54 @@ fn map_err_code(code: &str) -> u16 {
   }
 }
 
-pub(crate) fn error_row_from_record_with_hop(
+const MAX_ERROR_ID_PROBE: u64 = 1024;
+
+/// Derives a deterministic, source-tagged `trigger_error.error_id` so cron and
+/// trigger errors or distinct timestamps/attempts do not collide on `event_id`.
+#[must_use]
+pub fn derive_error_id(rec: &ErrorRecord, rule_id: u64, hop_depth: u8) -> u64 {
+  let source_tag = if rec.err_code.starts_with("CRON_") {
+    b"cron"
+  } else {
+    b"trig"
+  };
+  let mut buf = [0_u8; 4 + 8 * 5 + 4 + 1];
+  buf[..4].copy_from_slice(source_tag);
+  buf[4..12].copy_from_slice(&rec.tenant_id.get().to_le_bytes());
+  buf[12..20].copy_from_slice(&rec.event_id.to_le_bytes());
+  buf[20..28].copy_from_slice(&rule_id.to_le_bytes());
+  buf[28..36].copy_from_slice(&rec.ts.physical_ms.to_le_bytes());
+  buf[36..44].copy_from_slice(&u64::from(rec.ts.logical).to_le_bytes());
+  buf[44..48].copy_from_slice(&rec.attempt.to_le_bytes());
+  buf[48] = hop_depth;
+  ihash::hash64(&buf).max(1)
+}
+
+pub(crate) async fn resolve_unique_error_row<S: KvStore + Clone>(
+  txn: &KvRelTxn<S>,
   rec: &ErrorRecord,
   rule_id: u64,
   hop_depth: u8,
-) -> TriggerErrorRecord {
-  TriggerErrorRecord {
-    error_id: rec.event_id,
+) -> Result<TriggerErrorRecord, RelErr> {
+  let base_id = derive_error_id(rec, rule_id, hop_depth);
+  let mut error_id = base_id.wrapping_add(MAX_ERROR_ID_PROBE).max(1);
+  for offset in 0..MAX_ERROR_ID_PROBE {
+    let candidate = base_id.wrapping_add(offset).max(1);
+    let occupied = TriggerErrorRecord::get(
+      txn,
+      &TriggerErrorRecordKey {
+        tenant_id: rec.tenant_id.get(),
+        error_id: candidate,
+      },
+    )
+    .await?;
+    if occupied.is_none() {
+      error_id = candidate;
+      break;
+    }
+  }
+  Ok(TriggerErrorRecord {
+    error_id,
     tenant_id: rec.tenant_id.get(),
     rule_id,
     event_id: rec.event_id,
@@ -272,11 +314,7 @@ pub(crate) fn error_row_from_record_with_hop(
       rec.err_code, rec.err_msg, rec.attempt
     ),
     occurred_ms: rec.ts.physical_ms,
-  }
-}
-
-pub(crate) fn error_row_from_record(rec: &ErrorRecord) -> TriggerErrorRecord {
-  error_row_from_record_with_hop(rec, 0, 0)
+  })
 }
 
 /// R03 `trigger_error` sink backed by [`KvRelEngine`].
@@ -296,7 +334,6 @@ impl<S: KvStore + Clone> SysErrorSink<S> {
 
 impl<S: KvStore + Clone> ErrorSink for SysErrorSink<S> {
   async fn record_error(&self, rec: ErrorRecord) -> WorkerResult<()> {
-    let row = error_row_from_record(&rec);
     let mut txn = self
       .rel
       .begin(
@@ -305,6 +342,9 @@ impl<S: KvStore + Clone> ErrorSink for SysErrorSink<S> {
         SchemaId::new(0),
         sys_table_id::TRIGGER_ERROR,
       )
+      .await
+      .map_err(|e| WorkerErr::Db(e.to_string().into()))?;
+    let row = resolve_unique_error_row(&txn, &rec, 0, 0)
       .await
       .map_err(|e| WorkerErr::Db(e.to_string().into()))?;
     TriggerErrorRecord::put(&mut txn, &row)

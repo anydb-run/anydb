@@ -16,7 +16,10 @@ workspace = true
 
 [features]
 default = ["std"]
-std = []
+std = ["common_prefix/std"]
+
+[dependencies]
+common_prefix = { path = "../common_prefix", version = "0.1.0", default-features = false }
 
 [package.metadata.docs.rs]
 all-features = true

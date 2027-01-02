@@ -1,11 +1,13 @@
 //! Numeric mathematical built-ins.
 
+use core::cmp::Ordering;
+
 use anydb_base::{Datum, OwnedDatum, SqlDecimal};
 
 use super::{
   EvalCtx,
   func_call::arg,
-  op::{as_f64, as_i64, eval_binary, eval_unary},
+  op::{as_f64, as_i64, eval_binary, eval_unary, float8_to_numeric, to_numeric},
 };
 use crate::{
   error::{ArgLenData, Error, Result, TypeMismatchData},
@@ -77,9 +79,23 @@ pub(crate) fn call<'a>(
       Ok(Datum::Float8(value.log10()))
     }
     FuncId::Power | FuncId::Pow => {
-      let base = as_f64(arg(arg_li, 0, id)?)?;
-      let exponent = as_f64(arg(arg_li, 1, id)?)?;
+      let left = arg(arg_li, 0, id)?;
+      let right = arg(arg_li, 1, id)?;
+      if matches!(left, Datum::Numeric(_)) || matches!(right, Datum::Numeric(_)) {
+        let base = to_numeric(left)?;
+        let exponent = to_numeric(right)?;
+        let out = numeric_pow(base.as_ref(), exponent.as_ref())?;
+        return Ok(Datum::Numeric(ctx.alloc_numeric(out)));
+      }
+      let base = as_f64(left)?;
+      let exponent = as_f64(right)?;
       Ok(Datum::Float8(base.powf(exponent)))
+    }
+    FuncId::NumericPower => {
+      let base = to_numeric(arg(arg_li, 0, id)?)?;
+      let exponent = to_numeric(arg(arg_li, 1, id)?)?;
+      let out = numeric_pow(base.as_ref(), exponent.as_ref())?;
+      Ok(Datum::Numeric(ctx.alloc_numeric(out)))
     }
     FuncId::Sign => {
       let value = as_f64(arg(arg_li, 0, id)?)?;
@@ -94,6 +110,149 @@ pub(crate) fn call<'a>(
     FuncId::WidthBucket => width_bucket(arg_li, id),
     _ => Err(Error::InvalidArgument("not a mathematical function")),
   }
+}
+
+/// Evaluates `numeric ^ numeric` with arbitrary real exponents.
+fn exact_int_exponent(exp: &SqlDecimal) -> Option<i64> {
+  let trunc = exp.to_i128_trunc()?;
+  let int_dec = SqlDecimal::from(trunc);
+  if &int_dec == exp {
+    i64::try_from(trunc).ok()
+  } else {
+    None
+  }
+}
+
+fn numeric_int_pow(base: &SqlDecimal, exp: i64) -> Result<SqlDecimal> {
+  let one = SqlDecimal::small(1, 0);
+  let neg_one = SqlDecimal::small(-1, 0);
+  if base == &neg_one {
+    return Ok(if exp & 1 == 0 { one } else { neg_one });
+  }
+  let abs_exp = exp.unsigned_abs();
+  if abs_exp > 16_384 {
+    let base_f = base
+      .to_f64_lossy()
+      .ok_or(Error::NumericInvalid("invalid numeric power operand"))?;
+    let val = base_f.powf(exp as f64);
+    if !val.is_finite() {
+      return Err(Error::NumericOutOfRange("numeric power overflow"));
+    }
+    return float8_to_numeric(val);
+  }
+  let mut acc = one.clone();
+  let mut cur = base.clone();
+  let mut rem = abs_exp;
+  while rem > 0 {
+    if rem & 1 == 1 {
+      acc = acc.mul_ref(&cur);
+    }
+    rem >>= 1;
+    if rem > 0 {
+      cur = cur.mul_ref(&cur);
+    }
+    if acc.scale().unwrap_or(0) > 16_383 {
+      acc = acc.round(16_383);
+    }
+    if cur.scale().unwrap_or(0) > 16_383 {
+      cur = cur.round(16_383);
+    }
+    if acc
+      .unscaled()
+      .is_some_and(|(digits, _)| digits.bits() > 500_000)
+      || cur
+        .unscaled()
+        .is_some_and(|(digits, _)| digits.bits() > 500_000)
+    {
+      return Err(Error::NumericOutOfRange("numeric power overflow"));
+    }
+  }
+  if exp < 0 {
+    if acc.is_zero() {
+      return Err(Error::NumericOutOfRange("numeric power overflow"));
+    }
+    return one
+      .div_ref(&acc)
+      .ok_or(Error::NumericOutOfRange("numeric power overflow"));
+  }
+  Ok(acc)
+}
+
+fn numeric_pow(base: &SqlDecimal, exp: &SqlDecimal) -> Result<SqlDecimal> {
+  let one = SqlDecimal::small(1, 0);
+  let zero = SqlDecimal::small(0, 0);
+  if exp.is_zero() || base == &one {
+    return Ok(one);
+  }
+  if base.is_nan() || exp.is_nan() {
+    return Ok(SqlDecimal::NaN);
+  }
+  if exp.is_infinite() {
+    return Ok(match base.abs_val().cmp(&one) {
+      Ordering::Equal => SqlDecimal::NaN,
+      Ordering::Greater => {
+        if exp.is_negative() {
+          zero
+        } else {
+          SqlDecimal::Infinity
+        }
+      }
+      Ordering::Less => {
+        if exp.is_negative() {
+          SqlDecimal::Infinity
+        } else {
+          zero
+        }
+      }
+    });
+  }
+  if base.is_infinite() {
+    if !base.is_negative() {
+      return Ok(if exp.is_negative() {
+        zero
+      } else {
+        SqlDecimal::Infinity
+      });
+    }
+    if exp.is_negative() {
+      return Ok(zero);
+    }
+    return Ok(match exact_int_exponent(exp) {
+      Some(k) if k & 1 != 0 => SqlDecimal::NegInfinity,
+      _ => SqlDecimal::Infinity,
+    });
+  }
+  if base.is_zero() {
+    if exp.is_negative() {
+      return Err(Error::NumericInvalid(
+        "zero raised to a negative power is undefined",
+      ));
+    }
+    return Ok(zero);
+  }
+  let int_exp = exact_int_exponent(exp);
+  if base.is_negative() && int_exp.is_none() {
+    return Err(Error::NumericInvalid(
+      "cannot raise a negative number to a non-integer power",
+    ));
+  }
+  if let Some(k) = int_exp {
+    return numeric_int_pow(base, k);
+  }
+  let base_f = base
+    .to_f64_lossy()
+    .ok_or(Error::NumericInvalid("invalid numeric base"))?;
+  let exp_f = exp
+    .to_f64_lossy()
+    .ok_or(Error::NumericInvalid("invalid numeric exponent"))?;
+  let val = base_f.powf(exp_f);
+  if val.is_nan() {
+    return Err(Error::NumericInvalid("invalid numeric power result"));
+  }
+  if val.is_infinite() {
+    return Err(Error::NumericOutOfRange("numeric power overflow"));
+  }
+  float8_to_numeric(val)
 }
 
 /// Applies one unary float function.

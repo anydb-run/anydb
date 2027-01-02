@@ -126,7 +126,7 @@ fn apply<const ADD: bool>(coeff: u8, input: &[u8], out: &mut [u8]) {
       if len < 32 {
         return mul_tail::<ADD>(lo_tbl, hi_tbl, input, out);
       }
-      let level = Level::new();
+      let level = Level::try_detect().unwrap_or_else(Level::baseline);
       dispatch!(level, simd => mul_slice_impl::<ADD, _>(simd, lo_tbl, hi_tbl, input, out));
     }
   }
@@ -155,7 +155,7 @@ pub fn xor_slice(input: &[u8], out: &mut [u8]) {
     }
     return;
   }
-  let level = Level::new();
+  let level = Level::try_detect().unwrap_or_else(Level::baseline);
   dispatch!(level, simd => xor_slice_impl(simd, input, out));
 }
 
@@ -186,7 +186,7 @@ pub(crate) fn scalar_mul_byte(coeff: u8, byte: u8) -> u8 {
 }
 
 #[inline(always)]
-fn eval_term<S: Simd, const XOR: bool>(
+fn eval_term<S: Simd>(
   simd: S,
   lut: Option<(u8x32<S>, u8x32<S>)>,
   mask: u8x32<S>,
@@ -195,13 +195,7 @@ fn eval_term<S: Simd, const XOR: bool>(
   let v = u8x32::load_array_ref(simd, src);
   match lut {
     None => v,
-    Some((lo, hi)) => {
-      if XOR {
-        v
-      } else {
-        lookup_xor_chunk(lo, hi, mask, v)
-      }
-    }
+    Some((lo, hi)) => lookup_xor_chunk(lo, hi, mask, v),
   }
 }
 
@@ -215,8 +209,8 @@ pub(crate) fn dot2_impl<S: Simd, const XOR: bool, const ADD: bool>(
   let [a, b] = term.map(|(_, s)| s.as_chunks::<32>().0);
   let (chunk, tail) = dst.as_chunks_mut::<32>();
   for ((out, a), b) in chunk.iter_mut().zip(a).zip(b) {
-    let v = eval_term::<_, XOR>(simd, lut.map(|l| l[0]), mask, a)
-      ^ eval_term::<_, XOR>(simd, lut.map(|l| l[1]), mask, b);
+    let v =
+      eval_term(simd, lut.map(|l| l[0]), mask, a) ^ eval_term(simd, lut.map(|l| l[1]), mask, b);
     let result = if ADD {
       v ^ u8x32::load_array_ref(simd, out)
     } else {

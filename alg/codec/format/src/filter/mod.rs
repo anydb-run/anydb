@@ -495,7 +495,7 @@ fn build_chunk_filter(
   scratch: &mut Scratch,
   sorted_hashes: &[u64],
 ) -> FormatResult<FilterInner> {
-  if sorted_hashes.is_empty() {
+  if sorted_hashes.is_empty() || matches!(policy, FilterPolicy::Omit) {
     return Ok(FilterInner::Empty);
   }
   let bloom_bits = match policy {

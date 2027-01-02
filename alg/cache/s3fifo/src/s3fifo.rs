@@ -18,6 +18,7 @@ use crate::ghost::Ghost;
 
 const MAX_FREQ: u8 = 3;
 const EMPTY: u32 = u32::MAX;
+const DEFAULT_MIN_MAX_ENTRY: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -120,10 +121,13 @@ struct Slot<K, V> {
 pub struct S3Fifo<K, V> {
   max_byte: usize,
   small_max: usize,
+  max_entry: usize,
+  small_max_len: usize,
   used_byte: usize,
   small_byte: usize,
   main_byte: usize,
   len: usize,
+  small_len: usize,
   small_q: QueueHead,
   main_q: QueueHead,
   free_head: u32,
@@ -152,6 +156,7 @@ impl<K, V> S3Fifo<K, V> {
     match queue {
       QueueKind::Small => {
         self.small_byte += weight_byte;
+        self.small_len += 1;
         self.small_q.push_back(&mut self.slot_li, idx);
       }
       QueueKind::Main => {
@@ -176,18 +181,31 @@ impl<K, V> Drop for DetachedSlot<'_, K, V> {
 }
 
 impl<K: Hash + Eq, V> S3Fifo<K, V> {
-  /// Creates a cache bounded to `max_byte` bytes (minimum 1).
+  /// Creates a cache bounded to `max_byte` bytes (minimum 1) and a default entry cap.
   #[must_use]
   pub fn new(max_byte: usize) -> Self {
+    let clamped_byte = max_byte.max(1);
+    let max_entry = clamped_byte.clamp(DEFAULT_MIN_MAX_ENTRY, EMPTY as usize);
+    Self::with_limits(clamped_byte, max_entry)
+  }
+
+  /// Creates a cache bounded to both `max_byte` bytes and `max_entry` entries (each minimum 1).
+  #[must_use]
+  pub fn with_limits(max_byte: usize, max_entry: usize) -> Self {
     let max_byte = max_byte.max(1);
     let small_max = (max_byte / 10).max(1);
+    let max_entry = max_entry.clamp(1, EMPTY as usize);
+    let small_max_len = (max_entry / 10).max(1);
     Self {
       max_byte,
       small_max,
+      max_entry,
+      small_max_len,
       used_byte: 0,
       small_byte: 0,
       main_byte: 0,
       len: 0,
+      small_len: 0,
       small_q: QueueHead::EMPTY,
       main_q: QueueHead::EMPTY,
       free_head: EMPTY,
@@ -203,6 +221,13 @@ impl<K: Hash + Eq, V> S3Fifo<K, V> {
   #[inline]
   pub fn max_byte(&self) -> usize {
     self.max_byte
+  }
+
+  /// Maximum configured entry count.
+  #[must_use]
+  #[inline]
+  pub fn max_entry(&self) -> usize {
+    self.max_entry
   }
 
   /// Total bytes currently held by cached entries.
@@ -243,10 +268,38 @@ impl<K: Hash + Eq, V> S3Fifo<K, V> {
     let max_byte = max_byte.max(1);
     let small_max = (max_byte / 10).max(1);
     // Use the new eviction thresholds, but commit them only after all drops succeed.
-    self.evict_to(max_byte, small_max, &mut on_evict);
+    self.evict_to(
+      max_byte,
+      self.max_entry,
+      small_max,
+      self.small_max_len,
+      &mut on_evict,
+    );
     self.ghost.set_cap(self.len);
     self.max_byte = max_byte;
     self.small_max = small_max;
+  }
+
+  /// Updates the entry count budget and immediately evicts until `len <= max_entry`.
+  pub fn set_max_entry(&mut self, max_entry: usize) {
+    self.set_max_entry_with(max_entry, |_| {});
+  }
+
+  /// Updates the entry count budget, forwarding each evicted key to `on_evict` before release.
+  pub fn set_max_entry_with<F: FnMut(&K)>(&mut self, max_entry: usize, mut on_evict: F) {
+    let max_entry = max_entry.clamp(1, EMPTY as usize);
+    let small_max_len = (max_entry / 10).max(1);
+    // Use the new eviction thresholds, but commit them only after all drops succeed.
+    self.evict_to(
+      self.max_byte,
+      max_entry,
+      self.small_max,
+      small_max_len,
+      &mut on_evict,
+    );
+    self.ghost.set_cap(self.len);
+    self.max_entry = max_entry;
+    self.small_max_len = small_max_len;
   }
 
   /// Looks up `key`, bumping its access counter up to `MAX_FREQ`.
@@ -279,9 +332,9 @@ impl<K: Hash + Eq, V> S3Fifo<K, V> {
 
   /// Inserts or replaces `key` with explicit `weight_byte` accounting.
   ///
-  /// Zero-weight entries contribute 0 bytes to `used_byte` and are not evicted
-  /// by byte pressure alone, while still participating in the FIFO queues when
-  /// positive-weight pressure triggers eviction.
+  /// Zero-weight entries contribute 0 bytes to `used_byte`, yet still count
+  /// toward `max_entry` so zero-weight items are evicted once the entry budget
+  /// is reached.
   ///
   /// Returns `false` when `weight_byte` alone exceeds `max_byte` (not inserted).
   pub fn insert(&mut self, key: K, val: V, weight_byte: usize) -> bool {
@@ -300,7 +353,7 @@ impl<K: Hash + Eq, V> S3Fifo<K, V> {
     mut on_evict: F,
   ) -> bool {
     if weight_byte > self.max_byte {
-      let _ = self.remove(&key);
+      drop(self.remove(&key));
       return false;
     }
 
@@ -320,6 +373,7 @@ impl<K: Hash + Eq, V> S3Fifo<K, V> {
       match queue {
         QueueKind::Small => {
           self.small_byte = self.small_byte.saturating_sub(old_w);
+          self.small_len -= 1;
           self.small_q.unlink(&mut self.slot_li, idx);
         }
         QueueKind::Main => {
@@ -332,7 +386,7 @@ impl<K: Hash + Eq, V> S3Fifo<K, V> {
         let detached = DetachedSlot { cache: self, idx };
         // Another entry's destructor can panic. Keep the old payload and weight
         // untouched until the space for the new value has actually been freed.
-        detached.cache.evict_to_fit(weight_byte, &mut on_evict);
+        detached.cache.evict_to_fit(weight_byte, 0, &mut on_evict);
         let slot = &mut detached.cache.slot_li[idx as usize];
         slot.weight = weight_byte;
         slot.freq = slot.freq.saturating_add(1).min(MAX_FREQ);
@@ -346,7 +400,7 @@ impl<K: Hash + Eq, V> S3Fifo<K, V> {
       return false;
     }
     let in_ghost = self.ghost.take(hash);
-    self.evict_to_fit(weight_byte, &mut on_evict);
+    self.evict_to_fit(weight_byte, 1, &mut on_evict);
 
     let queue = if in_ghost {
       QueueKind::Main
@@ -423,6 +477,7 @@ impl<K: Hash + Eq, V> S3Fifo<K, V> {
     match queue {
       QueueKind::Small => {
         self.small_byte = self.small_byte.saturating_sub(weight);
+        self.small_len -= 1;
         self.small_q.unlink(&mut self.slot_li, idx);
       }
       QueueKind::Main => {
@@ -448,6 +503,7 @@ impl<K: Hash + Eq, V> S3Fifo<K, V> {
     self.main_q = QueueHead::EMPTY;
     self.free_head = EMPTY;
     self.len = 0;
+    self.small_len = 0;
     self.used_byte = 0;
     self.small_byte = 0;
     self.main_byte = 0;
@@ -457,15 +513,34 @@ impl<K: Hash + Eq, V> S3Fifo<K, V> {
   }
 
   #[inline]
-  fn evict_to_fit<F: FnMut(&K)>(&mut self, incoming: usize, on_evict: &mut F) {
-    // The insertion boundary rejects a weight larger than the budget.
-    self.evict_to(self.max_byte - incoming, self.small_max, on_evict);
+  fn evict_to_fit<F: FnMut(&K)>(
+    &mut self,
+    incoming_byte: usize,
+    incoming_len: usize,
+    on_evict: &mut F,
+  ) {
+    // Insertion rejects incoming weights > max_byte and clamps max_entry >= 1.
+    self.evict_to(
+      self.max_byte - incoming_byte,
+      self.max_entry - incoming_len,
+      self.small_max,
+      self.small_max_len,
+      on_evict,
+    );
   }
 
   #[inline]
-  fn evict_to<F: FnMut(&K)>(&mut self, target: usize, small_max: usize, on_evict: &mut F) {
-    while self.used_byte > target {
-      let prefer_small = self.small_byte >= small_max || self.main_q.is_empty();
+  fn evict_to<F: FnMut(&K)>(
+    &mut self,
+    target_byte: usize,
+    target_len: usize,
+    small_max: usize,
+    small_max_len: usize,
+    on_evict: &mut F,
+  ) {
+    while self.used_byte > target_byte || self.len > target_len {
+      let prefer_small =
+        self.small_byte >= small_max || self.small_len >= small_max_len || self.main_q.is_empty();
       let evicted = if prefer_small {
         self.evict_small(on_evict) || self.evict_main(on_evict)
       } else {
@@ -479,6 +554,7 @@ impl<K: Hash + Eq, V> S3Fifo<K, V> {
 
   fn evict_small<F: FnMut(&K)>(&mut self, on_evict: &mut F) -> bool {
     while let Some(idx) = self.small_q.pop_front(&mut self.slot_li) {
+      self.small_len -= 1;
       // SAFETY: `idx` came from `small_q` which only holds valid indices into `slot_li`.
       let slot = unsafe { self.slot_li.get_unchecked_mut(idx as usize) };
       if slot.freq > 0 {

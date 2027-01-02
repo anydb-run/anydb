@@ -30,8 +30,9 @@ pub struct InsertOut<K, V> {
 /// One resident cache entry or one recycled free slot.
 #[derive(Debug)]
 enum Slot<K, V> {
-  /// Occupied slot storing key, value, weight, visited flag, and FIFO links.
+  /// Occupied slot storing cached hash, key, value, weight, visited flag, and FIFO links.
   Occupied {
+    hash: u64,
     key: K,
     value: V,
     weight: usize,
@@ -44,6 +45,14 @@ enum Slot<K, V> {
 }
 
 impl<K, V> Slot<K, V> {
+  #[inline]
+  fn hash(&self) -> u64 {
+    match self {
+      Self::Occupied { hash, .. } => *hash,
+      Self::Vacant { .. } => 0,
+    }
+  }
+
   #[inline]
   fn key(&self) -> Option<&K> {
     match self {

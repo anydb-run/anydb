@@ -6,8 +6,23 @@ use crate::{
   BucketBindingSpec, DbBindingSpec, EmailBindingSpec, ValkeyBindingSpec, WorkerErr, WorkerResult,
 };
 
-const MAX_VALKEY_DB: u64 = 16;
-const MAX_VALKEY_PREFIX_LEN: usize = 1024;
+pub const MAX_VALKEY_DB: u64 = 16;
+pub const MAX_VALKEY_PREFIX_LEN: usize = 1024;
+
+/// Validates Valkey database index and key prefix constraints.
+pub fn validate_valkey_binding_spec(spec: &ValkeyBindingSpec) -> WorkerResult<()> {
+  if spec.db >= MAX_VALKEY_DB {
+    return Err(WorkerErr::Bundle(
+      format!("valkey db {} out of range 0..{MAX_VALKEY_DB}", spec.db).into(),
+    ));
+  }
+  if spec.prefix.len() > MAX_VALKEY_PREFIX_LEN {
+    return Err(WorkerErr::Bundle(Box::from(
+      "valkey prefix exceeds 1024 bytes",
+    )));
+  }
+  Ok(())
+}
 
 /// Shared scope metadata carried by every worker resource binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,16 +158,7 @@ pub fn validate_binding_specs(
       WorkerBindingSpec::Sql(s) if s.db_name.trim().is_empty() => {
         return Err(WorkerErr::Bundle(Box::from("empty sql db_name")));
       }
-      WorkerBindingSpec::Valkey(s) if s.db >= MAX_VALKEY_DB => {
-        return Err(WorkerErr::Bundle(
-          format!("valkey db {} out of range 0..{MAX_VALKEY_DB}", s.db).into(),
-        ));
-      }
-      WorkerBindingSpec::Valkey(s) if s.prefix.len() > MAX_VALKEY_PREFIX_LEN => {
-        return Err(WorkerErr::Bundle(Box::from(
-          "valkey prefix exceeds 1024 bytes",
-        )));
-      }
+      WorkerBindingSpec::Valkey(s) => validate_valkey_binding_spec(s)?,
       WorkerBindingSpec::Email { spec, .. }
         if spec.allow_domain_li.iter().any(|d| d.trim().is_empty()) =>
       {

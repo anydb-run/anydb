@@ -30,7 +30,7 @@ const HALF: usize = 8;
 
 #[inline(always)]
 fn level() -> Level {
-  Level::new()
+  Level::try_detect().unwrap_or_else(Level::baseline)
 }
 
 /// Raw byte view of plain integers.

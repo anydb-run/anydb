@@ -3,10 +3,12 @@
 use alloc::{vec, vec::Vec};
 use core::mem::size_of;
 
+use fearless_simd::{Simd, dispatch};
+
 use crate::{
   error::Error,
   layout::{GROUP_WIDTH, estimate_bytes, max_load, rehash_groups, table_groups},
-  simd::{EMPTY_CTRL, h2, match_byte, match_empty},
+  simd::{EMPTY_CTRL, h2, match_byte_with, match_empty_with, simd_level},
 };
 
 const EMPTY_ID: u32 = u32::MAX;
@@ -99,16 +101,27 @@ impl FlatGroupTable {
 
   /// Finds an existing group matching `(hash, eq_fn)` without mutating the table.
   #[inline]
-  pub fn find<F: FnMut(u32) -> bool>(&self, hash: u64, mut eq_fn: F) -> Option<u32> {
+  pub fn find<F: FnMut(u32) -> bool>(&self, hash: u64, eq_fn: F) -> Option<u32> {
     if self.slot_li.is_empty() {
       return None;
     }
+    let level = simd_level();
+    dispatch!(level, simd => self.find_with(simd, hash, eq_fn))
+  }
+
+  #[inline]
+  fn find_with<S: Simd, F: FnMut(u32) -> bool>(
+    &self,
+    simd: S,
+    hash: u64,
+    mut eq_fn: F,
+  ) -> Option<u32> {
     let tag = h2(hash);
     let mut g = (hash as usize) & self.group_mask;
     loop {
       let base = g * GROUP_WIDTH;
       let ctrl_group = &self.ctrl_li[g];
-      let mut match_mask = match_byte(ctrl_group, tag);
+      let mut match_mask = match_byte_with(simd, ctrl_group, tag);
       while match_mask != 0 {
         let lane = match_mask.trailing_zeros() as usize;
         match_mask &= match_mask - 1;
@@ -117,7 +130,7 @@ impl FlatGroupTable {
           return Some(slot.group_id);
         }
       }
-      if match_empty(ctrl_group) != 0 {
+      if match_empty_with(simd, ctrl_group) != 0 {
         return None;
       }
       g = (g + 1) & self.group_mask;
@@ -130,18 +143,28 @@ impl FlatGroupTable {
   pub fn find_or_insert<F: FnMut(u32) -> bool>(
     &mut self,
     hash: u64,
-    mut eq_fn: F,
+    eq_fn: F,
   ) -> Result<(u32, bool), Error> {
     if self.slot_li.is_empty() {
       *self = Self::new(16);
     }
+    let level = simd_level();
+    dispatch!(level, simd => self.find_or_insert_with(simd, hash, eq_fn))
+  }
+
+  fn find_or_insert_with<S: Simd, F: FnMut(u32) -> bool>(
+    &mut self,
+    simd: S,
+    hash: u64,
+    mut eq_fn: F,
+  ) -> Result<(u32, bool), Error> {
     let tag = h2(hash);
     loop {
       let mut g = (hash as usize) & self.group_mask;
       loop {
         let base = g * GROUP_WIDTH;
         let ctrl_group = &self.ctrl_li[g];
-        let mut match_mask = match_byte(ctrl_group, tag);
+        let mut match_mask = match_byte_with(simd, ctrl_group, tag);
         while match_mask != 0 {
           let lane = match_mask.trailing_zeros() as usize;
           match_mask &= match_mask - 1;
@@ -150,7 +173,7 @@ impl FlatGroupTable {
             return Ok((slot.group_id, false));
           }
         }
-        let empty_mask = match_empty(ctrl_group);
+        let empty_mask = match_empty_with(simd, ctrl_group);
         if empty_mask != 0 {
           if self.growth_left == 0 {
             self.grow();

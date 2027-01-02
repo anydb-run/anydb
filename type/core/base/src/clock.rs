@@ -42,6 +42,6 @@ pub fn now_ms() -> u64 {
 #[inline]
 pub fn update_wall_clock() {
   if try_reset_wall_clock().is_ok() {
-    let _ = try_wall_clock_us();
+    drop(try_wall_clock_us());
   }
 }

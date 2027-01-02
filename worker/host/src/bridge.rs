@@ -9,26 +9,20 @@ use std::{
   rc::Rc,
 };
 
-use anydb_rel_sys::{TRIGGER_ERROR_SCHEMA, TriggerErrorRecord};
-use anydb_spi_kv::KvStore;
 use anydb_spi_obj::{
   DeleteCond, ObjErr, ObjKey, ObjMeta, ObjStore, ObjStreamStore, PutCond, PutMatch, RangeSpec,
 };
-use anydb_spi_rel::{RelStaticTable, RelTxn};
-use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{DatabaseId, SchemaId};
 use anydb_spi_worker::{
-  ErrorRecord, ErrorSink, ObjBody, ObjChunkSource, ObjGetExRes, ObjGetOpt, ObjGetRes, ObjHost,
-  ObjListExOpt, ObjListExRes, ObjListOpt, ObjListRes, ObjOnlyIf, ObjPutExOpt, ObjPutOpt,
-  ObjRichMeta, WorkerErr, WorkerResult, validate_rel_key,
+  ObjBody, ObjChunkSource, ObjGetExRes, ObjGetOpt, ObjGetRes, ObjHost, ObjListExOpt, ObjListExRes,
+  ObjListOpt, ObjListRes, ObjOnlyIf, ObjPutExOpt, ObjPutOpt, ObjRichMeta, WorkerErr, WorkerResult,
+  validate_rel_key,
 };
-use anydb_store::KvRelEngine;
 use hio_exec::{ReclaimSlot, WeakReclaim};
 pub use obj::{HttpMetaFields, ObjR2Meta, PutSidecarFields, ResolvedSidecar};
 use obj::{
-  MetaCacheCell, ObjStreamOps, R2_META_PREFIX, decode_sidecar, encode_sidecar, finish_put_sidecar,
+  MetaCacheCell, R2_META_PREFIX, StreamPutFn, decode_sidecar, encode_sidecar, finish_put_sidecar,
   list_pages_raw, needs_uploaded_ms, only_if_matches, put_stream_payload, resolve_obj_key,
-  sidecar_key, unwrap_sidecar,
+  sidecar_key, stream_put_impl, unwrap_sidecar,
 };
 
 fn opt_not_found<T>(res: Result<T, ObjErr>) -> WorkerResult<Option<T>> {
@@ -51,7 +45,7 @@ pub struct ObjHostAdapter<S> {
   clock: Option<UploadClock>,
   meta_cache: Rc<MetaCacheCell>,
   reclaim: Rc<ReclaimSlot>,
-  stream_ops: Option<Rc<dyn ObjStreamOps>>,
+  stream_put: Option<StreamPutFn<S>>,
 }
 
 impl<S: ObjStore> ObjHostAdapter<S> {
@@ -63,7 +57,7 @@ impl<S: ObjStore> ObjHostAdapter<S> {
       clock: None,
       meta_cache: Rc::new(MetaCacheCell::default()),
       reclaim: Rc::new(ReclaimSlot::new()),
-      stream_ops: None,
+      stream_put: None,
     }
   }
 
@@ -119,9 +113,9 @@ impl<S: ObjStore> ObjHostAdapter<S> {
   /// Enables chunked `ObjStreamStore::put_stream` backing when `S` implements `ObjStreamStore`.
   pub fn with_stream_store(mut self) -> Self
   where
-    S: ObjStreamStore + Clone + 'static,
+    S: ObjStreamStore,
   {
-    self.stream_ops = Some(Rc::new(self.store.clone()));
+    self.stream_put = Some(stream_put_impl::<S>);
     self
   }
 
@@ -335,14 +329,8 @@ impl<S: ObjStore> ObjHostAdapter<S> {
   {
     let uploaded_ms = self.now_ms();
     self.preflight_sidecar(&fields, uploaded_ms)?;
-    let Some(meta) = put_stream_payload(
-      &self.store,
-      self.stream_ops.as_ref(),
-      obj_key,
-      cond,
-      next_chunk,
-    )
-    .await?
+    let Some(meta) =
+      put_stream_payload(&self.store, self.stream_put, obj_key, cond, next_chunk).await?
     else {
       return Ok(None);
     };
@@ -702,83 +690,5 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
       truncated,
       cursor,
     })
-  }
-}
-
-fn deterministic_err_code(code: &str) -> u16 {
-  match code {
-    "LOOP_DEPTH_EXCEEDED" => 1001,
-    "TIMEOUT" => 1002,
-    "EGRESS_DENIED" => 1003,
-    "IO" => 1004,
-    "HTTP_STATUS" | "HTTP_ERROR" => 1005,
-    "BAD_RESPONSE" => 1006,
-    "DB_ERROR" | "STORE_ERROR" => 1007,
-    "EXEC_FAILED" | "INVOCATION_FAILED" => 1008,
-    "REJECTED" | "RULE_REJECTED" => 1009,
-    "CRON_EXEC_FAILED" => 1010,
-    "CRON_EXEC_TIMEOUT" => 1011,
-    "BATCH_SHORT_REPLY" => 1012,
-    "RETRY_EXHAUSTED" => 1013,
-    // Deterministic fallback code for unmapped worker error labels.
-    _ => 1999,
-  }
-}
-
-pub(crate) fn trigger_error_rel_engine<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {
-  let rel = KvRelEngine::new(store);
-  rel.register_static_table(&TRIGGER_ERROR_SCHEMA);
-  rel.register_table(TRIGGER_ERROR_SCHEMA.to_table_meta());
-  rel
-}
-
-/// Persists terminal worker/trigger failures into the unified R03 `trigger_error` table (`8`).
-#[derive(Clone)]
-pub struct KvErrorSink<S> {
-  rel: KvRelEngine<S>,
-}
-
-impl<S: KvStore + Clone> KvErrorSink<S> {
-  /// Wraps a KV store handle used as the unified R03 `trigger_error` sink.
-  pub fn new(store: S) -> Self {
-    Self {
-      rel: trigger_error_rel_engine(store),
-    }
-  }
-}
-
-impl<S: KvStore + Clone> ErrorSink for KvErrorSink<S> {
-  async fn record_error(&self, rec: ErrorRecord) -> WorkerResult<()> {
-    let row = TriggerErrorRecord {
-      error_id: rec.event_id,
-      tenant_id: rec.tenant_id.get(),
-      rule_id: 0,
-      event_id: rec.event_id,
-      hop_depth: 0,
-      code: deterministic_err_code(rec.err_code.as_ref()),
-      message: format!(
-        "{}: {} (attempt={})",
-        rec.err_code, rec.err_msg, rec.attempt
-      ),
-      occurred_ms: rec.ts.physical_ms,
-    };
-    let mut txn = self
-      .rel
-      .begin(
-        rec.tenant_id,
-        DatabaseId::new(0),
-        SchemaId::new(0),
-        sys_table_id::TRIGGER_ERROR,
-      )
-      .await
-      .map_err(|e| WorkerErr::Db(e.to_string().into()))?;
-    TriggerErrorRecord::put(&mut txn, &row)
-      .await
-      .map_err(|e| WorkerErr::Db(e.to_string().into()))?;
-    txn
-      .commit()
-      .await
-      .map(|_| ())
-      .map_err(|e| WorkerErr::Db(e.to_string().into()))
   }
 }

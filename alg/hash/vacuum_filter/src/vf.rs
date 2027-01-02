@@ -3,15 +3,15 @@
 use alloc::{vec, vec::Vec};
 use core::mem::size_of;
 
-use fearless_simd::dispatch;
+use fearless_simd::{Simd, dispatch};
 
 use crate::{
   Error,
   hash::{SLOT_PER_BUCKET, alt_bucket, fp8, fp16, layout, primary_bucket},
   simd::{
     ProbeU8, contains_pair_u8, contains_pair_u8_with, contains_pair_u16, contains_pair_u16_with,
-    contains_two_pair_u8_with, find_empty_u8, find_empty_u16, match_pair_u8, match_pair_u16,
-    simd_level,
+    contains_two_pair_u8_with, find_empty_u8_with, find_empty_u16_with, match_pair_u8_with,
+    match_pair_u16_with, simd_level,
   },
 };
 
@@ -23,8 +23,8 @@ trait SlotSpec: Copy + PartialEq {
 
   fn from_hash(hash: u64) -> Self;
   fn into_u16(self) -> u16;
-  fn match_pair(b1: [Self; 4], b2: [Self; 4], needle: Self) -> u8;
-  fn find_empty(bucket: [Self; 4]) -> Option<usize>;
+  fn match_pair_with<S: Simd>(simd: S, b1: [Self; 4], b2: [Self; 4], needle: Self) -> u8;
+  fn find_empty_with<S: Simd>(simd: S, bucket: [Self; 4]) -> Option<usize>;
 }
 
 impl SlotSpec for u8 {
@@ -41,13 +41,13 @@ impl SlotSpec for u8 {
   }
 
   #[inline(always)]
-  fn match_pair(b1: [Self; 4], b2: [Self; 4], needle: Self) -> u8 {
-    match_pair_u8(b1, b2, needle)
+  fn match_pair_with<S: Simd>(simd: S, b1: [Self; 4], b2: [Self; 4], needle: Self) -> u8 {
+    match_pair_u8_with(simd, b1, b2, needle)
   }
 
   #[inline(always)]
-  fn find_empty(bucket: [Self; 4]) -> Option<usize> {
-    find_empty_u8(bucket)
+  fn find_empty_with<S: Simd>(simd: S, bucket: [Self; 4]) -> Option<usize> {
+    find_empty_u8_with(simd, bucket)
   }
 }
 
@@ -65,13 +65,13 @@ impl SlotSpec for u16 {
   }
 
   #[inline(always)]
-  fn match_pair(b1: [Self; 4], b2: [Self; 4], needle: Self) -> u8 {
-    match_pair_u16(b1, b2, needle)
+  fn match_pair_with<S: Simd>(simd: S, b1: [Self; 4], b2: [Self; 4], needle: Self) -> u8 {
+    match_pair_u16_with(simd, b1, b2, needle)
   }
 
   #[inline(always)]
-  fn find_empty(bucket: [Self; 4]) -> Option<usize> {
-    find_empty_u16(bucket)
+  fn find_empty_with<S: Simd>(simd: S, bucket: [Self; 4]) -> Option<usize> {
+    find_empty_u16_with(simd, bucket)
   }
 }
 
@@ -101,12 +101,24 @@ fn try_insert<T: SlotSpec>(
   rng: &mut u64,
   hash: u64,
 ) -> Result<(), Error> {
-  let bucket_n = bucket_li.len();
-  if bucket_n == 0 {
+  if bucket_li.is_empty() {
     return Err(Error::Full);
   }
+  let level = simd_level();
+  dispatch!(level, simd => try_insert_with(simd, bucket_li, ar_mask, rng, hash))
+}
+
+#[inline]
+fn try_insert_with<S: Simd, T: SlotSpec>(
+  simd: S,
+  bucket_li: &mut [[T; 4]],
+  ar_mask: usize,
+  rng: &mut u64,
+  hash: u64,
+) -> Result<(), Error> {
+  let bucket_n = bucket_li.len();
   let (fp, i1, i2) = probe_pair(bucket_li, ar_mask, hash);
-  let empty_mask = T::match_pair(bucket_li[i1], bucket_li[i2], T::EMPTY);
+  let empty_mask = T::match_pair_with(simd, bucket_li[i1], bucket_li[i2], T::EMPTY);
   if empty_mask != 0 {
     let idx = empty_mask.trailing_zeros() as usize;
     if idx < SLOT_PER_BUCKET {
@@ -132,7 +144,7 @@ fn try_insert<T: SlotSpec>(
     bucket_li[cur_bucket][slot] = cur_fp;
 
     let next_bucket = alt_bucket(cur_bucket, evicted.into_u16(), bucket_n, ar_mask);
-    if let Some(empty_slot) = T::find_empty(bucket_li[next_bucket]) {
+    if let Some(empty_slot) = T::find_empty_with(simd, bucket_li[next_bucket]) {
       bucket_li[next_bucket][empty_slot] = evicted;
       return Ok(());
     }
@@ -154,18 +166,21 @@ fn try_delete<T: SlotSpec>(bucket_li: &mut [[T; 4]], ar_mask: usize, hash: u64) 
   if bucket_li.is_empty() {
     return false;
   }
-  let (fp, i1, i2) = probe_pair(bucket_li, ar_mask, hash);
-  let mask = T::match_pair(bucket_li[i1], bucket_li[i2], fp);
-  if mask == 0 {
-    return false;
-  }
-  let idx = mask.trailing_zeros() as usize;
-  if idx < SLOT_PER_BUCKET {
-    bucket_li[i1][idx] = T::EMPTY;
-  } else {
-    bucket_li[i2][idx - SLOT_PER_BUCKET] = T::EMPTY;
-  }
-  true
+  let level = simd_level();
+  dispatch!(level, simd => {
+    let (fp, i1, i2) = probe_pair(bucket_li, ar_mask, hash);
+    let mask = T::match_pair_with(simd, bucket_li[i1], bucket_li[i2], fp);
+    if mask == 0 {
+      return false;
+    }
+    let idx = mask.trailing_zeros() as usize;
+    if idx < SLOT_PER_BUCKET {
+      bucket_li[i1][idx] = T::EMPTY;
+    } else {
+      bucket_li[i2][idx - SLOT_PER_BUCKET] = T::EMPTY;
+    }
+    true
+  })
 }
 
 /// Dynamic 8-bit fingerprint Vacuum Filter (`u8` slots, ~3% false positive rate at ~90% load).

@@ -16,7 +16,10 @@ mod sql;
 mod valkey;
 
 pub use anydb_spi_obj::{PutCond, RangeSpec};
-pub use binding::{BindingScope, WorkerBindingSpec, validate_binding_specs};
+pub use binding::{
+  BindingScope, MAX_VALKEY_DB, MAX_VALKEY_PREFIX_LEN, WorkerBindingSpec, validate_binding_specs,
+  validate_valkey_binding_spec,
+};
 pub use email::{
   EMAIL_HDR_ENVELOPE_BCC, EMAIL_HDR_RAW_MIME, EmailBindingSpec, EmailBlobRef, InboundEmailAction,
   InboundEmailEvent, OutboundEmailReq, OutboundEmailRes,

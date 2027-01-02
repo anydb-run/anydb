@@ -216,6 +216,9 @@ pub(crate) fn eval_binary<'a>(
       if let (Datum::Bit(l), Datum::Bit(r)) = (left, right) {
         return bit_concat(l, r, ctx);
       }
+      if let (Datum::Bytea(l), Datum::Bytea(r)) = (left, right) {
+        return bytea_concat(l, r, ctx);
+      }
       let mut joined = String::new();
       append_concat(&mut joined, left)?;
       append_concat(&mut joined, right)?;
@@ -233,6 +236,23 @@ pub(crate) fn eval_binary<'a>(
     | BinaryOp::Shr => arithmetic(op, left, right, ctx),
     _ => Err(Error::InvalidArgument("unknown operator")),
   }
+}
+
+/// Concatenates two `bytea` slices without hex transcoding, bounded by `text::MAX_RESULT`.
+pub(crate) fn bytea_concat<'a>(
+  left: &[u8],
+  right: &[u8],
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
+  let total = left
+    .len()
+    .checked_add(right.len())
+    .filter(|&len| len <= text::MAX_RESULT)
+    .ok_or(Error::InvalidArgument("bytea concat result is too large"))?;
+  let mut out = Vec::with_capacity(total);
+  out.extend_from_slice(left);
+  out.extend_from_slice(right);
+  Ok(Datum::Bytea(ctx.alloc_raw_owned(out)))
 }
 
 /// Maps an empty text operand to SQL `NULL` under Oracle semantics.

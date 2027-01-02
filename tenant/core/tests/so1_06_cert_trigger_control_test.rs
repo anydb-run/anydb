@@ -16,11 +16,16 @@ use anydb_rel_sys::{
   CONTROL_PLANE_SCHEMA_LI, OUTBOX_SCHEMA, OutboxEntry, TRIGGER_ERROR_SCHEMA, TriggerErrorRecord,
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
-use anydb_spi_rel::{RelKey, RelRow, RelTable, RowBuilder, RowKeyAad, SpiRowCodec};
+use anydb_spi_rel::{
+  RelKey, RelRow, RelTable, RowBuilder, RowKeyAad, SpiRowCodec, StaticHandleLayout,
+  non_unique_index_key, try_encode_spi_key_col,
+};
 use anydb_spi_tenant::{
   AuthSession, CapMask, DEFAULT_MAX_DEPTH, EventScope, HARD_MAX_DEPTH, TriggerCtx,
 };
-use anydb_spi_type::{EngineId, EngineMask, KeyspaceId, PrincipalId, RowScratch, TenantId};
+use anydb_spi_type::{
+  Datum, EngineId, EngineMask, IndexId, KeyspaceId, PrincipalId, RowScratch, TenantId,
+};
 use anydb_store::{KvRelEngine, rel_table_range};
 use anydb_tenant::{
   CertEventKind, CertEventPayload, ERR_LOOP_DEPTH_EXCEEDED, Error, RuleArgs, TenantPlane,
@@ -75,17 +80,37 @@ async fn seed_trigger_errors(kv: &MemKvStore, recs: &[TriggerErrorRecord]) -> Te
     rel.register_table(schema.to_table_meta());
   }
   let table = rel.table_handle(TRIGGER_ERROR_SCHEMA.table_id)?;
+  let fixed8 = matches!(TRIGGER_ERROR_SCHEMA.handle, StaticHandleLayout::IntPk(_));
   let mut txn = kv.begin(None).await?;
   let mut fences = Vec::with_capacity(recs.len());
+  let mut idx_bytes = Vec::new();
   for rec in recs {
     let pk = rec.key();
-    let key = table.row_key(&pk.shard_key(), &pk.to_handle())?.into_vec();
+    let shard = pk.shard_key();
+    let handle = pk.to_handle();
+    let key = table.row_key(&shard, &handle)?.into_vec();
     let mut val = Vec::new();
     let aad = RowKeyAad::new(KeyspaceId::default(), &key);
     let mut builder = RowBuilder::new_with_aad(&mut val, aad);
     rec.encode(&mut builder)?;
     fences.push(kv.shard_fence(&key)?);
     txn.put(key, val)?;
+
+    idx_bytes.clear();
+    try_encode_spi_key_col(
+      &[Datum::Uint8(rec.tenant_id), Datum::Uint8(rec.occurred_ms)],
+      &mut idx_bytes,
+    )?;
+    let idx_key = non_unique_index_key(
+      true,
+      shard.as_slice(),
+      TRIGGER_ERROR_SCHEMA.table_id,
+      IndexId::new(1),
+      fixed8,
+      (&idx_bytes, handle.as_slice()),
+    )?
+    .into_vec();
+    txn.put(idx_key, Vec::new())?;
   }
   txn.commit(&fences, None).await?;
   Ok(())
@@ -308,7 +333,7 @@ fn cross_tenant_rule_or_emit_rejected_and_dlq_replay_enforces_depth_limits() -> 
 }
 
 #[test]
-fn list_trigger_errors_bounded_top_k_matches_full_sort() -> TestResult {
+fn list_trigger_errors_reverse_index_scan_matches_top_k() -> TestResult {
   block_on(Box::pin(async {
     let kv = MemKvStore::new();
     let plane = TenantPlane::new(kv.clone())?;
@@ -343,10 +368,6 @@ fn list_trigger_errors_bounded_top_k_matches_full_sort() -> TestResult {
 
     let listed = plane.list_trigger_errors(tid, 10).await?;
     assert_eq!(listed, expected);
-
-    let (bounded, peak_candidates) = plane.list_trigger_errors_bounded(tid, 10).await?;
-    assert_eq!(bounded, expected);
-    assert!(peak_candidates <= 11);
     Ok::<(), Box<dyn CoreError>>(())
   }))
 }

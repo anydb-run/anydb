@@ -14,14 +14,7 @@ pub(crate) const fn h2(hash: u64) -> u8 {
 /// Returns the active `fearless_simd` dispatch level.
 #[inline(always)]
 pub(crate) fn simd_level() -> Level {
-  #[cfg(feature = "std")]
-  {
-    Level::new()
-  }
-  #[cfg(not(feature = "std"))]
-  {
-    Level::baseline()
-  }
+  Level::try_detect().unwrap_or_else(Level::baseline)
 }
 
 /// Scalar reference match for parity checks and benchmarks.
@@ -38,7 +31,7 @@ pub fn match_byte_scalar(group: &[u8; 16], needle: u8) -> u16 {
 }
 
 #[inline(always)]
-fn match_byte_impl<S: Simd>(simd: S, group: &[u8; 16], needle: u8) -> u16 {
+pub(crate) fn match_byte_with<S: Simd>(simd: S, group: &[u8; 16], needle: u8) -> u16 {
   let v = u8x16::load_array_ref(simd, group);
   let target = u8x16::splat(simd, needle);
   v.simd_eq(target).to_bitmask() as u16
@@ -48,11 +41,11 @@ fn match_byte_impl<S: Simd>(simd: S, group: &[u8; 16], needle: u8) -> u16 {
 #[inline(always)]
 pub fn match_byte(group: &[u8; 16], needle: u8) -> u16 {
   let level = simd_level();
-  dispatch!(level, simd => match_byte_impl(simd, group, needle))
+  dispatch!(level, simd => match_byte_with(simd, group, needle))
 }
 
 /// Returns a 16-bit mask marking empty slots in one SwissTable control group.
 #[inline(always)]
-pub(crate) fn match_empty(group: &[u8; 16]) -> u16 {
-  match_byte(group, EMPTY_CTRL)
+pub(crate) fn match_empty_with<S: Simd>(simd: S, group: &[u8; 16]) -> u16 {
+  match_byte_with(simd, group, EMPTY_CTRL)
 }

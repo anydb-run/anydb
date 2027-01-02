@@ -2,6 +2,7 @@
 
 use core::{cmp::Ordering, mem};
 
+use eliasfano::{partition_sum_upper, upper_bytes};
 use icode::varint::{decode_var_u64, push_var_u64, varint_len};
 use prefix_block::{
   BlockBuilder as PrefixBuilder, BlockRef, Cursor as PrefixCursor, DEFAULT_RESTART_INTERVAL,
@@ -93,57 +94,6 @@ pub struct IndexSizeBound {
   pub sep_len_sum: u64,
   /// Maximum separator key length across all leaf entries.
   pub max_sep_len: usize,
-}
-
-fn eliasfano_upper_bytes(len: u64, max_val: u64) -> u64 {
-  if len == 0 {
-    return 32;
-  }
-  let max_low_bit = if max_val == 0 {
-    0_u64
-  } else {
-    u64::from(63 - max_val.leading_zeros())
-  };
-  let lower_words = len.saturating_mul(max_low_bit).div_ceil(64);
-  let upper_words = if max_low_bit == 0 {
-    len.saturating_add(max_val).div_ceil(64)
-  } else {
-    len.saturating_mul(3).div_ceil(64)
-  };
-  let select_len = len.div_ceil(256);
-  32_u64.saturating_add(
-    lower_words
-      .saturating_add(upper_words)
-      .saturating_add(select_len)
-      .saturating_mul(8),
-  )
-}
-
-fn ef_partition_sum_upper(big_parts: u64, total_restarts: u64, max_data_bytes: u64) -> u64 {
-  if big_parts == 0 || total_restarts == 0 {
-    return 0;
-  }
-  let max_low_bit = if max_data_bytes == 0 {
-    0_u64
-  } else {
-    u64::from(63 - max_data_bytes.leading_zeros())
-  };
-  let slack = big_parts.saturating_sub(1);
-  let lower_words = total_restarts
-    .saturating_mul(max_low_bit)
-    .div_ceil(64)
-    .saturating_add(slack);
-  let upper_words = total_restarts
-    .saturating_mul(3)
-    .div_ceil(64)
-    .saturating_add(slack);
-  let select_words = total_restarts.div_ceil(256).saturating_add(slack);
-  big_parts.saturating_mul(32).saturating_add(
-    lower_words
-      .saturating_add(upper_words)
-      .saturating_add(select_words)
-      .saturating_mul(8),
-  )
 }
 
 /// Result of encoding an SST index in either inline flat or two-level partitioned layout.
@@ -731,7 +681,7 @@ impl SstIndex {
     } else {
       restarts
         .saturating_mul(2)
-        .max(eliasfano_upper_bytes(restarts, bound.raw_data_bytes))
+        .max(upper_bytes(restarts, bound.raw_data_bytes))
     };
     let flat_upper = frame_base
       .saturating_add(bound.raw_data_bytes)
@@ -755,7 +705,7 @@ impl SstIndex {
     let mut parts_restarts = r_tot.saturating_mul(2);
     if l > u64::from(u16::MAX) {
       let big_parts = (l / (u64::from(u16::MAX) + 1)).min(p_max);
-      parts_restarts = parts_restarts.saturating_add(ef_partition_sum_upper(big_parts, r_tot, l));
+      parts_restarts = parts_restarts.saturating_add(partition_sum_upper(big_parts, r_tot, l));
     }
     let parts_total = p_max
       .saturating_mul(frame_base)
@@ -777,7 +727,7 @@ impl SstIndex {
     } else {
       top_restarts
         .saturating_mul(2)
-        .max(eliasfano_upper_bytes(top_restarts, top_data))
+        .max(upper_bytes(top_restarts, top_data))
     };
     let top_upper = frame_base
       .saturating_add(top_data)

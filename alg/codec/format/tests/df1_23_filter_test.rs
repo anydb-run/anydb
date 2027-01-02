@@ -231,3 +231,18 @@ fn full_key_still_prunes_an_interior_gap_using_the_digest() -> TestResult {
   assert!(!view.may_have_range(b"m", b"m"));
   Ok(())
 }
+
+#[test]
+fn omit_policy_keeps_small_chunks_empty_without_bloom_overhead() -> TestResult {
+  let mut builder = SstFilterBuilder::new(FilterPolicy::Omit)?;
+  builder.push_key(b"k1")?;
+  builder.push_key(b"k2")?;
+  let built = builder.finish()?;
+  assert!(built.is_omitted());
+  assert!(built.may_have_key(b"nonexistent"));
+  let raw = built.encode()?;
+  let view = SstFilterRef::decode(&raw)?;
+  assert!(view.is_omitted());
+  assert!(view.may_have_key(b"nonexistent"));
+  Ok(())
+}

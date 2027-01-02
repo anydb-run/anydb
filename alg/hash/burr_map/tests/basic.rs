@@ -293,3 +293,21 @@ fn wire_reject_corrupted() {
     let _ = BurrMapRef::from_bytes(&mutated);
   }
 }
+
+#[test]
+fn rejects_zero_layers_with_incomplete_fallback() {
+  // Header: magic("BURR"), bits=8, layer_n=0, flags=0, len=4, fallback_n=2 (must equal len).
+  let mut buf = Vec::new();
+  buf.extend_from_slice(b"BURR");
+  buf.push(8);
+  buf.push(0);
+  buf.extend_from_slice(&0_u16.to_le_bytes());
+  buf.extend_from_slice(&4_u32.to_le_bytes());
+  buf.extend_from_slice(&2_u32.to_le_bytes());
+  buf.extend_from_slice(&[0_u8; 2 * 9]);
+  assert_eq!(BurrMap::from_bytes(&buf).unwrap_err(), Error::InvalidLayout);
+  assert_eq!(
+    BurrMapRef::from_bytes(&buf).unwrap_err(),
+    Error::InvalidLayout
+  );
+}

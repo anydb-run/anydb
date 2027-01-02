@@ -264,7 +264,7 @@ impl Codec {
     if len == 0 {
       return Ok(());
     }
-    let level = Level::new();
+    let level = Level::try_detect().unwrap_or_else(Level::baseline);
     dispatch!(level, simd => self.encode_with(simd, data_li, parity_li));
     Ok(())
   }
@@ -417,7 +417,7 @@ impl Codec {
       lost,
       missing,
     };
-    let level = Level::new();
+    let level = Level::try_detect().unwrap_or_else(Level::baseline);
     dispatch!(
       level,
       simd => self.rebuild_with::<FULL, _>(simd, shard_li, plan)

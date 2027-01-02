@@ -161,18 +161,17 @@ async fn obj_db_and_error_sink_adapters() {
   let kv = MemKvStore::new();
   let sink = KvErrorSink::new(kv.clone());
   let t7 = TenantId::new(7).unwrap();
-  sink
-    .record_error(ErrorRecord {
-      event_id: 99,
-      tenant_id: t7,
-      target_path: Box::from("/ops/cert/dispatch"),
-      err_code: Box::from("TIMEOUT"),
-      err_msg: Box::from("upstream timed out"),
-      ts: HlcTs::new(1234, 0),
-      attempt: 3,
-    })
-    .await
-    .unwrap();
+  let rec = ErrorRecord {
+    event_id: 99,
+    tenant_id: t7,
+    target_path: Box::from("/ops/cert/dispatch"),
+    err_code: Box::from("TIMEOUT"),
+    err_msg: Box::from("upstream timed out"),
+    ts: HlcTs::new(1234, 0),
+    attempt: 3,
+  };
+  let expected_error_id = anydb_worker_trigger::derive_error_id(&rec, 0, 0);
+  sink.record_error(rec).await.unwrap();
   let raw_err_rows = kv
     .scan(&KeyRange::forward(b"sys/err/", b"sys/erz", 10), None, None)
     .await
@@ -198,7 +197,7 @@ async fn obj_db_and_error_sink_adapters() {
     &rtxn,
     &TriggerErrorRecordKey {
       tenant_id: t7.get(),
-      error_id: 99,
+      error_id: expected_error_id,
     },
   )
   .await
@@ -216,20 +215,17 @@ async fn obj_db_and_error_sink_adapters() {
     (100_u64, "CUSTOM_UNMAPPED_A"),
     (101_u64, "CUSTOM_UNMAPPED_B"),
   ] {
-    assert!(
-      sink
-        .record_error(ErrorRecord {
-          event_id: eid,
-          tenant_id: t7,
-          target_path: Box::from("/ops/cert/unknown"),
-          err_code: Box::from(label),
-          err_msg: Box::from("unmapped"),
-          ts: HlcTs::new(2000 + eid, 0),
-          attempt: 1,
-        })
-        .await
-        .is_ok()
-    );
+    let rec = ErrorRecord {
+      event_id: eid,
+      tenant_id: t7,
+      target_path: Box::from("/ops/cert/unknown"),
+      err_code: Box::from(label),
+      err_msg: Box::from("unmapped"),
+      ts: HlcTs::new(2000 + eid, 0),
+      attempt: 1,
+    };
+    let expected_id = anydb_worker_trigger::derive_error_id(&rec, 0, 0);
+    sink.record_error(rec).await.unwrap();
     let rtxn = rel
       .begin(
         t7,
@@ -243,7 +239,7 @@ async fn obj_db_and_error_sink_adapters() {
       &rtxn,
       &TriggerErrorRecordKey {
         tenant_id: t7.get(),
-        error_id: eid,
+        error_id: expected_id,
       },
     )
     .await

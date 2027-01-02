@@ -345,3 +345,39 @@ async fn gv1_45_email_loop_error_uses_isolated_key_space() {
   .expect("get bare");
   assert!(bare.is_none());
 }
+
+#[hio::test]
+async fn gv5_61_socket_read_caps_chunk_and_shares_write_deadline() {
+  let listener = tcp::listen((Ipv4Addr::LOCALHOST, 0)).expect("listen");
+  let port = listener.local_addr().expect("addr").port();
+  let payload = vec![0x5Au8; 96 * 1024];
+  let server_payload = payload.clone();
+  let srv = hio::spawn(async move {
+    let (mut sock, _) = listener.accept().await.expect("accept");
+    let _ = sock.write_all(server_payload).await;
+    let mut drain = vec![0_u8; 64];
+    let _ = sock.read(drain).await;
+  });
+
+  let dialer = HioSocketHost::new(EgressPolicy::loopback_only());
+  let mut stream = dialer
+    .connect_tcp("127.0.0.1", port, Duration::from_secs(2))
+    .await
+    .expect("connect");
+
+  // Asking for 1 MiB in one read call must be bounded to at most 64 KiB per read.
+  let first = stream
+    .read(1024 * 1024, Duration::from_secs(2))
+    .await
+    .expect("first chunk");
+  assert!(!first.is_empty());
+  assert!(first.len() <= 64 * 1024);
+
+  // Zero-duration write_all must expire immediately under the shared EgressDeadline.
+  let err = stream
+    .write_all(b"expired", Duration::ZERO)
+    .await
+    .expect_err("zero deadline must time out");
+  assert_eq!(err, WorkerErr::Timeout);
+  let _ = srv.await;
+}

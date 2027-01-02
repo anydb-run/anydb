@@ -172,7 +172,7 @@ pub fn probe_entropy(data: &[u8]) -> EntropyReport {
   }
 
   let mut hist = [0_u16; 256];
-  let level = Level::new();
+  let level = Level::try_detect().unwrap_or_else(Level::baseline);
 
   let same_adj_1 = dispatch!(
     level,

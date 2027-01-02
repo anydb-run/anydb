@@ -37,19 +37,16 @@ pub(crate) unsafe fn crc32c_hw(mut state: u32, mut data: &[u8]) -> u32 {
     let (block, rest) = data.split_at(STRIDE);
     let (l0, r) = block.split_at(LANE_BYTES);
     let (l1, l2) = r.split_at(LANE_BYTES);
-    if let (Some(c0), Some(c1), Some(c2)) = (
-      l0.as_chunks::<8>().0.first_chunk::<WORDS>(),
-      l1.as_chunks::<8>().0.first_chunk::<WORDS>(),
-      l2.as_chunks::<8>().0.first_chunk::<WORDS>(),
-    ) {
-      let (mut s0, mut s1, mut s2) = (state as u64, 0u64, 0u64);
-      for i in 0..WORDS {
-        s0 = _mm_crc32_u64(s0, u64::from_le_bytes(c0[i]));
-        s1 = _mm_crc32_u64(s1, u64::from_le_bytes(c1[i]));
-        s2 = _mm_crc32_u64(s2, u64::from_le_bytes(c2[i]));
-      }
-      state = fold_3way_1024(s0 as u32, s1 as u32, s2 as u32);
+    let (c0, _) = l0.as_chunks::<8>();
+    let (c1, _) = l1.as_chunks::<8>();
+    let (c2, _) = l2.as_chunks::<8>();
+    let (mut s0, mut s1, mut s2) = (state as u64, 0u64, 0u64);
+    for ((&w0, &w1), &w2) in c0.iter().take(WORDS).zip(c1).zip(c2) {
+      s0 = _mm_crc32_u64(s0, u64::from_le_bytes(w0));
+      s1 = _mm_crc32_u64(s1, u64::from_le_bytes(w1));
+      s2 = _mm_crc32_u64(s2, u64::from_le_bytes(w2));
     }
+    state = fold_3way_1024(s0 as u32, s1 as u32, s2 as u32);
     data = rest;
   }
 

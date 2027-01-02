@@ -4,7 +4,7 @@ use anydb_mock_kv::spi::MemKvStore;
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_spi_tenant::{AncestorPath, EventScope, sys_table_id};
 use anydb_spi_type::{EngineId, TableId, TenantId};
-use anydb_spi_worker::{FnPath, TriggerEvent, TriggerOutcome};
+use anydb_spi_worker::{ErrorRecord, ErrorSink, FnPath, TriggerEvent, TriggerOutcome};
 use anydb_worker_trigger::{
   KvTriggerOutbox, OutboxItem, RuleRouter, SysErrorSink, TriggerDispatcher, TriggerErr,
   TriggerOutbox, TriggerRule, WorkerInvoker,
@@ -465,4 +465,52 @@ async fn fd1_17_claim_cancel_reopen_completes_once_without_duplicating_error() {
     .await
     .unwrap();
   assert_eq!(err_rows.len(), 1);
+}
+
+#[hio::test]
+async fn gv5_56_cron_and_trigger_errors_do_not_overwrite_same_id() {
+  let kv = MemKvStore::new();
+  let sink = SysErrorSink::new(kv.clone());
+  let tenant = TenantId::new(19).unwrap();
+
+  let cron_fail = ErrorRecord {
+    event_id: 1,
+    tenant_id: tenant,
+    target_path: Box::from("/ops/cron/cleanup"),
+    err_code: Box::from("CRON_EXEC_FAILED"),
+    err_msg: Box::from("cron failed"),
+    ts: HlcTs::new(100, 0),
+    attempt: 1,
+  };
+  let cron_timeout = ErrorRecord {
+    event_id: 1,
+    tenant_id: tenant,
+    target_path: Box::from("/ops/cron/cleanup"),
+    err_code: Box::from("CRON_EXEC_TIMEOUT"),
+    err_msg: Box::from("cron timed out"),
+    ts: HlcTs::new(200, 0),
+    attempt: 2,
+  };
+  let trig_err = ErrorRecord {
+    event_id: 1,
+    tenant_id: tenant,
+    target_path: Box::from("/ops/trigger/hook"),
+    err_code: Box::from("TIMEOUT"),
+    err_msg: Box::from("trigger timed out"),
+    ts: HlcTs::new(100, 0),
+    attempt: 1,
+  };
+  // Recording identical metadata twice must also probe to a fresh primary key.
+  sink.record_error(cron_fail.clone()).await.unwrap();
+  sink.record_error(cron_fail).await.unwrap();
+  sink.record_error(cron_timeout).await.unwrap();
+  sink.record_error(trig_err).await.unwrap();
+
+  let err_prefix = tenant_main_prefix(tenant, sys_table_id::TRIGGER_ERROR);
+  let err_end = prefix_upper(&err_prefix).unwrap();
+  let err_rows = kv
+    .scan(&KeyRange::forward(err_prefix, err_end, 16), None, None)
+    .await
+    .unwrap();
+  assert_eq!(err_rows.len(), 4);
 }

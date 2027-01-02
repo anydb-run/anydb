@@ -8,9 +8,7 @@ use std::{
 
 use anydb_spi_worker::{SocketHost, SocketStream, WorkerErr, WorkerResult};
 use hio_buf::WriteRentExt;
-use hio_dns::{
-  AddrList, AddrQType, DnsCache, DnsCfg, QueryKey, Resolver, connect_happy_with, interleave_addr_li,
-};
+use hio_dns::{CONNECT_DELAY, interleave_addr_li, race_connect};
 use hio_exec::timeout;
 use hio_tcp::TcpStream as HioTcpStream;
 use hio_tls::{TlsConnector, TlsStream};
@@ -23,8 +21,8 @@ use crate::{
 
 type TcpStream = HioTcpStream<PlatDriver>;
 
-/// TTL of the approved address snapshot seeded into the Happy Eyeballs resolver.
-const APPROVED_DNS_TTL_SEC: u32 = 30;
+/// Caps per-call zero-filled read buffer allocation to bound adversarial `max_len` requests.
+const MAX_READ_CHUNK: usize = 64 * 1024;
 
 enum InnerStream {
   Plain(TcpStream),
@@ -40,13 +38,37 @@ pub struct HioSocketStream {
   write_buf: Vec<u8>,
 }
 
+async fn write_and_flush_stream<S: AsyncWriteRent>(
+  stream: &mut S,
+  owned: Vec<u8>,
+  deadline: EgressDeadline,
+) -> (WorkerResult<()>, Vec<u8>) {
+  let Ok(write_remain) = deadline.remaining() else {
+    return (Err(WorkerErr::Timeout), owned);
+  };
+  let Ok((res, returned)) = timeout(write_remain, stream.write_all(owned)).await else {
+    return (Err(WorkerErr::Timeout), Vec::new());
+  };
+  if let Err(err) = res {
+    return (Err(WorkerErr::Io(err.to_string().into())), returned);
+  }
+  let Ok(flush_remain) = deadline.remaining() else {
+    return (Err(WorkerErr::Timeout), returned);
+  };
+  match timeout(flush_remain, stream.flush()).await {
+    Ok(Ok(())) => (Ok(()), returned),
+    Ok(Err(err)) => (Err(WorkerErr::Io(err.to_string().into())), returned),
+    Err(_) => (Err(WorkerErr::Timeout), returned),
+  }
+}
+
 impl SocketStream for HioSocketStream {
   async fn read(&mut self, max_len: usize, dur: Duration) -> WorkerResult<Vec<u8>> {
     if max_len == 0 {
       return Ok(Vec::new());
     }
     let mut buf = mem::take(&mut self.read_buf);
-    buf.resize(max_len, 0);
+    buf.resize(max_len.min(MAX_READ_CHUNK), 0);
     let (res, returned) = match &mut self.inner {
       InnerStream::Plain(s) => timeout(dur, s.read(buf))
         .await
@@ -68,34 +90,16 @@ impl SocketStream for HioSocketStream {
   }
 
   async fn write_all(&mut self, buf: &[u8], dur: Duration) -> WorkerResult<()> {
+    let deadline = EgressDeadline::new(dur);
     let mut owned = mem::take(&mut self.write_buf);
     owned.clear();
     owned.extend_from_slice(buf);
-    match &mut self.inner {
-      InnerStream::Plain(s) => {
-        let (res, returned) = timeout(dur, s.write_all(owned))
-          .await
-          .map_err(|_| WorkerErr::Timeout)?;
-        self.write_buf = returned;
-        res.map_err(|e| WorkerErr::Io(e.to_string().into()))?;
-        timeout(dur, s.flush())
-          .await
-          .map_err(|_| WorkerErr::Timeout)?
-          .map_err(|e| WorkerErr::Io(e.to_string().into()))?;
-      }
-      InnerStream::Tls(s) => {
-        let (res, returned) = timeout(dur, s.write_all(owned))
-          .await
-          .map_err(|_| WorkerErr::Timeout)?;
-        self.write_buf = returned;
-        res.map_err(|e| WorkerErr::Io(e.to_string().into()))?;
-        timeout(dur, s.flush())
-          .await
-          .map_err(|_| WorkerErr::Timeout)?
-          .map_err(|e| WorkerErr::Io(e.to_string().into()))?;
-      }
-    }
-    Ok(())
+    let (res, returned) = match &mut self.inner {
+      InnerStream::Plain(s) => write_and_flush_stream(s, owned, deadline).await,
+      InnerStream::Tls(s) => write_and_flush_stream(s.as_mut(), owned, deadline).await,
+    };
+    self.write_buf = returned;
+    res
   }
 
   async fn shutdown_write(&mut self) -> WorkerResult<()> {
@@ -174,34 +178,26 @@ impl HioSocketHost {
       .map_err(|_| WorkerErr::Timeout)?
       .map_err(|err| WorkerErr::Io(err.to_string().into()))?
     } else {
-      let mut v4_li = AddrList::new();
-      let mut v6_li = AddrList::new();
-      for ip in addr_li.iter().copied() {
+      let mut v6_li = Vec::new();
+      let mut v4_li = Vec::new();
+      for ip in addr_li {
         match ip {
           IpAddr::V4(_) => v4_li.push(ip),
           IpAddr::V6(_) => v6_li.push(ip),
         }
       }
-      let cache = DnsCache::new(addr_li.len().max(2));
-      let k4 = QueryKey::new(host, AddrQType::A)
-        .map_err(|err| WorkerErr::Io(format!("invalid host `{host}`: {err}").into()))?;
-      let k6 = QueryKey::new(host, AddrQType::Aaaa)
-        .map_err(|err| WorkerErr::Io(format!("invalid host `{host}`: {err}").into()))?;
-      cache.insert(k4, v4_li, APPROVED_DNS_TTL_SEC);
-      cache.insert(k6, v6_li, APPROVED_DNS_TTL_SEC);
+      let sock_li = interleave_addr_li(&v6_li, &v4_li, port);
       let core = try_current_net_core()?;
-      let resolver = Resolver::with_cache(core.clone(), DnsCfg::new(), cache);
-      let (tcp, _peer) = timeout(
+      timeout(
         remain,
-        connect_happy_with(&resolver, host, port, move |addr| {
+        race_connect(sock_li, CONNECT_DELAY, move |addr| {
           let core = core.clone();
           async move { TcpStream::connect(core, addr).await }
         }),
       )
       .await
       .map_err(|_| WorkerErr::Timeout)?
-      .map_err(|err| WorkerErr::Io(err.to_string().into()))?;
-      tcp
+      .map_err(|err| WorkerErr::Io(err.to_string().into()))?
     };
     Ok(HioSocketStream {
       inner: InnerStream::Plain(tcp),

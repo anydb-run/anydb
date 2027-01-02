@@ -7,19 +7,9 @@ use crate::{codec::lower_get, view::EliasFanoRef};
 pub(crate) const ENCODE_BATCH: usize = 64;
 
 /// Returns the active `fearless_simd` dispatch level.
-///
-/// Uses runtime detection with `std`, and the static platform baseline in
-/// `no_std` builds where `force_support_fallback` is not enabled.
 #[inline(always)]
 fn simd_level() -> Level {
-  #[cfg(feature = "std")]
-  {
-    Level::new()
-  }
-  #[cfg(not(feature = "std"))]
-  {
-    Level::baseline()
-  }
+  Level::try_detect().unwrap_or_else(Level::baseline)
 }
 
 #[inline(always)]

@@ -17,6 +17,7 @@ use anydb_spi_type::{EngineId, KeyBuf, TableId};
 use hio_exec::{join_all, sleep, yield_now};
 use hio_sync::AbortToken;
 use hlc_clock::HlcTs;
+use ihash::{HashSet, HashSetExt};
 use ordkey::next_key;
 
 use crate::{
@@ -148,6 +149,7 @@ pub(crate) async fn commit_txn_mutations<B: KvStore>(
 ) -> CoreResult<HlcTs, KvErr> {
   mutation_li.sort_unstable_by(|l, r| l.key.cmp(&r.key));
   let mut fence_li: Vec<ShardFence> = Vec::new();
+  let mut seen_shards = HashSet::new();
   for item in mutation_li {
     let fence = match backend.shard_fence(&item.key) {
       Ok(fence) => fence,
@@ -157,8 +159,9 @@ pub(crate) async fn commit_txn_mutations<B: KvStore>(
       }
     };
     if !fence_li
-      .iter()
-      .any(|existing| existing.shard == fence.shard)
+      .last()
+      .is_some_and(|existing| existing.shard == fence.shard)
+      && seen_shards.insert(fence.shard.clone())
     {
       fence_li.push(fence);
     }

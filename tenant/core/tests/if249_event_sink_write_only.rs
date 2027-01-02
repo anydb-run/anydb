@@ -237,8 +237,12 @@ fn if249_write_only_event_sink_covers_match_loop_limit_rollback_and_business_del
         )
         .expect("stage loop error");
       assert_eq!(staged, 0);
-      assert_eq!(sink.staged_key_li.len(), 1);
-      let key = sink.staged_key_li.pop().expect("trigger error key");
+      assert_eq!(sink.staged_key_li.len(), 2);
+      assert_eq!(
+        key_table_id(&sink.staged_key_li[1]),
+        Some(sys_table_id::TRIGGER_ERROR.get())
+      );
+      let key = sink.staged_key_li.swap_remove(0);
       assert_eq!(key_table_id(&key), Some(sys_table_id::TRIGGER_ERROR.get()));
       txn.commit(&fence_li, None).await.expect("commit loop txn");
       key

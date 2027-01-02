@@ -13,14 +13,7 @@ const ROW_WORD: usize = 16;
 
 #[inline(always)]
 fn simd_level() -> Level {
-  #[cfg(feature = "std")]
-  {
-    Level::new()
-  }
-  #[cfg(not(feature = "std"))]
-  {
-    Level::baseline()
-  }
+  Level::try_detect().unwrap_or_else(Level::baseline)
 }
 
 #[inline(always)]

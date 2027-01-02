@@ -4,14 +4,7 @@ use fearless_simd::{Select, Simd, SimdBase, dispatch, u32x8};
 
 #[inline(always)]
 pub(crate) fn simd_level() -> fearless_simd::Level {
-  #[cfg(feature = "std")]
-  {
-    fearless_simd::Level::new()
-  }
-  #[cfg(not(feature = "std"))]
-  {
-    fearless_simd::Level::baseline()
-  }
+  fearless_simd::Level::try_detect().unwrap_or_else(fearless_simd::Level::baseline)
 }
 
 /// Mixes a 64-bit hash into a base offset, odd row stride, and 32-bit fingerprint.

@@ -5,7 +5,7 @@ use aws_sigv4::{
   ChecksumAlg, ChunkedConfig, ChunkedDecoder, EMPTY_SHA256_HEX, Error, derive_signing_key,
   hmac_sha256, sha256, sha256_hex,
 };
-use crc32fast::hash as crc32_hash;
+use crc32c_simd::crc32_ieee as crc32_hash;
 
 fn encode_hex(raw: &[u8]) -> String {
   const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -433,5 +433,28 @@ fn sha1_trailer_matches_fips_180_4_vectors() -> Void {
     dec_bad.push(bad_wire.as_bytes()),
     Err(Error::TrailerDigestMismatch(_))
   ));
+  OK
+}
+
+#[test]
+fn unsigned_trailer_crc32_ieee_standard_check_vector() -> Void {
+  let payload = b"123456789";
+  let expected_u32 = crc32_hash(payload);
+  assert_eq!(expected_u32, 0xCBF4_3926);
+  let expected_b64 = byte_b64::encode(&expected_u32.to_be_bytes());
+  let wire = format!(
+    "{:x}\r\n{}\r\n0\r\nx-amz-checksum-crc32:{expected_b64}\r\n\r\n",
+    payload.len(),
+    String::from_utf8_lossy(payload),
+  );
+  let mut dec = ChunkedDecoder::new(ChunkedConfig::unsigned_trailer("x-amz-checksum-crc32"))?;
+  let step = dec.push(wire.as_bytes())?;
+  assert!(step.done);
+  assert_eq!(step.plain, payload);
+  let trailers = dec.finish()?;
+  assert_eq!(
+    trailers.get("x-amz-checksum-crc32"),
+    Some(expected_b64.as_str())
+  );
   OK
 }

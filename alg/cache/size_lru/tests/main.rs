@@ -563,3 +563,28 @@ fn high_freq_swap_remove_shrink_and_replace_preserve_invariants() -> Void {
   assert_eq!(cache.size(), 0);
   OK
 }
+
+struct FixedMemProbe(usize);
+
+impl MemProbe for FixedMemProbe {
+  fn avail_bytes(&self) -> Option<usize> {
+    Some(self.0)
+  }
+}
+
+#[test]
+fn adaptive_budget_clamps_nan_ratio_to_min_bytes() -> Void {
+  let mut budget = AdaptiveBudget::new(
+    FixedMemProbe(1024 * 1024),
+    AdaptiveCfg {
+      ratio: f64::NAN,
+      min_bytes: 4096,
+      max_bytes: 65536,
+      shard_cnt: 2,
+      hysteresis_pct: 5,
+    },
+  );
+  assert_eq!(budget.refresh(), 4096);
+  assert_eq!(budget.current(), 4096);
+  OK
+}

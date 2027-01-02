@@ -5,10 +5,6 @@
 //! never allocates on the heap. SHA-256 and HMAC-SHA256 reuse the shared
 //! `crypto_base` primitives.
 
-use core::{
-  hint::black_box,
-  sync::atomic::{Ordering, compiler_fence},
-};
 use std::io;
 
 pub use crypto_base::{SHA256_LEN, ct_eq, hmac_sha256, hmac_sha256_parts, sha256, wipe_bytes};
@@ -291,10 +287,7 @@ pub fn md5(data: &[u8]) -> [u8; MD5_LEN] {
 
 /// Mixes one 64-byte block into the running MD5 state.
 fn md5_compress(state: &mut [u32; 4], block: &[u8; BLOCK_LEN]) {
-  let mut word_li = [0_u32; 16];
-  for (slot, bytes) in word_li.iter_mut().zip(block.as_chunks::<4>().0) {
-    *slot = u32::from_le_bytes(*bytes);
-  }
+  let (word_li, _) = block.as_chunks::<4>();
   let [mut a, mut b, mut c, mut d] = *state;
   for idx in 0..64 {
     let (mix, word_idx) = match idx / 16 {
@@ -306,7 +299,7 @@ fn md5_compress(state: &mut [u32; 4], block: &[u8; BLOCK_LEN]) {
     let rotated = b.wrapping_add(
       a.wrapping_add(mix)
         .wrapping_add(MD5_K_LI[idx])
-        .wrapping_add(word_li[word_idx])
+        .wrapping_add(u32::from_le_bytes(word_li[word_idx]))
         .rotate_left(MD5_SHIFT_LI[idx]),
     );
     a = d;
@@ -318,9 +311,6 @@ fn md5_compress(state: &mut [u32; 4], block: &[u8; BLOCK_LEN]) {
   state[1] = state[1].wrapping_add(b);
   state[2] = state[2].wrapping_add(c);
   state[3] = state[3].wrapping_add(d);
-  word_li.fill(0);
-  compiler_fence(Ordering::SeqCst);
-  black_box(&mut word_li);
 }
 
 /// Fills `buf` from the operating-system CSPRNG.

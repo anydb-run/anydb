@@ -1,11 +1,11 @@
 //! Per-bundle Valkey binding validation and lookup shared across worker hosts.
 
 use anydb_spi_type::TenantId;
-use anydb_spi_worker::{ValkeyBindingSpec, ValkeyCmd, WorkerErr, WorkerResult};
+use anydb_spi_worker::{
+  ValkeyBindingSpec, ValkeyCmd, WorkerErr, WorkerResult, validate_valkey_binding_spec,
+};
 use ihash::{HashMap, HashMapExt};
 
-const MAX_VALKEY_DB: u64 = 16;
-const MAX_VALKEY_PREFIX_LEN: usize = 1024;
 const MAX_VALKEY_PIPELINE_LEN: usize = 4096;
 const SMALL_BINDING_CAP: usize = 8;
 
@@ -36,16 +36,7 @@ impl ValkeyBindingTable {
       if spec.binding.trim().is_empty() {
         return Err(WorkerErr::Bundle(Box::from("empty worker binding name")));
       }
-      if spec.db >= MAX_VALKEY_DB {
-        return Err(WorkerErr::Bundle(
-          format!("valkey db {} out of range 0..{MAX_VALKEY_DB}", spec.db).into(),
-        ));
-      }
-      if spec.prefix.len() > MAX_VALKEY_PREFIX_LEN {
-        return Err(WorkerErr::Bundle(Box::from(
-          "valkey prefix exceeds 1024 bytes",
-        )));
-      }
+      validate_valkey_binding_spec(spec)?;
     }
     let index = if specs.len() <= SMALL_BINDING_CAP {
       for (idx, spec) in specs.iter().enumerate() {

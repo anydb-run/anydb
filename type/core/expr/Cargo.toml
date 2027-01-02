@@ -25,8 +25,6 @@ byte_b64.workspace = true
 fancy-regex.workspace = true
 fastrand.workspace = true
 fearless_simd.workspace = true
-hio_exec.workspace = true
-hio_trait.workspace = true
 itoa.workspace = true
 jiff.workspace = true
 memchr.workspace = true
@@ -46,7 +44,7 @@ uuid = { workspace = true, features = ["v4", "v7"] }
 zmij.workspace = true
 pg_bytea.workspace = true
 pg_temporal_wire.workspace = true
-crc32fast.workspace = true
+crc32c_simd.workspace = true
 byte_wild.workspace = true
 wsieve.workspace = true
 anydb_spi_type.workspace = true

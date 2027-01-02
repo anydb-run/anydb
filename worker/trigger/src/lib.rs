@@ -20,4 +20,4 @@ pub use error::{TriggerErr, TriggerResult};
 pub use hio_sync::{AbortSource, AbortToken};
 pub use outbox::{KvTriggerOutbox, OutboxClaim, OutboxItem, OutboxTenantHub, TriggerOutbox};
 pub use rule::{RuleRouter, TriggerRule};
-pub use sink::SysErrorSink;
+pub use sink::{SysErrorSink, build_rel_engine, derive_error_id};

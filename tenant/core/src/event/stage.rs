@@ -6,12 +6,15 @@ use anydb_rel_sys::{
 };
 use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, ProtoResult};
-use anydb_spi_rel::{RelKey, RelRow, RelTable, RowBuilder, RowKeyAad};
+use anydb_spi_rel::{
+  RelKey, RelRow, RelTable, RowBuilder, RowKeyAad, StaticHandleLayout, non_unique_index_key,
+  try_encode_spi_key_col,
+};
 use anydb_spi_tenant::{
   AncestorPath, DEFAULT_MAX_DEPTH, EventInputRef, EventScope, HARD_MAX_DEPTH, TriggerCtx,
   match_event_pattern,
 };
-use anydb_spi_type::{EngineId, EngineMask, KeyspaceId, TenantId};
+use anydb_spi_type::{Datum, EngineId, EngineMask, IndexId, KeyspaceId, TenantId};
 use anydb_store::KvRelTable;
 use byte_hex::hex_digit;
 
@@ -375,8 +378,10 @@ fn stage_loop_error<T: EventTxnSink>(
   };
   let table = KvRelTable::new(TRIGGER_ERROR_SCHEMA.to_table_meta());
   let key_parts = rec.key();
+  let handle = key_parts.to_handle();
+  let shard = key_parts.shard_key();
   let key = table
-    .row_key(&key_parts.shard_key(), &key_parts.to_handle())
+    .row_key(&shard, &handle)
     .map_err(|err| ProtoErr::EmitFailed(err.to_string().into()))?
     .into_vec();
   let mut val = Vec::new();
@@ -385,5 +390,26 @@ fn stage_loop_error<T: EventTxnSink>(
   rec
     .encode(&mut builder)
     .map_err(|err| ProtoErr::EmitFailed(err.to_string().into()))?;
-  sink.put(key, val)
+  sink.put(key, val)?;
+
+  // Maintain secondary index `idx_trigger_error_tenant_occurred` so
+  // `list_trigger_errors` retrieves staged loop errors via reverse index scan.
+  let mut idx_bytes = Vec::new();
+  try_encode_spi_key_col(
+    &[Datum::Uint8(rec.tenant_id), Datum::Uint8(rec.occurred_ms)],
+    &mut idx_bytes,
+  )
+  .map_err(|err| ProtoErr::EmitFailed(err.to_string().into()))?;
+  let fixed8 = matches!(TRIGGER_ERROR_SCHEMA.handle, StaticHandleLayout::IntPk(_));
+  let idx_key = non_unique_index_key(
+    true,
+    shard.as_slice(),
+    TRIGGER_ERROR_SCHEMA.table_id,
+    IndexId::new(1),
+    fixed8,
+    (&idx_bytes, handle.as_slice()),
+  )
+  .map_err(|err| ProtoErr::EmitFailed(err.to_string().into()))?
+  .into_vec();
+  sink.put(idx_key, Vec::new())
 }

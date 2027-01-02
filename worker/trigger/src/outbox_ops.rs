@@ -16,8 +16,8 @@ use crate::{
   error::{TriggerErr, TriggerResult},
   outbox::{KvTriggerOutbox, OUTBOX_TABLE, OutboxClaim, OutboxItem, TriggerOutbox},
   sink::{
-    ReadyCandidate, ReadyScanState, decode_outbox_row, entry_to_item,
-    error_row_from_record_with_hop, is_txn_conflict, item_to_entry,
+    ReadyCandidate, ReadyScanState, decode_outbox_row, entry_to_item, is_txn_conflict,
+    item_to_entry, resolve_unique_error_row,
   },
 };
 
@@ -501,7 +501,9 @@ impl<S: KvStore + Clone> TriggerOutbox for KvTriggerOutbox<S> {
       let _ = txn.rollback().await;
       return Ok(false);
     }
-    let err_row = error_row_from_record_with_hop(rec, entry.rule_id, hop_depth);
+    let err_row = resolve_unique_error_row(&txn, rec, entry.rule_id, hop_depth)
+      .await
+      .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
     OutboxEntry::remove(&mut txn, &key)
       .await
       .map_err(|e| TriggerErr::Store(e.to_string().into()))?;

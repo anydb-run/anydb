@@ -4,7 +4,7 @@ use core::{
   str::from_utf8,
 };
 
-use crc32fast::Hasher as Crc32Hasher;
+use crc32c_simd::Crc32IeeeHasher as Crc32Hasher;
 use sha1::Sha1;
 use sha2::{Digest as _, Sha256};
 
@@ -105,13 +105,27 @@ impl TrailerHasher {
     }
   }
 
-  fn finalize_raw(self) -> Vec<u8> {
-    match self {
-      Self::Crc32(h) => h.finalize().to_be_bytes().to_vec(),
-      Self::Crc32c(h) => h.finalize().to_be_bytes().to_vec(),
-      Self::Sha1(h) => h.finalize().to_vec(),
-      Self::Sha256(h) => h.finalize().to_vec(),
-    }
+  fn finalize_raw(self) -> ([u8; 32], usize) {
+    let mut out = [0_u8; 32];
+    let len = match self {
+      Self::Crc32(h) => {
+        out[..4].copy_from_slice(&h.finalize().to_be_bytes());
+        4
+      }
+      Self::Crc32c(h) => {
+        out[..4].copy_from_slice(&h.finalize().to_be_bytes());
+        4
+      }
+      Self::Sha1(h) => {
+        out[..20].copy_from_slice(&h.finalize());
+        20
+      }
+      Self::Sha256(h) => {
+        out.copy_from_slice(&h.finalize());
+        32
+      }
+    };
+    (out, len)
   }
 }
 
@@ -653,11 +667,12 @@ impl ChunkedDecoder {
         ));
       };
       let provided_raw = byte_b64::decode(val.as_bytes())
-        .ok()
-        .filter(|b| b.len() == alg.digest_len())
-        .ok_or(Error::InvalidChunked("invalid base64 trailer digest"))?;
-      let expected_raw = hasher.finalize_raw();
-      if !ct_eq(&expected_raw, &provided_raw) {
+        .map_err(|_| Error::InvalidChunked("invalid base64 trailer digest"))?;
+      if provided_raw.len() != alg.digest_len() {
+        return Err(Error::InvalidChunked("invalid base64 trailer digest"));
+      }
+      let (expected_raw, expected_len) = hasher.finalize_raw();
+      if !ct_eq(&expected_raw[..expected_len], &provided_raw) {
         return Err(Error::TrailerDigestMismatch(
           "aws-chunked trailer checksum mismatch",
         ));

@@ -147,7 +147,7 @@ pub(crate) fn parse_wire(buf: &[u8]) -> Result<ParsedWire<'_>, Error> {
     });
   }
 
-  if (layer_n == 0 && fallback_n == 0) || fallback_n > len {
+  if (layer_n == 0 && fallback_n != len) || fallback_n > len {
     return Err(Error::InvalidLayout);
   }
 

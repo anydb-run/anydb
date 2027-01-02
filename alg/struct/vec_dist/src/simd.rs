@@ -7,14 +7,7 @@ use crate::error::Error;
 /// Returns the active `fearless_simd` dispatch level.
 #[inline(always)]
 pub(crate) fn simd_level() -> Level {
-  #[cfg(feature = "std")]
-  {
-    Level::new()
-  }
-  #[cfg(not(feature = "std"))]
-  {
-    Level::baseline()
-  }
+  Level::try_detect().unwrap_or_else(Level::baseline)
 }
 
 #[inline(always)]

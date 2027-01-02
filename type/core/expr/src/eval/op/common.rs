@@ -239,6 +239,17 @@ pub(crate) fn as_text<'a>(datum: Datum<'a>) -> Result<&'a str> {
   }
 }
 
+/// Extracts raw bytes from a `bytea` datum.
+pub(crate) fn as_bytea<'a>(datum: Datum<'a>) -> Result<&'a [u8]> {
+  match datum {
+    Datum::Bytea(value) => Ok(value),
+    other => Err(Error::TypeMismatch(Box::new(TypeMismatchData {
+      expected: "bytea",
+      actual: type_name(other),
+    }))),
+  }
+}
+
 /// Extracts an `i64` from an integer datum.
 pub(crate) fn as_i64(datum: Datum<'_>) -> Result<i64> {
   if let Some(value) = signed_value(datum) {

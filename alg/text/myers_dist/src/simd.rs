@@ -6,14 +6,7 @@ use fearless_simd::{Level, Simd, SimdBase, SimdMask, dispatch, u8x16, u8x32};
 /// Returns the active `fearless_simd` dispatch level.
 #[inline(always)]
 pub(crate) fn simd_level() -> Level {
-  #[cfg(feature = "std")]
-  {
-    Level::new()
-  }
-  #[cfg(not(feature = "std"))]
-  {
-    Level::baseline()
-  }
+  Level::try_detect().unwrap_or_else(Level::baseline)
 }
 
 /// Scalar reference implementation of [`common_suffix_len`] for parity checks and benchmarks.

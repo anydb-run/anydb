@@ -19,7 +19,7 @@ use anydb_store::KvRelEngine;
 use anydb_worker_trigger::{
   AbortSource, KvTriggerOutbox, OutboxItem, RuleRouter, StdTriggerClock, StdTriggerWake,
   SysErrorSink, TriggerClock, TriggerDispatcher, TriggerOutbox, TriggerRule, TriggerWake,
-  WorkerInvoker,
+  WorkerInvoker, derive_error_id,
 };
 use hio::time::{sleep, timeout};
 use hlc_clock::HlcTs;
@@ -357,6 +357,7 @@ async fn gv1_45_jittered_backoff_stays_within_bounds_and_unknown_err_code_is_199
     ts: HlcTs::new(12_000, 0),
     attempt: 1,
   };
+  let expected_error_id = derive_error_id(&rec, 0, 0);
   sink.record_error(rec).await.expect("record");
 
   let rel = KvRelEngine::new(kv);
@@ -375,7 +376,7 @@ async fn gv1_45_jittered_backoff_stays_within_bounds_and_unknown_err_code_is_199
     &txn,
     &TriggerErrorRecordKey {
       tenant_id: 5,
-      error_id: 99,
+      error_id: expected_error_id,
     },
   )
   .await

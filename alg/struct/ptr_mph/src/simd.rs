@@ -57,19 +57,9 @@ pub(crate) fn prefetch_pilot(pilot_li: &[u8], idx: usize) {
 }
 
 /// Returns the active `fearless_simd` dispatch level.
-///
-/// Uses runtime feature detection under `std` and the static target baseline
-/// in `no_std` builds.
 #[inline(always)]
 fn simd_level() -> Level {
-  #[cfg(feature = "std")]
-  {
-    Level::new()
-  }
-  #[cfg(not(feature = "std"))]
-  {
-    Level::baseline()
-  }
+  Level::try_detect().unwrap_or_else(Level::baseline)
 }
 
 #[inline(always)]

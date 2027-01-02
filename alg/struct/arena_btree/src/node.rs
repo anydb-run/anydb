@@ -1,6 +1,8 @@
 use alloc::vec::Vec;
 use core::mem::size_of;
 
+use common_prefix::common_prefix_len;
+
 use crate::{KeyCmp, error::ArenaErr};
 
 pub(crate) const LEAF_CAP: usize = 128;
@@ -126,26 +128,6 @@ impl InternalNode {
   pub(crate) fn heap_bytes(&self) -> usize {
     self.seps.capacity() * size_of::<KeySlice>() + self.children.capacity() * size_of::<u32>()
   }
-}
-
-/// Computes the longest common prefix length of two byte slices using 8-byte word chunks.
-#[inline]
-pub(crate) fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
-  let limit = a.len().min(b.len());
-  let (ca, _) = a[..limit].as_chunks::<8>();
-  let (cb, _) = b[..limit].as_chunks::<8>();
-  let mut offset = 0;
-  for (&ba, &bb) in ca.iter().zip(cb.iter()) {
-    let diff = u64::from_le_bytes(ba) ^ u64::from_le_bytes(bb);
-    if diff != 0 {
-      return offset + (diff.trailing_zeros() as usize >> 3);
-    }
-    offset += 8;
-  }
-  while offset < limit && a[offset] == b[offset] {
-    offset += 1;
-  }
-  offset
 }
 
 /// Validates that a single key or value slice length fits below `TOMBSTONE_LEN` (`u32::MAX`).

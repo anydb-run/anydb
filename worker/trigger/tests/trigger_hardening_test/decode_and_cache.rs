@@ -4,15 +4,13 @@ use std::{
 };
 
 use anydb_mock_kv::spi::MemKvStore;
-use anydb_rel_sys::{
-  OutboxEntry, OutboxEnvelope, TRIGGER_ERROR_SCHEMA, TriggerErrorRecord, TriggerErrorRecordKey,
-};
+use anydb_rel_sys::{OutboxEntry, OutboxEnvelope, TriggerErrorRecord};
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond, WriteItem, WriteOp};
-use anydb_spi_rel::{RelKey, RelRow, RelStaticTable, RelTxn};
+use anydb_spi_rel::{RelKey, RelRow, decode_static_row_with_aad};
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TenantId};
+use anydb_spi_type::{EngineId, KeyspaceId, RowKeyAad, RowScratch, TenantId};
 use anydb_spi_worker::{FnPath, TriggerEvent, TriggerOutcome};
-use anydb_store::{KvRelEngine, rel_table_range};
+use anydb_store::rel_table_range;
 use anydb_worker_trigger::{
   KvTriggerOutbox, TriggerDispatcher, TriggerErr, TriggerOutbox, WorkerInvoker,
 };
@@ -357,29 +355,22 @@ async fn rv18_04_outbox_caches_tenants_zero_payload_decode_and_hop_depth_code() 
   let s3 = disp.dispatch_once(1_500, 1).await.unwrap();
   assert_eq!(s3.terminal_failed, 1);
 
-  let rel = KvRelEngine::new(kv.clone());
-  rel.register_static_table(&TRIGGER_ERROR_SCHEMA);
-  rel.register_table(TRIGGER_ERROR_SCHEMA.to_table_meta());
-  let rtxn = rel
-    .begin(
-      t1,
-      DatabaseId::new(0),
-      SchemaId::new(0),
-      sys_table_id::TRIGGER_ERROR,
-    )
+  let err_prefix = tenant_main_prefix(t1, sys_table_id::TRIGGER_ERROR);
+  let err_end = prefix_upper(&err_prefix).unwrap();
+  let rows = kv
+    .scan(&KeyRange::forward(err_prefix, err_end, 10), None, None)
     .await
     .unwrap();
-  let err_row = TriggerErrorRecord::get(
-    &rtxn,
-    &TriggerErrorRecordKey {
-      tenant_id: t1.get(),
-      error_id: 42_001,
-    },
+  assert_eq!(rows.len(), 1);
+  let mut scratch = RowScratch::new();
+  let err_row = decode_static_row_with_aad::<TriggerErrorRecord>(
+    &rows[0].val,
+    &mut scratch,
+    RowKeyAad::new(KeyspaceId::default(), &rows[0].key),
   )
-  .await
-  .unwrap()
-  .expect("R03 trigger_error row present");
-  rtxn.rollback().await.unwrap();
+  .unwrap();
+  assert!(err_row.error_id > 0);
+  assert_eq!(err_row.event_id, 42_001);
 
   assert_eq!(
     err_row.rule_id, 0,

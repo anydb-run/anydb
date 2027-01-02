@@ -5,14 +5,7 @@ use fearless_simd::{Level, Select, Simd, SimdBase, dispatch, u8x16, u8x32};
 /// Returns the active `fearless_simd` dispatch level.
 #[inline(always)]
 pub(crate) fn simd_level() -> Level {
-  #[cfg(feature = "std")]
-  {
-    Level::new()
-  }
-  #[cfg(not(feature = "std"))]
-  {
-    Level::baseline()
-  }
+  Level::try_detect().unwrap_or_else(Level::baseline)
 }
 
 /// Merges two 8-bit UltraLogLog register bytes using the exact FGRA state rule.

@@ -3,10 +3,12 @@
 use alloc::{vec, vec::Vec};
 use core::mem::size_of;
 
+use fearless_simd::{Simd, dispatch};
+
 use crate::{
   error::Error,
   layout::{GROUP_WIDTH, MAX_GROUPS, estimate_bytes, max_load, rehash_groups, table_groups},
-  simd::{EMPTY_CTRL, h2, match_byte, match_empty},
+  simd::{EMPTY_CTRL, h2, match_byte_with, match_empty_with, simd_level},
 };
 
 /// Sentinel terminating an intrusive row chain.
@@ -177,6 +179,11 @@ impl FlatMultiMap {
       self.epoch = epoch;
     }
     self.next_li.reserve(hash_li.len());
+    let level = simd_level();
+    dispatch!(level, simd => self.push_batch_with(simd, hash_li))
+  }
+
+  fn push_batch_with<S: Simd>(&mut self, simd: S, hash_li: &[Option<u64>]) -> Result<(), Error> {
     for opt_hash in hash_li {
       let row_u32 = u32::try_from(self.next_li.len()).map_err(|_| Error::RowLimitExceeded)?;
       if row_u32 == CHAIN_END {
@@ -186,21 +193,21 @@ impl FlatMultiMap {
         self.next_li.push(CHAIN_END);
         continue;
       };
-      self.insert_row(hash, row_u32);
+      self.insert_row_with(simd, hash, row_u32);
     }
     Ok(())
   }
 
   /// Inserts one `(hash, row_id)` pair into the table.
   #[inline]
-  fn insert_row(&mut self, hash: u64, row_id: u32) {
+  fn insert_row_with<S: Simd>(&mut self, simd: S, hash: u64, row_id: u32) {
     let tag = h2(hash);
     loop {
       let mut g = (hash as usize) & self.group_mask;
       loop {
         let base = g * GROUP_WIDTH;
         let ctrl_group = &self.ctrl_li[g];
-        let mut match_mask = match_byte(ctrl_group, tag);
+        let mut match_mask = match_byte_with(simd, ctrl_group, tag);
         while match_mask != 0 {
           let lane = match_mask.trailing_zeros() as usize;
           match_mask &= match_mask - 1;
@@ -211,7 +218,7 @@ impl FlatMultiMap {
             return;
           }
         }
-        let empty_mask = match_empty(ctrl_group);
+        let empty_mask = match_empty_with(simd, ctrl_group);
         if empty_mask != 0 {
           if self.growth_left == 0 {
             self.grow();
@@ -237,12 +244,18 @@ impl FlatMultiMap {
     if self.slot_li.is_empty() {
       return None;
     }
+    let level = simd_level();
+    dispatch!(level, simd => self.lookup_with(simd, hash))
+  }
+
+  #[inline]
+  fn lookup_with<S: Simd>(&self, simd: S, hash: u64) -> Option<u32> {
     let tag = h2(hash);
     let mut g = (hash as usize) & self.group_mask;
     loop {
       let base = g * GROUP_WIDTH;
       let ctrl_group = &self.ctrl_li[g];
-      let mut match_mask = match_byte(ctrl_group, tag);
+      let mut match_mask = match_byte_with(simd, ctrl_group, tag);
       while match_mask != 0 {
         let lane = match_mask.trailing_zeros() as usize;
         match_mask &= match_mask - 1;
@@ -251,7 +264,7 @@ impl FlatMultiMap {
           return Some(self.slot_li[idx].head);
         }
       }
-      if match_empty(ctrl_group) != 0 {
+      if match_empty_with(simd, ctrl_group) != 0 {
         return None;
       }
       g = (g + 1) & self.group_mask;
@@ -289,9 +302,16 @@ impl FlatMultiMap {
   /// Resolves the head row index for the common prefix of `hash_li` and `out`.
   pub fn probe_batch(&self, hash_li: &[u64], out: &mut [Option<u32>]) {
     let n = hash_li.len().min(out.len());
-    for (&hash, dst) in hash_li[..n].iter().zip(out[..n].iter_mut()) {
-      *dst = self.lookup(hash);
+    if self.slot_li.is_empty() {
+      out[..n].fill(None);
+      return;
     }
+    let level = simd_level();
+    dispatch!(level, simd => {
+      for (&hash, dst) in hash_li[..n].iter().zip(out[..n].iter_mut()) {
+        *dst = self.lookup_with(simd, hash);
+      }
+    });
   }
 
   fn grow(&mut self) {

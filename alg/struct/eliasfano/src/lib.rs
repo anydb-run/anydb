@@ -395,3 +395,60 @@ impl From<EliasFanoRef<'_>> for EliasFano {
     Self::from_validated_parts(view.len, view.low_bit, lower, upper, select_index)
   }
 }
+
+/// Conservative upper bound in bytes for an encoded Elias-Fano sequence of
+/// `len` values whose maximum does not exceed `max_val`.
+pub fn upper_bytes(len: u64, max_val: u64) -> u64 {
+  if len == 0 {
+    return HEADER_LEN as u64;
+  }
+  let max_low_bit = if max_val == 0 {
+    0_u64
+  } else {
+    u64::from(63 - max_val.leading_zeros())
+  };
+  let lower_words = len.saturating_mul(max_low_bit).div_ceil(64);
+  let upper_words = if max_low_bit == 0 {
+    len.saturating_add(max_val).div_ceil(64)
+  } else {
+    len.saturating_mul(3).div_ceil(64)
+  };
+  let select_len = len.div_ceil(SELECT_STRIDE as u64);
+  (HEADER_LEN as u64).saturating_add(
+    lower_words
+      .saturating_add(upper_words)
+      .saturating_add(select_len)
+      .saturating_mul(8),
+  )
+}
+
+/// Conservative upper bound in bytes across `parts` Elias-Fano partitions
+/// totaling `total_len` entries with maximum summed range `max_sum`.
+pub fn partition_sum_upper(parts: u64, total_len: u64, max_sum: u64) -> u64 {
+  if parts == 0 || total_len == 0 {
+    return 0;
+  }
+  let max_low_bit = if max_sum == 0 {
+    0_u64
+  } else {
+    u64::from(63 - max_sum.leading_zeros())
+  };
+  let slack = parts.saturating_sub(1);
+  let lower_words = total_len
+    .saturating_mul(max_low_bit)
+    .div_ceil(64)
+    .saturating_add(slack);
+  let upper_words = total_len
+    .saturating_mul(3)
+    .div_ceil(64)
+    .saturating_add(slack);
+  let select_words = total_len
+    .div_ceil(SELECT_STRIDE as u64)
+    .saturating_add(slack);
+  parts.saturating_mul(HEADER_LEN as u64).saturating_add(
+    lower_words
+      .saturating_add(upper_words)
+      .saturating_add(select_words)
+      .saturating_mul(8),
+  )
+}

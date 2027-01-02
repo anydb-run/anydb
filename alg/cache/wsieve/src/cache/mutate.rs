@@ -14,10 +14,7 @@ where
   fn index_insert(&mut self, hash: u64, idx: u32) {
     let slot_li = &self.slot_li;
     self.index.insert_unique(hash, idx, |&item| {
-      slot_li
-        .get(item as usize)
-        .and_then(Slot::key)
-        .map_or(0, hash_of)
+      slot_li.get(item as usize).map_or(0, Slot::hash)
     });
   }
 
@@ -29,7 +26,9 @@ where
   }
 
   fn remove_at(&mut self, idx: u32) -> Option<(K, V, usize)> {
-    let key_hash = self.key_at(idx).map(hash_of)?;
+    let Slot::Occupied { hash: key_hash, .. } = *self.slot_li.get(idx as usize)? else {
+      return None;
+    };
     self.unlink(idx);
     self.index_remove(key_hash, idx);
     let (key, value, weight) = self.take_occupied(idx)?;
@@ -200,6 +199,7 @@ where
     let idx = self.alloc_slot()?;
     if let Some(slot) = self.slot_li.get_mut(idx as usize) {
       *slot = Slot::Occupied {
+        hash,
         key,
         value,
         weight,
@@ -284,10 +284,7 @@ where
     self.slot_li.shrink_to_fit();
     let slot_li = &self.slot_li;
     self.index.shrink_to(self.index.len(), |&item| {
-      slot_li
-        .get(item as usize)
-        .and_then(Slot::key)
-        .map_or(0, hash_of)
+      slot_li.get(item as usize).map_or(0, Slot::hash)
     });
   }
 }
