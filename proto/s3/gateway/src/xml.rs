@@ -477,7 +477,7 @@ fn parse_close_tag(xml: &str, lt: usize) -> S3Result<(&str, usize)> {
   Ok((name, gt + 1))
 }
 
-fn extract_any_element<'a>(xml: &'a str, lt: usize) -> S3Result<(&'a str, &'a str, usize)> {
+fn extract_any_element(xml: &str, lt: usize) -> S3Result<(&str, &str, usize)> {
   let bytes = xml.as_bytes();
   let (name, name_end) = parse_tag_name(xml, lt + 1)?;
   let gt = find_tag_end(xml, name_end)?;

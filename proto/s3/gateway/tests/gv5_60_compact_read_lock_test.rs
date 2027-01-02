@@ -2,12 +2,13 @@
 //! with shared read locks instead of verbatim `BlobEntry` rewrites.
 
 mod common;
+#[path = "os2_02_pack_e2e/pack_store.rs"]
+mod pack_store;
 
 use core::{cell::Cell, error::Error, time::Duration};
 use std::rc::Rc;
 
 use anydb_mock_kv::{MemKvStore, MemKvTxn};
-use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_obj_s3::{
   PackCatalogRecord,
@@ -16,11 +17,12 @@ use anydb_obj_s3::{
 use anydb_s3_gateway::{S3GatewayCfg, S3Store, bind_s3_gateway};
 use anydb_spi_kv::{
   CdcCursor, CdcPage, CdcSource, CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn,
-  LockMode, LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem, WriteOp,
+  LockMode, LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
 };
 use anydb_spi_type::{DeadlineMs, Epoch, HlcTs};
 use common::{send_signed, setup_tenant_owner};
 use hio::{spawn_local, time::timeout};
+use pack_store::PackMemObjStore;
 
 #[derive(Default)]
 struct CompactMeter {
@@ -257,7 +259,7 @@ async fn gv5_60_multibatch_compact_uses_shared_read_locks_without_rewriting_blob
   let (_tid, _sess, ak, sk) = setup_tenant_owner(&plane, "gv560", "gv560", b"secret-gv560").await;
 
   let kv = MeterKv::new(raw_kv.clone());
-  let obj = MemObjStore::new();
+  let obj = PackMemObjStore::default();
   let stop = Shutdown::new();
   let bound = bind_s3_gateway(
     "127.0.0.1:0".parse()?,

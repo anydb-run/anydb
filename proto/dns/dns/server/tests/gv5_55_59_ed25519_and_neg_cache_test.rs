@@ -1,7 +1,14 @@
 //! Regression tests for `GV5_55` (Ed25519 DKIM synthesis in `MailDynamic`)
 //! and `GV5_59` (per-domain negative DKIM cache invalidation and monotonic TTL).
 
-use core::cell::Cell;
+use core::{
+  cell::Cell,
+  future::Future,
+  hint::spin_loop,
+  net::SocketAddr,
+  pin::pin,
+  task::{Context, Poll, Waker},
+};
 use std::rc::Rc;
 
 use anydb_dns_core::{
@@ -15,19 +22,120 @@ use anydb_spi_kv::{
   KvStore, KvTxn, LockMode, LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond,
   WriteItem,
 };
-use anydb_spi_rel::{RelRow, RelStaticTable, ShardKey, TableSchema};
+use anydb_spi_rel::{RelRow, RelStaticTable, ShardKey, StaticTable, TableSchema};
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{
   DatabaseId, DeadlineMs, EngineId, Epoch, HlcTs, SchemaId, TenantId, cname_slug,
 };
 use anydb_store::KvRelEngine;
 use dns_wire::{QType, RCode, RData};
+use hio_dns::{DnsQuery, DnsZoneSpi};
 use mail_auth_core::{DkimKeyring, dkim_aad, ed25519_from_seed, seal_dkim_secret};
 use rel_derive::RelTable;
 
-#[path = "common/mod.rs"]
-mod common;
-use common::{TestCnameBaseRow, TestDkimKeyRow, TestHostIpRow, TestMailDomainRow, block_on, query};
+fn block_on<F: Future>(fut: F) -> F::Output {
+  let mut fut = pin!(fut);
+  let mut cx = Context::from_waker(Waker::noop());
+  loop {
+    if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+      return out;
+    }
+    spin_loop();
+  }
+}
+
+fn query(name: &str, qtype: QType) -> DnsQuery<'_> {
+  DnsQuery {
+    name_norm: name,
+    qname_raw: name,
+    qtype,
+    client: SocketAddr::from(([127, 0, 0, 1], 5300)),
+    is_tcp: false,
+  }
+}
+
+#[derive(Debug, Clone, RelTable)]
+#[rel_table(
+  id = 32,
+  name = "mail_domain",
+  shard_by = "tenant_id",
+  pk = "domain_id",
+  cdc = "row"
+)]
+struct TestMailDomainRow {
+  pub domain_id: u64,
+  pub tenant_id: u64,
+  pub domain_norm: String,
+  pub cname_base_id: u64,
+  pub verify_token: Vec<u8>,
+  pub ipv4_pool_id: u64,
+  pub preferred_host_id: Option<u64>,
+  pub user_send_enabled: bool,
+  pub user_recv_enabled: bool,
+  pub daily_send_quota: u32,
+  pub created_ms: u64,
+  pub updated_ms: u64,
+}
+
+#[derive(Debug, Clone, RelTable)]
+#[rel_table(
+  id = 34,
+  name = "mail_dkim_key",
+  shard_by = "tenant_id",
+  pk = ["domain_id", "slot"],
+  cdc = "none"
+)]
+struct TestDkimKeyRow {
+  pub domain_id: u64,
+  pub slot: u8,
+  pub tenant_id: u64,
+  pub alg: u8,
+  pub generation: u32,
+  pub state: u8,
+  pub enc_key_ver: u8,
+  pub enc_secret: Vec<u8>,
+  pub promoted_ms: u64,
+  pub retire_until_ms: u64,
+}
+
+#[derive(Debug, Clone, RelTable)]
+#[rel_table(
+  id = 40,
+  name = "mail_host_ip",
+  shard_by = "tenant_id",
+  pk = "host_id",
+  cdc = "row"
+)]
+struct TestHostIpRow {
+  pub host_id: u64,
+  pub tenant_id: u64,
+  pub host_name: String,
+  pub role_mask: u16,
+  pub ipv4_raw: Vec<u8>,
+  pub v6_prefix: Option<Vec<u8>>,
+  pub v6_ptr_delegated: bool,
+  pub weight: u16,
+  pub reported_ms: u64,
+}
+
+#[derive(Debug, Clone, RelTable)]
+#[rel_table(
+  id = 18,
+  name = "mail_cname_base",
+  shard_by = "tenant_id",
+  pk = "base_id",
+  cdc = "row"
+)]
+struct TestCnameBaseRow {
+  pub base_id: u64,
+  pub tenant_id: u64,
+  pub base_domain_norm: String,
+  pub scope: u8,
+  pub is_root_ptr_base: bool,
+  pub ns_verified: bool,
+  pub created_ms: u64,
+  pub updated_ms: u64,
+}
 
 #[derive(Debug, Clone, RelTable)]
 #[rel_table(

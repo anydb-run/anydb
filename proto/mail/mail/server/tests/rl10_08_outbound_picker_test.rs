@@ -6,7 +6,7 @@ use core::{
   future::Future,
   hint::spin_loop,
   net::IpAddr,
-  pin::pin,
+  pin::{Pin, pin},
   task::{Context, Poll, Waker},
 };
 use std::{net::SocketAddr, rc::Rc};
@@ -269,7 +269,7 @@ struct YieldOnce {
 impl Future for YieldOnce {
   type Output = ();
 
-  fn poll(mut self: core::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
     if self.yielded {
       Poll::Ready(())
     } else {

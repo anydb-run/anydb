@@ -44,14 +44,14 @@ pub struct DkimKeySlotCols {
 
 impl DkimKeySlotCols {
   /// Resolves `mail_dkim_key` column slots from `schema`.
-  pub fn from_schema<E: Clone>(schema: &TableSchema, err: E) -> Result<Self, E> {
+  pub fn from_schema<E>(schema: &TableSchema, mut err: impl FnMut() -> E) -> Result<Self, E> {
     Ok(Self {
-      slot: require_col(schema, "slot", err.clone())?,
-      alg: require_col(schema, "alg", err.clone())?,
-      generation: require_col(schema, "generation", err.clone())?,
-      state: require_col(schema, "state", err.clone())?,
-      enc_key_ver: require_col(schema, "enc_key_ver", err.clone())?,
-      enc_secret: require_col(schema, "enc_secret", err)?,
+      slot: require_col(schema, "slot", err())?,
+      alg: require_col(schema, "alg", err())?,
+      generation: require_col(schema, "generation", err())?,
+      state: require_col(schema, "state", err())?,
+      enc_key_ver: require_col(schema, "enc_key_ver", err())?,
+      enc_secret: require_col(schema, "enc_secret", err())?,
     })
   }
 }

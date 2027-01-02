@@ -20,7 +20,7 @@ use anydb_spi_rel::{
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DatabaseId, RowScratch, SchemaId, TenantId};
 use anydb_store::KvRelEngine;
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use ihash::{HashMap, HashMapExt, HashSet};
 use s3fifo::S3Fifo;
 
 use crate::dynamic::MailDynamicCols;
@@ -175,6 +175,14 @@ async fn cname_base_domain<S: KvStore + Clone, T: RelTxn>(
     return Ok(Some((base_domain, candidate)));
   }
   Ok(None)
+}
+
+/// Cross-tenant lookup request for one mail domain DKIM key slot.
+pub(crate) struct DkimKeyQuery<'a> {
+  pub(crate) zone_tenant: TenantId,
+  pub(crate) domain_id: u64,
+  pub(crate) slot: u8,
+  pub(crate) base: &'a str,
 }
 
 struct DkimProbeTarget<'a> {

@@ -176,7 +176,7 @@ impl MailDynamicCols {
         domain_norm: require_col(dom, "domain_norm", MISSING_COL)?,
         cname_base_id: dom.find_col("cname_base_id"),
       },
-      dkim_key: DkimKeySlotCols::from_schema(dkim, MISSING_COL)?,
+      dkim_key: DkimKeySlotCols::from_schema(dkim, || MISSING_COL)?,
       cname_base,
     })
   }

@@ -6,6 +6,7 @@ use std::{borrow::Cow, cell::RefCell};
 
 use anydb_dns_core::{DnsPlane, RecordRecord, ZoneRecord};
 use anydb_spi_kv::{CdcEvent, KvStore};
+use anydb_spi_rel::DecodedKey;
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::TenantId;
 use anydb_store::{KvRelTxn, decode_kv_key};

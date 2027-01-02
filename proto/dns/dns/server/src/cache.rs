@@ -6,8 +6,8 @@ use std::collections::VecDeque;
 use anydb_spi_rel::{DecodedKey, RelResult, RelRow, decode_static_row_at};
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::RowScratch;
-use dns_wire::{RData, ResourceRecord};
-use hio_dns::{DnsZoneReply, RCode};
+use dns_wire::{RCode, RData, ResourceRecord};
+use hio_dns::DnsZoneReply;
 use ihash::{HashMap, HashMapExt};
 
 /// Cache key scoped to `(zone_id, owner_norm, qtype)`.

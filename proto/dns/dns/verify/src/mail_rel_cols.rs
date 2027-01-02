@@ -70,7 +70,7 @@ impl MailVerifyCols {
           "missing expected mail column in static schema",
         ))?,
       },
-      dkim_key: DkimKeySlotCols::from_schema(dkim, MISSING_COL)?,
+      dkim_key: DkimKeySlotCols::from_schema(dkim, || MISSING_COL)?,
       domain_check: MailDomainCheckCols {
         domain_id: chk.find_col("domain_id").ok_or(Error::Config(
           "missing expected mail column in static schema",

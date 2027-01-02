@@ -1,8 +1,11 @@
 //! Regression test for `GV5_55`: DNS verification supports Ed25519 DKIM keys.
 
+use core::cell::RefCell;
+use std::net::Ipv6Addr;
+
 use anydb_dns_core::{DKIM_ACTIVE, DKIM_ALG_ED25519};
 use anydb_dns_verify::{
-  DkimKeyring, MailVerifyCols, NoopVerifyEmitter, VerifyConfig, VerifyReq,
+  DkimKeyring, LookupSpi, MailVerifyCols, NoopVerifyEmitter, VerifyConfig, VerifyReq,
   dkim_public_txt_from_secret, verify_domain,
 };
 use anydb_mock_kv::spi::MemKvStore;
@@ -12,9 +15,95 @@ use anydb_store::KvRelEngine;
 use byte_hex::encode_hex;
 use mail_auth_core::{dkim_aad, ed25519_from_seed, seal_dkim_secret};
 
-#[path = "common/mod.rs"]
-mod common;
-use common::{FakeLookup, TestDkimKeyRow, TestMailDomainRow, block_on, register_test_mail_schemas};
+#[path = "common/schema.rs"]
+mod common_schema;
+use common_schema::{TestDkimKeyRow, TestMailDomainRow, block_on, register_test_mail_schemas};
+
+#[derive(Default)]
+struct FakeLookup {
+  txt_li: RefCell<Vec<(String, String)>>,
+  cname_li: RefCell<Vec<(String, String)>>,
+  mx_li: RefCell<Vec<(String, String)>>,
+}
+
+impl FakeLookup {
+  fn add_txt(&self, name: &str, value: &str) {
+    self
+      .txt_li
+      .borrow_mut()
+      .push((name.to_ascii_lowercase(), value.to_owned()));
+  }
+
+  fn set_txt(&self, name: &str, values: &[&str]) {
+    let name = name.to_ascii_lowercase();
+    self.txt_li.borrow_mut().retain(|(n, _)| n != &name);
+    for value in values {
+      self.add_txt(&name, value);
+    }
+  }
+
+  fn add_cname(&self, name: &str, target: &str) {
+    self
+      .cname_li
+      .borrow_mut()
+      .push((name.to_ascii_lowercase(), target.to_owned()));
+  }
+
+  fn add_mx(&self, name: &str, exchange: &str) {
+    self
+      .mx_li
+      .borrow_mut()
+      .push((name.to_ascii_lowercase(), exchange.to_owned()));
+  }
+}
+
+impl LookupSpi for FakeLookup {
+  fn clear_transient_err(&self) {}
+
+  fn take_transient_err(&self) -> bool {
+    false
+  }
+
+  async fn txt(&self, name: &str) -> Vec<String> {
+    let name = name.to_ascii_lowercase();
+    self
+      .txt_li
+      .borrow()
+      .iter()
+      .filter(|(n, _)| n == &name)
+      .map(|(_, value)| value.clone())
+      .collect()
+  }
+
+  async fn cname(&self, name: &str) -> Option<String> {
+    let name = name.to_ascii_lowercase();
+    self
+      .cname_li
+      .borrow()
+      .iter()
+      .find(|(n, _)| n == &name)
+      .map(|(_, target)| target.clone())
+  }
+
+  async fn mx(&self, name: &str) -> Vec<String> {
+    let name = name.to_ascii_lowercase();
+    self
+      .mx_li
+      .borrow()
+      .iter()
+      .filter(|(n, _)| n == &name)
+      .map(|(_, exchange)| exchange.clone())
+      .collect()
+  }
+
+  async fn aaaa(&self, _name: &str) -> Vec<Ipv6Addr> {
+    Vec::new()
+  }
+
+  async fn ptr(&self, _name: &str) -> Vec<String> {
+    Vec::new()
+  }
+}
 
 #[test]
 fn gv5_55_verify_domain_accepts_ed25519_dkim_and_rejects_mismatch() {
@@ -89,7 +178,7 @@ fn gv5_55_verify_domain_accepts_ed25519_dkim_and_rejects_mismatch() {
     .expect("put dkim");
     txn.commit().await.expect("commit");
 
-    let lookup = FakeLookup::new();
+    let lookup = FakeLookup::default();
     lookup.add_txt("_anydb-verify.ed-verify.example", &token_hex);
     lookup.add_txt("_spf.ed-verify.example", "v=spf1 -all");
     lookup.add_txt("_dmarc.ed-verify.example", "v=DMARC1; p=none");
