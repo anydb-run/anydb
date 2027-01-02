@@ -28,16 +28,15 @@ pub fn parse_interval(text: &str) -> Result<PgInterval> {
 
   let mut interval = PgInterval::default();
   let mut pending: Option<DecimalValue> = None;
-  let mut saw_token = false;
+  let mut saw_field = false;
   let mut saw_ago = false;
 
   for token in trimmed.split_ascii_whitespace() {
     if saw_ago {
       return Err(Error::InvalidInterval);
     }
-    saw_token = true;
     if token.eq_ignore_ascii_case("ago") {
-      if pending.is_some() {
+      if pending.is_some() || !saw_field {
         return Err(Error::InvalidInterval);
       }
       saw_ago = true;
@@ -49,6 +48,7 @@ pub fn parse_interval(text: &str) -> Result<PgInterval> {
       }
       let micro = parse_clock_parts(token, true).ok_or(Error::InvalidInterval)?;
       interval.micro = interval.micro.checked_add(micro).ok_or(Error::OutOfRange)?;
+      saw_field = true;
       continue;
     }
     if let Some(num) = parse_decimal_token(token)? {
@@ -59,9 +59,10 @@ pub fn parse_interval(text: &str) -> Result<PgInterval> {
     }
     let value = pending.take().ok_or(Error::InvalidInterval)?;
     apply_interval_unit(&mut interval, token, value)?;
+    saw_field = true;
   }
 
-  if pending.is_some() || !saw_token {
+  if pending.is_some() || !saw_field {
     return Err(Error::InvalidInterval);
   }
   if saw_ago {

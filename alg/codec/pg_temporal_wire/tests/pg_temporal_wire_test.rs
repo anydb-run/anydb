@@ -290,18 +290,27 @@ fn timestamp_and_timestamptz_bc_infinity_offset_and_fraction() -> Result<()> {
     parse_timestamp("294277-01-01 00:00:00"),
     Err(Error::OutOfRange)
   );
+  assert_eq!(
+    parse_timestamp("294276-12-31 23:59:59.999999"),
+    Err(Error::OutOfRange)
+  );
+  assert_eq!(
+    parse_timestamp("294247-01-10 04:00:54.775807"),
+    Err(Error::OutOfRange)
+  );
   let min_pg_ts = parse_timestamp("4714-11-24 00:00:00 BC")?;
   assert_eq!(
     parse_timestamp_tz("4714-11-24 00:00:00 BC+00:00")?,
     min_pg_ts
   );
-  let max_pg_ts = parse_timestamp("294276-12-31 23:59:59.999999")?;
+  // `PgTimestamp::Finite(i64)` stores Unix-epoch microseconds (`i64::MAX - 1`).
+  let max_unix_ts = parse_timestamp("294247-01-10 04:00:54.775806")?;
   let mut wire = Vec::new();
   encode_timestamp(min_pg_ts, &mut wire)?;
   assert_eq!(decode_timestamp(&wire)?, min_pg_ts);
   wire.clear();
-  encode_timestamp(max_pg_ts, &mut wire)?;
-  assert_eq!(decode_timestamp(&wire)?, max_pg_ts);
+  encode_timestamp(max_unix_ts, &mut wire)?;
+  assert_eq!(decode_timestamp(&wire)?, max_unix_ts);
   assert!(parse_date("4714-11-24 BC")?.is_pg_valid());
   assert!(!parse_date("4714-11-23 BC")?.is_pg_valid());
   assert!(parse_date("5874897-12-31")?.is_pg_valid());

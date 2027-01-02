@@ -69,7 +69,8 @@ pub fn parse_timestamp(text: &str) -> Result<PgTimestamp> {
     });
   }
   let (body, bc, _offset_sec) = parse_timestamp_parts(text)?;
-  let micro = parse_local_timestamp_micro(body, bc).ok_or(Error::InvalidTimestamp)?;
+  let local = parse_local_timestamp_micro(body, bc, Error::InvalidTimestamp)?;
+  let micro = i64::try_from(local).map_err(|_| Error::OutOfRange)?;
   PgTimestamp::validate_unix_micro(micro)?;
   Ok(PgTimestamp::Finite(micro))
 }
@@ -84,11 +85,9 @@ pub fn parse_timestamp_tz(text: &str) -> Result<PgTimestamp> {
     });
   }
   let (body, bc, offset_sec) = parse_timestamp_parts(text)?;
-  let local = parse_local_timestamp_micro(body, bc).ok_or(Error::InvalidTimestampTz)?;
-  let offset_micro = i64::from(offset_sec)
-    .checked_mul(MICRO_PER_SEC)
-    .ok_or(Error::OutOfRange)?;
-  let utc_micro = local.checked_sub(offset_micro).ok_or(Error::OutOfRange)?;
+  let local = parse_local_timestamp_micro(body, bc, Error::InvalidTimestampTz)?;
+  let utc_i128 = local - i128::from(offset_sec) * i128::from(MICRO_PER_SEC);
+  let utc_micro = i64::try_from(utc_i128).map_err(|_| Error::OutOfRange)?;
   PgTimestamp::validate_unix_micro(utc_micro)?;
   Ok(PgTimestamp::Finite(utc_micro))
 }
@@ -195,18 +194,18 @@ fn parse_timestamp_parts(text: &str) -> Result<(&str, bool, i32)> {
   Ok((body, bc_before, offset_sec))
 }
 
-fn parse_local_timestamp_micro(body: &str, bc: bool) -> Option<i64> {
+fn parse_local_timestamp_micro(body: &str, bc: bool, invalid_err: Error) -> Result<i128> {
   let (day, time) = match body.find(['T', 't', ' ']) {
     Some(idx) => {
       let date_part = body[..idx].trim_ascii_end();
       let time_part = body[idx + 1..].trim_ascii();
-      let day = parse_civil_day(date_part, bc).ok()?;
-      let time = parse_time(time_part).ok()?;
+      let day = parse_civil_day(date_part, bc).map_err(|_| invalid_err)?;
+      let time = parse_time(time_part).map_err(|_| invalid_err)?;
       (day, time)
     }
-    None => (parse_civil_day(body, bc).ok()?, 0),
+    None => (parse_civil_day(body, bc).map_err(|_| invalid_err)?, 0),
   };
-  day.checked_mul(MICRO_PER_DAY)?.checked_add(time)
+  Ok(i128::from(day) * i128::from(MICRO_PER_DAY) + i128::from(time))
 }
 
 pub(crate) fn parse_clock_parts(text: &str, wide_hour: bool) -> Option<i64> {

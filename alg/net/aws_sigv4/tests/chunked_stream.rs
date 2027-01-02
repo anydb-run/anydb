@@ -1,11 +1,11 @@
 use std::{iter, slice};
 
+use anydb_alg_base::crc32c::crc32_ieee as crc32_hash;
 use aok::{OK, Void};
 use aws_sigv4::{
   ChecksumAlg, ChunkedConfig, ChunkedDecoder, EMPTY_SHA256_HEX, Error, derive_signing_key,
   hmac_sha256, sha256, sha256_hex,
 };
-use crc32c_simd::crc32_ieee as crc32_hash;
 
 fn encode_hex(raw: &[u8]) -> String {
   const HEX: &[u8; 16] = b"0123456789abcdef";
