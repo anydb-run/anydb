@@ -3,13 +3,16 @@
 #[path = "obj.rs"]
 mod obj;
 
-use std::{cell::RefCell, future::Future, rc::Rc};
+use std::{
+  cell::{RefCell, RefMut},
+  future::Future,
+  rc::Rc,
+};
 
 use anydb_rel_sys::{TRIGGER_ERROR_SCHEMA, TriggerErrorRecord};
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::{
-  DeleteCond, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjMeta, ObjStore, ObjStreamStore, PutCond,
-  PutMatch, RangeSpec, StreamPutInit,
+  DeleteCond, ObjErr, ObjKey, ObjMeta, ObjStore, ObjStreamStore, PutCond, PutMatch, RangeSpec,
 };
 use anydb_spi_rel::{RelStaticTable, RelTxn};
 use anydb_spi_tenant::sys_table_id;
@@ -21,11 +24,20 @@ use anydb_spi_worker::{
 };
 use anydb_store::KvRelEngine;
 use hio_exec::{ReclaimSlot, WeakReclaim};
-use obj::{
-  DynChunkReader, MetaCacheCell, ObjStreamOps, R2_META_PREFIX, decode_sidecar, encode_sidecar,
-  finish_put_sidecar, list_pages_raw, needs_uploaded_ms, only_if_matches, sidecar_key,
-};
 pub use obj::{HttpMetaFields, ObjR2Meta, PutSidecarFields, ResolvedSidecar};
+use obj::{
+  MetaCacheCell, ObjStreamOps, R2_META_PREFIX, decode_sidecar, encode_sidecar, finish_put_sidecar,
+  list_pages_raw, needs_uploaded_ms, only_if_matches, put_stream_payload, resolve_obj_key,
+  sidecar_key, unwrap_sidecar,
+};
+
+fn opt_not_found<T>(res: Result<T, ObjErr>) -> WorkerResult<Option<T>> {
+  match res {
+    Ok(v) => Ok(Some(v)),
+    Err(ObjErr::NotFound) => Ok(None),
+    Err(e) => Err(WorkerErr::Obj(e.to_string().into())),
+  }
+}
 
 type UploadClock = Rc<dyn Fn() -> u64>;
 const INLINE_OBJ_BYTE: u64 = 16 * 1024;
@@ -43,17 +55,21 @@ pub struct ObjHostAdapter<S> {
 }
 
 impl<S: ObjStore> ObjHostAdapter<S> {
-  /// Wraps an object store handle with unscoped read-write access (for system/bundle loading).
-  pub fn new(store: S) -> Self {
+  fn with_scope(store: S, scope_prefix: Option<Box<str>>, read_only: bool) -> Self {
     Self {
       store,
-      scope_prefix: None,
-      read_only: false,
+      scope_prefix,
+      read_only,
       clock: None,
       meta_cache: Rc::new(MetaCacheCell::default()),
       reclaim: Rc::new(ReclaimSlot::new()),
       stream_ops: None,
     }
+  }
+
+  /// Wraps an object store handle with unscoped read-write access (for system/bundle loading).
+  pub fn new(store: S) -> Self {
+    Self::with_scope(store, None, false)
   }
 
   /// Wraps an object store handle restricted to keys beneath `prefix` with optional read-only mode.
@@ -68,15 +84,11 @@ impl<S: ObjStore> ObjHostAdapter<S> {
         "reserved r2 metadata scope prefix",
       )));
     }
-    Ok(Self {
+    Ok(Self::with_scope(
       store,
-      scope_prefix: Some(scope_full.into_boxed_str()),
+      Some(scope_full.into_boxed_str()),
       read_only,
-      clock: None,
-      meta_cache: Rc::new(MetaCacheCell::default()),
-      reclaim: Rc::new(ReclaimSlot::new()),
-      stream_ops: None,
-    })
+    ))
   }
 
   /// Clears every entry in this adapter's sidecar metadata cache and shrinks backing storage.
@@ -91,31 +103,17 @@ impl<S: ObjStore> ObjHostAdapter<S> {
   }
 
   #[inline]
-  fn cache_get_rc(&self, full_key: &str, version: u64) -> Option<Rc<ResolvedSidecar>> {
-    self.meta_cache.0.borrow_mut().get_rc(full_key, version)
-  }
-
-  #[inline]
-  fn cache_get_uploaded_ms(&self, full_key: &str, version: u64) -> Option<u64> {
-    self
-      .meta_cache
-      .0
-      .borrow_mut()
-      .get_uploaded_ms(full_key, version)
+  fn cache(&self) -> RefMut<'_, obj::MetaCache> {
+    self.meta_cache.0.borrow_mut()
   }
 
   #[inline]
   fn cache_insert(&self, full_key: &str, sidecar: Rc<ResolvedSidecar>) {
-    if self.meta_cache.0.borrow_mut().insert(full_key, sidecar) && !self.reclaim.is_armed() {
+    if self.cache().insert(full_key, sidecar) && !self.reclaim.is_armed() {
       let _ = self
         .reclaim
         .arm(Rc::new(WeakReclaim::new(&self.meta_cache)));
     }
-  }
-
-  #[inline]
-  fn cache_remove(&self, full_key: &str) {
-    self.meta_cache.0.borrow_mut().remove(full_key);
   }
 
   /// Enables chunked `ObjStreamStore::put_stream` backing when `S` implements `ObjStreamStore`.
@@ -140,29 +138,9 @@ impl<S: ObjStore> ObjHostAdapter<S> {
     }
   }
 
+  #[inline]
   fn resolve_key(&self, raw: &str) -> WorkerResult<ObjKey> {
-    validate_rel_key(raw)?;
-    match &self.scope_prefix {
-      Some(prefix) => {
-        let mut full = String::with_capacity(prefix.len() + raw.len());
-        full.push_str(prefix);
-        full.push_str(raw);
-        if full.starts_with(R2_META_PREFIX) {
-          return Err(WorkerErr::EgressDenied(Box::from(
-            "reserved r2 metadata key prefix",
-          )));
-        }
-        ObjKey::parse(&full).map_err(|e| WorkerErr::Obj(e.to_string().into()))
-      }
-      None => {
-        if raw.starts_with(R2_META_PREFIX) {
-          return Err(WorkerErr::EgressDenied(Box::from(
-            "reserved r2 metadata key prefix",
-          )));
-        }
-        ObjKey::parse(raw).map_err(|e| WorkerErr::Obj(e.to_string().into()))
-      }
-    }
+    resolve_obj_key(self.scope_prefix.as_deref(), raw)
   }
 
   async fn resolve_sidecar_rc(
@@ -170,12 +148,12 @@ impl<S: ObjStore> ObjHostAdapter<S> {
     obj_key: &ObjKey,
     meta: &ObjMeta,
   ) -> WorkerResult<Rc<ResolvedSidecar>> {
-    if let Some(cached) = self.cache_get_rc(obj_key.as_str(), meta.version) {
+    if let Some(cached) = self.cache().get_rc(obj_key.as_str(), meta.version) {
       return Ok(cached);
     }
     let meta_key = sidecar_key(obj_key)?;
-    let resolved = match self.store.get(&meta_key).await {
-      Ok(obj) => {
+    let resolved = match opt_not_found(self.store.get(&meta_key).await)? {
+      Some(obj) => {
         let wire = decode_sidecar(&obj.data)?;
         if wire.obj_version.is_some_and(|ver| ver != meta.version) {
           ResolvedSidecar::empty(meta.version, None)
@@ -183,8 +161,7 @@ impl<S: ObjStore> ObjHostAdapter<S> {
           ResolvedSidecar::from_wire(meta.version, wire)
         }
       }
-      Err(ObjErr::NotFound) => ResolvedSidecar::empty(meta.version, None),
-      Err(e) => return Err(WorkerErr::Obj(e.to_string().into())),
+      None => ResolvedSidecar::empty(meta.version, None),
     };
     let rc = Rc::new(resolved);
     self.cache_insert(obj_key.as_str(), Rc::clone(&rc));
@@ -197,8 +174,9 @@ impl<S: ObjStore> ObjHostAdapter<S> {
     obj_key: &ObjKey,
     meta: &ObjMeta,
   ) -> WorkerResult<ResolvedSidecar> {
-    let rc = self.resolve_sidecar_rc(obj_key, meta).await?;
-    Ok(Rc::try_unwrap(rc).unwrap_or_else(|shared| (*shared).clone()))
+    Ok(unwrap_sidecar(
+      self.resolve_sidecar_rc(obj_key, meta).await?,
+    ))
   }
 
   /// Reads persisted R2 HTTP/custom metadata (`content_type` and `custom_meta`) for `key`.
@@ -207,47 +185,37 @@ impl<S: ObjStore> ObjHostAdapter<S> {
   pub async fn r2_meta(&self, key: &str) -> WorkerResult<Option<ObjR2Meta>> {
     let obj_key = self.resolve_key(key)?;
     let meta_key = sidecar_key(&obj_key)?;
-    match self.store.get(&meta_key).await {
-      Ok(obj) => {
-        let wire = decode_sidecar(&obj.data)?;
-        if let Some(sidecar_ver) = wire.obj_version {
-          match self.store.head(&obj_key).await {
-            Ok(head_meta) if head_meta.version == sidecar_ver => {
-              let rc = Rc::new(ResolvedSidecar::from_wire(head_meta.version, wire));
-              self.cache_insert(obj_key.as_str(), Rc::clone(&rc));
-              Ok(Some(rc.to_r2_meta()))
-            }
-            Ok(head_meta) => {
-              self.cache_insert(
-                obj_key.as_str(),
-                Rc::new(ResolvedSidecar::empty(head_meta.version, None)),
-              );
-              Ok(Some(ObjR2Meta::default()))
-            }
-            Err(ObjErr::NotFound) => Ok(None),
-            Err(e) => Err(WorkerErr::Obj(e.to_string().into())),
-          }
-        } else {
-          Ok(Some(ObjR2Meta {
-            content_type: wire.content_type,
-            custom_meta: wire.custom_meta,
-          }))
+    let wire = match opt_not_found(self.store.get(&meta_key).await)? {
+      Some(obj) => {
+        let w = decode_sidecar(&obj.data)?;
+        if w.obj_version.is_none() {
+          return Ok(Some(ObjR2Meta {
+            content_type: w.content_type,
+            custom_meta: w.custom_meta,
+          }));
         }
+        Some(w)
       }
-      Err(ObjErr::NotFound) => match self.store.head(&obj_key).await {
-        Ok(head_meta) => {
-          let existing_ts = self.cache_get_uploaded_ms(obj_key.as_str(), head_meta.version);
-          self.cache_insert(
-            obj_key.as_str(),
-            Rc::new(ResolvedSidecar::empty(head_meta.version, existing_ts)),
-          );
-          Ok(Some(ObjR2Meta::default()))
-        }
-        Err(ObjErr::NotFound) => Ok(None),
-        Err(e) => Err(WorkerErr::Obj(e.to_string().into())),
-      },
-      Err(e) => Err(WorkerErr::Obj(e.to_string().into())),
-    }
+      None => None,
+    };
+    let Some(head_meta) = opt_not_found(self.store.head(&obj_key).await)? else {
+      return Ok(None);
+    };
+    let sidecar = match wire {
+      Some(w) if w.obj_version == Some(head_meta.version) => {
+        ResolvedSidecar::from_wire(head_meta.version, w)
+      }
+      Some(_) => ResolvedSidecar::empty(head_meta.version, None),
+      None => {
+        let ts = self
+          .cache()
+          .get_uploaded_ms(obj_key.as_str(), head_meta.version);
+        ResolvedSidecar::empty(head_meta.version, ts)
+      }
+    };
+    let rc = Rc::new(sidecar);
+    self.cache_insert(obj_key.as_str(), Rc::clone(&rc));
+    Ok(Some(rc.to_r2_meta()))
   }
 
   async fn check_only_if(
@@ -292,6 +260,33 @@ impl<S: ObjStore> ObjHostAdapter<S> {
       .map_err(|e| WorkerErr::Obj(e.to_string().into()))
   }
 
+  fn preflight_sidecar(&self, fields: &PutSidecarFields, uploaded_ms: u64) -> WorkerResult<()> {
+    if !fields.is_empty() && fields.estimated_max_bytes() > anydb_spi_obj::MAX_SMALL_OBJ_BYTE {
+      drop(encode_sidecar(fields, uploaded_ms, None)?);
+    }
+    Ok(())
+  }
+
+  async fn finalize_put(
+    &self,
+    obj_key: &ObjKey,
+    meta: ObjMeta,
+    uploaded_ms: u64,
+    fields: PutSidecarFields,
+  ) -> WorkerResult<Option<(ObjMeta, Rc<ResolvedSidecar>)>> {
+    let (resolved, _) =
+      match finish_put_sidecar(&self.store, obj_key, &meta, uploaded_ms, fields).await {
+        Ok(res) => res,
+        Err(err) => {
+          self.cache().remove(obj_key.as_str());
+          return Err(err);
+        }
+      };
+    let rc = Rc::new(resolved);
+    self.cache_insert(obj_key.as_str(), Rc::clone(&rc));
+    Ok(self.to_meta(meta).map(|m| (m, rc)))
+  }
+
   async fn put_with_fields_rc(
     &self,
     obj_key: &ObjKey,
@@ -300,25 +295,13 @@ impl<S: ObjStore> ObjHostAdapter<S> {
     fields: PutSidecarFields,
   ) -> WorkerResult<Option<(ObjMeta, Rc<ResolvedSidecar>)>> {
     let uploaded_ms = self.now_ms();
-    if !fields.is_empty() && fields.estimated_max_bytes() > MAX_SMALL_OBJ_BYTE {
-      let _ = encode_sidecar(&fields, uploaded_ms, None)?;
-    }
+    self.preflight_sidecar(&fields, uploaded_ms)?;
     let meta = match self.store.put(obj_key, data, cond).await {
       Ok(meta) => meta,
       Err(ObjErr::AlreadyExists) => return Ok(None),
       Err(e) => return Err(WorkerErr::Obj(e.to_string().into())),
     };
-    let (resolved, _) =
-      match finish_put_sidecar(&self.store, obj_key, &meta, uploaded_ms, fields).await {
-        Ok(res) => res,
-        Err(err) => {
-          self.cache_remove(obj_key.as_str());
-          return Err(err);
-        }
-      };
-    let rc = Rc::new(resolved);
-    self.cache_insert(obj_key.as_str(), Rc::clone(&rc));
-    Ok(self.to_meta(meta).map(|m| (m, rc)))
+    self.finalize_put(obj_key, meta, uploaded_ms, fields).await
   }
 
   /// Writes an object with full HTTP/custom metadata, skipping `~r2meta/` when empty.
@@ -331,14 +314,12 @@ impl<S: ObjStore> ObjHostAdapter<S> {
   ) -> WorkerResult<Option<(ObjMeta, ResolvedSidecar)>> {
     self.ensure_writable()?;
     let obj_key = self.resolve_key(key)?;
-    let Some((meta, rc)) = self
-      .put_with_fields_rc(&obj_key, cond, data, fields)
-      .await?
-    else {
-      return Ok(None);
-    };
-    let resolved = Rc::try_unwrap(rc).unwrap_or_else(|shared| (*shared).clone());
-    Ok(Some((meta, resolved)))
+    Ok(
+      self
+        .put_with_fields_rc(&obj_key, cond, data, fields)
+        .await?
+        .map(|(meta, rc)| (meta, unwrap_sidecar(rc))),
+    )
   }
 
   async fn put_stream_with_fields_rc<F, Fut>(
@@ -346,58 +327,26 @@ impl<S: ObjStore> ObjHostAdapter<S> {
     obj_key: &ObjKey,
     cond: PutCond,
     fields: PutSidecarFields,
-    mut next_chunk: F,
+    next_chunk: F,
   ) -> WorkerResult<Option<(ObjMeta, Rc<ResolvedSidecar>)>>
   where
     F: FnMut() -> Fut,
     Fut: Future<Output = WorkerResult<Option<Vec<u8>>>>,
   {
     let uploaded_ms = self.now_ms();
-    if !fields.is_empty() && fields.estimated_max_bytes() > MAX_SMALL_OBJ_BYTE {
-      let _ = encode_sidecar(&fields, uploaded_ms, None)?;
-    }
-    let meta = if let Some(stream_ops) = &self.stream_ops {
-      let init = StreamPutInit::new(obj_key.clone(), cond);
-      let reader: DynChunkReader<'_> = Box::new(move || {
-        let fut = next_chunk();
-        Box::pin(async move {
-          fut
-            .await
-            .map_err(|err| ObjErr::InvalidArg(err.to_string().into()))
-        })
-      });
-      match stream_ops.put_stream(init, reader).await {
-        Ok(meta) => meta,
-        Err(ObjErr::AlreadyExists) => return Ok(None),
-        Err(e) => return Err(WorkerErr::Obj(e.to_string().into())),
-      }
-    } else {
-      let mut assembled = Vec::new();
-      while let Some(chunk) = next_chunk().await? {
-        if assembled.len().saturating_add(chunk.len()) > MAX_SMALL_OBJ_BYTE {
-          return Err(WorkerErr::Obj(
-            format!("stream payload exceeds small-object limit {MAX_SMALL_OBJ_BYTE}").into(),
-          ));
-        }
-        assembled.extend_from_slice(&chunk);
-      }
-      match self.store.put(obj_key, &assembled, cond).await {
-        Ok(meta) => meta,
-        Err(ObjErr::AlreadyExists) => return Ok(None),
-        Err(e) => return Err(WorkerErr::Obj(e.to_string().into())),
-      }
+    self.preflight_sidecar(&fields, uploaded_ms)?;
+    let Some(meta) = put_stream_payload(
+      &self.store,
+      self.stream_ops.as_ref(),
+      obj_key,
+      cond,
+      next_chunk,
+    )
+    .await?
+    else {
+      return Ok(None);
     };
-    let (resolved, _) =
-      match finish_put_sidecar(&self.store, obj_key, &meta, uploaded_ms, fields).await {
-        Ok(res) => res,
-        Err(err) => {
-          self.cache_remove(obj_key.as_str());
-          return Err(err);
-        }
-      };
-    let rc = Rc::new(resolved);
-    self.cache_insert(obj_key.as_str(), Rc::clone(&rc));
-    Ok(self.to_meta(meta).map(|m| (m, rc)))
+    self.finalize_put(obj_key, meta, uploaded_ms, fields).await
   }
 
   /// Streams an object upload from chunks, using `ObjStreamStore` when enabled.
@@ -414,14 +363,12 @@ impl<S: ObjStore> ObjHostAdapter<S> {
   {
     self.ensure_writable()?;
     let obj_key = self.resolve_key(key)?;
-    let Some((meta, rc)) = self
-      .put_stream_with_fields_rc(&obj_key, cond, fields, next_chunk)
-      .await?
-    else {
-      return Ok(None);
-    };
-    let resolved = Rc::try_unwrap(rc).unwrap_or_else(|shared| (*shared).clone());
-    Ok(Some((meta, resolved)))
+    Ok(
+      self
+        .put_stream_with_fields_rc(&obj_key, cond, fields, next_chunk)
+        .await?
+        .map(|(meta, rc)| (meta, unwrap_sidecar(rc))),
+    )
   }
 
   /// Deletes a batch of keys, returning the indices in `key_li` that actually existed.
@@ -430,13 +377,10 @@ impl<S: ObjStore> ObjHostAdapter<S> {
     let mut deleted_idx_li = Vec::new();
     for (idx, raw) in key_li.iter().enumerate() {
       let obj_key = self.resolve_key(raw)?;
-      self.cache_remove(obj_key.as_str());
+      self.cache().remove(obj_key.as_str());
       // Delete sidecar first so a failed sidecar removal cannot leave an orphaned `~r2meta/` row.
       let skey = sidecar_key(&obj_key)?;
-      match self.store.delete(&skey, DeleteCond::any()).await {
-        Ok(_) | Err(ObjErr::NotFound) => {}
-        Err(e) => return Err(WorkerErr::Obj(e.to_string().into())),
-      }
+      let _ = opt_not_found(self.store.delete(&skey, DeleteCond::any()).await)?;
       let existed = self
         .store
         .delete(&obj_key, DeleteCond::any())
@@ -447,6 +391,29 @@ impl<S: ObjStore> ObjHostAdapter<S> {
       }
     }
     Ok(deleted_idx_li)
+  }
+
+  fn get_precond_fail(&self, meta: ObjMeta) -> ObjGetRes {
+    match self.to_meta(meta) {
+      Some(meta) => ObjGetRes::PreconditionFailed(meta),
+      None => ObjGetRes::NotFound,
+    }
+  }
+
+  async fn prepare_put_ex(
+    &self,
+    key: &str,
+    cond: PutCond,
+    only_if: Option<ObjOnlyIf>,
+  ) -> WorkerResult<Option<(ObjKey, PutCond)>> {
+    self.ensure_writable()?;
+    let obj_key = self.resolve_key(key)?;
+    Ok(
+      self
+        .resolve_put_cond(&obj_key, cond, only_if)
+        .await?
+        .map(|resolved| (obj_key, resolved)),
+    )
   }
 
   async fn resolve_put_cond(
@@ -485,50 +452,34 @@ impl<S: ObjStore> ObjHostAdapter<S> {
 impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
   async fn head(&self, key: &str) -> WorkerResult<Option<ObjMeta>> {
     let obj_key = self.resolve_key(key)?;
-    match self.store.head(&obj_key).await {
-      Ok(meta) => Ok(self.to_meta(meta)),
-      Err(ObjErr::NotFound) => Ok(None),
-      Err(e) => Err(WorkerErr::Obj(e.to_string().into())),
-    }
+    Ok(opt_not_found(self.store.head(&obj_key).await)?.and_then(|meta| self.to_meta(meta)))
   }
 
   async fn get(&self, key: &str, opt: ObjGetOpt) -> WorkerResult<ObjGetRes> {
     let obj_key = self.resolve_key(key)?;
     let (meta, data) = match opt.range {
       Some(r) => {
-        let meta = match self.store.head(&obj_key).await {
-          Ok(meta) => meta,
-          Err(ObjErr::NotFound) => return Ok(ObjGetRes::NotFound),
-          Err(e) => return Err(WorkerErr::Obj(e.to_string().into())),
+        let Some(meta) = opt_not_found(self.store.head(&obj_key).await)? else {
+          return Ok(ObjGetRes::NotFound);
         };
         if let Some(cond) = opt.only_if
           && !self.check_only_if(&obj_key, &meta, cond).await?
         {
-          return match self.to_meta(meta) {
-            Some(meta) => Ok(ObjGetRes::PreconditionFailed(meta)),
-            None => Ok(ObjGetRes::NotFound),
-          };
+          return Ok(self.get_precond_fail(meta));
         }
-        let data = match self.store.range_read(&obj_key, r).await {
-          Ok(data) => data,
-          Err(ObjErr::NotFound) => return Ok(ObjGetRes::NotFound),
-          Err(e) => return Err(WorkerErr::Obj(e.to_string().into())),
+        let Some(data) = opt_not_found(self.store.range_read(&obj_key, r).await)? else {
+          return Ok(ObjGetRes::NotFound);
         };
         (meta, data)
       }
       None => {
-        let obj = match self.store.get(&obj_key).await {
-          Ok(obj) => obj,
-          Err(ObjErr::NotFound) => return Ok(ObjGetRes::NotFound),
-          Err(e) => return Err(WorkerErr::Obj(e.to_string().into())),
+        let Some(obj) = opt_not_found(self.store.get(&obj_key).await)? else {
+          return Ok(ObjGetRes::NotFound);
         };
         if let Some(cond) = opt.only_if
           && !self.check_only_if(&obj_key, &obj.meta, cond).await?
         {
-          return match self.to_meta(obj.meta) {
-            Some(meta) => Ok(ObjGetRes::PreconditionFailed(meta)),
-            None => Ok(ObjGetRes::NotFound),
-          };
+          return Ok(self.get_precond_fail(obj.meta));
         }
         (obj.meta, obj.data)
       }
@@ -581,109 +532,81 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
 
   async fn head_ex(&self, key: &str) -> WorkerResult<Option<ObjRichMeta>> {
     let obj_key = self.resolve_key(key)?;
-    match self.store.head(&obj_key).await {
-      Ok(meta) => {
-        let sidecar = self.resolve_sidecar_rc(&obj_key, &meta).await?;
-        Ok(
-          self
-            .to_meta(meta)
-            .map(|m| sidecar.to_rich_meta(m, true, true)),
-        )
-      }
-      Err(ObjErr::NotFound) => Ok(None),
-      Err(e) => Err(WorkerErr::Obj(e.to_string().into())),
-    }
+    let Some(meta) = opt_not_found(self.store.head(&obj_key).await)? else {
+      return Ok(None);
+    };
+    let sidecar = self.resolve_sidecar_rc(&obj_key, &meta).await?;
+    Ok(
+      self
+        .to_meta(meta)
+        .map(|m| sidecar.to_rich_meta(m, true, true)),
+    )
   }
 
   async fn get_ex(&self, key: &str, opt: ObjGetOpt) -> WorkerResult<ObjGetExRes> {
     let obj_key = self.resolve_key(key)?;
-    let meta = match self.store.head(&obj_key).await {
-      Ok(meta) => meta,
-      Err(ObjErr::NotFound) => return Ok(ObjGetExRes::NotFound),
-      Err(e) => return Err(WorkerErr::Obj(e.to_string().into())),
+    let Some(meta) = opt_not_found(self.store.head(&obj_key).await)? else {
+      return Ok(ObjGetExRes::NotFound);
     };
-    let pre_sidecar = if let Some(cond) = opt.only_if {
-      if needs_uploaded_ms(cond) {
-        let sidecar = self.resolve_sidecar_rc(&obj_key, &meta).await?;
-        if !only_if_matches(&meta, sidecar.uploaded_ms, cond) {
-          return Ok(match self.to_meta(meta) {
-            Some(m) => ObjGetExRes::PreconditionFailed(sidecar.to_rich_meta(m, true, true)),
-            None => ObjGetExRes::NotFound,
-          });
-        }
-        Some(sidecar)
-      } else {
-        if !only_if_matches(&meta, None, cond) {
-          let sidecar = self.resolve_sidecar_rc(&obj_key, &meta).await?;
-          return Ok(match self.to_meta(meta) {
-            Some(m) => ObjGetExRes::PreconditionFailed(sidecar.to_rich_meta(m, true, true)),
-            None => ObjGetExRes::NotFound,
-          });
-        }
-        None
-      }
+    let pre = if opt.only_if.is_some_and(needs_uploaded_ms) {
+      Some(self.resolve_sidecar_rc(&obj_key, &meta).await?)
     } else {
       None
     };
-    let sidecar = match pre_sidecar {
+    let ts = pre.as_ref().and_then(|s| s.uploaded_ms);
+    let matched = opt.only_if.is_none_or(|c| only_if_matches(&meta, ts, c));
+    let sidecar = match pre {
       Some(s) => s,
       None => self.resolve_sidecar_rc(&obj_key, &meta).await?,
     };
+    if !matched {
+      return Ok(match self.to_meta(meta) {
+        Some(m) => ObjGetExRes::PreconditionFailed(sidecar.to_rich_meta(m, true, true)),
+        None => ObjGetExRes::NotFound,
+      });
+    }
     let total_len = meta.size_byte;
     let Some(rel_meta) = self.to_meta(meta) else {
       return Ok(ObjGetExRes::NotFound);
     };
     let rich = sidecar.to_rich_meta(rel_meta, true, true);
-    if let Some(r) = opt.range {
-      let (off, end) = r
-        .resolve(total_len)
-        .map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
-      let slice_len = end - off;
-      if slice_len <= INLINE_OBJ_BYTE {
-        let data = match self.store.range_read(&obj_key, r).await {
-          Ok(data) => data,
-          Err(ObjErr::NotFound) => return Ok(ObjGetExRes::NotFound),
-          Err(e) => return Err(WorkerErr::Obj(e.to_string().into())),
-        };
-        return Ok(ObjGetExRes::Inline {
-          meta: rich,
-          range: Some(r),
-          data,
-        });
+    let (off, end, range) = match opt.range {
+      Some(r) => {
+        let (off, end) = r
+          .resolve(total_len)
+          .map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
+        (off, end, Some(r))
       }
-      return Ok(ObjGetExRes::Stream {
-        meta: rich,
-        range: Some(r),
-        total_len,
-        offset: off,
-        remaining: slice_len,
-      });
-    }
-    if total_len == 0 {
+      None => (0, total_len, None),
+    };
+    let slice_len = end - off;
+    if slice_len == 0 {
       return Ok(ObjGetExRes::Inline {
         meta: rich,
-        range: None,
+        range,
         data: Vec::new(),
       });
     }
-    if total_len <= INLINE_OBJ_BYTE {
-      let obj = match self.store.get(&obj_key).await {
-        Ok(obj) => obj,
-        Err(ObjErr::NotFound) => return Ok(ObjGetExRes::NotFound),
-        Err(e) => return Err(WorkerErr::Obj(e.to_string().into())),
+    if slice_len <= INLINE_OBJ_BYTE {
+      let data = match range {
+        Some(r) => self.store.range_read(&obj_key, r).await,
+        None => self.store.get(&obj_key).await.map(|o| o.data),
       };
-      return Ok(ObjGetExRes::Inline {
-        meta: rich,
-        range: None,
-        data: obj.data,
+      return Ok(match opt_not_found(data)? {
+        Some(data) => ObjGetExRes::Inline {
+          meta: rich,
+          range,
+          data,
+        },
+        None => ObjGetExRes::NotFound,
       });
     }
     Ok(ObjGetExRes::Stream {
       meta: rich,
-      range: None,
+      range,
       total_len,
-      offset: 0,
-      remaining: total_len,
+      offset: off,
+      remaining: slice_len,
     })
   }
 
@@ -707,15 +630,10 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
     data: &[u8],
     opt: ObjPutExOpt,
   ) -> WorkerResult<Option<ObjRichMeta>> {
-    self.ensure_writable()?;
-    let obj_key = self.resolve_key(key)?;
-    let fields = PutSidecarFields::from_put_ex(&opt);
-    let Some(cond) = self
-      .resolve_put_cond(&obj_key, opt.cond, opt.only_if)
-      .await?
-    else {
+    let Some((obj_key, cond)) = self.prepare_put_ex(key, opt.cond, opt.only_if).await? else {
       return Ok(None);
     };
+    let fields = PutSidecarFields::from_put_ex(&opt);
     let res = self
       .put_with_fields_rc(&obj_key, cond, data, fields)
       .await?;
@@ -728,26 +646,19 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
     opt: ObjPutExOpt,
     src: &mut CS,
   ) -> WorkerResult<Option<ObjRichMeta>> {
-    self.ensure_writable()?;
-    let obj_key = self.resolve_key(key)?;
-    let fields = PutSidecarFields::from_put_ex(&opt);
-    let Some(cond) = self
-      .resolve_put_cond(&obj_key, opt.cond, opt.only_if)
-      .await?
-    else {
+    let Some((obj_key, cond)) = self.prepare_put_ex(key, opt.cond, opt.only_if).await? else {
       return Ok(None);
     };
+    let fields = PutSidecarFields::from_put_ex(&opt);
     let src_slot = Rc::new(RefCell::new(Some(src)));
     let res = self
       .put_stream_with_fields_rc(&obj_key, cond, fields, || {
         let src_slot = Rc::clone(&src_slot);
         async move {
-          let taken = src_slot.borrow_mut().take();
-          let Some(s) = taken else {
-            return Err(WorkerErr::Obj(Box::from(
-              "concurrent put_stream chunk read",
-            )));
-          };
+          let s = src_slot
+            .borrow_mut()
+            .take()
+            .ok_or_else(|| WorkerErr::Obj(Box::from("concurrent put_stream chunk read")))?;
           let res = s.next_chunk().await;
           *src_slot.borrow_mut() = Some(s);
           let chunk = res?;
@@ -764,27 +675,25 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
     let need_sidecar = opt.include_http_meta || opt.include_custom_meta;
     let mut object_li = Vec::with_capacity(raw_meta_li.len());
     for raw_meta in raw_meta_li {
-      if need_sidecar {
+      let row = if need_sidecar {
         let sidecar = self.resolve_sidecar_rc(&raw_meta.key, &raw_meta).await?;
-        if let Some(rel_meta) = self.to_meta(raw_meta) {
-          object_li.push(sidecar.to_rich_meta(
-            rel_meta,
-            opt.include_http_meta,
-            opt.include_custom_meta,
-          ));
-        }
+        self.to_meta(raw_meta).map(|rel_meta| {
+          sidecar.to_rich_meta(rel_meta, opt.include_http_meta, opt.include_custom_meta)
+        })
       } else {
         let uploaded_ms = self
-          .cache_get_uploaded_ms(raw_meta.key.as_str(), raw_meta.version)
+          .cache()
+          .get_uploaded_ms(raw_meta.key.as_str(), raw_meta.version)
           .unwrap_or(0);
-        if let Some(rel_meta) = self.to_meta(raw_meta) {
-          object_li.push(ObjRichMeta {
-            meta: rel_meta,
-            uploaded_ms,
-            http_meta: Default::default(),
-            custom_meta: Vec::new(),
-          });
-        }
+        self.to_meta(raw_meta).map(|rel_meta| ObjRichMeta {
+          meta: rel_meta,
+          uploaded_ms,
+          http_meta: Default::default(),
+          custom_meta: Vec::new(),
+        })
+      };
+      if let Some(item) = row {
+        object_li.push(item);
       }
     }
     Ok(ObjListExRes {
@@ -795,9 +704,6 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
     })
   }
 }
-
-/// Deterministic fallback numeric code for unmapped worker error labels.
-const ERR_CODE_UNKNOWN: u16 = 1999;
 
 fn deterministic_err_code(code: &str) -> u16 {
   match code {
@@ -814,7 +720,8 @@ fn deterministic_err_code(code: &str) -> u16 {
     "CRON_EXEC_TIMEOUT" => 1011,
     "BATCH_SHORT_REPLY" => 1012,
     "RETRY_EXHAUSTED" => 1013,
-    _ => ERR_CODE_UNKNOWN,
+    // Deterministic fallback code for unmapped worker error labels.
+    _ => 1999,
   }
 }
 

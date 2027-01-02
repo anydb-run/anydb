@@ -74,6 +74,16 @@ impl HttpMetaFields {
       && self.cache_control.is_none()
       && self.cache_expiry_ms.is_none()
   }
+
+  #[inline]
+  fn str_bytes(&self) -> usize {
+    let n = |s: &Option<Box<str>>| s.as_ref().map_or(0, |b| b.len());
+    n(&self.content_type)
+      .saturating_add(n(&self.content_language))
+      .saturating_add(n(&self.content_disposition))
+      .saturating_add(n(&self.content_encoding))
+      .saturating_add(n(&self.cache_control))
+  }
 }
 
 /// Full R2 HTTP, custom, and storage-class metadata attached to a `put` operation.
@@ -96,18 +106,15 @@ impl PutSidecarFields {
   /// Conservative upper bound on the encoded sidecar frame size in bytes.
   #[inline]
   pub(crate) fn estimated_max_bytes(&self) -> usize {
-    let opt_len = |s: &Option<Box<str>>| s.as_ref().map_or(0, |b| b.len());
     let custom_bytes: usize = self
       .custom_meta
       .iter()
       .map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(16))
       .sum();
-    opt_len(&self.http_meta.content_type)
-      .saturating_add(opt_len(&self.http_meta.content_language))
-      .saturating_add(opt_len(&self.http_meta.content_disposition))
-      .saturating_add(opt_len(&self.http_meta.content_encoding))
-      .saturating_add(opt_len(&self.http_meta.cache_control))
-      .saturating_add(opt_len(&self.storage_class))
+    self
+      .http_meta
+      .str_bytes()
+      .saturating_add(self.storage_class.as_ref().map_or(0, |b| b.len()))
       .saturating_add(custom_bytes)
       .saturating_add(128)
   }
@@ -233,22 +240,6 @@ impl ResolvedSidecar {
     }
   }
 
-  pub(crate) fn from_fields(
-    version: u64,
-    has_sidecar: bool,
-    uploaded_ms: Option<u64>,
-    fields: PutSidecarFields,
-  ) -> Self {
-    Self {
-      version,
-      has_sidecar,
-      uploaded_ms,
-      http_meta: fields.http_meta,
-      custom_meta: fields.custom_meta,
-      storage_class: fields.storage_class,
-    }
-  }
-
   pub(crate) fn empty(version: u64, uploaded_ms: Option<u64>) -> Self {
     Self {
       version,
@@ -259,18 +250,15 @@ impl ResolvedSidecar {
   }
 
   pub(crate) fn heap_bytes(&self) -> usize {
-    let opt_len = |s: &Option<Box<str>>| s.as_ref().map_or(0, |b| b.len());
     let custom: usize = self
       .custom_meta
       .iter()
       .map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(32))
       .sum();
-    opt_len(&self.http_meta.content_type)
-      .saturating_add(opt_len(&self.http_meta.content_language))
-      .saturating_add(opt_len(&self.http_meta.content_disposition))
-      .saturating_add(opt_len(&self.http_meta.content_encoding))
-      .saturating_add(opt_len(&self.http_meta.cache_control))
-      .saturating_add(opt_len(&self.storage_class))
+    self
+      .http_meta
+      .str_bytes()
+      .saturating_add(self.storage_class.as_ref().map_or(0, |b| b.len()))
       .saturating_add(custom)
       .saturating_add(64)
   }
@@ -447,10 +435,7 @@ impl MetaCache {
       self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
     }
     if self.map.is_empty() {
-      self.order.clear();
-      self.order.shrink_to(0);
-      self.map.shrink_to(0);
-      self.total_bytes = 0;
+      self.clear();
     }
   }
 
@@ -469,9 +454,7 @@ impl MetaCache {
     let idle_ns = now_ns.saturating_sub(self.last_used_ns);
     if idle_ns >= META_CACHE_DRAIN_NS {
       self.clear();
-      return;
-    }
-    if idle_ns >= META_CACHE_SOFT_IDLE_NS {
+    } else if idle_ns >= META_CACHE_SOFT_IDLE_NS {
       while self.map.len() > META_CACHE_IDLE_KEEP || self.total_bytes > META_CACHE_IDLE_MAX_BYTES {
         if !self.evict_one() {
           break;
@@ -564,12 +547,10 @@ pub(crate) fn validate_prefix_segments(raw: &str) -> WorkerResult<()> {
       format!("invalid prefix `{raw}`").into(),
     ));
   }
-  for seg in raw.split('/') {
-    if seg == "." || seg == ".." {
-      return Err(WorkerErr::EgressDenied(
-        format!("path traversal in prefix `{raw}`").into(),
-      ));
-    }
+  if raw.split('/').any(|seg| seg == "." || seg == "..") {
+    return Err(WorkerErr::EgressDenied(
+      format!("path traversal in prefix `{raw}`").into(),
+    ));
   }
   Ok(())
 }
@@ -600,7 +581,14 @@ pub(crate) async fn finish_put_sidecar<S: ObjStore>(
     let _ = store.delete(obj_key, DeleteCond::any()).await;
     return Err(WorkerErr::Obj(err.to_string().into()));
   }
-  let resolved = ResolvedSidecar::from_fields(meta.version, true, Some(uploaded_ms), fields);
+  let resolved = ResolvedSidecar {
+    version: meta.version,
+    has_sidecar: true,
+    uploaded_ms: Some(uploaded_ms),
+    http_meta: fields.http_meta,
+    custom_meta: fields.custom_meta,
+    storage_class: fields.storage_class,
+  };
   Ok((resolved, true))
 }
 
@@ -617,31 +605,25 @@ pub(crate) async fn list_pages_raw<S: ObjStore>(
     validate_prefix_segments(rel)?;
   }
   let scope = scope_prefix.unwrap_or("");
-  let mut full_prefix = String::with_capacity(scope.len() + rel.len());
-  full_prefix.push_str(scope);
-  full_prefix.push_str(rel);
-  let full_prefix_box = full_prefix.into_boxed_str();
-  let mut cursor_full = match opt.cursor.as_deref() {
-    Some(cursor) => {
-      validate_rel_key(cursor)?;
-      let mut full_cursor = String::with_capacity(scope.len() + cursor.len());
-      full_cursor.push_str(scope);
-      full_cursor.push_str(cursor);
-      Some(ListCursor::new(full_cursor))
-    }
-    None => None,
+  let full_prefix_box: Box<str> = if scope.is_empty() {
+    rel.into()
+  } else {
+    format!("{scope}{rel}").into_boxed_str()
   };
+  let mut cursor_full = opt
+    .cursor
+    .as_deref()
+    .map(|cursor| {
+      validate_rel_key(cursor)?;
+      Ok::<_, WorkerErr>(ListCursor::new(format!("{scope}{cursor}")))
+    })
+    .transpose()?;
   let mut raw_meta_li = Vec::new();
   let mut delimited_prefix_li = Vec::new();
   let delim = opt.delimiter.as_deref().filter(|d| !d.is_empty());
   let mut seen_prefix: Option<HashSet<Box<str>>> = delim.map(|_| HashSet::new());
   let mut truncated = false;
-  let mut last_rel_buf = String::new();
-  let mut has_last_rel = false;
-  if let Some(initial_cursor) = opt.cursor.as_deref() {
-    last_rel_buf.push_str(initial_cursor);
-    has_last_rel = true;
-  }
+  let mut last_rel_opt = opt.cursor.as_deref().map(str::to_owned);
   let mut page_last_full = String::new();
 
   loop {
@@ -659,8 +641,7 @@ pub(crate) async fn list_pages_raw<S: ObjStore>(
       })
       .await
       .map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
-    let page_len = page.item_li.len();
-    if page_len == 0 {
+    if page.item_li.is_empty() {
       break;
     }
     let mut stopped = false;
@@ -668,8 +649,7 @@ pub(crate) async fn list_pages_raw<S: ObjStore>(
     for meta in page.item_li {
       let key_str = meta.key.as_str();
       if key_str.starts_with(R2_META_PREFIX) {
-        page_last_full.clear();
-        page_last_full.push_str(key_str);
+        page_last_full.replace_range(.., key_str);
         continue;
       }
       let Some(stripped) = (match scope_prefix {
@@ -678,19 +658,18 @@ pub(crate) async fn list_pages_raw<S: ObjStore>(
       }) else {
         continue;
       };
-      page_last_full.clear();
-      page_last_full.push_str(key_str);
+      page_last_full.replace_range(.., key_str);
+      let at_limit = raw_meta_li.len() + delimited_prefix_li.len() >= opt.limit;
       if let Some(delim) = delim
         && let Some(rest) = stripped.strip_prefix(rel)
         && let Some(pos) = rest.find(delim)
       {
-        let prefix_len = pos + delim.len();
-        let mut group = String::with_capacity(rel.len() + prefix_len);
+        let mut group = String::with_capacity(rel.len() + pos + delim.len());
         group.push_str(rel);
-        group.push_str(&rest[..prefix_len]);
+        group.push_str(&rest[..pos + delim.len()]);
         let seen = seen_prefix.get_or_insert_with(HashSet::new);
         if !seen.contains(group.as_str()) {
-          if raw_meta_li.len() + delimited_prefix_li.len() >= opt.limit {
+          if at_limit {
             stopped = true;
             truncated = true;
             break;
@@ -699,25 +678,18 @@ pub(crate) async fn list_pages_raw<S: ObjStore>(
           seen.insert(group_box.clone());
           delimited_prefix_li.push(group_box);
         }
-        last_rel_buf.clear();
-        last_rel_buf.push_str(stripped);
-        has_last_rel = true;
-        continue;
-      }
-      if raw_meta_li.len() + delimited_prefix_li.len() >= opt.limit {
+      } else if at_limit {
         stopped = true;
         truncated = true;
         break;
+      } else {
+        raw_meta_li.push(meta);
       }
-      last_rel_buf.clear();
-      last_rel_buf.push_str(stripped);
-      has_last_rel = true;
-      raw_meta_li.push(meta);
+      last_rel_opt
+        .get_or_insert_with(String::new)
+        .replace_range(.., stripped);
     }
-    if stopped {
-      break;
-    }
-    if !page.truncated {
+    if stopped || !page.truncated {
       break;
     }
     if raw_meta_li.len() + delimited_prefix_li.len() >= opt.limit {
@@ -727,11 +699,80 @@ pub(crate) async fn list_pages_raw<S: ObjStore>(
     cursor_full = page
       .next_cursor
       .or_else(|| (!page_last_full.is_empty()).then(|| ListCursor::new(page_last_full.clone())));
-    if cursor_full.is_none() || page_len == 0 {
+    if cursor_full.is_none() {
       break;
     }
   }
 
-  let cursor = (truncated && has_last_rel).then(|| last_rel_buf.into_boxed_str());
+  let cursor = truncated
+    .then_some(last_rel_opt)
+    .flatten()
+    .map(String::into_boxed_str);
   Ok((raw_meta_li, delimited_prefix_li, truncated, cursor))
+}
+
+#[inline]
+pub(crate) fn unwrap_sidecar(rc: Rc<ResolvedSidecar>) -> ResolvedSidecar {
+  Rc::try_unwrap(rc).unwrap_or_else(|shared| (*shared).clone())
+}
+
+pub(crate) fn resolve_obj_key(scope_prefix: Option<&str>, raw: &str) -> WorkerResult<ObjKey> {
+  validate_rel_key(raw)?;
+  let mut owned = String::new();
+  let full = match scope_prefix {
+    Some(prefix) => {
+      owned.reserve(prefix.len() + raw.len());
+      owned.push_str(prefix);
+      owned.push_str(raw);
+      owned.as_str()
+    }
+    None => raw,
+  };
+  if full.starts_with(R2_META_PREFIX) {
+    return Err(WorkerErr::EgressDenied(Box::from(
+      "reserved r2 metadata key prefix",
+    )));
+  }
+  ObjKey::parse(full).map_err(|e| WorkerErr::Obj(e.to_string().into()))
+}
+
+pub(crate) async fn put_stream_payload<S: ObjStore, F, Fut>(
+  store: &S,
+  stream_ops: Option<&Rc<dyn ObjStreamOps>>,
+  obj_key: &ObjKey,
+  cond: PutCond,
+  mut next_chunk: F,
+) -> WorkerResult<Option<ObjMeta>>
+where
+  F: FnMut() -> Fut,
+  Fut: Future<Output = WorkerResult<Option<Vec<u8>>>>,
+{
+  let meta = if let Some(ops) = stream_ops {
+    let init = StreamPutInit::new(obj_key.clone(), cond);
+    let reader: DynChunkReader<'_> = Box::new(move || {
+      let fut = next_chunk();
+      Box::pin(async move {
+        fut
+          .await
+          .map_err(|err| ObjErr::InvalidArg(err.to_string().into()))
+      })
+    });
+    ops.put_stream(init, reader).await
+  } else {
+    let mut assembled = Vec::new();
+    while let Some(chunk) = next_chunk().await? {
+      if assembled.len().saturating_add(chunk.len()) > MAX_SMALL_OBJ_BYTE {
+        return Err(WorkerErr::Obj(
+          format!("stream payload exceeds small-object limit {MAX_SMALL_OBJ_BYTE}").into(),
+        ));
+      }
+      assembled.extend_from_slice(&chunk);
+    }
+    store.put(obj_key, &assembled, cond).await
+  };
+  match meta {
+    Ok(meta) => Ok(Some(meta)),
+    Err(ObjErr::AlreadyExists) => Ok(None),
+    Err(e) => Err(WorkerErr::Obj(e.to_string().into())),
+  }
 }
