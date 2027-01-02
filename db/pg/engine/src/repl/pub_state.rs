@@ -13,19 +13,13 @@ use crate::{
   engine::{OrgCatalog, PublicationEntry},
 };
 
-/// Published table names captured at one point of the CDC stream.
-#[derive(Clone)]
-pub(super) struct PublishedTable {
-  pub(super) name: String,
-  pub(super) qualified: String,
-}
-
 /// Event-ordered publication definitions and historical physical identities.
 #[derive(Default)]
 pub(super) struct PublicationState {
   pub(super) initialized: bool,
   pub(super) pubs: HashMap<u32, PublicationEntry>,
-  pub(super) tables: HashMap<u32, PublishedTable>,
+  /// Qualified lowercase table names (`schema.table`) keyed by `pg_oid`.
+  pub(super) tables: HashMap<u32, String>,
   pub(super) phys_to_pg: HashMap<i64, u32>,
   pub(super) meta_by_table: HashMap<u64, TableMeta>,
   cached_names: Vec<String>,
@@ -55,8 +49,18 @@ impl PublicationState {
     self.tables.clear();
     self.phys_to_pg.clear();
     self.meta_by_table.clear();
-    for entry in dir.publication_li(org, db) {
-      self.pubs.insert(entry.pg_oid, entry.clone());
+    for mut entry in dir.publication_li(org, db).cloned() {
+      for table_name in &mut entry.table_name_li {
+        if !table_name.contains('.')
+          && let Some(table) = dir.table(org, db, table_name)
+        {
+          let schema = dir
+            .schema_by_id(org, db, table.meta.schema_id)
+            .map_or("public", |meta| meta.name.as_str());
+          *table_name = format!("{schema}.{}", table.meta.name);
+        }
+      }
+      self.pubs.insert(entry.pg_oid, entry);
     }
     for (_, table) in dir.table_li(org, db) {
       let schema = dir
@@ -70,11 +74,12 @@ impl PublicationState {
 
   pub(super) fn record_table(&mut self, meta: &TableMeta, schema: &str) {
     self.meta_by_table.insert(meta.table_id.get(), meta.clone());
-    let name = meta.name.as_str().to_ascii_lowercase();
-    let qualified = format!("{}.{}", schema.to_ascii_lowercase(), name);
-    self
-      .tables
-      .insert(meta.pg_oid, PublishedTable { name, qualified });
+    let qualified = format!(
+      "{}.{}",
+      schema.to_ascii_lowercase(),
+      meta.name.as_str().to_ascii_lowercase()
+    );
+    self.tables.insert(meta.pg_oid, qualified);
     self.phys_to_pg.insert(meta.phys_table_id, meta.pg_oid);
     self.oid_cache_valid = false;
   }
@@ -110,24 +115,25 @@ impl PublicationState {
       .values()
       .filter(|entry| requested.contains(&entry.name.to_ascii_lowercase()))
       .collect();
+    if matched_li.is_empty() {
+      // Unknown or dropped publications must fail closed with zero published
+      // relations rather than treating publication names as table names.
+      return Some(HashSet::default());
+    }
     let mut wanted = HashSet::default();
-    if !matched_li.is_empty() {
-      let mut all_tables = false;
-      for entry in matched_li {
-        all_tables |= entry.all_table;
-        for table_name in &entry.table_name_li {
-          wanted.insert(table_name.to_ascii_lowercase());
-        }
+    let mut all_tables = false;
+    for entry in matched_li {
+      all_tables |= entry.all_table;
+      for table_name in &entry.table_name_li {
+        wanted.insert(table_name.to_ascii_lowercase());
       }
-      if all_tables {
-        return None;
-      }
-    } else {
-      wanted = requested;
+    }
+    if all_tables {
+      return None;
     }
     let mut out = HashSet::default();
-    for (oid, table) in &self.tables {
-      if wanted.contains(&table.qualified) || wanted.contains(&table.name) {
+    for (oid, qualified) in &self.tables {
+      if wanted.contains(qualified) {
         out.insert(*oid);
       }
     }

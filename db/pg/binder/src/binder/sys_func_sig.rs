@@ -31,7 +31,7 @@ impl PgSysFunc {
       },
       Self::CurrentSchemas => FuncSig {
         arg_li: &[SqlType::Bool],
-        ret: SqlType::Text,
+        ret: SqlType::NameArray,
         variadic: false,
       },
       Self::CurrentUser => FuncSig {
@@ -75,9 +75,9 @@ impl PgSysFunc {
         variadic: false,
       },
       Self::PgIsOtherTempSchema => FuncSig {
-        arg_li: &[],
+        arg_li: &[SqlType::Oid],
         ret: SqlType::Bool,
-        variadic: true,
+        variadic: false,
       },
       Self::PgMyTempSchema => FuncSig {
         arg_li: &[],
@@ -430,7 +430,8 @@ impl PgSysFunc {
       | Self::PgGetViewdef
       | Self::ObjDescription
       | Self::PgRelationSize => arg_cnt >= 1 && arg_cnt <= 2,
-      Self::PgGetExpr | Self::PgGetIndexdef => arg_cnt >= 1 && arg_cnt <= 3,
+      Self::PgGetExpr => arg_cnt >= 2 && arg_cnt <= 3,
+      Self::PgGetIndexdef => arg_cnt >= 1 && arg_cnt <= 3,
       Self::HasTablePrivilege
       | Self::HasAnyColumnPrivilege
       | Self::HasDatabasePrivilege

@@ -17,7 +17,7 @@ use anydb_spi_type::SqlType;
 use hio_sync::AbortToken;
 
 use crate::{
-  backend::{ReplBackend, ReplConfig, ReplWrite},
+  backend::{ReplBackend, ReplConfig, ReplWrite, delete_slot_with_safe_point},
   backup_root::{
     BackupRootManifest, BackupRootUpgrade, RestoreEnv, RestorePlan, RestorePreflightSink,
     export_backup_root, preflight_restore, upgrade_and_reexport,
@@ -162,26 +162,12 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
     if !identity.matches(&state) {
       return Ok(());
     }
-    let snapshot = state.snapshot_key(self.cfg.org_id.get(), self.cfg.db_id.get());
-    let write_li = [
-      ReplWrite::Delete { key: key.clone() },
-      ReplWrite::Delete { key: snapshot },
-    ];
-    let guard_li = [(key, Some(raw))];
     // The CAS can lose against a concurrent takeover of the same slot. In that
     // case the new owner is alive and its GC safe point must stay in place;
     // deleting it would drop the GC barrier of a running replication stream.
-    if !self.backend.write_atomic(&guard_li, &write_li).await? {
+    if !delete_slot_with_safe_point(&self.backend, &self.cfg, &state, key, raw).await? {
       return Err(Error::Corrupt("replication slot changed during delete"));
     }
-    let service = service_id(
-      self.backend.keyspace_id(),
-      self.cfg.org_id.get(),
-      self.cfg.db_id.get(),
-      state.slot_id,
-      state.creation_gen,
-    );
-    self.backend.delete_service_safe_point(&service).await?;
     Ok(())
   }
 
@@ -311,15 +297,9 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
     if !self.backend.write_atomic(&guard_li, &write_li).await? {
       return Err(Error::SlotExists(name.to_owned()));
     }
-    // Register the GC barrier for every snapshot mode: even `SNAPSHOT nothing`
-    // needs history from its creation point, and a missing barrier would let
-    // GC discard the rows the slot still has to decode.
-    let ttl_s = self
-      .cfg
-      .snapshot_ttl_ms
-      .div_ceil(1_000)
-      .max(1)
-      .min(i64::MAX as u64) as i64;
+    // Register the GC barrier for every snapshot mode using the configured
+    // safe-point lease TTL rather than the snapshot export window.
+    let ttl_s = self.cfg.safe_point_ttl_s;
     let service = service_id(
       self.backend.keyspace_id(),
       self.cfg.org_id.get(),
@@ -414,25 +394,9 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
       return Err(Error::SlotInUse(state.name.clone()));
     }
     let key = slot_key(self.cfg.org_id.get(), self.cfg.db_id.get(), name);
-    let snapshot = state.snapshot_key(self.cfg.org_id.get(), self.cfg.db_id.get());
-    let write_li = [
-      ReplWrite::Delete { key: key.clone() },
-      ReplWrite::Delete {
-        key: snapshot.clone(),
-      },
-    ];
-    let guard_li = [(key, Some(raw))];
-    if !self.backend.write_atomic(&guard_li, &write_li).await? {
+    if !delete_slot_with_safe_point(&self.backend, &self.cfg, &state, key, raw).await? {
       return Err(Error::SlotInUse(state.name.clone()));
     }
-    let service = service_id(
-      self.backend.keyspace_id(),
-      self.cfg.org_id.get(),
-      self.cfg.db_id.get(),
-      state.slot_id,
-      state.creation_gen,
-    );
-    self.backend.delete_service_safe_point(&service).await?;
     self
       .temporary_slot_li
       .retain(|saved| !saved.matches(&state));
@@ -454,14 +418,6 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
       .iter()
       .map(|name| name.as_ref().to_owned())
       .collect::<Vec<_>>();
-    self
-      .backend
-      .set_publication_name_li(&publication_name_li)
-      .await?;
-    let publication_oid_li = self
-      .backend
-      .publication_oid_li(&publication_name_li)
-      .await?;
     let version = req.option.proto_version;
     // `pgoutput` gates each optional message family on the negotiated version.
     // Validate before taking the lease so a rejected command never pins a slot.
@@ -528,7 +484,27 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
     }
     let state =
       acquired.ok_or_else(|| Error::Backend("replication slot lease contention".into()))?;
+    // Bind publication filtering only after protocol checks and slot lease
+    // acquisition succeed, releasing the lease if loading filters fails.
+    let pub_oid_res = match self
+      .backend
+      .set_publication_name_li(&publication_name_li)
+      .await
+    {
+      Ok(()) => self.backend.publication_oid_li(&publication_name_li).await,
+      Err(err) => Err(err),
+    };
     let mut lease_guard = SlotLeaseGuard::for_slot(&self.backend, &self.cfg, &state);
+    let publication_oid_li = match pub_oid_res {
+      Ok(oid_li) => oid_li,
+      Err(err) => {
+        let release_res = match lease_guard.as_mut() {
+          Some(guard) => guard.release_now().await,
+          None => Ok(()),
+        };
+        return Err(Error::with_abort(err, release_res));
+      }
+    };
     let setup = StreamSetup {
       version,
       origin: req.option.origin,

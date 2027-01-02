@@ -58,25 +58,15 @@ pub(super) async fn apply_alter_action<
   } = *ctx;
   match action.kind {
     AlterActionKind::RowLevelSecurity => {
-      require_table_owner(
-        auth,
-        embed.meta.owner,
-        table_name,
-        "change row level security",
-      )?;
-      match action.detail {
-        AlterActionDetail::RowLevelSecurity(RlsToggle::Disable) => embed.meta.rls = false,
-        AlterActionDetail::RowLevelSecurity(RlsToggle::NoForce) => {
-          embed.meta.force_rls = false;
-        }
-        AlterActionDetail::RowLevelSecurity(RlsToggle::Force) => embed.meta.force_rls = true,
-        AlterActionDetail::RowLevelSecurity(RlsToggle::Enable) => embed.meta.rls = true,
-        _ => {
-          return Err(pg_error(
-            SQLSTATE_SYNTAX_ERROR,
-            "malformed ROW LEVEL SECURITY clause",
-          ));
-        }
+      require_table_owner(auth, embed.meta.owner, table_name, "row level security")?;
+      let AlterActionDetail::RowLevelSecurity(toggle) = action.detail else {
+        return Err(pg_error(SQLSTATE_SYNTAX_ERROR, "invalid RLS toggle"));
+      };
+      match toggle {
+        RlsToggle::Disable => embed.meta.rls = false,
+        RlsToggle::NoForce => embed.meta.force_rls = false,
+        RlsToggle::Force => embed.meta.force_rls = true,
+        RlsToggle::Enable => embed.meta.rls = true,
       }
       *dirty = true;
     }

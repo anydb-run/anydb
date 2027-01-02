@@ -36,6 +36,7 @@ struct MockState {
   safe_li: Vec<SafePointRecord>,
   tso: u64,
   safe_point_fail: bool,
+  del_fail_cnt: u32,
   concurrent_write: Option<ConcurrentWrite>,
 }
 
@@ -164,7 +165,15 @@ impl ReplBackend for MockBackend {
     Ok(())
   }
 
-  async fn delete_service_safe_point(&self, _service_id: &str) -> Result<()> {
+  async fn delete_service_safe_point(&self, service_id: &str) -> Result<()> {
+    let mut state = self.inner.borrow_mut();
+    if state.del_fail_cnt > 0 {
+      state.del_fail_cnt -= 1;
+      return Err(Error::Backend("transient safe point delete failure".into()));
+    }
+    state
+      .safe_li
+      .retain(|(id, ..)| id.as_slice() != service_id.as_bytes());
     Ok(())
   }
 
@@ -281,7 +290,7 @@ fn snapshot_nothing_registers_the_gc_safe_point() {
     service_id(3, 1, 1, slot_id("slot_n"), slot.creation_gen).into_bytes()
   );
   assert_eq!(safe_li[0].1, safe_point(1_000));
-  assert_eq!(safe_li[0].2, 3_600);
+  assert_eq!(safe_li[0].2, config().safe_point_ttl_s);
 }
 
 #[test]
@@ -463,4 +472,54 @@ fn apply_row_failure_discards_the_half_open_transaction() {
     message_li.last(),
     Some(PgOutputMsg::Commit { .. })
   ));
+}
+
+#[test]
+fn gv6_57_drop_and_temporary_slot_retry_transient_safe_point_delete_failure() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  backend.set_tso(1_000);
+  let mut service = PgReplService::new(backend.clone(), config());
+  let abort = AbortSource::new().token();
+
+  runtime.block_on(Box::pin(async {
+    // Persistent slot dropped with initial delete_service_safe_point failure recovers via bounded retry.
+    service
+      .handle_command(
+        &session(),
+        "CREATE_REPLICATION_SLOT \"slot_retry\" LOGICAL pgoutput",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("create");
+    assert_eq!(backend.safe_li().len(), 1);
+    backend.inner.borrow_mut().del_fail_cnt = 1;
+    service
+      .handle_command(
+        &session(),
+        "DROP_REPLICATION_SLOT \"slot_retry\"",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("drop_slot retries safe point delete");
+    assert!(backend.safe_li().is_empty());
+
+    // Temporary slot cleanup via service cleanup() also retries transient safe point delete failure.
+    service
+      .handle_command(
+        &session(),
+        "CREATE_REPLICATION_SLOT \"slot_tmp_retry\" TEMPORARY LOGICAL pgoutput",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("create temp");
+    assert_eq!(backend.safe_li().len(), 1);
+    backend.inner.borrow_mut().del_fail_cnt = 1;
+    service.cleanup().await;
+    assert!(service.last_cleanup_error().is_none());
+    assert!(backend.safe_li().is_empty());
+  }));
 }

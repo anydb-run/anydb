@@ -11,7 +11,7 @@ use anydb_pg_proto::ReplMsg;
 use hio_exec::try_spawn_local;
 
 use crate::{
-  backend::{ReplConfig, ReplWrite},
+  backend::{ReplConfig, delete_slot_with_safe_point},
   error::{Error, Result},
   lsn::LsnTsoCodec,
   sink::{NS_PER_MS, PgReplSink, ReplBackend, mono_now_ns},
@@ -110,28 +110,20 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
     }
     if self.slot.temporary {
       // A temporary slot never outlives its stream; remove both rows and the
-      // GC barrier in one guarded transaction.
-      let snapshot = self
-        .slot
-        .snapshot_key(self.cfg.org_id.get(), self.cfg.db_id.get());
-      let write_li = [
-        ReplWrite::Delete {
-          key: self.slot_key.clone(),
-        },
-        ReplWrite::Delete { key: snapshot },
-      ];
-      let guard_li = [(self.slot_key.clone(), Some(raw))];
-      if !self.backend.write_atomic(&guard_li, &write_li).await? {
-        // A new owner replaced the lease between the read and the CAS; its GC
-        // safe point must survive this fenced cleanup.
-        self.release_lease();
+      // GC barrier with bounded retries, keeping the new owner's barrier intact
+      // if CAS loses.
+      let res = delete_slot_with_safe_point(
+        &self.backend,
+        &self.cfg,
+        &self.slot,
+        self.slot_key.clone(),
+        raw,
+      )
+      .await;
+      self.release_lease();
+      if !res? {
         return self.fenced_error().await;
       }
-      self.release_lease();
-      self
-        .backend
-        .delete_service_safe_point(&self.service_id)
-        .await?;
       return Ok(());
     }
     let mut released = persisted;

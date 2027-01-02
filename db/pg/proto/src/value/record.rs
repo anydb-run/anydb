@@ -239,15 +239,19 @@ impl RecordFieldValue {
 
 /// Appends one binary composite in PostgreSQL `record` wire format.
 pub fn encode_record_binary(field_li: &[RecordField<'_>], out: &mut Vec<u8>) -> Result<()> {
+  let start = out.len();
   let field_cnt = i32::try_from(field_li.len()).map_err(|_| ProtoError::TooLarge)?;
   out.extend_from_slice(RecordHead::new(field_cnt).as_bytes());
   for field in field_li {
     let (col_len, payload): (i32, &[u8]) = match field.payload {
       None => (-1, &[]),
-      Some(payload) => (
-        i32::try_from(payload.len()).map_err(|_| ProtoError::TooLarge)?,
-        payload,
-      ),
+      Some(payload) => {
+        let Ok(len) = i32::try_from(payload.len()) else {
+          out.truncate(start);
+          return Err(ProtoError::TooLarge);
+        };
+        (len, payload)
+      }
     };
     out.extend_from_slice(RecordFieldHead::new(field.oid.get(), col_len).as_bytes());
     out.extend_from_slice(payload);
@@ -264,6 +268,14 @@ pub fn decode_record_binary(raw: &[u8]) -> Result<Vec<RecordFieldValue>> {
     return Err(ProtoError::LengthLimit {
       what: "record field count",
       len: field_cnt,
+    });
+  }
+  // Every field occupies at least 8 bytes (4-byte OID + 4-byte length word), so
+  // bound preallocation by the remaining payload rather than trusting the header.
+  if field_cnt > rest.len() / 8 {
+    return Err(ProtoError::Eof {
+      need: field_cnt.saturating_mul(8),
+      got: rest.len(),
     });
   }
   let mut field_li = Vec::with_capacity(field_cnt);
@@ -375,6 +387,7 @@ pub fn encode_record_array_shaped(
     out.extend_from_slice(ArrayHead::new(0, false, RECORD_OID).as_bytes());
     return Ok(());
   }
+  let start = out.len();
   let ndim = i32::try_from(dim_li.len()).map_err(|_| ProtoError::TooLarge)?;
   out.extend_from_slice(ArrayHead::new(ndim, has_null, RECORD_OID).as_bytes());
   for (&dim, &lbound) in dim_li.iter().zip(lbound_li) {
@@ -385,12 +398,18 @@ pub fn encode_record_array_shaped(
       None => out.extend_from_slice(&(-1_i32).to_be_bytes()),
       Some(field_li) => {
         // Reserve the four-byte length word, encode the composite in place and
-        // backfill the big-endian payload length.
+        // backfill the big-endian payload length. Roll back any partial frame
+        // written into `out` if an element fails.
         let len_pos = out.len();
         out.extend_from_slice(&[0; 4]);
-        encode_record_binary(field_li, out)?;
-        let payload_len =
-          i32::try_from(out.len() - len_pos - 4).map_err(|_| ProtoError::TooLarge)?;
+        if let Err(err) = encode_record_binary(field_li, out) {
+          out.truncate(start);
+          return Err(err);
+        }
+        let Ok(payload_len) = i32::try_from(out.len() - len_pos - 4) else {
+          out.truncate(start);
+          return Err(ProtoError::TooLarge);
+        };
         out[len_pos..len_pos + 4].copy_from_slice(&payload_len.to_be_bytes());
       }
     }

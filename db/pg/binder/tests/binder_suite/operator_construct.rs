@@ -86,3 +86,24 @@ fn current_schemas_subscript_is_usable_as_text() -> Result<(), Error> {
   assert!(has_binary(&compared, BinaryOp::Eq));
   Ok(())
 }
+
+#[test]
+fn gv6_121_sys_func_arity_and_named_args_enforced() -> Result<(), Error> {
+  for bad_sql in [
+    "SELECT pg_is_other_temp_schema()",
+    "SELECT pg_is_other_temp_schema(1, 2)",
+    "SELECT pg_get_expr('x')",
+  ] {
+    assert!(
+      matches!(bind(bad_sql), Err(Error::UndefinedFunction { .. })),
+      "expected UndefinedFunction for `{bad_sql}`"
+    );
+  }
+  let valid_temp = bind("SELECT pg_is_other_temp_schema(16384::oid)")?;
+  assert_eq!(valid_temp.output_li()[0].sql_type, SqlType::Bool);
+  let priv_named = bind("SELECT has_any_column_privilege(table => 't', privilege => 'SELECT')")?;
+  assert_eq!(priv_named.output_li()[0].sql_type, SqlType::Bool);
+  let schemas = bind("SELECT current_schemas(true)")?;
+  assert_eq!(schemas.output_li()[0].sql_type, SqlType::NameArray);
+  Ok(())
+}

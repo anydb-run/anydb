@@ -168,6 +168,12 @@ fn record_decoder_rejects_truncation_and_trailing_bytes() {
     decode_record_binary(&out),
     Err(ProtoError::Trailing(1))
   ));
+  // GV7_35: forged large field count on short buffer must fail immediately without huge allocation.
+  let forged = [0x00, 0x10, 0x00, 0x00];
+  assert!(matches!(
+    decode_record_binary(&forged),
+    Err(ProtoError::Eof { .. })
+  ));
 }
 
 #[test]

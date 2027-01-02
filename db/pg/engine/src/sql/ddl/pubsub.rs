@@ -21,23 +21,30 @@ use crate::engine::{
   subscription_state_key,
 };
 
-/// Enforces ownership on every relation referenced by a publication statement.
-async fn require_pub_table_li_owner<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
+/// Resolves every publication relation to its qualified `schema.table` name
+/// and checks table ownership when `require_owner` is set.
+async fn resolve_pub_table_li<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
   engine: &EngineCtx<B, P>,
   auth: &SessionIdentity,
   table_li: &[String],
   search_li: &[String],
+  require_owner: bool,
   budget: TimeoutBudget,
-) -> PgResult<()> {
-  if auth.is_superuser || auth.is_system || table_li.is_empty() {
-    return Ok(());
+) -> PgResult<Vec<String>> {
+  if table_li.is_empty() {
+    return Ok(Vec::new());
   }
   let org_id = OrgId::new(auth.tenant_id.get());
   let db_id = DatabaseId::new(auth.db_id.get());
-  let caller_li = caller_effective_role_id_li(engine, auth, budget).await?;
+  let caller_li = if require_owner && !auth.is_superuser && !auth.is_system {
+    Some(caller_effective_role_id_li(engine, auth, budget).await?)
+  } else {
+    None
+  };
+  let mut qualified_li = Vec::with_capacity(table_li.len());
   for table_spec in table_li {
     let parts: Vec<String> = table_spec.split('.').map(str::to_owned).collect();
-    let owner_and_name = resolve_object_schema(engine, auth, &parts, search_li, |sid, tbl| {
+    let resolved = resolve_object_schema(engine, auth, &parts, search_li, |sid, tbl| {
       engine
         .catalog
         .dir
@@ -46,27 +53,60 @@ async fn require_pub_table_li_owner<B: KvStore + Clone + 'static, P: TenantPlane
         .is_some()
     })
     .and_then(|(sid, tbl)| {
-      engine
-        .catalog
-        .dir
-        .borrow()
-        .table_in(org_id, db_id, sid, &tbl)
-        .map(|embed| (embed.meta.owner, tbl))
+      let dir = engine.catalog.dir.borrow();
+      let schema_name = dir.schema_by_id(org_id, db_id, sid)?.name.as_str();
+      let embed = dir.table_in(org_id, db_id, sid, &tbl)?;
+      Some((embed.meta.owner, format!("{schema_name}.{tbl}"), tbl))
     });
-    let Some((owner, tbl_name)) = owner_and_name else {
+    let Some((owner, qualified, tbl_name)) = resolved else {
       return Err(pg_error(
         SQLSTATE_UNDEFINED_TABLE,
         format!("relation \"{table_spec}\" does not exist"),
       ));
     };
-    if !caller_li.contains(&owner) {
+    if let Some(ref role_li) = caller_li
+      && !role_li.contains(&owner)
+    {
       return Err(pg_error(
         SQLSTATE_INSUFFICIENT_PRIVILEGE,
         format!("must be owner of table {tbl_name}"),
       ));
     }
+    if !qualified_li.contains(&qualified) {
+      qualified_li.push(qualified);
+    }
   }
-  Ok(())
+  Ok(qualified_li)
+}
+
+fn drop_pub_table_specs<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
+  engine: &EngineCtx<B, P>,
+  auth: &SessionIdentity,
+  table_li: &[String],
+  search_li: &[String],
+) -> Vec<String> {
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let db_id = DatabaseId::new(auth.db_id.get());
+  table_li
+    .iter()
+    .map(|table_spec| {
+      let parts: Vec<String> = table_spec.split('.').map(str::to_owned).collect();
+      resolve_object_schema(engine, auth, &parts, search_li, |sid, tbl| {
+        engine
+          .catalog
+          .dir
+          .borrow()
+          .table_in(org_id, db_id, sid, tbl)
+          .is_some()
+      })
+      .and_then(|(sid, tbl)| {
+        let dir = engine.catalog.dir.borrow();
+        let schema_name = dir.schema_by_id(org_id, db_id, sid)?.name.as_str();
+        Some(format!("{schema_name}.{tbl}"))
+      })
+      .unwrap_or_else(|| table_spec.clone())
+    })
+    .collect()
 }
 
 /// Creates one publication row and registers it in the directory.
@@ -91,8 +131,9 @@ pub(super) async fn exec_create_publication<
   }
   let name = node_list_name(arena, def.name)?;
   reject_publication_clause(def.schema_li, def.except_li, def.option_li)?;
-  let table_name_li = collect_pub_table_name_li(arena, def.table_li)?;
-  require_pub_table_li_owner(engine, auth, &table_name_li, search_li, budget).await?;
+  let raw_table_li = collect_pub_table_name_li(arena, def.table_li)?;
+  let table_name_li =
+    resolve_pub_table_li(engine, auth, &raw_table_li, search_li, true, budget).await?;
   let exists_in_dir = engine.catalog.dir.borrow().has_publication(
     OrgId::new(auth.tenant_id.get()),
     DatabaseId::new(auth.db_id.get()),
@@ -287,7 +328,7 @@ pub(super) async fn exec_alter_publication<
   }
   let name = node_list_name(arena, def.name)?;
   reject_publication_clause(def.schema_li, def.except_li, def.option_li)?;
-  let table_li = collect_pub_table_name_li(arena, def.table_li)?;
+  let raw_table_li = collect_pub_table_name_li(arena, def.table_li)?;
   let existing = engine
     .catalog
     .dir
@@ -305,17 +346,28 @@ pub(super) async fn exec_alter_publication<
       if pub_entry.table_name_li.is_empty() {
         require_tenant_admin(engine, auth, "alter publication", budget).await?;
       } else {
-        require_pub_table_li_owner(engine, auth, &pub_entry.table_name_li, search_li, budget)
-          .await?;
+        let _ = resolve_pub_table_li(
+          engine,
+          auth,
+          &pub_entry.table_name_li,
+          search_li,
+          true,
+          budget,
+        )
+        .await?;
       }
     }
   }
-  if matches!(
+  let table_li = if matches!(
     def.action,
     PublicationAction::AddTable | PublicationAction::SetTable
   ) {
-    require_pub_table_li_owner(engine, auth, &table_li, search_li, budget).await?;
-  }
+    resolve_pub_table_li(engine, auth, &raw_table_li, search_li, true, budget).await?
+  } else if def.action == PublicationAction::DropTable {
+    drop_pub_table_specs(engine, auth, &raw_table_li, search_li)
+  } else {
+    raw_table_li
+  };
   // Build the target row on a clone; storage commits before any in-memory
   // directory mutation.
   let persisted = {

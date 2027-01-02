@@ -441,3 +441,117 @@ fn gv6_74_pub_srf_and_replica_identity_go_through_sql_engine() -> TestResult {
   }))?;
   Ok(())
 }
+
+#[test]
+fn gv6_29_missing_or_dropped_publication_never_matches_bare_table_names() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
+    let (org, database, role) = engine
+      .seed("gv6_29_org", "pub_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let org_id = OrgId::new(org.tenant_id);
+    let db_id = database.db_id;
+    let auth = try_auth_lookup(org, database, role)
+      .ok_or("auth lookup failed")?
+      .identity;
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
+
+    run_sql(
+      &mut session,
+      "CREATE SCHEMA secret;\
+       CREATE TABLE public.orders (id int8 PRIMARY KEY, v text);\
+       CREATE TABLE secret.orders (id int8 PRIMARY KEY, v text);",
+    )
+    .await?;
+
+    // 1. Subscribing to a non-existent publication named like a table (`orders`)
+    // emits zero row and zero DDL events instead of leaking `public.orders` or `secret.orders`.
+    let mut missing_backend =
+      engine.repl_backend_with::<BackgroundCdcFeed>(org_id.get(), db_id.get());
+    missing_backend
+      .set_publication_name_li(&[String::from("orders")])
+      .await?;
+    let cp0 = missing_backend.current_tso().await?;
+    run_sql(&mut session, "INSERT INTO public.orders VALUES (1, 'p1')").await?;
+    run_sql(&mut session, "INSERT INTO secret.orders VALUES (1, 's1')").await?;
+    run_sql(
+      &mut session,
+      "CREATE TABLE public.extra_orders (id int8 PRIMARY KEY)",
+    )
+    .await?;
+    if let Some(batch) = missing_backend.poll(cp0).await? {
+      assert!(
+        batch.event_li.is_empty(),
+        "unknown publication must emit zero row events, got {}",
+        batch.event_li.len()
+      );
+      assert!(
+        batch.meta_li.is_empty(),
+        "unknown publication must emit zero DDL events, got {}",
+        batch.meta_li.len()
+      );
+    }
+
+    // 2. A publication referencing `orders` qualifies to `public.orders` and never
+    // leaks `secret.orders`, and stops immediately once dropped.
+    run_sql(
+      &mut session,
+      "CREATE PUBLICATION pub_pub_only FOR TABLE orders",
+    )
+    .await?;
+    let mut scoped_backend =
+      engine.repl_backend_with::<BackgroundCdcFeed>(org_id.get(), db_id.get());
+    scoped_backend
+      .set_publication_name_li(&[String::from("pub_pub_only")])
+      .await?;
+    let cp1 = scoped_backend.current_tso().await?;
+    run_sql(&mut session, "INSERT INTO public.orders VALUES (2, 'p2')").await?;
+    run_sql(&mut session, "INSERT INTO secret.orders VALUES (2, 's2')").await?;
+    run_sql(&mut session, "DROP PUBLICATION pub_pub_only").await?;
+    run_sql(&mut session, "INSERT INTO public.orders VALUES (3, 'p3')").await?;
+
+    let (phys_pub, phys_sec) = {
+      let dir = engine.probe().dir.borrow();
+      let pub_sid = dir
+        .schema(org_id, db_id, "public")
+        .ok_or("missing public schema")?
+        .schema_id;
+      let sec_sid = dir
+        .schema(org_id, db_id, "secret")
+        .ok_or("missing secret schema")?
+        .schema_id;
+      let pub_phys = dir
+        .table_in(org_id, db_id, pub_sid, "orders")
+        .ok_or("missing public.orders")?
+        .meta
+        .phys_table_id;
+      let sec_phys = dir
+        .table_in(org_id, db_id, sec_sid, "orders")
+        .ok_or("missing secret.orders")?
+        .meta
+        .phys_table_id;
+      (pub_phys, sec_phys)
+    };
+    let batch = scoped_backend
+      .poll(cp1)
+      .await?
+      .ok_or("expected batch for public.orders")?;
+    let pub_cnt = batch
+      .event_li
+      .iter()
+      .filter(|ev| parse_event_key(&ev.key).is_some_and(|k| k.phys_table_id == phys_pub))
+      .count();
+    let sec_cnt = batch
+      .event_li
+      .iter()
+      .filter(|ev| parse_event_key(&ev.key).is_some_and(|k| k.phys_table_id == phys_sec))
+      .count();
+    assert_eq!(pub_cnt, 1, "only pre-drop public.orders insert replicates");
+    assert_eq!(sec_cnt, 0, "secret.orders must never leak");
+    assert!(!batch.meta_li.iter().any(
+      |m| matches!(m, MetaEvent::Relation { phys_table_id, .. } if *phys_table_id == phys_sec)
+    ));
+    Ok::<(), Box<dyn error::Error>>(())
+  }))
+}

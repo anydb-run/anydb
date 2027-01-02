@@ -121,9 +121,7 @@ impl<C: CatalogView> Binder<'_, C> {
         };
         text_value(self, schema, SqlType::Name)?
       }
-      PgSysFunc::PgIsInRecovery
-      | PgSysFunc::PgIsWalReplayPaused
-      | PgSysFunc::PgIsOtherTempSchema => self.make_expr(
+      PgSysFunc::PgIsInRecovery | PgSysFunc::PgIsWalReplayPaused => self.make_expr(
         ExprNode::Bool(false),
         ExprTy {
           sql_type: SqlType::Bool,
@@ -142,11 +140,7 @@ impl<C: CatalogView> Binder<'_, C> {
     arg_id_li: Vec<ExprId>,
   ) -> Result<ExprId> {
     let signature = func.signature();
-    let ret = if func == PgSysFunc::CurrentSchemas {
-      // PostgreSQL returns `name[]`; the runtime packs the visible schemas into
-      // a real array so subscripts behave like any other array.
-      SqlType::AnyArray
-    } else if is_any(signature.ret) {
+    let ret = if is_any(signature.ret) {
       let first = arg_id_li.first().ok_or(Error::Internal(
         "polymorphic system function missing argument",
       ))?;

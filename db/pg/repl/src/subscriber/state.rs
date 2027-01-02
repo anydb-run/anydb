@@ -205,12 +205,28 @@ impl InboundState {
         sink.begin(txn_source).await?;
       }
       PgOutputMsg::Commit {
+        flag,
         commit_lsn,
         end_lsn,
         ..
       } => {
+        if flag != 0 {
+          return Err(Error::Protocol(format!(
+            "unrecognized flags {flag} in Commit message"
+          )));
+        }
+        if self.active_stream_xid.is_some() {
+          return Err(Error::Protocol(
+            "interleaved Commit received inside an open stream".into(),
+          ));
+        }
+        if end_lsn < commit_lsn {
+          return Err(Error::Protocol(format!(
+            "Commit end_lsn {end_lsn} precedes commit_lsn {commit_lsn}"
+          )));
+        }
         sink.commit(end_lsn).await?;
-        self.applied_lsn = self.applied_lsn.max(end_lsn).max(commit_lsn);
+        self.applied_lsn = self.applied_lsn.max(end_lsn);
       }
       PgOutputMsg::Origin { origin_lsn, name } => {
         self.last_origin = Some((origin_lsn, name.to_owned()));
@@ -305,6 +321,11 @@ impl InboundState {
         sink.delete(relation, &key).await?;
       }
       PgOutputMsg::Truncate { rel_id_li, opt, .. } => {
+        if opt & !(0x01 | 0x02) != 0 {
+          return Err(Error::Protocol(format!(
+            "unrecognized option bits {opt} in Truncate message"
+          )));
+        }
         if self.rel_filter.is_some() {
           let kept: Vec<u32> = rel_id_li
             .into_iter()
@@ -323,22 +344,30 @@ impl InboundState {
             "streaming segment started inside an open segment".into(),
           ));
         }
-        if first_seg == 0 {
-          // A continuation belongs to the transaction opened by the first
-          // segment; `StreamStop` only closes segments, not the transaction.
-          if self.active_stream_xid != Some(xid) {
-            return Err(Error::Protocol(
-              "streaming segment without a matching StreamStart".into(),
-            ));
+        match first_seg {
+          0 => {
+            // A continuation belongs to the transaction opened by the first
+            // segment; `StreamStop` only closes segments, not the transaction.
+            if self.active_stream_xid != Some(xid) {
+              return Err(Error::Protocol(
+                "streaming segment without a matching StreamStart".into(),
+              ));
+            }
           }
-        } else {
-          if self.active_stream_xid.is_some() {
-            return Err(Error::Protocol(
-              "interleaved streaming transactions are not supported".into(),
-            ));
+          1 => {
+            if self.active_stream_xid.is_some() {
+              return Err(Error::Protocol(
+                "interleaved streaming transactions are not supported".into(),
+              ));
+            }
+            self.active_stream_xid = Some(xid);
+            sink.begin(txn_source).await?;
           }
-          self.active_stream_xid = Some(xid);
-          sink.begin(txn_source).await?;
+          _ => {
+            return Err(Error::Protocol(format!(
+              "invalid StreamStart first_seg flag {first_seg}"
+            )));
+          }
         }
         self.in_segment = true;
       }
@@ -373,19 +402,30 @@ impl InboundState {
       }
       PgOutputMsg::StreamCommit {
         xid,
+        flag,
         commit_lsn,
         end_lsn,
         ..
       } => {
+        if flag != 0 {
+          return Err(Error::Protocol(format!(
+            "unrecognized flags {flag} in StreamCommit message"
+          )));
+        }
         if self.active_stream_xid != Some(xid) {
           return Err(Error::Protocol(format!(
             "streaming commit for inactive transaction {xid}"
           )));
         }
+        if end_lsn < commit_lsn {
+          return Err(Error::Protocol(format!(
+            "StreamCommit end_lsn {end_lsn} precedes commit_lsn {commit_lsn}"
+          )));
+        }
         self.active_stream_xid = None;
         self.in_segment = false;
         sink.commit(end_lsn).await?;
-        self.applied_lsn = self.applied_lsn.max(end_lsn).max(commit_lsn);
+        self.applied_lsn = self.applied_lsn.max(end_lsn);
       }
       // Two-phase prepared messages are not negotiated on this stream.
       PgOutputMsg::BeginPrepare { .. } => return Err(unnegotiated_prepared("BeginPrepare")),

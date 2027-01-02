@@ -397,7 +397,7 @@ pub fn encode_datum_typed_tz(
 }
 
 /// Whether a packed array element may stand in for a declared element type.
-pub(crate) fn array_elem_compatible(expected: SqlType, actual: SqlType) -> bool {
+pub fn array_elem_compatible(expected: SqlType, actual: SqlType) -> bool {
   fn text_like(ty: SqlType) -> bool {
     matches!(
       ty,

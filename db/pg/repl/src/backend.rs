@@ -15,7 +15,10 @@ use anydb_catalog::{TableMeta, table_id_of};
 use anydb_cdc::CdcChange;
 use anydb_tuple::{ID_LEN, PREFIX_LEN, ROW_TAG};
 
-use crate::error::{Error, Result};
+use crate::{
+  error::{Error, Result},
+  slot::{SlotState, service_id},
+};
 
 /// One metadata change merged into the data stream order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,6 +296,49 @@ pub fn fresh_owner_id_from<T: AsRef<[u8]>, E>(
     }
   }
   Err(Error::CsprngUnavailable)
+}
+
+/// Number of attempts to clear an external GC safe point after CAS slot deletion.
+const SAFE_POINT_DELETE_ATTEMPTS: usize = 4;
+
+/// Atomically deletes a replication slot and its snapshot row behind a CAS guard,
+/// then clears its GC service safe point with bounded retries.
+pub(crate) async fn delete_slot_with_safe_point<B: ReplBackend>(
+  backend: &B,
+  cfg: &ReplConfig,
+  state: &SlotState,
+  slot_key_bytes: Vec<u8>,
+  expected_raw: Vec<u8>,
+) -> Result<bool> {
+  let snapshot = state.snapshot_key(cfg.org_id.get(), cfg.db_id.get());
+  let write_li = [
+    ReplWrite::Delete {
+      key: slot_key_bytes.clone(),
+    },
+    ReplWrite::Delete { key: snapshot },
+  ];
+  let guard_li = [(slot_key_bytes, Some(expected_raw))];
+  if !backend.write_atomic(&guard_li, &write_li).await? {
+    return Ok(false);
+  }
+  let service = service_id(
+    backend.keyspace_id(),
+    cfg.org_id.get(),
+    cfg.db_id.get(),
+    state.slot_id,
+    state.creation_gen,
+  );
+  let mut last_err = None;
+  for _ in 0..SAFE_POINT_DELETE_ATTEMPTS {
+    match backend.delete_service_safe_point(&service).await {
+      Ok(()) => return Ok(true),
+      Err(err) => last_err = Some(err),
+    }
+  }
+  match last_err {
+    Some(err) => Err(err),
+    None => Ok(true),
+  }
 }
 
 /// Whether a table descriptor belongs to the configured session scope.

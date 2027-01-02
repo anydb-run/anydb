@@ -28,6 +28,7 @@ struct MockState {
   pending_delete_li: Vec<String>,
   hold_delete: bool,
   atomic_fail: bool,
+  pub_name_li: Vec<String>,
   tso: u64,
 }
 
@@ -193,6 +194,11 @@ impl ReplBackend for MockBackend {
 
   async fn publication_oid_li(&self, _name_li: &[String]) -> Result<Option<Vec<u32>>> {
     Ok(None)
+  }
+
+  async fn set_publication_name_li(&mut self, name_li: &[String]) -> Result<()> {
+    self.inner.borrow_mut().pub_name_li = name_li.to_vec();
+    Ok(())
   }
 }
 
@@ -651,6 +657,48 @@ fn repl_service_refuses_slot_claim_when_csprng_fails() {
     assert_eq!(
       backend.stored(&pre_key).as_deref(),
       Some(pre_raw.as_slice())
+    );
+  }));
+}
+
+#[test]
+fn gv6_29_failed_start_replication_does_not_overwrite_pub_name_li() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  backend.set_tso(1_000);
+  backend.inner.borrow_mut().pub_name_li = vec![String::from("kept_pub")];
+  let mut service = PgReplService::new(backend.clone(), config());
+  let sess = session(true);
+  let abort = AbortSource::new().token();
+
+  runtime.block_on(Box::pin(async {
+    // Missing slot / invalid protocol version both reject before changing backend pub_name_li.
+    let _ = service
+      .handle_command(
+        &sess,
+        "START_REPLICATION SLOT missing_slot LOGICAL 0/0 (proto_version '4', publication_names 'attacker_pub')",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect_err("missing slot must fail");
+    assert_eq!(
+      backend.inner.borrow().pub_name_li,
+      vec![String::from("kept_pub")]
+    );
+
+    let _ = service
+      .handle_command(
+        &sess,
+        "START_REPLICATION SLOT existing_slot LOGICAL 0/0 (proto_version '1', streaming 'on', publication_names 'attacker_pub')",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect_err("v1 + streaming must fail");
+    assert_eq!(
+      backend.inner.borrow().pub_name_li,
+      vec![String::from("kept_pub")]
     );
   }));
 }

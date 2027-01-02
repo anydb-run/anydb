@@ -5,7 +5,8 @@ use core::future::Future;
 use anydb_base::{Oid, OidMap, OwnedDatum};
 use anydb_pg_proto::{
   BeMessage, COLUMN_FLAG_PART_OF_KEY, DecodeBuf, DynamicOidMap, PgOutputColumn, TupleData,
-  TupleValue, buf::Reader, decode_pg_array_binary_with, decode_pg_array_text,
+  TupleValue, array_elem_compatible, buf::Reader, decode_pg_array_binary_with,
+  decode_pg_array_text,
 };
 use anydb_spi_type::SqlType;
 use pg_copy_wire::{TextCopyDecoder, TextCopyOpt, TextRowBuf};
@@ -374,13 +375,22 @@ pub fn decode_inbound_row(
         decode_pg_array_binary_with(raw, |elem_oid| {
           oid_map
             .resolve(elem_oid)
-            .or(col.elem_type)
             .or_else(|| OidMap::from_oid(Oid(elem_oid)))
         })
       } else {
         decode_pg_array_text(elem_ty, raw)
       }
       .map_err(|err| Error::Protocol(err.to_string()))?;
+      let decoded_elem = arr.as_ref().elem_type();
+      if !array_elem_compatible(elem_ty, decoded_elem) {
+        return Err(Error::Protocol(format!(
+          "array element type {} does not match expected {} for column {}.{}",
+          decoded_elem.name(),
+          elem_ty.name(),
+          relation.relname,
+          col.name
+        )));
+      }
       OwnedDatum::Array(arr)
     } else {
       let decoded = if is_bin {
