@@ -17,7 +17,7 @@ use crate::{
   error::S3Result,
   meta::{
     FenceSet, ObjStatDelta, ObjectExtraMeta, ObjectVersionMeta, OrphanBlob, S3Store,
-    StoredVersionId, version_list_key, version_meta_key,
+    StoredVersionId, internal_err, version_list_key, version_meta_key,
   },
   object_version::enforce_delete_lock,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
@@ -97,7 +97,7 @@ impl<
     };
     let cur: ObjectCurrentRecord = icode::decode(&raw).map_err(|_| dec_cur_err())?;
     if (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) == 0 {
-      return Err(super::internal_err(
+      return Err(internal_err(
         "ObjectCurrentRecord missing inline ObjectExtraMeta flag",
       ));
     }

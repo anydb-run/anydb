@@ -25,7 +25,7 @@ use crate::{
     FenceSet, GatewayTxnSink, ObjStatDelta, ObjectActionsReq, ObjectExtraMeta, ObjectVersionMeta,
     OrphanBlob, PartManifest, S3Store, StoredVersionId, VersionListEntry,
     bucket_lifecycle_lock_key, eval_auth_decision, format_version_id, format_version_id_for,
-    version_list_key, version_meta_key,
+    internal_err, version_list_key, version_meta_key,
   },
   object::{build_event_payload, validate_object_key},
   object_version::enforce_delete_lock,
