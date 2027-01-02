@@ -167,12 +167,23 @@ where
       }
     }
 
-    if ((ok_cnt >= needed && is_durable(&confirmed_slots)) || !initial_possible) && timer_ready {
-      let timed_out = if tail_window.is_zero() {
+    let quorum_met = ok_cnt >= needed && is_durable(&confirmed_slots);
+    let effective_window = if quorum_met {
+      Some(tail_window)
+    } else if !initial_possible && !tail_window.is_zero() {
+      // Bound hung drives when quorum is impossible, while giving fast RPCs ample room under load.
+      Some(tail_window.max(Duration::from_millis(150)))
+    } else {
+      None
+    };
+    if let Some(window) = effective_window
+      && timer_ready
+    {
+      let timed_out = if window.is_zero() {
         true
       } else {
         if tail_sleep.as_mut().as_pin_mut().is_none() {
-          tail_sleep.as_mut().set(Some(sleep(tail_window)));
+          tail_sleep.as_mut().set(Some(sleep(window)));
         }
         tail_sleep
           .as_mut()

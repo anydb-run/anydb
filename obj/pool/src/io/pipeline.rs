@@ -162,9 +162,9 @@ where
   Ok(())
 }
 
-/// Polls `pull_fut` while simultaneously advancing already-submitted chunk writes in `active`.
+/// Polls `make_pull` while simultaneously advancing already-submitted chunk writes in `active`.
 pub(crate) async fn pull_while_driving<PullFut, WriteFut>(
-  pull_fut: PullFut,
+  mut make_pull: impl FnMut() -> PullFut,
   active: &mut Vec<ChunkSlot<WriteFut>>,
   results: &mut [Option<ChunkWriteOut>],
 ) -> Result<Option<Vec<u8>>, (ObjErr, bool)>
@@ -172,20 +172,26 @@ where
   PullFut: Future<Output = ObjResult<Option<Vec<u8>>>>,
   WriteFut: Future<Output = Result<ChunkWriteOut, (PoolErr, bool)>>,
 {
-  let mut pull_fut = pin!(pull_fut);
+  let mut pull_fut = pin!(None::<PullFut>);
   poll_fn(|cx| {
     if let Err((err, abandoned)) = poll_active_chunk_slots(active, results, cx) {
       return Poll::Ready(Err((ObjErr::from(err), abandoned)));
     }
-    match pull_fut.as_mut().poll(cx) {
-      Poll::Ready(Ok(piece)) => Poll::Ready(Ok(piece)),
-      Poll::Ready(Err(err)) => {
-        let had_active = !active.is_empty();
-        active.clear();
-        Poll::Ready(Err((err, had_active)))
-      }
-      Poll::Pending => Poll::Pending,
+    if pull_fut.is_none() {
+      pull_fut.as_mut().set(Some(make_pull()));
     }
+    if let Some(fut) = pull_fut.as_mut().as_pin_mut() {
+      match fut.poll(cx) {
+        Poll::Ready(Ok(piece)) => return Poll::Ready(Ok(piece)),
+        Poll::Ready(Err(err)) => {
+          let had_active = !active.is_empty();
+          active.clear();
+          return Poll::Ready(Err((err, had_active)));
+        }
+        Poll::Pending => {}
+      }
+    }
+    Poll::Pending
   })
   .await
 }

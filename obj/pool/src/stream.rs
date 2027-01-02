@@ -133,7 +133,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> ObjStreamStor
         let piece_opt = if in_flight.is_empty() {
           next_chunk().await?
         } else {
-          match pull_while_driving(next_chunk(), &mut in_flight, &mut chunk_outs).await {
+          match pull_while_driving(&mut next_chunk, &mut in_flight, &mut chunk_outs).await {
             Ok(piece) => piece,
             Err((err, abandoned)) => {
               any_abandoned_inflight |= abandoned;

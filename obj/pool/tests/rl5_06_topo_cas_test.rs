@@ -309,7 +309,20 @@ async fn rl5_06_cas_head_prevents_stale_regression_and_recovers_lag_over_8_gens(
   .unwrap();
   assert_eq!(cluster_lag.generation(), 15);
 
-  // Transition via stale in-memory node (gen=5) must fetch persisted gen=15 and commit gen=16 cleanly.
+  // Stale in-memory node (gen=5) must reject direct mutation with StaleTicket until synced (GV6_02),
+  // then sync to persisted gen=15 and commit gen=16 cleanly.
+  assert!(matches!(
+    cluster_a.drain_pool_persisted(PoolId(1)).await,
+    Err(PoolErr::StaleTicket)
+  ));
+  cluster_a
+    .sync_persisted_topo(|desc| {
+      let id = desc.pool_id.0;
+      async move { Ok(make_pool(id, 0, &format!("p{id}"), profile)) }
+    })
+    .await
+    .unwrap();
+  assert_eq!(cluster_a.generation(), 15);
   assert_eq!(cluster_a.drain_pool_persisted(PoolId(1)).await.unwrap(), 16);
   let cluster_drained = PoolCluster::open(
     meta,

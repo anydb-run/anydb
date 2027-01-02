@@ -43,10 +43,12 @@ type RawDriveRow<B> = (Box<str>, bool, B);
 pub(crate) struct ActivePool<B> {
   pub(crate) pool_id: PoolId,
   pub(crate) weight: u32,
+  pub(crate) swrr_weight: i128,
   pub(crate) state: PoolState,
   pub(crate) tier: Box<str>,
   pub(crate) codec: PoolCodec,
   pub(crate) set_li: Vec<ErasureSetCfg<B>>,
+  pub(crate) set_swrr_weights: Vec<i128>,
   pub(crate) set_idx_map: HashMap<SetId, usize>,
 }
 
@@ -80,7 +82,6 @@ pub(crate) struct ClusterState<B, M> {
   pub(crate) read_cost_map: HashMap<Box<str>, ShardReadCost>,
   pub(crate) drive_cap_map: HashMap<Box<str>, (u64, u64)>,
   pub(crate) codec: RefCell<Option<LocalTierCodec>>,
-  pub(crate) write_cursor: u64,
   pub(crate) gc_cursor: Option<ListCursor>,
   pub(crate) gc_seen_at: GcSeenTable,
   pub(crate) pinned_extents: Rc<RefCell<ExtentPinTable>>,
@@ -140,7 +141,6 @@ impl<B, M> PoolCluster<B, M> {
         read_cost_map: HashMap::new(),
         drive_cap_map: HashMap::new(),
         codec: RefCell::new(None),
-        write_cursor: 0,
         gc_cursor: None,
         gc_seen_at: GcSeenTable::new(),
         pinned_extents: Rc::new(RefCell::new(ExtentPinTable::default())),
@@ -523,13 +523,16 @@ fn attach_pool<B, M>(
   let pool_idx = state.pool_li.len();
   state.pool_idx_map.insert(cfg.pool_id, pool_idx);
   state.identity_cache = None;
+  let set_swrr_weights = vec![0_i128; cfg.set_li.len()];
   state.pool_li.push(ActivePool {
     pool_id: cfg.pool_id,
     weight: cfg.weight,
+    swrr_weight: 0,
     state: pool_state,
     tier: cfg.tier,
     codec,
     set_li: cfg.set_li,
+    set_swrr_weights,
     set_idx_map,
   });
   Ok(())

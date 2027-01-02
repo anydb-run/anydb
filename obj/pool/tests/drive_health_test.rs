@@ -5,7 +5,10 @@ mod health;
 
 use std::time::{Duration, Instant};
 
-use health::{DriveHealth, DriveHealthTracker, HealthCfg};
+use anydb_spi_obj::ObjErr;
+use health::{
+  DriveHealth, DriveHealthTracker, DriveRecoveryClass, HealthCfg, ShardReadCost, ShardReadRepair,
+};
 
 #[test]
 fn circuit_open_respects_cooldown_and_resets_counters() {
@@ -76,4 +79,31 @@ fn corrupt_slow_and_ok_transitions_recover_cleanly() {
     lat_tracker.p95_ns(),
     Some(Duration::from_millis(20).as_nanos() as u64)
   );
+
+  // Verify ShardReadCost ordering, ShardReadRepair sticky tracking, and recovery duration tiers.
+  assert!(ShardReadCost::Local.rank() < ShardReadCost::SameNode.rank());
+  assert!(ShardReadCost::SameNode.rank() < ShardReadCost::Unknown.rank());
+  assert!(ShardReadCost::Unknown.rank() < ShardReadCost::Remote.rank());
+
+  let repair = ShardReadRepair::default();
+  assert!(!repair.needed(true));
+  repair.observe_err(&ObjErr::NotFound);
+  assert!(repair.needed(true));
+  assert!(!repair.needed(false));
+  repair.observe_err(&ObjErr::Corrupt {
+    expected: 1,
+    actual: 2,
+  });
+  assert!(repair.needed(false));
+
+  for (offline_dur, want) in [
+    (Duration::from_secs(10), DriveRecoveryClass::Short),
+    (Duration::from_secs(120), DriveRecoveryClass::Medium),
+    (Duration::from_secs(900), DriveRecoveryClass::Long),
+  ] {
+    let mut rec = DriveHealthTracker::default();
+    rec.mark_circuit_open(t0);
+    assert!(!rec.should_skip(t0 + offline_dur, &cfg));
+    assert_eq!(rec.last_recovery_class(), Some(want));
+  }
 }

@@ -414,13 +414,17 @@ fn gv6_77_multinode_mrf_resync_and_batched_reload() -> TestResult {
     }
     assert_eq!(node_a.repair_mrf_cnt(), 1);
 
-    // Reloading persisted repair markers on restart uses batched `read_page`, zero per-key `get`.
+    // PoolCluster::open already reloaded persisted repair markers via batched `read_page`.
     let reopened = PoolCluster::open(
       meta.clone(),
       ClusterCfg::default(),
       vec![make_4p2_pool(1, "gv6-77", &drives, 100)?],
     )
     .await?;
+    assert_eq!(reopened.pending_repair_cnt(), 1);
+    assert_eq!(reopened.drain_repair_keys(16), vec![k3.clone()]);
+
+    // Reloading persisted repair markers on restart uses batched `read_page`, zero per-key `get`.
     meta.get_cnt.set(0);
     let loaded = reopened.load_persisted_repair_queue().await?;
     assert_eq!(loaded, 1);

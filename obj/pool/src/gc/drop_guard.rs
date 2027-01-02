@@ -102,6 +102,14 @@ impl DropGcQueue {
     self.items.pop_front()
   }
 
+  fn take_matching(&mut self, key: &str, version: u64) -> Option<PersistedGcHandoff> {
+    let pos = self
+      .items
+      .iter()
+      .position(|item| item.key == key && item.version == version)?;
+    self.items.remove(pos)
+  }
+
   /// Restores an in-flight handoff at the front without dropping it on retry or cancel.
   fn requeue_front(&mut self, handoff: PersistedGcHandoff) {
     if handoff.chunk_cnt == 0 {
@@ -390,5 +398,37 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       flushed += 1;
     }
     Ok(flushed)
+  }
+
+  /// Promotes a specific `(key, version)` entry from `drop_gc_queue` to `sys/pool/gc/` (falling
+  /// back to `sys/pool/handoff/`), restoring it into the queue on failure or cancel.
+  pub(crate) async fn flush_drop_gc_entry(&self, key: &ObjKey, version: u64) -> PoolResult<()> {
+    let (queue, key_locks) = {
+      let st = self.state.borrow();
+      (Rc::clone(&st.drop_gc_queue), st.key_locks.clone())
+    };
+    let Some(handoff) = queue.borrow_mut().take_matching(key.as_str(), version) else {
+      return Ok(());
+    };
+    if handoff.chunk_cnt == 0 {
+      return Ok(());
+    }
+    let mut guard = FlushGuard {
+      queue,
+      item: Some(handoff),
+    };
+    let key_slot = key_locks.slot(Rc::<str>::from(key.as_str()));
+    let (_key_guard, _) = key_slot.lock().await;
+    let Some(ref req_handoff) = guard.item else {
+      return Ok(());
+    };
+    if let Err(enqueue_err) = self.enqueue_gc_intent(req_handoff.as_gc_req(key)).await {
+      self
+        .persist_gc_handoff(key, req_handoff)
+        .await
+        .map_err(|_| enqueue_err)?;
+    }
+    guard.item = None;
+    Ok(())
   }
 }

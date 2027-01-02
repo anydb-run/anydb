@@ -337,38 +337,36 @@ fn witness_missing_or_bitflipped_after_commits_fails_closed() {
     drop(store);
 
     let cat = catalog_dir(&dir.0);
-    let wit0 = cat.join("catalog.wit.0");
-    let wit1 = cat.join("catalog.wit.1");
-    let wit0_bytes = fs::read(&wit0).unwrap();
-    let wit1_bytes = fs::read(&wit1).unwrap();
+    let (wit0, wit1) = (cat.join("catalog.wit.0"), cat.join("catalog.wit.1"));
+    let (wit0_bytes, wit1_bytes) = (fs::read(&wit0).unwrap(), fs::read(&wit1).unwrap());
 
     fs::remove_file(&wit0).unwrap();
     fs::remove_file(&wit1).unwrap();
-    let err = DiskObjStore::open(cfg.clone()).await.err();
-    assert!(
-      matches!(err, Some(ObjErr::Backend(ref msg)) if msg.contains("catalog witness missing")),
-      "missing witnesses must fail closed, got {err:?}"
-    );
+    let e = DiskObjStore::open(cfg.clone()).await.err();
+    assert!(matches!(e, Some(ObjErr::Backend(ref m)) if m.contains("catalog witness missing")));
 
     // A single missing slot with a high sequence number must also fail closed.
     fs::write(&wit0, &wit0_bytes).unwrap();
     fs::write(&wit1, &wit1_bytes).unwrap();
     fs::remove_file(&wit0).unwrap();
-    let err = DiskObjStore::open(cfg.clone()).await.err();
-    assert!(
-      matches!(err, Some(ObjErr::Backend(ref msg)) if msg.contains("slot missing")),
-      "missing redundant witness slot must fail closed, got {err:?}"
-    );
+    let e = DiskObjStore::open(cfg.clone()).await.err();
+    assert!(matches!(e, Some(ObjErr::Backend(ref m)) if m.contains("slot missing")));
 
-    // A bit-flipped witness byte must be rejected as corrupt.
-    let mut bad = wit0_bytes.clone();
-    bad[0] ^= 0x5a;
-    fs::write(&wit0, &bad).unwrap();
-    let err = DiskObjStore::open(cfg.clone()).await.err();
-    assert!(
-      matches!(err, Some(ObjErr::Corrupt { .. })),
-      "bit-flipped witness must fail with Corrupt, got {err:?}"
-    );
+    // Single-slot bit-flip recovers via intact partner (GV6_01); missing/corrupt partner fails closed.
+    let (mut bad0, mut bad1) = (wit0_bytes, wit1_bytes);
+    bad0[0] ^= 0x5a;
+    bad1[0] ^= 0x5a;
+    fs::write(&wit0, &bad0).unwrap();
+    let recovered = DiskObjStore::open(cfg.clone()).await.unwrap();
+    assert_eq!(recovered.get(&key).await.unwrap().data, b"durable-value");
+    drop(recovered);
+
+    fs::remove_file(&wit1).unwrap();
+    let e = DiskObjStore::open(cfg.clone()).await.err();
+    assert!(matches!(e, Some(ObjErr::Corrupt { .. })), "{e:?}");
+    fs::write(&wit1, &bad1).unwrap();
+    let e = DiskObjStore::open(cfg.clone()).await.err();
+    assert!(matches!(e, Some(ObjErr::Corrupt { .. })), "{e:?}");
   }));
 }
 

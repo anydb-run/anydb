@@ -60,10 +60,6 @@ fn raw_absent() -> PutCond {
   PutCond::if_absent().with_codec(CodecKind::Raw)
 }
 
-fn raw_over() -> PutCond {
-  PutCond::overwrite().with_codec(CodecKind::Raw)
-}
-
 #[derive(Clone)]
 struct TrackingVol {
   inner: MemVolStore,
@@ -98,7 +94,7 @@ impl VolStore for TrackingVol {
     let threshold = self.gate_until.get();
     if threshold > 0 {
       poll_fn(|cx| {
-        if self.inflight_reads.get() >= threshold {
+        if self.gate_until.get() == 0 || self.inflight_reads.get() >= threshold {
           self.gate_until.set(0);
           Poll::Ready(())
         } else {
@@ -184,12 +180,13 @@ fn gv6_01_witness_atomic_publish_and_single_slot_recovery() -> TestResult {
 #[test]
 fn gv6_48_zero_rtt_head_and_single_rtt_concurrent_bitrot_read() -> TestResult {
   let dir = CleanDir(temp_root("head-rtt"));
-  let cap = SUPERBLOCK_GUARD_SIZE as u64 + 6 * SEG_BYTES;
+  let seg_bytes = 256 * 1024;
+  let cap = SUPERBLOCK_GUARD_SIZE as u64 + 6 * seg_bytes;
   let vol = TrackingVol::new(cap)?;
   let cfg = test_cfg(dir.0.clone(), SyncPolicy::Buffered);
 
   Runtime::new()?.block_on(Box::pin(async {
-    let store = DiskObjStore::open_with_vol_and_seg(cfg, vol.clone(), SEG_BYTES).await?;
+    let store = DiskObjStore::open_with_vol_and_seg(cfg, vol.clone(), seg_bytes).await?;
     let key = ObjKey::parse("gv6_48/obj")?;
     let payload: Vec<u8> = (0..12 * 1024).map(|i| ((i * 7 + 3) & 0xff) as u8).collect();
     let put_meta = store.put(&key, &payload, raw_absent()).await?;
@@ -212,9 +209,9 @@ fn gv6_48_zero_rtt_head_and_single_rtt_concurrent_bitrot_read() -> TestResult {
     assert!(vol.read_cnt.get() >= 1);
     assert_eq!(verified.size_byte, payload.len() as u64);
 
-    // Multi-block raw payload (> 64 KiB) issues concurrent hdr_and_key + data + crc reads in 1 RTT.
+    // Multi-block raw payload (> 128 KiB) issues concurrent hdr_and_key + data + crc reads in 1 RTT.
     let bitrot_key = ObjKey::parse("gv6_48/bitrot")?;
-    let bitrot_payload: Vec<u8> = (0..80 * 1024)
+    let bitrot_payload: Vec<u8> = (0..144 * 1024)
       .map(|i| ((i * 13 + 5) & 0xff) as u8)
       .collect();
     store

@@ -542,6 +542,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     if let Some(staged) = staged {
       let obsolete = staged.must_obsolete;
       self.release_staged_orphan(key, staged, obsolete).await;
+    } else {
+      self.flush_drop_gc_entry(key, dst_version).await?;
     }
     Ok(())
   }

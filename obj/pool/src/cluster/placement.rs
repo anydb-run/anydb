@@ -88,28 +88,25 @@ impl<B, M> ClusterState<B, M> {
       return None;
     }
     let mut scores = Vec::with_capacity(set_cnt);
-    let mut total_score = 0_u64;
+    let mut total_score = 0_i128;
     for set_idx in 0..set_cnt {
-      let s = self.score_erasure_set(pool_idx, set_idx, now);
+      let s = i128::from(self.score_erasure_set(pool_idx, set_idx, now).max(1));
       scores.push(s);
-      total_score = total_score.saturating_add(s);
+      total_score += s;
     }
-    if total_score == 0 {
-      let idx = (self.write_cursor as usize) % set_cnt;
-      self.write_cursor = self.write_cursor.wrapping_add(1);
-      return Some((idx, self.pool_li[pool_idx].set_li[idx].set_id));
-    }
-    let pick = self.write_cursor % total_score;
-    self.write_cursor = self.write_cursor.wrapping_add(1);
-    let mut acc = 0_u64;
-    for (idx, score) in scores.into_iter().enumerate() {
-      acc = acc.saturating_add(score);
-      if pick < acc {
-        return Some((idx, self.pool_li[pool_idx].set_li[idx].set_id));
+    let pool = &mut self.pool_li[pool_idx];
+    let mut best_idx = 0_usize;
+    let mut best_cur = i128::MIN;
+    for (idx, &w) in scores.iter().enumerate() {
+      let slot = &mut pool.set_swrr_weights[idx];
+      *slot = (*slot).clamp(-total_score, total_score).saturating_add(w);
+      if *slot > best_cur {
+        best_cur = *slot;
+        best_idx = idx;
       }
     }
-    let last = set_cnt - 1;
-    Some((last, self.pool_li[pool_idx].set_li[last].set_id))
+    pool.set_swrr_weights[best_idx] -= total_score;
+    Some((best_idx, pool.set_li[best_idx].set_id))
   }
 
   fn score_pool(&self, pool_idx: usize, now: Instant) -> u64 {
@@ -167,17 +164,20 @@ impl<B, M> PoolCluster<B, M> {
       };
     }
 
-    let pick = state.write_cursor % total_weight;
-    state.write_cursor = state.write_cursor.wrapping_add(1);
-    let mut acc = 0_u64;
+    let total_i128 = i128::from(total_weight);
     let mut chosen_pool_idx = cands[0].0;
-    for (idx, w) in cands {
-      acc = acc.saturating_add(w);
-      if pick < acc {
+    let mut best_cur = i128::MIN;
+    for &(idx, w) in &cands {
+      let slot = &mut state.pool_li[idx].swrr_weight;
+      *slot = (*slot)
+        .clamp(-total_i128, total_i128)
+        .saturating_add(i128::from(w));
+      if *slot > best_cur {
+        best_cur = *slot;
         chosen_pool_idx = idx;
-        break;
       }
     }
+    state.pool_li[chosen_pool_idx].swrr_weight -= total_i128;
     let (set_idx, set_id) = state
       .pick_weighted_set_idx(chosen_pool_idx, now)
       .ok_or(PoolErr::EmptyConfig)?;
@@ -245,17 +245,20 @@ impl<B, M> PoolCluster<B, M> {
     if total_weight == 0 {
       return Err(PoolErr::NoWritablePool);
     }
-    let pick = st.write_cursor % total_weight;
-    st.write_cursor = st.write_cursor.wrapping_add(1);
-    let mut acc = 0_u64;
+    let total_i128 = i128::from(total_weight);
     let mut chosen_idx = cands[0].0;
-    for (idx, w) in cands {
-      acc = acc.saturating_add(w);
-      if pick < acc {
+    let mut best_cur = i128::MIN;
+    for &(idx, w) in &cands {
+      let slot = &mut st.pool_li[idx].swrr_weight;
+      *slot = (*slot)
+        .clamp(-total_i128, total_i128)
+        .saturating_add(i128::from(w));
+      if *slot > best_cur {
+        best_cur = *slot;
         chosen_idx = idx;
-        break;
       }
     }
+    st.pool_li[chosen_idx].swrr_weight -= total_i128;
     let (set_idx, set_id) = st
       .pick_weighted_set_idx(chosen_idx, now)
       .ok_or(PoolErr::EmptyConfig)?;

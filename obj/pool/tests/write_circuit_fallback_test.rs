@@ -157,16 +157,29 @@ async fn put_probes_online_circuit_open_drives_when_remaining_below_quorum() {
     payload4.len() as u64
   );
 
-  // Once latency normalizes, probing restores CircuitOpen drives back to Healthy.
+  // Once latency normalizes, CircuitOpen moves to Returning and graduates to Healthy after 3 fast probes.
   for d in &drives[2..] {
     d.put_delay_ms.set(0);
   }
-  let key5 = ObjKey::parse("wcf/recover").unwrap();
+  let key5 = ObjKey::parse("wcf/recover-1").unwrap();
   let payload5 = vec![0x55_u8; 1024];
   cluster
     .put_ec(&key5, &payload5, PutCond::if_absent())
     .await
     .unwrap();
+  for idx in 2..6 {
+    assert_eq!(
+      cluster.drive_health(&format!("wcf-d{idx}")),
+      DriveHealth::Returning
+    );
+  }
+  for step in 2..=3_u32 {
+    let key_step = ObjKey::parse(&format!("wcf/recover-{step}")).unwrap();
+    cluster
+      .put_ec(&key_step, &payload5, PutCond::if_absent())
+      .await
+      .unwrap();
+  }
   for idx in 0..6 {
     assert_eq!(
       cluster.drive_health(&format!("wcf-d{idx}")),
