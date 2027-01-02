@@ -10,7 +10,7 @@ use anydb_spi_type::TenantId;
 use crate::{
   error::{Error, Result},
   folder::ensure_target_folder_in_txn,
-  key::{attachment_object_key, blob_ref, raw_object_key},
+  key::{MailBlobCoord, attachment_object_key, coord_blob_ref, raw_object_key},
   mailbox::OutboxReq,
   model::{
     AccountRecord, AccountRecordKey, AttachmentInput, AttachmentRecord, DIRECTION_INBOUND,
@@ -112,9 +112,12 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         .await
         .map_err(Error::from)?;
       publish.written_raw = true;
-      let raw_blob_ref = blob_ref(
+      let raw_blob_ref = coord_blob_ref(
         input.bucket_resource_id,
-        &raw_key_text,
+        MailBlobCoord::Raw {
+          account_id,
+          message_id,
+        },
         input.raw_eml,
         placement_for_size(input.raw_eml.len()),
       );
@@ -130,9 +133,13 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
           .await
           .map_err(Error::from)?;
         publish.written_att_cnt = part_idx.saturating_add(1);
-        let b_ref = blob_ref(
+        let b_ref = coord_blob_ref(
           input.bucket_resource_id,
-          &key_text,
+          MailBlobCoord::Part {
+            account_id,
+            message_id,
+            part_idx,
+          },
           attachment.data,
           placement_for_size(attachment.data.len()),
         );
@@ -413,9 +420,12 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         .await
         .map_err(Error::from)?;
       publish.written_raw = true;
-      let raw_blob_ref = blob_ref(
+      let raw_blob_ref = coord_blob_ref(
         req.bucket_resource_id,
-        &raw_key_text,
+        MailBlobCoord::Raw {
+          account_id,
+          message_id,
+        },
         req.raw_eml,
         placement_for_size(req.raw_eml.len()),
       );

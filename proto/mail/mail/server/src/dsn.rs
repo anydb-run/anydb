@@ -4,8 +4,8 @@ use core::fmt::Write as _;
 
 use anydb_mail_core::{
   Error as MailCoreErr, ForwardDestBounceReq, InboundMessageInput, MAX_MAIL_HOP_DEPTH,
-  MailAllocCategory, MailPlane, OutboxRecord, OutboxReq, SUPPRESS_HARD_BOUNCE,
-  SuppressRecipientReq, blob_ref, forward_object_key, placement_for_size,
+  MailAllocCategory, MailBlobCoord, MailPlane, OutboxRecord, OutboxReq, SUPPRESS_HARD_BOUNCE,
+  SuppressRecipientReq, coord_blob_ref, forward_object_key, placement_for_size,
 };
 use anydb_mail_route::{BounceAction, BounceClass, classify_bounce};
 use anydb_spi_kv::KvStore;
@@ -355,9 +355,9 @@ pub async fn process_outbox_failure<S: KvStore + Clone, O: ObjStore>(
     .obj()
     .put(&canon_key, &dsn_raw, PutCond::if_absent())
     .await?;
-  let canon_blob_ref = blob_ref(
+  let canon_blob_ref = coord_blob_ref(
     req.bucket_resource_id,
-    &canon_key_text,
+    MailBlobCoord::Forward { outbox_id },
     &dsn_raw,
     placement_for_size(dsn_raw.len()),
   );

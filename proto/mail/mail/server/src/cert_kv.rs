@@ -18,7 +18,6 @@ use crate::error::{Error, Result};
 /// `anydb_spi_tenant::sys_table_id::TLS_CERT_STORE`).
 pub const TLS_CERT_STORE_TABLE_ID: TableId = sys_table_id::TLS_CERT_STORE;
 
-const TLS_CERT_AAD_PREFIX: &[u8] = b"anydb/tls-cert/v1\0";
 const TLS_CERT_INDEX_TAG: u8 = b't';
 
 static TLS_CERT_COLS: [ColSchema; 9] = [
@@ -95,16 +94,8 @@ pub fn tls_cert_aad(
   version: u64,
   enc_key_ver: u32,
 ) -> Result<Vec<u8>> {
-  let host_len = u16::try_from(host_norm.len())
-    .map_err(|_| Error::Config("tls_cert_store host_norm exceeds u16 length"))?;
-  let mut aad = Vec::with_capacity(TLS_CERT_AAD_PREFIX.len() + 8 + 4 + 8 + 2 + host_norm.len());
-  aad.extend_from_slice(TLS_CERT_AAD_PREFIX);
-  aad.extend_from_slice(&tenant_id.to_be_bytes());
-  aad.extend_from_slice(&enc_key_ver.to_be_bytes());
-  aad.extend_from_slice(&version.to_be_bytes());
-  aad.extend_from_slice(&host_len.to_be_bytes());
-  aad.extend_from_slice(host_norm.as_bytes());
-  Ok(aad)
+  anydb_rel_sys::tls_cert_aad(tenant_id, host_norm, version, enc_key_ver)
+    .map_err(|_| Error::Config("tls_cert_store host_norm exceeds u16 length"))
 }
 
 /// Computes a stable digest over `(cert_pem, key_pem)` for idempotent upsert checks.

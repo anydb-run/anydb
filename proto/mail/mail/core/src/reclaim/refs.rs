@@ -12,7 +12,7 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
   error::{Error, Result},
-  key::{forward_object_key, raw_object_key, worker_object_key},
+  key::MailBlobCoord,
   model::{
     OUTBOX_DELIVERED, OUTBOX_FAILED, OUTBOX_LEASED, OUTBOX_PENDING, ObjBlobRef, OutboxRecord,
   },
@@ -24,79 +24,83 @@ use crate::{
 };
 
 type MsgHashMap = HashMap<(u64, u64), Option<[u8; 32]>>;
-type BlobHashMap = HashMap<u64, Option<[u8; 32]>>;
+type CoordHashMap = HashMap<MailBlobCoord, Option<[u8; 32]>>;
 
 pub(crate) struct CandidateRefFilter {
   msg_set: HashSet<(u64, u64)>,
-  blob_hash_set: HashSet<u64>,
+  coord_set: HashSet<MailBlobCoord>,
 }
 
 impl CandidateRefFilter {
-  pub(crate) fn for_single(tenant_id: TenantId, account_id: u64, message_id: u64) -> Self {
+  pub(crate) fn for_single(_tenant_id: TenantId, account_id: u64, message_id: u64) -> Self {
     let mut msg_set = HashSet::with_capacity(1);
-    let mut blob_hash_set = HashSet::with_capacity(1);
+    let mut coord_set = HashSet::with_capacity(1);
     if message_id > 0 {
       msg_set.insert((account_id, message_id));
-      let raw_key = if account_id == 0 {
-        worker_object_key(tenant_id.get(), message_id)
+      let coord = if account_id == 0 {
+        MailBlobCoord::Worker { message_id }
       } else {
-        raw_object_key(tenant_id.get(), account_id, message_id)
+        MailBlobCoord::Raw {
+          account_id,
+          message_id,
+        }
       };
-      blob_hash_set.insert(ihash::hash64(raw_key.as_bytes()));
+      coord_set.insert(coord);
     }
-    Self {
-      msg_set,
-      blob_hash_set,
-    }
+    Self { msg_set, coord_set }
   }
 
   pub(crate) fn from_candidates(
-    tenant_id: TenantId,
+    _tenant_id: TenantId,
     candidate_li: &[(Vec<u8>, MailObjReclaimEntry, KeyVersion)],
   ) -> Self {
     let mut msg_set = HashSet::with_capacity(candidate_li.len());
-    let mut blob_hash_set = HashSet::with_capacity(candidate_li.len());
+    let mut coord_set = HashSet::with_capacity(candidate_li.len());
     for (_, entry, _) in candidate_li {
       if !entry.raw_pending {
         continue;
       }
-      let raw_key_text = match entry.body_kind {
-        RECLAIM_BODY_FORWARD => forward_object_key(tenant_id.get(), entry.message_id),
-        RECLAIM_BODY_WORKER => worker_object_key(tenant_id.get(), entry.message_id),
-        _ => raw_object_key(tenant_id.get(), entry.account_id, entry.message_id),
+      let coord = match entry.body_kind {
+        RECLAIM_BODY_FORWARD => MailBlobCoord::Forward {
+          outbox_id: entry.message_id,
+        },
+        RECLAIM_BODY_WORKER => MailBlobCoord::Worker {
+          message_id: entry.message_id,
+        },
+        _ => MailBlobCoord::Raw {
+          account_id: entry.account_id,
+          message_id: entry.message_id,
+        },
       };
-      blob_hash_set.insert(ihash::hash64(raw_key_text.as_bytes()));
+      coord_set.insert(coord);
       if matches!(entry.body_kind, RECLAIM_BODY_MAILBOX | RECLAIM_BODY_WORKER)
         && entry.message_id > 0
       {
         msg_set.insert((entry.account_id, entry.message_id));
       }
     }
-    Self {
-      msg_set,
-      blob_hash_set,
-    }
+    Self { msg_set, coord_set }
   }
 
   fn matches_msg(&self, account_id: u64, message_id: u64) -> bool {
     self.msg_set.contains(&(account_id, message_id))
   }
 
-  fn matches_blob(&self, obj_key_hash: u64) -> bool {
-    self.blob_hash_set.contains(&obj_key_hash)
+  fn matches_blob(&self, coord: MailBlobCoord) -> bool {
+    self.coord_set.contains(&coord)
   }
 }
 
 pub(crate) struct ActiveMailRefSet {
   msg_hash_map: MsgHashMap,
-  blob_hash_map: BlobHashMap,
+  coord_map: CoordHashMap,
 }
 
 impl ActiveMailRefSet {
   fn new() -> Self {
     Self {
       msg_hash_map: HashMap::new(),
-      blob_hash_map: HashMap::new(),
+      coord_map: HashMap::new(),
     }
   }
 
@@ -115,11 +119,11 @@ impl ActiveMailRefSet {
   }
 
   fn record_blob(&mut self, blob_ref: &ObjBlobRef) {
-    if blob_ref.obj_key_hash != 0 {
+    if blob_ref.coord != MailBlobCoord::None {
       let hash = (blob_ref.size_byte > 0).then_some(blob_ref.content_hash);
       self
-        .blob_hash_map
-        .entry(blob_ref.obj_key_hash)
+        .coord_map
+        .entry(blob_ref.coord)
         .and_modify(|cur| {
           if cur.is_none() {
             *cur = hash;
@@ -129,27 +133,38 @@ impl ActiveMailRefSet {
     }
   }
 
-  pub(crate) fn contains(&self, tenant_id: TenantId, account_id: u64, message_id: u64) -> bool {
+  pub(crate) fn contains(&self, account_id: u64, message_id: u64) -> bool {
     if self.msg_hash_map.contains_key(&(account_id, message_id)) {
       return true;
     }
-    let raw_key = if account_id == 0 {
-      worker_object_key(tenant_id.get(), message_id)
+    let coord = if account_id == 0 {
+      MailBlobCoord::Worker { message_id }
     } else {
-      raw_object_key(tenant_id.get(), account_id, message_id)
+      MailBlobCoord::Raw {
+        account_id,
+        message_id,
+      }
     };
-    self.contains_key(&raw_key)
+    self.contains_coord(coord)
   }
 
-  pub(crate) fn contains_key(&self, object_key: &str) -> bool {
-    self
-      .blob_hash_map
-      .contains_key(&ihash::hash64(object_key.as_bytes()))
+  pub(crate) fn contains_entry(&self, body_kind: u8, account_id: u64, message_id: u64) -> bool {
+    match body_kind {
+      RECLAIM_BODY_FORWARD => self.contains_coord(MailBlobCoord::Forward {
+        outbox_id: message_id,
+      }),
+      RECLAIM_BODY_WORKER => self.contains_coord(MailBlobCoord::Worker { message_id }),
+      _ => self.contains(account_id, message_id),
+    }
+  }
+
+  pub(crate) fn contains_coord(&self, coord: MailBlobCoord) -> bool {
+    self.coord_map.contains_key(&coord)
   }
 
   pub(crate) fn content_hash(
     &self,
-    tenant_id: TenantId,
+    _tenant_id: TenantId,
     account_id: u64,
     message_id: u64,
   ) -> Option<[u8; 32]> {
@@ -161,16 +176,15 @@ impl ActiveMailRefSet {
     {
       return Some(hash);
     }
-    let raw_key = if account_id == 0 {
-      worker_object_key(tenant_id.get(), message_id)
+    let coord = if account_id == 0 {
+      MailBlobCoord::Worker { message_id }
     } else {
-      raw_object_key(tenant_id.get(), account_id, message_id)
+      MailBlobCoord::Raw {
+        account_id,
+        message_id,
+      }
     };
-    self
-      .blob_hash_map
-      .get(&ihash::hash64(raw_key.as_bytes()))
-      .copied()
-      .flatten()
+    self.coord_map.get(&coord).copied().flatten()
   }
 }
 
@@ -183,8 +197,8 @@ fn record_mail_event_ref(
   if ev.message_id > 0 && filter.is_none_or(|f| f.matches_msg(ev.account_id, ev.message_id)) {
     ref_set.record_msg(ev.account_id, ev.message_id, hash);
   }
-  if ev.raw_blob_ref.obj_key_hash != 0
-    && filter.is_none_or(|f| f.matches_blob(ev.raw_blob_ref.obj_key_hash))
+  if ev.raw_blob_ref.coord != MailBlobCoord::None
+    && filter.is_none_or(|f| f.matches_blob(ev.raw_blob_ref.coord))
   {
     ref_set.record_blob(&ev.raw_blob_ref);
   }
@@ -236,7 +250,9 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
           {
             ref_set.record_msg(account_id, row.message_id, content_hash);
           }
-          if b_ref.obj_key_hash != 0 && filter.is_none_or(|f| f.matches_blob(b_ref.obj_key_hash)) {
+          if b_ref.coord != MailBlobCoord::None
+            && filter.is_none_or(|f| f.matches_blob(b_ref.coord))
+          {
             ref_set.record_blob(&b_ref);
           }
         }

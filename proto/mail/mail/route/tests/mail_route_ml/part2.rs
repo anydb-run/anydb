@@ -369,7 +369,7 @@ fn ml25_persisted_warmup_and_switch_source_failover_dead_letter_batch() {
   use anydb_mail_route::parse_ip_config;
 
   let parsed = parse_ip_config(
-    "host_name: warm-01\nweight: 100\nwarmup_started_ms: 1000\npool_li:\n  - default\nipv4_li:\n  - 198.51.100.20\nipv6_prefix_li:\n  - prefix: 2001:db8:0:9\n    prefix_len: 64\n    iface: eth0\n    ip6_arpa_delegated: true\n",
+    "host_name: warm-01\nweight: 100\nwarmup_started_ms: 1000\npool_li:\n  - default\nipv4_li:\n  - 198.51.100.20\nipv6_prefix_li:\n  - prefix: 2001:db8:0:9::\n    prefix_len: 64\n    iface: eth0\n    ip6_arpa_delegated: true\n",
   )
   .expect("parse ip.nt with warmup_started_ms");
   assert_eq!(parsed.warmup_started_ms, Some(1_000));

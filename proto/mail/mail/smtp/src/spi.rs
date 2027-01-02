@@ -3,7 +3,7 @@
 #[cfg(feature = "send")]
 use core::net::IpAddr;
 use core::{
-  fmt::Display,
+  fmt::{self, Display},
   future::{Future, ready},
   result::Result as CoreResult,
 };
@@ -145,6 +145,81 @@ impl DeliverReply {
   }
 }
 
+/// Structured RFC 3463 enhanced status code (`class.subject.detail`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnhancedCode {
+  /// Class digit (`2`, `4`, or `5`).
+  pub class: u8,
+  /// Subject sub-code (`0..=999`).
+  pub subject: u16,
+  /// Detail sub-code (`0..=999`).
+  pub detail: u16,
+}
+
+impl EnhancedCode {
+  /// Policy or authorization failure (`5.7.1`).
+  pub const POLICY_DENIED: Self = Self::new(5, 7, 1);
+  /// Routing loop or hop limit exceeded (`5.4.6`).
+  pub const LOOP_DEPTH: Self = Self::new(5, 4, 6);
+  /// Invalid or suppressed recipient (`5.1.1`).
+  pub const RECIPIENT_INVALID: Self = Self::new(5, 1, 1);
+  /// Message exceeds size limit (`5.3.4`).
+  pub const MESSAGE_TOO_LARGE: Self = Self::new(5, 3, 4);
+  /// Temporary quota exceeded (`4.2.2`).
+  pub const QUOTA_TEMP: Self = Self::new(4, 2, 2);
+  /// Transient security/policy check failure (`4.7.1`).
+  pub const TEMP_AUTH: Self = Self::new(4, 7, 1);
+  /// Generic temporary system/storage failure (`4.3.0`).
+  pub const TEMP_INTERNAL: Self = Self::new(4, 3, 0);
+
+  /// Constructs a structured RFC 3463 enhanced status code.
+  #[inline]
+  #[must_use]
+  pub const fn new(class: u8, subject: u16, detail: u16) -> Self {
+    Self {
+      class,
+      subject,
+      detail,
+    }
+  }
+}
+
+impl Display for EnhancedCode {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "{}.{}.{}", self.class, self.subject, self.detail)
+  }
+}
+
+/// Strongly-typed SMTP delivery error classification replacing error-text substring sniffing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SmtpErrClass {
+  /// Routing loop or hop depth exceeded (`550 5.4.6`).
+  LoopDepth,
+  /// Policy, DMARC, permission, or sender authorization failure (`550 5.7.1`).
+  PolicyDenied,
+  /// Suppressed or unknown recipient (`550 5.1.1`).
+  RecipientInvalid,
+  /// Message size or buffer limit exceeded (`552 5.3.4`).
+  MessageTooLarge,
+  /// Transient quota limit (`452 4.2.2`).
+  QuotaTemp,
+  /// Permanent quota/account restriction (`550 5.7.1`).
+  QuotaPerm,
+  /// Transient authentication/DNS/policy error (`451 4.7.1`).
+  TempAuth,
+  /// Generic transient storage/internal failure (`451 4.3.0`).
+  TempInternal,
+  /// Explicit custom SMTP code, RFC 3463 enhanced status code, and optional reason override.
+  Custom {
+    /// SMTP 3-digit reply code (`400..600`).
+    code: u16,
+    /// Structured RFC 3463 enhanced status code.
+    enhanced: EnhancedCode,
+    /// Optional reason text; `None` falls back to `err.to_string()`.
+    detail: Option<String>,
+  },
+}
+
 /// Per-core streaming message sink invoked during SMTP `DATA`.
 pub trait SmtpDeliverSpi {
   /// Active streaming transaction handle.
@@ -197,51 +272,45 @@ pub trait SmtpDeliverSpi {
   /// Discards an in-flight transaction after an abort, overflow, or transport error.
   fn abort(&self, tx: Self::Tx) -> impl Future<Output = ()>;
 
+  /// Classifies an SPI delivery error into a strongly-typed SMTP reply class.
+  fn deliver_err_class(&self, _err: &Self::Err) -> SmtpErrClass {
+    SmtpErrClass::TempInternal
+  }
+
   /// Maps an SPI delivery error to an SMTP status code and enhanced-status-prefixed message.
-  ///
-  /// The default mapper preserves explicit leading 4xx/5xx status prefixes, maps canonical
-  /// policy/loop/size/suppression/quota failures to RFC 3463 enhanced status codes, and
-  /// falls back to `451 4.3.0 <msg>`.
   fn map_deliver_err(&self, err: &Self::Err) -> (u16, String) {
-    classify_deliver_err_text(&err.to_string())
+    format_deliver_err_class(self.deliver_err_class(err), &err.to_string())
   }
 }
 
-/// Maps an SPI error message into `(smtp_code, enhanced_prefixed_msg)`.
+/// Formats a strongly-typed [`SmtpErrClass`] into `(smtp_code, enhanced_prefixed_msg)`.
 #[must_use]
-pub fn classify_deliver_err_text(raw: &str) -> (u16, String) {
-  let clean = sanitize_reply_msg(raw);
+pub fn format_deliver_err_class(class: SmtpErrClass, fallback_detail: &str) -> (u16, String) {
+  let (code, enhanced, detail) = match class {
+    SmtpErrClass::LoopDepth => (550, EnhancedCode::LOOP_DEPTH, None),
+    SmtpErrClass::PolicyDenied => (550, EnhancedCode::POLICY_DENIED, None),
+    SmtpErrClass::RecipientInvalid => (550, EnhancedCode::RECIPIENT_INVALID, None),
+    SmtpErrClass::MessageTooLarge => (552, EnhancedCode::MESSAGE_TOO_LARGE, None),
+    SmtpErrClass::QuotaTemp => (452, EnhancedCode::QUOTA_TEMP, None),
+    SmtpErrClass::QuotaPerm => (550, EnhancedCode::POLICY_DENIED, None),
+    SmtpErrClass::TempAuth => (451, EnhancedCode::TEMP_AUTH, None),
+    SmtpErrClass::TempInternal => (451, EnhancedCode::TEMP_INTERNAL, None),
+    SmtpErrClass::Custom {
+      code,
+      enhanced,
+      detail,
+    } => (code, enhanced, detail),
+  };
+  let raw_msg = match detail {
+    Some(ref text) => text.as_str(),
+    None => fallback_detail,
+  };
+  let clean = sanitize_reply_msg(raw_msg);
   let trimmed = clean.trim();
-  if trimmed.len() >= 4 {
-    let bytes = trimmed.as_bytes();
-    if bytes[0].is_ascii_digit()
-      && bytes[1].is_ascii_digit()
-      && bytes[2].is_ascii_digit()
-      && bytes[3] == b' '
-      && let Ok(code) = trimmed[..3].parse::<u16>()
-      && (400..600).contains(&code)
-    {
-      return (code, trimmed[4..].trim_start().to_owned());
-    }
-  }
-  let lower = trimmed.to_ascii_lowercase();
-  if lower.contains("hop limit exceeded") || lower.contains("loop depth exceeded") {
-    (550, format!("5.4.6 {trimmed}"))
-  } else if lower.contains("rejected by dmarc policy")
-    || lower.contains("permission denied")
-    || lower.contains("not authorized")
-  {
-    (550, format!("5.7.1 {trimmed}"))
-  } else if lower.contains("recipient address is suppressed") || lower.contains("user unknown") {
-    (550, format!("5.1.1 {trimmed}"))
-  } else if lower.contains("exceeds configured size limit") || lower.contains("message too large") {
-    (552, format!("5.3.4 {trimmed}"))
-  } else if lower.contains("quota exceeded") {
-    (452, format!("4.2.2 {trimmed}"))
-  } else if lower.starts_with("temporary mail error:") {
-    (451, format!("4.7.1 {trimmed}"))
+  if trimmed.is_empty() {
+    (code, enhanced.to_string())
   } else {
-    (451, format!("4.3.0 {trimmed}"))
+    (code, format!("{enhanced} {trimmed}"))
   }
 }
 

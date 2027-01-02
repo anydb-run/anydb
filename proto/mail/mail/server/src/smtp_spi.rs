@@ -167,34 +167,69 @@ where
     self.abort_tx_async(tx).await;
   }
 
-  fn map_deliver_err(&self, err: &Self::Err) -> (u16, String) {
+  fn deliver_err_class(&self, err: &Self::Err) -> hio_smtp::SmtpErrClass {
+    use hio_smtp::{EnhancedCode, SmtpErrClass};
+
     match err {
-      Error::PermissionDenied => (550, "5.7.1 sender or identity policy denied".to_owned()),
-      Error::DmarcRejected => (550, "5.7.1 rejected by DMARC policy".to_owned()),
+      Error::PermissionDenied => SmtpErrClass::Custom {
+        code: 550,
+        enhanced: EnhancedCode::POLICY_DENIED,
+        detail: Some("sender or identity policy denied".to_owned()),
+      },
+      Error::DmarcRejected => SmtpErrClass::Custom {
+        code: 550,
+        enhanced: EnhancedCode::POLICY_DENIED,
+        detail: Some("rejected by DMARC policy".to_owned()),
+      },
       Error::LoopDepthExceeded | Error::Mail(MailCoreErr::LoopDepthExceeded) => {
-        (550, "5.4.6 routing loop or hop depth exceeded".to_owned())
+        SmtpErrClass::Custom {
+          code: 550,
+          enhanced: EnhancedCode::LOOP_DEPTH,
+          detail: Some("routing loop or hop depth exceeded".to_owned()),
+        }
       }
-      Error::WorkerRejected(reason) => {
+      Error::WorkerRejected {
+        enhanced_code,
+        reason,
+      } => {
         let cleaned = sanitize_header_value(reason.trim());
-        let msg = if cleaned.is_empty() {
-          "5.7.1 rejected by route worker".to_owned()
-        } else if cleaned.starts_with("5.7.1 ") || cleaned.starts_with("5.") {
-          cleaned
+        let detail = if cleaned.is_empty() {
+          "rejected by route worker".to_owned()
         } else {
-          format!("5.7.1 {cleaned}")
+          cleaned
         };
-        (550, msg)
+        SmtpErrClass::Custom {
+          code: 550,
+          enhanced: *enhanced_code,
+          detail: Some(detail),
+        }
       }
-      Error::TooLarge => (552, "5.3.4 message exceeds size or buffer limit".to_owned()),
-      Error::QuotaExceeded | Error::Mail(MailCoreErr::QuotaExceeded) => {
-        (550, "5.7.1 daily send or storage quota exceeded".to_owned())
-      }
-      Error::Suppressed | Error::Mail(MailCoreErr::Suppressed) => {
-        (550, "5.1.1 recipient address suppressed".to_owned())
-      }
-      Error::TempError(reason) => (451, format!("4.3.0 {reason}")),
-      other => (451, format!("4.3.0 {other}")),
+      Error::TooLarge => SmtpErrClass::Custom {
+        code: 552,
+        enhanced: EnhancedCode::MESSAGE_TOO_LARGE,
+        detail: Some("message exceeds size or buffer limit".to_owned()),
+      },
+      Error::QuotaExceeded | Error::Mail(MailCoreErr::QuotaExceeded) => SmtpErrClass::Custom {
+        code: 550,
+        enhanced: EnhancedCode::POLICY_DENIED,
+        detail: Some("daily send or storage quota exceeded".to_owned()),
+      },
+      Error::Suppressed | Error::Mail(MailCoreErr::Suppressed) => SmtpErrClass::Custom {
+        code: 550,
+        enhanced: EnhancedCode::RECIPIENT_INVALID,
+        detail: Some("recipient address suppressed".to_owned()),
+      },
+      Error::TempError(reason) => SmtpErrClass::Custom {
+        code: 451,
+        enhanced: EnhancedCode::TEMP_INTERNAL,
+        detail: Some((*reason).to_owned()),
+      },
+      _ => SmtpErrClass::TempInternal,
     }
+  }
+
+  fn map_deliver_err(&self, err: &Self::Err) -> (u16, String) {
+    hio_smtp::format_deliver_err_class(self.deliver_err_class(err), &err.to_string())
   }
 }
 

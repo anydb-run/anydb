@@ -14,8 +14,8 @@ use core::{
 
 use anydb_mail_core::{
   AttachmentInput, FOLDER_INBOX, InboundMessageInput, MAX_MAIL_HOP_DEPTH, MailAllocCategory,
-  MailPlane, OutboxReq, ParsedInboundReq, blob_ref, forward_object_key, is_domain_send_ready,
-  placement_for_size,
+  MailBlobCoord, MailPlane, OutboxReq, ParsedInboundReq, coord_blob_ref, forward_object_key,
+  is_domain_send_ready, placement_for_size,
 };
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::{DeleteCond, ObjKey, ObjStore, PutCond};
@@ -44,7 +44,7 @@ use crate::{
   },
   route::MailRouteCtx,
   usage::MailUsagePoint,
-  util::sanitize_header_value,
+  util::{new_trace_id, sanitize_header_value},
 };
 
 /// Default synchronous SMTP `DATA` route-worker timeout in milliseconds (`5` seconds).
@@ -352,14 +352,14 @@ where
       .obj()
       .put(&obj_key, &signed_raw, PutCond::if_absent())
       .await?;
-    let raw_blob_ref = blob_ref(
+    let raw_blob_ref = coord_blob_ref(
       bucket_resource_id,
-      &key_text,
+      MailBlobCoord::Forward { outbox_id },
       &signed_raw,
       placement_for_size(signed_raw.len()),
     );
     let rcpt_li = vec![reply_rcpt];
-    let trace_id = ihash::hash64(&signed_raw);
+    let trace_id = new_trace_id()?;
     let res = self
       .plane
       .create_forward_outbox_with_quota_and_id(
@@ -452,7 +452,10 @@ where
             now_ms: req.now_ms,
           })
           .await?;
-        return Err(Error::WorkerRejected(reason.into_string()));
+        return Err(Error::WorkerRejected {
+          enhanced_code: hio_smtp::EnhancedCode::POLICY_DENIED,
+          reason: reason.into_string(),
+        });
       }
       Err(other) => return Err(Error::Event(format!("worker failed: {other}"))),
     };
@@ -516,7 +519,10 @@ where
             now_ms: req.now_ms,
           })
           .await?;
-        Err(Error::WorkerRejected(reason.into_string()))
+        Err(Error::WorkerRejected {
+          enhanced_code: hio_smtp::EnhancedCode::POLICY_DENIED,
+          reason: reason.into_string(),
+        })
       }
       Some(InboundEmailAction::Forward { to, header_li }) => {
         if req.is_quarantined {

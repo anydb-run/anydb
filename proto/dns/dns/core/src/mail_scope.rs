@@ -68,7 +68,7 @@ pub struct DkimKeySlotView {
   /// Rotation state constant.
   pub state: u8,
   /// Encryption key version.
-  pub enc_key_ver: u8,
+  pub enc_key_ver: u32,
   /// Encrypted secret ciphertext blob.
   pub enc_secret: Vec<u8>,
 }
@@ -125,7 +125,7 @@ pub async fn read_dkim_key_slot<T: RelTxn>(
         alg: get_u8(row, cols.alg)?,
         generation: get_u32(row, cols.generation)?,
         state: get_u8(row, cols.state)?,
-        enc_key_ver: get_u8(row, cols.enc_key_ver)?,
+        enc_key_ver: get_u32(row, cols.enc_key_ver)?,
         enc_secret: get_bytes(row, cols.enc_secret)?.to_vec(),
       })
     },

@@ -68,12 +68,21 @@ fn parse_ipv4(raw: &str) -> Result<[u8; 4]> {
 
 fn parse_prefix(raw: &str) -> Result<[u8; 8]> {
   let trimmed = raw.trim();
-  let candidate = if trimmed.contains("::") || trimmed.split(':').count() == 8 {
-    trimmed.to_owned()
+  let addr_str = if let Some((addr_part, len_part)) = trimmed.split_once('/') {
+    let len = len_part
+      .trim()
+      .parse::<u8>()
+      .map_err(|_| Error::InvalidArgument("invalid IPv6 prefix length in ip.nt"))?;
+    if len != 64 {
+      return Err(Error::InvalidArgument(
+        "only /64 IPv6 prefixes are supported",
+      ));
+    }
+    addr_part.trim()
   } else {
-    format!("{trimmed}::")
+    trimmed
   };
-  let addr = candidate
+  let addr = addr_str
     .parse::<Ipv6Addr>()
     .map_err(|_| Error::InvalidArgument("invalid IPv6 prefix in ip.nt"))?;
   let octets = addr.octets();

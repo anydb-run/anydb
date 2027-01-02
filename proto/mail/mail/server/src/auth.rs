@@ -29,6 +29,8 @@ pub const AUTH_IP_FAIL_LIMIT: u32 = 20;
 pub const AUTH_FAIL_BACKOFF_MS: u64 = 1_000;
 /// Largest shift applied to [`AUTH_FAIL_BACKOFF_MS`] on consecutive failures.
 const AUTH_FAIL_BACKOFF_MAX_SHIFT: u32 = 5;
+/// Independent failure counting window in milliseconds (`60` seconds).
+pub const AUTH_FAIL_WINDOW_MS: u64 = 60_000;
 /// Upper bound on tracked authentication failure buckets per core.
 const AUTH_FAIL_CAP: usize = 4096;
 /// Upper bound on tracked per-account invalidation epochs per core.
@@ -118,7 +120,21 @@ impl EpochTracker {
   }
 }
 
-type FailCache = S3Fifo<[u8; 32], (u32, u64)>;
+#[derive(Debug, Clone, Copy)]
+struct FailBucket {
+  count: u32,
+  window_end_ms: u64,
+  lock_until_ms: u64,
+}
+
+type FailCache = S3Fifo<[u8; 32], FailBucket>;
+
+fn normalize_fail_user(user: &str) -> String {
+  match split_mailbox_norm(user) {
+    Some((local_norm, domain_norm)) => format!("{local_norm}@{domain_norm}"),
+    None => user.trim().to_ascii_lowercase(),
+  }
+}
 
 /// Computes the failed-authentication backoff window in milliseconds for `count` consecutive
 /// failures against a bucket whose lockout threshold is `limit`.
@@ -250,18 +266,20 @@ impl AuthState {
     *hasher.finalize().as_bytes()
   }
 
-  fn fail_key(&self, host: &str, user: &str) -> [u8; 32] {
+  fn fail_key(&self, host: &str, user_norm: &str) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new_keyed(&self.boot_key);
     hasher.update(b"user:");
+    hasher.update(&(host.len() as u32).to_le_bytes());
     hasher.update(host.as_bytes());
-    hasher.update(&[0]);
-    hasher.update(user.as_bytes());
+    hasher.update(&(user_norm.len() as u32).to_le_bytes());
+    hasher.update(user_norm.as_bytes());
     *hasher.finalize().as_bytes()
   }
 
   fn ip_fail_key(&self, host: &str) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new_keyed(&self.boot_key);
     hasher.update(b"ip:");
+    hasher.update(&(host.len() as u32).to_le_bytes());
     hasher.update(host.as_bytes());
     *hasher.finalize().as_bytes()
   }
@@ -271,23 +289,37 @@ impl AuthState {
       .fail_cache
       .borrow()
       .peek(key)
-      .is_some_and(|&(count, until)| count >= limit && now_ms < until)
+      .is_some_and(|bucket| bucket.count >= limit && now_ms < bucket.lock_until_ms)
   }
 
-  fn record_bucket_failure(&self, key: [u8; 32], limit: u32, window_check_ms: u64) {
-    let end_ms = anydb_mail_core::current_ms();
+  fn record_bucket_failure(&self, key: [u8; 32], limit: u32, now_ms: u64) {
     let mut fail = self.fail_cache.borrow_mut();
-    let count = match fail.get(&key) {
-      Some(&(prev, until)) if until > window_check_ms => prev.saturating_add(1),
-      _ => 1,
+    let (count, window_end_ms) = match fail.get(&key).copied() {
+      Some(prev) if prev.window_end_ms > now_ms => {
+        (prev.count.saturating_add(1), prev.window_end_ms)
+      }
+      _ => (1, now_ms.saturating_add(AUTH_FAIL_WINDOW_MS)),
     };
-    let backoff = auth_fail_backoff_ms(count, limit);
-    fail.insert(key, (count, end_ms.saturating_add(backoff)), 1);
+    let lock_until_ms = if count >= limit {
+      let backoff = auth_fail_backoff_ms(count, limit);
+      now_ms.saturating_add(backoff)
+    } else {
+      0
+    };
+    fail.insert(
+      key,
+      FailBucket {
+        count,
+        window_end_ms: window_end_ms.max(lock_until_ms),
+        lock_until_ms,
+      },
+      1,
+    );
   }
 
-  fn record_failure(&self, user_key: [u8; 32], ip_key: [u8; 32], window_check_ms: u64) {
-    self.record_bucket_failure(user_key, AUTH_FAIL_LIMIT, window_check_ms);
-    self.record_bucket_failure(ip_key, AUTH_IP_FAIL_LIMIT, window_check_ms);
+  fn record_failure(&self, user_key: [u8; 32], ip_key: [u8; 32], now_ms: u64) {
+    self.record_bucket_failure(user_key, AUTH_FAIL_LIMIT, now_ms);
+    self.record_bucket_failure(ip_key, AUTH_IP_FAIL_LIMIT, now_ms);
   }
 
   fn clear_failure(&self, key: &[u8; 32]) {
@@ -298,7 +330,7 @@ impl AuthState {
     updater(&mut self.stats.borrow_mut());
   }
 
-  /// Verifies one mailbox password and returns its authenticated principal.
+  /// Verifies one mailbox password at the current wall clock and returns its authenticated principal.
   pub async fn authenticate<S: KvStore + Clone, O: ObjStore>(
     &self,
     plane: &MailPlane<S, O>,
@@ -306,8 +338,22 @@ impl AuthState {
     user: &str,
     password: &[u8],
   ) -> Result<Option<MailPrincipal>> {
-    let now_ms = anydb_mail_core::current_ms();
-    let fail_key = self.fail_key(host, user);
+    self
+      .authenticate_at(plane, host, user, password, anydb_mail_core::current_ms())
+      .await
+  }
+
+  /// Verifies one mailbox password at explicit timestamp `now_ms` and returns its authenticated principal.
+  pub async fn authenticate_at<S: KvStore + Clone, O: ObjStore>(
+    &self,
+    plane: &MailPlane<S, O>,
+    host: &str,
+    user: &str,
+    password: &[u8],
+    now_ms: u64,
+  ) -> Result<Option<MailPrincipal>> {
+    let user_norm = normalize_fail_user(user);
+    let fail_key = self.fail_key(host, &user_norm);
     let ip_key = self.ip_fail_key(host);
     if self.is_bucket_backed_off(&fail_key, AUTH_FAIL_LIMIT, now_ms)
       || self.is_bucket_backed_off(&ip_key, AUTH_IP_FAIL_LIMIT, now_ms)

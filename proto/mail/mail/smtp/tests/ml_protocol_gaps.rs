@@ -21,8 +21,9 @@ use hio_fixture::{KEY_PEM, LOCALHOST_CERT_DER, LOCALHOST_CERT_PEM};
 use hio_mock::MockDriver;
 use hio_net::NetCore;
 use hio_smtp::{
-  DeliverReply, EnvelopeVerdict, InboundMeta, RouteDecision, SmtpAuthSpi, SmtpDeliverSpi,
-  SmtpRouteSpi, SmtpServer, SmtpServerCfg, SubmitMeta, parse_reply_code,
+  DeliverReply, EnhancedCode, EnvelopeVerdict, InboundMeta, RouteDecision, SmtpAuthSpi,
+  SmtpDeliverSpi, SmtpErrClass, SmtpRouteSpi, SmtpServer, SmtpServerCfg, SubmitMeta,
+  parse_reply_code,
 };
 use hio_sync::AbortSource;
 use hio_tcp::{TcpListener, TcpStream};
@@ -62,11 +63,33 @@ fn test_client_tls_cfg() -> SharedCfg<ClientConfig> {
 }
 
 #[derive(Debug, Clone)]
-struct ScriptedErr(&'static str);
+enum ScriptedErr {
+  LoopDepth,
+  PolicyDenied(&'static str),
+  TooLarge,
+  RecipientInvalid,
+  QuotaTemp,
+  TempAuth,
+  TempInternal(&'static str),
+  Custom {
+    code: u16,
+    enhanced: EnhancedCode,
+    msg: &'static str,
+  },
+}
 
 impl Display for ScriptedErr {
   fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-    f.write_str(self.0)
+    match self {
+      Self::LoopDepth => f.write_str("mail forwarding or hop limit exceeded"),
+      Self::PolicyDenied(msg) => f.write_str(msg),
+      Self::TooLarge => f.write_str("message exceeds configured size limit"),
+      Self::RecipientInvalid => f.write_str("recipient address is suppressed"),
+      Self::QuotaTemp => f.write_str("mail delivery quota exceeded"),
+      Self::TempAuth => f.write_str("dns lookup timeout"),
+      Self::TempInternal(msg) => f.write_str(msg),
+      Self::Custom { msg, .. } => f.write_str(msg),
+    }
   }
 }
 
@@ -182,7 +205,7 @@ impl SmtpRouteSpi for AcceptAllRoute {
 }
 
 struct ScriptedCommitDeliver {
-  next_err: Rc<RefCell<Option<&'static str>>>,
+  next_err: Rc<RefCell<Option<ScriptedErr>>>,
   tx_cnt: Rc<Cell<usize>>,
 }
 
@@ -213,12 +236,29 @@ impl SmtpDeliverSpi for ScriptedCommitDeliver {
 
   async fn commit(&self, _tx: Self::Tx) -> Result<DeliverReply, Self::Err> {
     if let Some(err) = self.next_err.borrow_mut().take() {
-      return Err(ScriptedErr(err));
+      return Err(err);
     }
     Ok(DeliverReply::queued("q-ok"))
   }
 
   async fn abort(&self, _tx: Self::Tx) {}
+
+  fn deliver_err_class(&self, err: &Self::Err) -> SmtpErrClass {
+    match err {
+      ScriptedErr::LoopDepth => SmtpErrClass::LoopDepth,
+      ScriptedErr::PolicyDenied(_) => SmtpErrClass::PolicyDenied,
+      ScriptedErr::TooLarge => SmtpErrClass::MessageTooLarge,
+      ScriptedErr::RecipientInvalid => SmtpErrClass::RecipientInvalid,
+      ScriptedErr::QuotaTemp => SmtpErrClass::QuotaTemp,
+      ScriptedErr::TempAuth => SmtpErrClass::TempAuth,
+      ScriptedErr::TempInternal(_) => SmtpErrClass::TempInternal,
+      ScriptedErr::Custom { code, enhanced, .. } => SmtpErrClass::Custom {
+        code: *code,
+        enhanced: *enhanced,
+        detail: None,
+      },
+    }
+  }
 }
 
 struct FixedPrincipalAuth;
@@ -335,19 +375,40 @@ fn ml22_ml15_ml12_deliver_errors_map_to_precise_smtp_enhanced_codes() {
     assert_eq!(cli.read_reply().await.expect("ehlo").0, 250);
 
     let cases = [
-      ("mail forwarding or hop limit exceeded", 550u16, "5.4.6"),
-      ("message rejected by DMARC policy", 550u16, "5.7.1"),
-      ("mail server permission denied", 550u16, "5.7.1"),
-      ("message exceeds configured size limit", 552u16, "5.3.4"),
-      ("recipient address is suppressed", 550u16, "5.1.1"),
-      ("mail delivery quota exceeded", 452u16, "4.2.2"),
-      ("temporary mail error: dns lookup timeout", 451u16, "4.7.1"),
-      ("transient storage failure", 451u16, "4.3.0"),
-      ("554 5.7.1 explicit custom reject", 554u16, "5.7.1"),
+      (ScriptedErr::LoopDepth, 550u16, "5.4.6"),
+      (
+        ScriptedErr::PolicyDenied("message rejected by DMARC policy"),
+        550u16,
+        "5.7.1",
+      ),
+      (
+        ScriptedErr::PolicyDenied("mail server permission denied"),
+        550u16,
+        "5.7.1",
+      ),
+      (ScriptedErr::TooLarge, 552u16, "5.3.4"),
+      (ScriptedErr::RecipientInvalid, 550u16, "5.1.1"),
+      (ScriptedErr::QuotaTemp, 452u16, "4.2.2"),
+      (ScriptedErr::TempAuth, 451u16, "4.7.1"),
+      (
+        ScriptedErr::TempInternal("500 permission denied quota exceeded"),
+        451u16,
+        "4.3.0",
+      ),
+      (
+        ScriptedErr::Custom {
+          code: 554,
+          enhanced: EnhancedCode::POLICY_DENIED,
+          msg: "explicit custom reject",
+        },
+        554u16,
+        "5.7.1",
+      ),
     ];
 
-    for (err_msg, want_code, want_enh) in cases {
-      *next_err.borrow_mut() = Some(err_msg);
+    for (err_val, want_code, want_enh) in cases {
+      let err_msg = err_val.to_string();
+      *next_err.borrow_mut() = Some(err_val);
       cli.write_raw(b"MAIL FROM:<a@sender.test>\r\n").await;
       assert_eq!(cli.read_reply().await.expect("mail").0, 250);
       cli.write_raw(b"RCPT TO:<u@local.test>\r\n").await;

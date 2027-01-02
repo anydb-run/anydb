@@ -55,12 +55,11 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     domain_id: u64,
     slot: u8,
     generation: u32,
-  ) -> Result<(u8, Vec<u8>)> {
+  ) -> Result<(u32, Vec<u8>)> {
     let enc_key_ver = self.dkim_keyring.active_ver().ok_or(Error::Crypto)?;
-    let enc_key_ver_u8 = u8::try_from(enc_key_ver).map_err(|_| Error::Crypto)?;
     let aad = dkim_aad(tid, domain_id, slot, u64::from(generation), enc_key_ver);
     let (_plain, encrypted) = generate_rsa_secret(&self.dkim_keyring, enc_key_ver, &aad)?;
-    Ok((enc_key_ver_u8, encrypted))
+    Ok((enc_key_ver, encrypted))
   }
 
   /// Loads one DKIM key slot row.
@@ -109,7 +108,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       )
       .await?;
       let (new_slot, next_generation) = next_rotation_target(slot0.as_ref(), slot1.as_ref());
-      let (enc_key_ver_u8, encrypted) =
+      let (enc_key_ver, encrypted) =
         self.seal_dkim_secret(tid, domain_id, new_slot, next_generation)?;
       let record = DkimKeyRecord {
         domain_id,
@@ -118,7 +117,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         alg: DKIM_ALG_RSA2048,
         generation: next_generation,
         state: DKIM_WARMUP,
-        enc_key_ver: enc_key_ver_u8,
+        enc_key_ver,
         enc_secret: encrypted,
         promoted_ms: 0,
         retire_until_ms: 0,
@@ -258,7 +257,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     )
     .await?;
     let (new_slot, next_generation) = next_rotation_target(slot0.as_ref(), slot1.as_ref());
-    let (enc_key_ver_u8, encrypted) =
+    let (enc_key_ver, encrypted) =
       self.seal_dkim_secret(tid, domain_id, new_slot, next_generation)?;
     let other_slot = if new_slot == 0 { slot1 } else { slot0 };
     if let Some(mut other) = other_slot
@@ -276,7 +275,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       alg: DKIM_ALG_RSA2048,
       generation: next_generation,
       state: DKIM_ACTIVE,
-      enc_key_ver: enc_key_ver_u8,
+      enc_key_ver,
       enc_secret: encrypted,
       promoted_ms: now_ms,
       retire_until_ms: 0,
@@ -313,7 +312,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     if !record.has_secret() {
       return Err(Error::InvalidRow("dkim slot has no secret"));
     }
-    let enc_key_ver = u32::from(record.enc_key_ver);
+    let enc_key_ver = record.enc_key_ver;
     let aad = dkim_aad(
       tenant_id.get(),
       domain_id,
@@ -337,7 +336,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       return Err(Error::InvalidRow("dkim slot has no secret"));
     }
     let selector = slot_selector(record.slot)?;
-    let enc_key_ver = u32::from(record.enc_key_ver);
+    let enc_key_ver = record.enc_key_ver;
     let aad = dkim_aad(
       tenant_id.get(),
       domain_id,

@@ -533,12 +533,12 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
         while let Some(parent) = parent_opt {
           if is_within_zone(&parent, &cur_zone.zone_norm) {
             let wildcard = format!("*.{parent}");
+            self.record_dep(deps, cur_tenant.get(), cur_zone.zone_id, &wildcard);
             let wild_li = self
               .dns
               .lookup_explicit_in(txn, cur_tenant, cur_zone.zone_id, &wildcard, None)
               .await?;
             if !wild_li.is_empty() {
-              self.record_dep(deps, cur_tenant.get(), cur_zone.zone_id, &wildcard);
               wild_outcome = Some(Self::match_explicit_set(
                 &cur_qname, qtype_code, &wild_li, out,
               )?);

@@ -333,3 +333,173 @@ fn epoch_eviction_preserves_unrelated_tenant_cache_and_reload_preserves_backoff(
     assert_eq!(from_ip_b.mailbox, "alice@alpha.example");
   }));
 }
+
+#[test]
+fn gv6_34_slow_rate_and_case_variants_still_trigger_user_and_ip_lockout() {
+  block_on(Box::pin(async {
+    let plane = MailPlane::new(MemKvStore::new(), MemObjStore::new()).expect("plane");
+    let tid = TenantId::new(34).expect("tenant");
+    let pool = plane
+      .create_ip_pool(TenantId::ROOT, "default", true, true, 1)
+      .await
+      .expect("pool");
+    let (domain, _) = plane
+      .create_domain(tid, "example.com", 1, pool.pool_id, 1)
+      .await
+      .expect("domain");
+    plane
+      .verify_domain(tid, domain.domain_id, 2)
+      .await
+      .expect("verify");
+    plane
+      .create_account(&CreateAccountReq {
+        tenant_id: tid,
+        domain_id: domain.domain_id,
+        local_part: "alice",
+        password: b"pass-v1",
+        principal_id: Some(1),
+        storage_quota_byte: 1024 * 1024,
+        now_ms: 3,
+      })
+      .await
+      .expect("alice");
+    plane
+      .create_account(&CreateAccountReq {
+        tenant_id: tid,
+        domain_id: domain.domain_id,
+        local_part: "victim2",
+        password: b"pass-v2",
+        principal_id: Some(2),
+        storage_quota_byte: 1024 * 1024,
+        now_ms: 3,
+      })
+      .await
+      .expect("victim2");
+
+    // 1. Slow brute force at 1100ms intervals across mixed-case & whitespace variants
+    //    must accumulate in the normalized account bucket and lock out on the 6th attempt.
+    let auth = AuthState::new(60_000, 16 * 1024).expect("auth");
+    let variants = [
+      "alice@example.com",
+      "Alice@Example.COM",
+      " ALICE@example.com ",
+      "aLiCe@EXAMPLE.com",
+      "alice@Example.Com",
+    ];
+    for (idx, user_variant) in variants.iter().enumerate() {
+      let ts = 1_000_u64 + (idx as u64) * 1_100;
+      assert!(
+        auth
+          .authenticate_at(&plane, "198.51.100.10", user_variant, b"wrong", ts)
+          .await
+          .expect("slow fail")
+          .is_none()
+      );
+    }
+    let kdf_after_5 = auth.stats().kdf_cnt;
+    assert_eq!(kdf_after_5, u64::from(AUTH_FAIL_LIMIT));
+
+    // 6th attempt within lockout window using canonical lowercase + right password must fail without KDF.
+    assert!(
+      auth
+        .authenticate_at(
+          &plane,
+          "198.51.100.10",
+          "alice@example.com",
+          b"pass-v1",
+          5_500
+        )
+        .await
+        .expect("locked out")
+        .is_none()
+    );
+    assert_eq!(auth.stats().kdf_cnt, kdf_after_5);
+
+    // 2. Slow IP spray across 20 distinct mailboxes at 1100ms intervals must trigger IP lockout on 21st.
+    for idx in 0..AUTH_IP_FAIL_LIMIT {
+      let ts = 100_000_u64 + u64::from(idx) * 1_100;
+      let target = format!("spray{idx}@example.com");
+      assert!(
+        auth
+          .authenticate_at(&plane, "203.0.113.55", &target, b"wrong", ts)
+          .await
+          .expect("spray fail")
+          .is_none()
+      );
+    }
+    let kdf_before_ip_lock = auth.stats().kdf_cnt;
+    let lock_ts = 100_000_u64 + u64::from(AUTH_IP_FAIL_LIMIT - 1) * 1_100 + 200;
+    assert!(
+      auth
+        .authenticate_at(
+          &plane,
+          "203.0.113.55",
+          "victim2@example.com",
+          b"pass-v2",
+          lock_ts
+        )
+        .await
+        .expect("ip locked out")
+        .is_none()
+    );
+    assert_eq!(auth.stats().kdf_cnt, kdf_before_ip_lock);
+
+    // 3. Successful login clears normalized failure bucket even after mixed-case failures.
+    let clean_auth = AuthState::new(60_000, 16 * 1024).expect("clean auth");
+    for idx in 0..3_u64 {
+      assert!(
+        clean_auth
+          .authenticate_at(
+            &plane,
+            "198.51.100.20",
+            "ALICE@EXAMPLE.COM",
+            b"wrong",
+            1_000 + idx * 1_100
+          )
+          .await
+          .expect("pre-clear fail")
+          .is_none()
+      );
+    }
+    let ok = clean_auth
+      .authenticate_at(
+        &plane,
+        "198.51.100.20",
+        "alice@example.com",
+        b"pass-v1",
+        5_000,
+      )
+      .await
+      .expect("clear on ok")
+      .expect("principal");
+    assert_eq!(ok.mailbox, "alice@example.com");
+    // Another 3 failures start from count=1 (< 5), not count=4.
+    for idx in 0..3_u64 {
+      assert!(
+        clean_auth
+          .authenticate_at(
+            &plane,
+            "198.51.100.20",
+            "alice@example.com",
+            b"wrong",
+            6_000 + idx * 1_100
+          )
+          .await
+          .expect("post-clear fail")
+          .is_none()
+      );
+    }
+    let still_open = clean_auth
+      .authenticate_at(
+        &plane,
+        "198.51.100.20",
+        "alice@example.com",
+        b"pass-v1",
+        9_500,
+      )
+      .await
+      .expect("not locked after cleared count")
+      .expect("principal 2");
+    assert_eq!(still_open.mailbox, "alice@example.com");
+  }));
+}

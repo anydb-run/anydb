@@ -42,6 +42,13 @@ pub async fn lookup_global_domain<S: KvStore + Clone, O: ObjStore>(
   Ok(plane.find_domain_global(domain_norm).await?)
 }
 
+/// Generates one non-zero 64-bit causal trace identifier from the OS CSPRNG.
+pub(crate) fn new_trace_id() -> Result<u64> {
+  let mut buf = [0_u8; 8];
+  getrandom::fill(&mut buf).map_err(|_| Error::Config("os entropy failure"))?;
+  Ok(u64::from_le_bytes(buf).max(1))
+}
+
 /// Strips CR, LF and NUL octets from a header value to prevent header injection.
 #[must_use]
 pub fn sanitize_header_value(raw: &str) -> String {

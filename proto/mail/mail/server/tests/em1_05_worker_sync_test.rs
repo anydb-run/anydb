@@ -232,7 +232,7 @@ fn em1_05_worker_reject_550_zero_objstore_writes_and_timeout_451() {
       .commit_tx_at(tx, 1_700_000_000_000)
       .await
       .expect_err("reject must fail");
-    assert!(matches!(err, Error::WorkerRejected(_)));
+    assert!(matches!(err, Error::WorkerRejected { .. }));
     let (code, msg) = server.map_deliver_err(&err);
     assert_eq!(code, 550);
     assert_eq!(msg, "5.7.1 spam denied by script");

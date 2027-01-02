@@ -61,7 +61,7 @@ struct TestDkimKeyRow {
   alg: u8,
   generation: u32,
   state: u8,
-  enc_key_ver: u8,
+  enc_key_ver: u32,
   enc_secret: Vec<u8>,
   promoted_ms: u64,
   retire_until_ms: u64,

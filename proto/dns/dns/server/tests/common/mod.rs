@@ -55,7 +55,7 @@ pub struct TestDkimKeyRow {
   pub alg: u8,
   pub generation: u32,
   pub state: u8,
-  pub enc_key_ver: u8,
+  pub enc_key_ver: u32,
   pub enc_secret: Vec<u8>,
   pub promoted_ms: u64,
   pub retire_until_ms: u64,

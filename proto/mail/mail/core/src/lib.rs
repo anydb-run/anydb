@@ -53,7 +53,8 @@ pub use error::{Error, Result};
 pub use folder::{CreateFolderReq, RenameFolderReq};
 pub use ihash;
 pub use key::{
-  attachment_object_key, blob_ref, forward_object_key, raw_object_key, worker_object_key,
+  MailBlobCoord, attachment_object_key, blob_ref, coord_blob_ref, forward_object_key,
+  raw_object_key, worker_object_key,
 };
 pub use keyword::SetMessageKeywordReq;
 pub use mailbox::{CreateAccountReq, OutboxReq, RouteRuleReq};

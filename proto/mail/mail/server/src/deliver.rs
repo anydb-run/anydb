@@ -41,7 +41,7 @@ use crate::{
   route::{MailRouteCtx, RouteAction, is_authorized_sender_alias, resolve_recipient},
   spool::{DeliverMode, DeliverTx, InboundTxReq, ObjSpool, SubmitTxReq},
   usage::MailUsageSink,
-  util::build_attachments,
+  util::{build_attachments, new_trace_id},
   worker_sync::{InboundWorkerSpi, MailboxStoreReq, WorkerRouteExecReq},
 };
 
@@ -346,7 +346,7 @@ where
     let snippet = parsed.snippet.as_str();
 
     // Process RFC 5965 ARF/FBL ONLY per authenticated authorized FBL route (`RV38_02`).
-    let trace_id = ihash::hash64(raw);
+    let trace_id = new_trace_id()?;
     let any_fbl_candidate = unique_routes.iter().any(|(_, route)| {
       self
         .cfg
@@ -648,7 +648,7 @@ where
       }
     }
 
-    let trace_id = ihash::hash64(raw);
+    let trace_id = new_trace_id()?;
     let submit_raw = prepare_submit_message(
       raw,
       ctx.helo,

@@ -4,8 +4,8 @@
 use core::{fmt::Write as _, net::IpAddr, str::from_utf8};
 
 use anydb_mail_core::{
-  Error as CoreError, FWD_TOKEN_CONFIRM, FWD_TOKEN_OPTOUT, MailAllocCategory,
-  MailForwardDestRecord, MailPlane, OutboxRecord, OutboxReq, blob_ref, forward_object_key,
+  Error as CoreError, FWD_TOKEN_CONFIRM, FWD_TOKEN_OPTOUT, MailAllocCategory, MailBlobCoord,
+  MailForwardDestRecord, MailPlane, OutboxRecord, OutboxReq, coord_blob_ref, forward_object_key,
   normalize_domain, normalize_forward_dest, placement_for_size,
 };
 use anydb_spi_kv::KvStore;
@@ -25,7 +25,7 @@ use crate::outbound::dkim_material_for;
 use crate::{
   error::{Error, Result},
   events::{MailEventPayload, MailEventStage, stage_mail_event_in_txn},
-  util::{format_rfc2822_utc, sanitize_header_value},
+  util::{format_rfc2822_utc, new_trace_id, sanitize_header_value},
 };
 
 /// Public path serving confirmation preview (`GET`) and atomic confirmation (`POST`).
@@ -495,15 +495,18 @@ pub fn build_forward_verify_email(req: &VerifyEmailBuildReq<'_>) -> Result<Verif
     &host_clean
   };
   let date_str = format_rfc2822_utc(req.now_ms);
-  let msg_hash = ihash::hash64(req.confirm_token);
-  let boundary = format!("anydb-fwd-verify-{msg_hash:016x}");
+  let mut rand_bytes = [0_u8; 16];
+  getrandom::fill(&mut rand_bytes).map_err(|_| Error::Config("os entropy failure"))?;
+  let msg_nonce = encode_hex(&rand_bytes[..8]);
+  let boundary_nonce = encode_hex(&rand_bytes[8..]);
+  let boundary = format!("anydb-fwd-verify-{boundary_nonce}");
 
   let mut out = String::with_capacity(2048);
   let _ = write!(
     out,
     "From: Mail Forwarding Verification <{envelope_from}>\r\nTo: <{recipient}>\r\n\
      Subject: Confirm email forwarding to {recipient}\r\nDate: {date_str}\r\n\
-     Message-ID: <verify-{msg_hash:016x}-{}@{msg_host}>\r\nAuto-Submitted: auto-generated\r\n\
+     Message-ID: <verify-{msg_nonce}-{}@{msg_host}>\r\nAuto-Submitted: auto-generated\r\n\
      List-Unsubscribe: <{optout_clean}>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
      MIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"{boundary}\"\r\n\r\n\
      --{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n\
@@ -612,13 +615,14 @@ pub async fn queue_forward_verify_email<S: KvStore + Clone, O: ObjStore>(
     .obj()
     .put(&canon_key, &signed_raw, PutCond::if_absent())
     .await?;
-  let raw_blob_ref = blob_ref(
+  let raw_blob_ref = coord_blob_ref(
     req.bucket_resource_id,
-    &canon_key_text,
+    MailBlobCoord::Forward { outbox_id },
     &signed_raw,
     placement_for_size(signed_raw.len()),
   );
   let rcpt_li = [built.recipient.clone()];
+  let trace_id = new_trace_id()?;
   let outbox_req = OutboxReq {
     tenant_id: req.tenant_id,
     domain_id: req.domain_id,
@@ -628,7 +632,7 @@ pub async fn queue_forward_verify_email<S: KvStore + Clone, O: ObjStore>(
     rcpt_domain: &rcpt_domain,
     rcpt_to_li: &rcpt_li,
     raw_blob_ref,
-    trace_id: ihash::hash64(&signed_raw),
+    trace_id,
     hop_depth: 0,
     now_ms: req.now_ms,
   };

@@ -580,7 +580,7 @@ fn mail_event_payload_rejects_corrupt_magic_version_and_bytes() {
     account_id: 33,
     raw_blob_ref: ObjBlobRef {
       bucket_resource_id: 1,
-      obj_key_hash: 0x1234,
+      coord: anydb_mail_core::MailBlobCoord::Worker { message_id: 11 },
       size_byte: 512,
       content_hash: [0xAB; 32],
       placement: Placement::Inline,

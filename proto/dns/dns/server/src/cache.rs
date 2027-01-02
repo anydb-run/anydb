@@ -1,7 +1,7 @@
 //! Cache key, entry and counters for the per-core DNS response cache.
 
 use core::hash::Hash;
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::OnceLock, time::Instant};
 
 use anydb_spi_rel::{DecodedKey, RelResult, RelRow, decode_static_row_at};
 use anydb_spi_tenant::sys_table_id;
@@ -202,8 +202,16 @@ pub(crate) fn is_within_zone(name: &str, zone_norm: &str) -> bool {
       && name.as_bytes()[name.len() - zone_norm.len() - 1] == b'.')
 }
 
+static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+
 pub(crate) fn current_ms() -> u64 {
-  anydb_base::now_ms()
+  if let Ok(ms) = hio_exec::try_now_ms() {
+    return ms;
+  }
+  if let Ok(ms) = u64::try_from(MONO_EPOCH.get_or_init(Instant::now).elapsed().as_millis()) {
+    return ms;
+  }
+  u64::MAX
 }
 
 pub(crate) fn decode_cdc_row<R: RelRow>(

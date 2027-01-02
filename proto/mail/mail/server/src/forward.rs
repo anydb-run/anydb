@@ -1,10 +1,10 @@
 //! Forward (`SRS` + `ARC`), Worker object staging (`ML18`/`ML19`/`ML21`) and batched Submit persistence (`ML13`).
 
 use anydb_mail_core::{
-  MAX_MAIL_HOP_DEPTH, MailAllocCategory, MailDomainRecord, MailPlane, MailQuotaGroupMemberRecord,
-  MailQuotaGroupMemberRecordKey, OutboxRecord, OutboxReq, QUOTA_MEMBER_ACCOUNT,
-  QUOTA_MEMBER_DOMAIN, QUOTA_MEMBER_TENANT, SCOPE_PLATFORM_DEFAULT, blob_ref, forward_object_key,
-  placement_for_size, worker_object_key,
+  MAX_MAIL_HOP_DEPTH, MailAllocCategory, MailBlobCoord, MailDomainRecord, MailPlane,
+  MailQuotaGroupMemberRecord, MailQuotaGroupMemberRecordKey, OutboxRecord, OutboxReq,
+  QUOTA_MEMBER_ACCOUNT, QUOTA_MEMBER_DOMAIN, QUOTA_MEMBER_TENANT, SCOPE_PLATFORM_DEFAULT,
+  coord_blob_ref, forward_object_key, placement_for_size, worker_object_key,
 };
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::{DeleteCond, ObjKey, ObjStore, PutCond};
@@ -25,7 +25,7 @@ use crate::{
   events::{MailEventPayload, MailEventStage, encode_arc_status, stage_mail_event_in_txn},
   loop_guard::{ForwardLoopHeaderReq, prepend_forward_loop_headers},
   usage::{MailUsagePoint, MailUsageSink, make_usage_delta},
-  util::lookup_global_domain,
+  util::{lookup_global_domain, new_trace_id},
 };
 
 pub(crate) struct MailUsageEmitReq {
@@ -240,15 +240,15 @@ where
     .obj()
     .put(&canon_key, payload_bytes, PutCond::if_absent())
     .await?;
-  let canon_blob_ref = blob_ref(
+  let canon_blob_ref = coord_blob_ref(
     req.bucket_resource_id,
-    &canon_key_text,
+    MailBlobCoord::Forward { outbox_id },
     payload_bytes,
     placement_for_size(payload_bytes.len()),
   );
 
   let target_li = vec![req.target.to_owned()];
-  let trace_id = ihash::hash64(payload_bytes);
+  let trace_id = new_trace_id()?;
   let path = emitter
     .has_rules(req.tenant_id, EngineId::MAIL, false)
     .then(|| format!("mail/{target_domain}/{}", req.target));
@@ -460,9 +460,9 @@ where
     .obj()
     .put(&obj_key, req.raw_eml, PutCond::if_absent())
     .await?;
-  let raw_blob_ref = blob_ref(
+  let raw_blob_ref = coord_blob_ref(
     req.bucket_resource_id,
-    &key_text,
+    MailBlobCoord::Worker { message_id },
     req.raw_eml,
     placement_for_size(req.raw_eml.len()),
   );

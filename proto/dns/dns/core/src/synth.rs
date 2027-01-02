@@ -28,7 +28,7 @@ pub struct DkimOpenReq<'a> {
   /// Monotonic key generation.
   pub generation: u32,
   /// Envelope encryption key version.
-  pub enc_key_ver: u8,
+  pub enc_key_ver: u32,
   /// Encrypted secret ciphertext bytes.
   pub enc_secret: &'a [u8],
 }
@@ -201,7 +201,7 @@ pub fn dkim_txt_value_from_secret(alg: u8, secret: &[u8]) -> Result<String> {
 
 /// Decrypts an encrypted `mail_dkim_key` secret and formats its `v=DKIM1; ...` TXT value.
 pub fn decrypt_dkim_txt_value(keyring: &DkimKeyring, req: &DkimOpenReq<'_>) -> Result<String> {
-  let enc_key_ver = u32::from(req.enc_key_ver);
+  let enc_key_ver = req.enc_key_ver;
   let aad = dkim_aad(
     req.tenant_id,
     req.domain_id,

@@ -71,8 +71,47 @@ impl DomainEventPayload {
 pub struct VerifyReport {
   /// Updated verification state row.
   pub check: VerifyDomainCheck,
-  /// Transition event emitted, when any.
+  /// Primary transition event emitted, when any.
   pub event_kind: Option<&'static str>,
+  /// All distinct transition events emitted during this verification run.
+  pub event_kind_li: Vec<&'static str>,
+}
+
+fn collect_gate_events(
+  send_out: &GateOutcome,
+  recv_out: &GateOutcome,
+) -> ([Option<(&'static str, u64)>; 2], usize) {
+  let mut events: [Option<(&'static str, u64)>; 2] = [None, None];
+  let mut len = 0_usize;
+  for (transition, susp_kind, grace_ms) in [
+    (
+      send_out.transition,
+      "send_suspended",
+      send_out.grace_until_ms,
+    ),
+    (
+      recv_out.transition,
+      "recv_suspended",
+      recv_out.grace_until_ms,
+    ),
+  ] {
+    let candidate = match transition {
+      GateTransition::Suspended => Some((susp_kind, grace_ms)),
+      GateTransition::Degraded => Some(("dns_degraded", grace_ms)),
+      GateTransition::Recovered => Some(("dns_recovered", 0)),
+      GateTransition::None => None,
+    };
+    if let Some((kind, grace)) = candidate
+      && !events[..len]
+        .iter()
+        .flatten()
+        .any(|(existing, _)| *existing == kind)
+    {
+      events[len] = Some((kind, grace));
+      len += 1;
+    }
+  }
+  (events, len)
 }
 
 /// Request arguments for verifying one tenant mail domain.
@@ -511,6 +550,7 @@ where
     return Ok(VerifyReport {
       check: kept,
       event_kind: None,
+      event_kind_li: Vec::new(),
     });
   } else {
     VerifyDomainCheck {
@@ -583,21 +623,13 @@ where
     (0, opts.trigger_kind, base_next_ms)
   };
 
-  let (event_kind, grace_until_ms) = if send_out.transition == GateTransition::Suspended {
-    (Some("send_suspended"), send_out.grace_until_ms)
-  } else if recv_out.transition == GateTransition::Suspended {
-    (Some("recv_suspended"), recv_out.grace_until_ms)
-  } else if send_out.transition == GateTransition::Degraded {
-    (Some("dns_degraded"), send_out.grace_until_ms)
-  } else if recv_out.transition == GateTransition::Degraded {
-    (Some("dns_degraded"), recv_out.grace_until_ms)
-  } else if send_out.transition == GateTransition::Recovered
-    || recv_out.transition == GateTransition::Recovered
-  {
-    (Some("dns_recovered"), 0)
-  } else {
-    (None, 0)
-  };
+  let (event_slots, event_len) = collect_gate_events(&send_out, &recv_out);
+  let event_kind_li: Vec<&'static str> = event_slots[..event_len]
+    .iter()
+    .flatten()
+    .map(|(kind, _)| *kind)
+    .collect();
+  let event_kind = event_kind_li.first().copied();
 
   let revived_pending = (prev.recv_verify_state == VERIFY_EXPIRED
     || prev.send_verify_state == VERIFY_EXPIRED)
@@ -653,35 +685,35 @@ where
   )
   .await?;
 
-  if let Some(kind) = event_kind
-    && emitter.has_rules(req.tenant_id, EngineId::MAIL, false)
-  {
-    let payload = DomainEventPayload {
-      tenant_id: req.tenant_id.get(),
-      domain_id: req.domain_id,
-      domain_norm: domain.domain_norm.clone(),
-      event_kind: kind.to_owned(),
-      last_check_code: code,
-      grace_until_ms,
-      now_ms: req.now_ms,
-    }
-    .encode_json()?;
+  if event_len > 0 && emitter.has_rules(req.tenant_id, EngineId::MAIL, false) {
     let source_path = format!("sys/mail/{}", domain.domain_norm);
-    let input = EventInputRef {
-      engine_id: EngineId::MAIL,
-      source_path: &source_path,
-      event_kind: kind,
-      payload: &payload,
-    };
-    let stage_req = EventStageReq {
-      origin_tenant_id: req.tenant_id,
-      occurred_ms: req.now_ms,
-      occurrence_id: req.domain_id,
-      input,
-    };
     let mut sink = RelTxnEventSink { txn: &mut txn };
     let trigger_ctx = TriggerCtx::new(0);
-    emitter.stage_in_txn(&mut sink, &trigger_ctx, &stage_req)?;
+    for (kind, grace_until_ms) in event_slots[..event_len].iter().flatten() {
+      let payload = DomainEventPayload {
+        tenant_id: req.tenant_id.get(),
+        domain_id: req.domain_id,
+        domain_norm: domain.domain_norm.clone(),
+        event_kind: (*kind).to_owned(),
+        last_check_code: code,
+        grace_until_ms: *grace_until_ms,
+        now_ms: req.now_ms,
+      }
+      .encode_json()?;
+      let input = EventInputRef {
+        engine_id: EngineId::MAIL,
+        source_path: &source_path,
+        event_kind: kind,
+        payload: &payload,
+      };
+      let stage_req = EventStageReq {
+        origin_tenant_id: req.tenant_id,
+        occurred_ms: req.now_ms,
+        occurrence_id: req.domain_id,
+        input,
+      };
+      emitter.stage_in_txn(&mut sink, &trigger_ctx, &stage_req)?;
+    }
   }
 
   txn.commit().await?;
@@ -689,5 +721,6 @@ where
   Ok(VerifyReport {
     check: next_check,
     event_kind,
+    event_kind_li,
   })
 }

@@ -7,6 +7,7 @@ use rel_derive::RelTable;
 
 use crate::{
   error::{Error, Result},
+  key::MailBlobCoord,
   model_folder::MAIL_FOLDER_SCHEMA,
   model_forward::{MAIL_FORWARD_DEST_SCHEMA, MAIL_FORWARD_TOKEN_IDX_SCHEMA},
   model_infra::{
@@ -169,8 +170,8 @@ pub fn placement_for_size(size_byte: usize) -> Placement {
 pub struct ObjBlobRef {
   /// Logical bucket resource id owning the object.
   pub bucket_resource_id: u64,
-  /// Hash of the deterministic object key.
-  pub obj_key_hash: u64,
+  /// Structured integer coordinate of the deterministic object key.
+  pub coord: MailBlobCoord,
   /// Payload size in bytes.
   pub size_byte: u64,
   /// Content hash of the payload bytes.
@@ -289,7 +290,7 @@ pub struct DkimKeyRecord {
   /// Rotation state constant.
   pub state: u8,
   /// Encryption key version.
-  pub enc_key_ver: u8,
+  pub enc_key_ver: u32,
   /// Compact nonce-ciphertext-tag secret bytes.
   pub enc_secret: Vec<u8>,
   /// Promotion timestamp.

@@ -361,7 +361,7 @@ async fn decrypt_active_dkim_slot<S: KvStore + Clone, O: ObjStore>(
       mail_auth_core::DkimKey::Rsa(rsa)
     }
     DKIM_ALG_ED25519 => {
-      let enc_key_ver = u32::from(record.enc_key_ver);
+      let enc_key_ver = record.enc_key_ver;
       let aad = dkim_aad(
         tenant_id.get(),
         domain_id,

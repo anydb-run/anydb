@@ -34,8 +34,13 @@ pub enum Error {
   QuotaExceeded,
   /// Forwarding or Received hop depth exceeded configured limit.
   LoopDepthExceeded,
-  /// Message rejected synchronously by a route worker (`550 5.7.1`).
-  WorkerRejected(String),
+  /// Message rejected synchronously by a route worker (`550 5.7.1` by default).
+  WorkerRejected {
+    /// Structured RFC 3463 enhanced status code.
+    enhanced_code: hio_smtp::EnhancedCode,
+    /// Rejection reason from the worker.
+    reason: String,
+  },
   /// Message rejected by DMARC policy enforcement.
   DmarcRejected,
   /// Recipient address is suppressed from delivery.
@@ -61,7 +66,10 @@ impl fmt::Display for Error {
       Self::TooLarge => f.write_str("message exceeds configured size limit"),
       Self::QuotaExceeded => f.write_str("mail delivery quota exceeded"),
       Self::LoopDepthExceeded => f.write_str("mail forwarding or hop limit exceeded"),
-      Self::WorkerRejected(reason) => write!(f, "message rejected by worker: {reason}"),
+      Self::WorkerRejected {
+        enhanced_code,
+        reason,
+      } => write!(f, "message rejected by worker ({enhanced_code}): {reason}"),
       Self::DmarcRejected => f.write_str("message rejected by DMARC policy"),
       Self::Suppressed => f.write_str("recipient address is suppressed"),
       Self::TempError(reason) => write!(f, "temporary mail error: {reason}"),

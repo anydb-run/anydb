@@ -439,7 +439,7 @@ impl<S: KvStore + Clone> MailDynamic<S> {
     let Some(owner_tenant) = owner_tenant else {
       return Ok((SynthOutcome::default(), dep_li));
     };
-    let enc_key_ver = u32::from(record.enc_key_ver);
+    let enc_key_ver = record.enc_key_ver;
     // Keep missing master key version silent so unkeyed DNS nodes do not synthesize DKIM,
     // while corrupt ciphertext, invalid key material, or synthesis failures propagate.
     if self.dkim_keyring.get(enc_key_ver).is_none() {

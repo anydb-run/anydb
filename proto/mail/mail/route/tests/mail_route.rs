@@ -117,6 +117,33 @@ fn ip_nt_parse_and_missing_file_disables_sender_role() {
       parse_ip_config("host_name: x\nweight: nope\npool_li:\n  - default\n"),
       Err(anydb_mail_route::Error::InvalidArgument(_))
     ));
+    // Incomplete IPv6 prefixes without `::` must be rejected instead of silently padded.
+    assert!(matches!(
+      parse_ip_config(
+        "host_name: x\npool_li:\n  - default\nipv6_prefix_li:\n  - prefix: 2001:db8:1:2:3:4:5\n    prefix_len: 64\n"
+      ),
+      Err(anydb_mail_route::Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+      parse_ip_config(
+        "host_name: x\npool_li:\n  - default\nipv6_prefix_li:\n  - prefix: 2001:db8:0:9\n    prefix_len: 64\n"
+      ),
+      Err(anydb_mail_route::Error::InvalidArgument(_))
+    ));
+    let explicit_cidr = parse_ip_config(
+      "host_name: x\npool_li:\n  - default\nipv6_prefix_li:\n  - prefix: 2001:db8:1::/64\n    prefix_len: 64\n",
+    )
+    .expect("explicit /64 prefix");
+    assert_eq!(
+      explicit_cidr.ipv6_prefix_li[0].prefix,
+      [0x20, 0x01, 0x0d, 0xb8, 0x00, 0x01, 0x00, 0x00]
+    );
+    assert!(matches!(
+      parse_ip_config(
+        "host_name: x\npool_li:\n  - default\nipv6_prefix_li:\n  - prefix: 2001:db8:1::/48\n    prefix_len: 64\n"
+      ),
+      Err(anydb_mail_route::Error::InvalidArgument(_))
+    ));
 
     let missing = Path::new("/nonexistent/anydb-mail-ip.nt");
     assert!(load_ip_config(missing).expect("missing ok").is_none());

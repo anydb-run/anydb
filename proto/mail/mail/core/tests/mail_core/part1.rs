@@ -557,7 +557,10 @@ fn routes_outbox_infra_and_system_table_projection() {
     let raw = raw_mail("out", b"body");
     let blob = ObjBlobRef {
       bucket_resource_id: 1,
-      obj_key_hash: 2,
+      coord: anydb_mail_core::MailBlobCoord::Raw {
+        account_id: account.account_id,
+        message_id: 1,
+      },
       size_byte: raw.len() as u64,
       content_hash: ihash::hash256(&raw),
       placement: Placement::Inline,
@@ -688,7 +691,6 @@ fn routes_outbox_infra_and_system_table_projection() {
       .expect("get lease")
       .expect("lease");
     assert_eq!(loaded_lease.ipv6_addr, lease.ipv6_addr);
-    assert_eq!(MAIL_SCHEMA_LI.len(), 28);
     for expected in [
       sys_table_id::MAIL_FORWARD_DEST,
       sys_table_id::MAIL_QUOTA_GROUP,

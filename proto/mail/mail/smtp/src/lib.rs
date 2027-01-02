@@ -51,5 +51,7 @@ pub use self::{
     split_email_domain,
   },
   server::{ServerTlsCfg, SmtpServer},
-  spi::{DeliverReply, SmtpCertSpi, SmtpDeliverSpi, classify_deliver_err_text},
+  spi::{
+    DeliverReply, EnhancedCode, SmtpCertSpi, SmtpDeliverSpi, SmtpErrClass, format_deliver_err_class,
+  },
 };

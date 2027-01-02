@@ -179,7 +179,7 @@ fn ml18_ml19_ml21_forward_srs_arc_and_worker_object_reclaim_hop_limits() {
             && *occ == worker_msg_id
             && *hop == 4
             && payload.message_id == worker_msg_id
-            && payload.raw_blob_ref.obj_key_hash != 0
+            && payload.raw_blob_ref.coord != anydb_mail_core::MailBlobCoord::None
             && payload.raw_blob_ref.size_byte > 0
         })
     );

@@ -314,3 +314,140 @@ fn em1_01_both_mode_isolates_send_and_recv_degradation() {
     assert_eq!(susp_recv.event_kind, Some("recv_suspended"));
   }));
 }
+
+#[test]
+fn gv8_38_simultaneous_dual_gate_suspension_emits_both_send_and_recv_events() {
+  use core::cell::RefCell;
+
+  use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoResult};
+  use anydb_spi_tenant::TriggerCtx;
+  use anydb_spi_type::{EngineId, TenantId};
+
+  struct CaptureEmitter {
+    events: RefCell<Vec<(String, String)>>,
+  }
+
+  impl EventEmitSpi for CaptureEmitter {
+    fn has_rules(&self, _tenant_id: TenantId, _engine_id: EngineId, _is_sys: bool) -> bool {
+      true
+    }
+
+    fn stage_in_txn<S: EventTxnSink>(
+      &self,
+      _sink: &mut S,
+      _ctx: &TriggerCtx,
+      req: &EventStageReq<'_>,
+    ) -> ProtoResult<usize> {
+      let json = String::from_utf8(req.input.payload.to_vec()).expect("utf8 event");
+      self
+        .events
+        .borrow_mut()
+        .push((req.input.event_kind.to_owned(), json));
+      Ok(1)
+    }
+  }
+
+  block_on(Box::pin(async {
+    let fx = fixture().await;
+    let cfg = VerifyConfig {
+      grace_ms: 1_000,
+      max_fail_cnt: 2,
+      ..VerifyConfig::default()
+    }
+    .with_dkim_keyring(fx.keyring.clone());
+    let emitter = CaptureEmitter {
+      events: RefCell::new(Vec::new()),
+    };
+
+    // 1. Both gates pass initially -> Verified.
+    let init = verify_domain(
+      &fx.rel,
+      &fx.cols,
+      &fx.lookup,
+      &emitter,
+      &cfg,
+      VerifyReq {
+        tenant_id: fx.tenant_id,
+        domain_id: fx.domain_id,
+        now_ms: 100,
+      },
+    )
+    .await
+    .expect("initial verify");
+    assert_eq!(init.check.recv_verify_state, VERIFY_VERIFIED);
+    assert_eq!(init.check.send_verify_state, VERIFY_VERIFIED);
+    assert!(emitter.events.borrow().is_empty());
+
+    // 2. Drop ownership TXT so both recv & send fail simultaneously -> single deduplicated dns_degraded.
+    let empty_lookup = FakeLookup::new();
+    let degraded = verify_domain(
+      &fx.rel,
+      &fx.cols,
+      &empty_lookup,
+      &emitter,
+      &cfg,
+      VerifyReq {
+        tenant_id: fx.tenant_id,
+        domain_id: fx.domain_id,
+        now_ms: 200,
+      },
+    )
+    .await
+    .expect("dual degrade");
+    assert_eq!(degraded.check.recv_verify_state, VERIFY_DEGRADED);
+    assert_eq!(degraded.check.send_verify_state, VERIFY_DEGRADED);
+    assert_eq!(degraded.event_kind_li, vec!["dns_degraded"]);
+    assert_eq!(emitter.events.borrow().len(), 1);
+    assert_eq!(emitter.events.borrow()[0].0, "dns_degraded");
+    emitter.events.borrow_mut().clear();
+
+    // 3. Past grace window with max_fail_cnt=2: both suspend -> BOTH send_suspended and recv_suspended emitted.
+    let suspended = verify_domain(
+      &fx.rel,
+      &fx.cols,
+      &empty_lookup,
+      &emitter,
+      &cfg,
+      VerifyReq {
+        tenant_id: fx.tenant_id,
+        domain_id: fx.domain_id,
+        now_ms: 1_300,
+      },
+    )
+    .await
+    .expect("dual suspend");
+    assert_eq!(suspended.check.recv_verify_state, VERIFY_SUSPENDED);
+    assert_eq!(suspended.check.send_verify_state, VERIFY_SUSPENDED);
+    assert_eq!(
+      suspended.event_kind_li,
+      vec!["send_suspended", "recv_suspended"]
+    );
+    let staged_kinds: Vec<String> = emitter
+      .events
+      .borrow()
+      .iter()
+      .map(|(k, _)| k.clone())
+      .collect();
+    assert_eq!(staged_kinds, vec!["send_suspended", "recv_suspended"]);
+    emitter.events.borrow_mut().clear();
+
+    // 4. Restore DNS -> single deduplicated dns_recovered.
+    let recovered = verify_domain(
+      &fx.rel,
+      &fx.cols,
+      &fx.lookup,
+      &emitter,
+      &cfg,
+      VerifyReq {
+        tenant_id: fx.tenant_id,
+        domain_id: fx.domain_id,
+        now_ms: 1_400,
+      },
+    )
+    .await
+    .expect("dual recover");
+    assert_eq!(recovered.event_kind_li, vec!["dns_recovered"]);
+    assert_eq!(emitter.events.borrow().len(), 1);
+    assert_eq!(emitter.events.borrow()[0].0, "dns_recovered");
+  }));
+}

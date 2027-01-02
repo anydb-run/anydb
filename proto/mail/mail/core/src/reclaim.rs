@@ -71,9 +71,7 @@ pub(crate) struct MailObjReclaimEntry {
   pub(crate) part_idx_li: Vec<u16>,
   pub(crate) raw_pending: bool,
   pub(crate) created_ms: u64,
-  #[icode(default)]
   pub(crate) publish_token: u64,
-  #[icode(default)]
   pub(crate) lease_until_ms: u64,
 }
 
@@ -101,10 +99,8 @@ pub struct MailEventPayload {
   /// Causal hop depth.
   pub hop_depth: u8,
   /// Inbound SPF/DKIM/DMARC/ARC pass bitmask (`ML21`).
-  #[icode(default)]
   pub auth_result_mask: u16,
   /// Encoded RFC 8617 ARC validation status (`ARC_STATUS_*`, `ML21`).
-  #[icode(default)]
   pub arc_status: u8,
 }
 
@@ -504,9 +500,8 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
           RECLAIM_BODY_WORKER => worker_object_key(tenant_id.get(), entry.message_id),
           _ => raw_object_key(tenant_id.get(), entry.account_id, entry.message_id),
         };
-        let still_referenced = ref_set.as_ref().is_some_and(|refs| match entry.body_kind {
-          RECLAIM_BODY_FORWARD | RECLAIM_BODY_WORKER => refs.contains_key(&raw_key_text),
-          _ => refs.contains(tenant_id, entry.account_id, entry.message_id),
+        let still_referenced = ref_set.as_ref().is_some_and(|refs| {
+          refs.contains_entry(entry.body_kind, entry.account_id, entry.message_id)
         });
         if still_referenced {
           if had_attachments {
