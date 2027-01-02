@@ -38,7 +38,15 @@ pub fn sealed_dkim(
   let rsa = RsaKeyPair::generate().expect("rsa");
   let dkim_txt = rsa.dkim_txt_value().expect("txt");
   let aad = dkim_aad(tenant_id.get(), domain_id, slot, u64::from(generation), 1);
-  let secret = seal_dkim_secret(keyring, 1, &aad, &rsa.to_pq_bytes().expect("pq")).expect("seal");
+  let secret = seal_dkim_secret(
+    keyring,
+    tenant_id.get(),
+    0,
+    1,
+    &aad,
+    &rsa.to_pq_bytes().expect("pq"),
+  )
+  .expect("seal");
   (dkim_txt, secret)
 }
 

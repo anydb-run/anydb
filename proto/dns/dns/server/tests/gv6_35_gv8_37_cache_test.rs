@@ -26,6 +26,12 @@ use hio_trait::DriverCfg;
 use mail_auth_core::{DkimKeyring, dkim_aad, ed25519_from_seed};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec: Executor<MockDriver, Rc<MockDriver>> = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(fut)
+}
+
+fn block_on_no_exec<F: Future>(fut: F) -> F::Output {
   let mut fut = pin!(fut);
   let mut cx = Context::from_waker(Waker::noop());
   loop {
@@ -240,7 +246,7 @@ fn fd2_26_dkim_open_req_supports_u32_enc_key_ver_above_u8_max() {
   let keyring = DkimKeyring::with_key(ver, secret_key);
   let seed = [0x33_u8; 32];
   let aad = dkim_aad(7, 42, 0, 1, ver);
-  let sealed = seal_dkim_secret(&keyring, ver, &aad, &seed).expect("seal");
+  let sealed = seal_dkim_secret(&keyring, 7, 0, ver, &aad, &seed).expect("seal");
   let txt = decrypt_dkim_txt_value(
     &keyring,
     &DkimOpenReq {
@@ -256,4 +262,51 @@ fn fd2_26_dkim_open_req_supports_u32_enc_key_ver_above_u8_max() {
   .expect("decrypt u32 enc_key_ver");
   let expected = ed25519_from_seed(&seed).dkim_txt_value();
   assert_eq!(txt, expected);
+}
+
+#[test]
+fn gv9_05_non_executor_lookup_skips_cache_without_foreign_clock() {
+  let kv = MemKvStore::new();
+  let plane = DnsPlane::new(kv).expect("plane");
+  let tid = tenant(17);
+  let service = block_on_no_exec(async {
+    let zone = plane
+      .create_zone(tid, "noexec.example", false, 1)
+      .await
+      .expect("zone");
+    plane
+      .put_record(&RecordReq {
+        tenant_id: tid,
+        zone_id: zone.zone_id,
+        owner_name: "a.noexec.example",
+        rtype: 1,
+        ttl: 60,
+        rdata_wire: &[192, 0, 2, 17],
+        now_ms: 1,
+      })
+      .await
+      .expect("put record");
+    AuthorityService::new(plane, NoDynamic, DnsServerConfig::default())
+  });
+
+  // Outside an hio_exec context, lookup skips cache without inserting a foreign-epoch expiry.
+  let r1 = block_on_no_exec(service.lookup(&query("a.noexec.example", QType::A)))
+    .expect("no-exec lookup 1");
+  assert_eq!(r1.answer_li[0].rdata, RData::A([192, 0, 2, 17]));
+  assert_eq!(service.cache_stats().hit_cnt, 0);
+  assert_eq!(service.cache_stats().miss_cnt, 0);
+
+  let r2 = block_on_no_exec(service.lookup(&query("a.noexec.example", QType::A)))
+    .expect("no-exec lookup 2");
+  assert_eq!(r2.answer_li[0].rdata, RData::A([192, 0, 2, 17]));
+  assert_eq!(service.cache_stats().hit_cnt, 0);
+  assert_eq!(service.cache_stats().miss_cnt, 0);
+
+  // Inside hio_exec, caching uses the single monotonic executor clock cleanly.
+  let r3 = block_on(service.lookup(&query("a.noexec.example", QType::A))).expect("exec miss");
+  assert_eq!(r3.answer_li[0].rdata, RData::A([192, 0, 2, 17]));
+  assert_eq!(service.cache_stats().miss_cnt, 1);
+  let r4 = block_on(service.lookup(&query("a.noexec.example", QType::A))).expect("exec hit");
+  assert_eq!(r4.answer_li[0].rdata, RData::A([192, 0, 2, 17]));
+  assert_eq!(service.cache_stats().hit_cnt, 1);
 }

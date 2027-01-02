@@ -223,6 +223,27 @@ fn gv2_35_http_query_and_form_do_not_truncate_after_bare_or_malformed_params() -
       .await?
       .ok_or("missing dest after optout")?;
     assert_eq!(revoked.verify_state, FWD_DEST_REVOKED);
+
+    // Malformed UTF-8 (%FF) and truncated % escape must be rejected cleanly with 400.
+    for bad_query in ["t=%FF", "t=%2", "t=ab+cd"] {
+      let resp = dispatch_forward_http(
+        &plane,
+        &emitter,
+        &ForwardHttpReq {
+          method: "GET",
+          path: FORWARD_CONFIRM_PATH,
+          query: bad_query,
+          headers: &[],
+          body: b"",
+          peer_ip: client_ip(),
+          trust_proxy_ip: false,
+          now_ms: now_ms + 350,
+        },
+      )
+      .await
+      .ok_or("expected GET error response")?;
+      assert_eq!(resp.status, 400);
+    }
     Ok(())
   })
 }

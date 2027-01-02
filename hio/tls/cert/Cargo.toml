@@ -27,6 +27,7 @@ workspace = true
 
 [features]
 default = ["store"]
+test-support = []
 store = [
   "dep:graviola-quic",
   "dep:hio_buf",

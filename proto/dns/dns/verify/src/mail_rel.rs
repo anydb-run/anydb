@@ -253,7 +253,7 @@ pub(crate) async fn read_cname_base_domain<S: KvStore + Clone, T: RelTxn>(
         ))
       },
     )?;
-    if !scope_allowed(Some(scope), candidate, tenant_id, None, had_row) {
+    if !scope_allowed(scope, candidate, tenant_id, None, had_row) {
       continue;
     }
     return Ok(Some(base_domain));

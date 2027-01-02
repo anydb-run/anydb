@@ -16,8 +16,31 @@ pub const GLOBAL_NAME_KIND_MAIL_DOMAIN: u8 = 1;
 /// `global_name.kind` tag for encoded mail domain ID slugs (`cname_slug(domain_id)`).
 pub const GLOBAL_NAME_KIND_MAIL_DOMAIN_ID: u8 = 2;
 
-const SCOPE_SUBTREE: u8 = 1;
-const ROOT_MAX_SCOPE: u8 = 1;
+/// Closed inheritance scope of a `mail_cname_base` row.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CnameBaseScope {
+  /// Platform default CNAME base scope (`0`).
+  PlatformDefault = 0,
+  /// Tenant-wide global CNAME base scope (`1`).
+  TenantGlobal = 1,
+  /// Per-domain CNAME base scope (`2`).
+  PerDomain = 2,
+}
+
+impl TryFrom<u8> for CnameBaseScope {
+  type Error = ();
+
+  #[inline]
+  fn try_from(value: u8) -> Result<Self, ()> {
+    match value {
+      0 => Ok(Self::PlatformDefault),
+      1 => Ok(Self::TenantGlobal),
+      2 => Ok(Self::PerDomain),
+      _ => Err(()),
+    }
+  }
+}
 
 /// Resolves `name` from `schema`, returning `Err` with `err` when missing.
 #[inline]
@@ -209,28 +232,35 @@ pub fn tenant_candidates(
   Ok(out)
 }
 
-/// Enforces `mail_cname_base.scope` for one candidate tenant.
+/// Enforces `mail_cname_base.scope` for one candidate tenant, failing closed on unknown values.
 #[must_use]
 pub fn scope_allowed(
-  scope: Option<u8>,
+  scope: u8,
   candidate: TenantId,
   owner_tenant: TenantId,
   zone_tenant: Option<TenantId>,
   had_row: bool,
 ) -> bool {
-  let Some(scope) = scope else {
-    return true;
+  let Ok(scope) = CnameBaseScope::try_from(scope) else {
+    return false;
   };
   if candidate == owner_tenant {
     return true;
   }
   if candidate == TenantId::ROOT {
-    return scope <= ROOT_MAX_SCOPE;
+    return matches!(
+      scope,
+      CnameBaseScope::PlatformDefault | CnameBaseScope::TenantGlobal
+    );
   }
   if had_row {
-    scope == SCOPE_SUBTREE
+    scope == CnameBaseScope::TenantGlobal
   } else {
-    zone_tenant == Some(candidate) && scope <= ROOT_MAX_SCOPE
+    zone_tenant == Some(candidate)
+      && matches!(
+        scope,
+        CnameBaseScope::PlatformDefault | CnameBaseScope::TenantGlobal
+      )
   }
 }
 

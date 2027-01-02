@@ -1,14 +1,7 @@
 //! Regression tests for `GV5_55` (Ed25519 DKIM synthesis in `MailDynamic`)
 //! and `GV5_59` (per-domain negative DKIM cache invalidation and monotonic TTL).
 
-use core::{
-  cell::Cell,
-  future::Future,
-  hint::spin_loop,
-  net::SocketAddr,
-  pin::pin,
-  task::{Context, Poll, Waker},
-};
+use core::{cell::Cell, future::Future, net::SocketAddr};
 use std::rc::Rc;
 
 use anydb_dns_core::{
@@ -30,18 +23,16 @@ use anydb_spi_type::{
 use anydb_store::KvRelEngine;
 use dns_wire::{QType, RCode, RData};
 use hio_dns::{DnsQuery, DnsZoneSpi};
+use hio_exec::Executor;
+use hio_mock::MockDriver;
+use hio_trait::DriverCfg;
 use mail_auth_core::{DkimKeyring, dkim_aad, ed25519_from_seed};
 use rel_derive::RelTable;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
-  let mut fut = pin!(fut);
-  let mut cx = Context::from_waker(Waker::noop());
-  loop {
-    if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
-      return out;
-    }
-    spin_loop();
-  }
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec: Executor<MockDriver, Rc<MockDriver>> = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(fut)
 }
 
 fn query(name: &str, qtype: QType) -> DnsQuery<'_> {
@@ -417,7 +408,8 @@ fn gv5_55_and_gv5_59_ed25519_dkim_synth_and_per_domain_neg_invalidation() {
     let seed = [0x31_u8; 32];
     let expected_txt = ed25519_from_seed(&seed).dkim_txt_value();
     let aad = dkim_aad(owner_t.get(), dom_a, 0, 1, 1);
-    let enc_secret = seal_dkim_secret(&keyring, 1, &aad, &seed).expect("seal ed25519");
+    let enc_secret =
+      seal_dkim_secret(&keyring, owner_t.get(), 0, 1, &aad, &seed).expect("seal ed25519");
 
     let mut txn = mail_rel
       .begin(

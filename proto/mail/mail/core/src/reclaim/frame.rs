@@ -63,7 +63,7 @@ impl MailObjReclaimEntry {
 
 impl MailEventPayload {
   /// Encodes this event payload inside a 24-byte `AnyFrame v1` envelope (`MLEP`, v1).
-  pub fn encode(&self) -> Vec<u8> {
+  pub fn encode(&self) -> Result<Vec<u8>> {
     let body = icode::encode(self);
     let spec = FrameSpec {
       magic: MAIL_EVENT_PAYLOAD_MAGIC,
@@ -75,10 +75,7 @@ impl MailEventPayload {
       compat_flags: 0,
       incompat_flags: INCOMPAT_CANONICAL_STRICT,
     };
-    if let Ok(frame) = encode_frame(spec, &body) {
-      return frame;
-    }
-    Vec::new()
+    encode_frame(spec, &body).map_err(|_| Error::InvalidRow("mail event payload encode"))
   }
 
   /// Decodes one `AnyFrame v1`-wrapped [`MailEventPayload`], rejecting corrupt headers,

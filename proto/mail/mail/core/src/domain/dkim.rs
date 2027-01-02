@@ -9,8 +9,8 @@ use anydb_store::KvRelTxn;
 use super::{DKIM_RETIRE_MS, finish_read, finish_write, normalize_domain};
 use crate::{
   dkim::{
-    DkimEnsureResult, DkimPublicSlot, RSA_PQ_SECRET_LEN, decrypt_rsa_secret, decrypt_secret,
-    dkim_aad, dkim_ed25519_public_txt, dkim_rsa_public_txt, generate_rsa_secret,
+    DkimEnsureResult, DkimPublicSlot, RSA_PQ_SECRET_LEN, Zeroizing, decrypt_rsa_secret,
+    decrypt_secret, dkim_aad, dkim_txt_value_from_secret, generate_rsa_secret,
   },
   error::{Error, Result},
   model::{
@@ -58,7 +58,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   ) -> Result<(u32, Vec<u8>)> {
     let enc_key_ver = self.dkim_keyring.active_ver().ok_or(Error::Crypto)?;
     let aad = dkim_aad(tid, domain_id, slot, u64::from(generation), enc_key_ver);
-    let (_plain, encrypted) = generate_rsa_secret(&self.dkim_keyring, enc_key_ver, &aad)?;
+    let (_plain, encrypted) = generate_rsa_secret(&self.dkim_keyring, tid, 0, enc_key_ver, &aad)?;
     Ok((enc_key_ver, encrypted))
   }
 
@@ -299,13 +299,13 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     finish_write(txn, res).await
   }
 
-  /// Decrypts and returns the RSA-2048 `(p, q)` prime secret of a slot.
+  /// Decrypts and returns the RSA-2048 `(p, q)` prime secret of a slot inside zeroizing memory.
   pub async fn dkim_export_rsa_secret(
     &self,
     tenant_id: TenantId,
     domain_id: u64,
     slot: u8,
-  ) -> Result<[u8; RSA_PQ_SECRET_LEN]> {
+  ) -> Result<Zeroizing<[u8; RSA_PQ_SECRET_LEN]>> {
     let Some(record) = self.get_dkim_key(tenant_id, domain_id, slot).await? else {
       return Err(Error::NotFound);
     };
@@ -320,8 +320,16 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       u64::from(record.generation),
       enc_key_ver,
     );
-    let plain = decrypt_rsa_secret(&self.dkim_keyring, enc_key_ver, &aad, &record.enc_secret)?;
-    plain.as_slice().try_into().map_err(|_| Error::Crypto)
+    let plain = decrypt_rsa_secret(
+      &self.dkim_keyring,
+      tenant_id.get(),
+      0,
+      enc_key_ver,
+      &aad,
+      &record.enc_secret,
+    )?;
+    let pq: &[u8; RSA_PQ_SECRET_LEN] = plain.as_slice().try_into().map_err(|_| Error::Crypto)?;
+    Ok(Zeroizing::new(*pq))
   }
 
   /// Derives the public TXT record for one stored DKIM slot without exposing secret material.
@@ -337,8 +345,9 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     }
     let selector = slot_selector(record.slot)?;
     let enc_key_ver = record.enc_key_ver;
+    let tid = tenant_id.get();
     let aad = dkim_aad(
-      tenant_id.get(),
+      tid,
       domain_id,
       record.slot,
       u64::from(record.generation),
@@ -346,12 +355,26 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     );
     let txt = match record.alg {
       DKIM_ALG_RSA2048 => {
-        let plain = decrypt_rsa_secret(&self.dkim_keyring, enc_key_ver, &aad, &record.enc_secret)?;
-        dkim_rsa_public_txt(&plain)?
+        let plain = decrypt_rsa_secret(
+          &self.dkim_keyring,
+          tid,
+          0,
+          enc_key_ver,
+          &aad,
+          &record.enc_secret,
+        )?;
+        dkim_txt_value_from_secret(record.alg, &plain)?
       }
       DKIM_ALG_ED25519 => {
-        let plain = decrypt_secret(&self.dkim_keyring, enc_key_ver, &aad, &record.enc_secret)?;
-        dkim_ed25519_public_txt(&plain)?
+        let plain = decrypt_secret(
+          &self.dkim_keyring,
+          tid,
+          0,
+          enc_key_ver,
+          &aad,
+          &record.enc_secret,
+        )?;
+        dkim_txt_value_from_secret(record.alg, &plain)?
       }
       _ => return Err(Error::InvalidRow("unsupported dkim algorithm")),
     };

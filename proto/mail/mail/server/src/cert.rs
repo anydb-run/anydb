@@ -152,6 +152,7 @@ impl MailCertStore {
   }
 
   /// Overrides the logical clock floor in Unix milliseconds for deterministic expiry checks.
+  #[cfg(feature = "test-support")]
   pub fn set_now_ms(&self, now_ms: u64) {
     self.inner.set_now_ms(now_ms);
   }

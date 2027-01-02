@@ -72,7 +72,7 @@ pub fn stage_mail_event_in_txn<E: EventEmitSpi, S: KvStore>(
   if !emitter.has_rules(stage.tenant_id, EngineId::MAIL, false) {
     return Ok(0);
   }
-  let payload = stage.payload.encode();
+  let payload = stage.payload.encode()?;
   let input = EventInputRef {
     engine_id: EngineId::MAIL,
     source_path: stage.path,

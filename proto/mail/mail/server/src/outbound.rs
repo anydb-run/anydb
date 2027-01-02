@@ -352,11 +352,11 @@ async fn decrypt_active_dkim_slot<S: KvStore + Clone, O: ObjStore>(
       if secret.len() != RSA_PQ_SECRET_LEN {
         return Err(Error::Config("invalid DKIM secret length"));
       }
-      let pq: [u8; RSA_PQ_SECRET_LEN] = secret
+      let pq: &[u8; RSA_PQ_SECRET_LEN] = secret
         .as_slice()
         .try_into()
         .map_err(|_| Error::Config("invalid DKIM secret bytes"))?;
-      let rsa = mail_auth_core::rsa_pq_from_bytes(&pq)
+      let rsa = mail_auth_core::rsa_pq_from_bytes(pq)
         .map_err(|_| Error::Config("invalid DKIM key pair"))?;
       mail_auth_core::DkimKey::Rsa(rsa)
     }
@@ -369,12 +369,19 @@ async fn decrypt_active_dkim_slot<S: KvStore + Clone, O: ObjStore>(
         u64::from(record.generation),
         enc_key_ver,
       );
-      let plain = decrypt_secret(plane.dkim_keyring(), enc_key_ver, &aad, &record.enc_secret)?;
-      let seed: [u8; ED25519_SEED_LEN] = plain
+      let plain = decrypt_secret(
+        plane.dkim_keyring(),
+        tenant_id.get(),
+        0,
+        enc_key_ver,
+        &aad,
+        &record.enc_secret,
+      )?;
+      let seed: &[u8; ED25519_SEED_LEN] = plain
         .as_slice()
         .try_into()
         .map_err(|_| Error::Config("invalid Ed25519 DKIM secret length"))?;
-      mail_auth_core::DkimKey::Ed25519(mail_auth_core::ed25519_from_seed(&seed))
+      mail_auth_core::DkimKey::Ed25519(mail_auth_core::ed25519_from_seed(seed))
     }
     _ => return Err(Error::Config("unsupported DKIM algorithm tag")),
   };

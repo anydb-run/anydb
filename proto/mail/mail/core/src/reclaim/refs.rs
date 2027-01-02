@@ -1,5 +1,7 @@
 //! Bounded fail-closed reference scanning for mail object reclamation and raw reads.
 
+use core::str::from_utf8;
+
 use anydb_rel_sys::OutboxEntry;
 use anydb_spi_kv::{KeyRange, KeyVersion, KvStore};
 use anydb_spi_obj::ObjStore;
@@ -15,6 +17,7 @@ use crate::{
   key::MailBlobCoord,
   model::{
     OUTBOX_DELIVERED, OUTBOX_FAILED, OUTBOX_LEASED, OUTBOX_PENDING, ObjBlobRef, OutboxRecord,
+    Placement,
   },
   platform::MailPlane,
   reclaim::{
@@ -266,6 +269,88 @@ fn record_mail_event_ref(
   }
 }
 
+fn record_coord_ref(
+  ref_set: &mut ActiveMailRefSet,
+  filter: Option<&CandidateRefFilter>,
+  entry_tenant_id: u64,
+  blob_ref: &ObjBlobRef,
+) -> Result<()> {
+  let (coord_tenant, msg_pair) = match blob_ref.coord {
+    MailBlobCoord::None => return Err(Error::InvalidRow("empty mail event locator coordinate")),
+    MailBlobCoord::Raw {
+      tenant_id,
+      account_id,
+      message_id,
+    } => (tenant_id, Some((account_id, message_id))),
+    MailBlobCoord::Part {
+      tenant_id,
+      account_id,
+      message_id,
+      ..
+    } => (tenant_id, Some((account_id, message_id))),
+    MailBlobCoord::Worker {
+      tenant_id,
+      message_id,
+    } => (tenant_id, Some((0, message_id))),
+    MailBlobCoord::Forward { tenant_id, .. } => (tenant_id, None),
+  };
+  if coord_tenant != entry_tenant_id {
+    return Err(Error::InvalidRow("mail event locator tenant mismatch"));
+  }
+  let hash = (blob_ref.size_byte > 0).then_some(blob_ref.content_hash);
+  if let Some((account_id, message_id)) = msg_pair
+    && message_id > 0
+    && filter.is_none_or(|f| f.matches_msg(entry_tenant_id, account_id, message_id))
+  {
+    ref_set.record_msg(entry_tenant_id, account_id, message_id, hash);
+  }
+  if filter.is_none_or(|f| f.matches_blob(blob_ref.coord)) {
+    ref_set.record_blob(blob_ref);
+  }
+  Ok(())
+}
+
+fn record_truncated_mail_event_locator(
+  ref_set: &mut ActiveMailRefSet,
+  filter: Option<&CandidateRefFilter>,
+  entry_tenant_id: u64,
+  locator: &[u8],
+) -> Result<()> {
+  if locator.is_empty() {
+    return Err(Error::InvalidRow("missing mail event locator"));
+  }
+  if locator.starts_with(&MAIL_EVENT_PAYLOAD_MAGIC) {
+    let ev = MailEventPayload::decode(locator)?;
+    record_mail_event_ref(ref_set, filter, entry_tenant_id, &ev);
+    if ev.raw_blob_ref.coord != MailBlobCoord::None {
+      record_coord_ref(ref_set, filter, entry_tenant_id, &ev.raw_blob_ref)?;
+    } else if ev.message_id == 0 {
+      return Err(Error::InvalidRow("empty mail event locator payload"));
+    }
+    return Ok(());
+  }
+  if let Ok(blob_ref) = icode::decode_exact::<ObjBlobRef>(locator) {
+    return record_coord_ref(ref_set, filter, entry_tenant_id, &blob_ref);
+  }
+  let coord = if let Ok(coord) = icode::decode_exact::<MailBlobCoord>(locator) {
+    coord
+  } else if let Ok(key_str) = from_utf8(locator)
+    && let Some(coord) = MailBlobCoord::parse_object_key(key_str.trim())
+  {
+    coord
+  } else {
+    return Err(Error::InvalidRow("invalid truncated mail event locator"));
+  };
+  let blob_ref = ObjBlobRef {
+    bucket_resource_id: 0,
+    coord,
+    size_byte: 0,
+    content_hash: [0_u8; 32],
+    placement: Placement::Inline,
+  };
+  record_coord_ref(ref_set, filter, entry_tenant_id, &blob_ref)
+}
+
 impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   pub(crate) async fn collect_active_raw_refs_for(
     &self,
@@ -347,15 +432,19 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
           last_key = Some(pair.key);
           continue;
         }
-        if entry.payload.starts_with(&MAIL_EVENT_PAYLOAD_MAGIC) {
-          let ev = MailEventPayload::decode(&entry.payload)?;
-          record_mail_event_ref(&mut ref_set, filter, entry.tenant_id, &ev);
-        } else {
-          let env = entry
-            .decode_envelope()
-            .map_err(|_| Error::InvalidRow("corrupt trigger outbox envelope"))?;
-          if env.engine_id == EngineId::MAIL.get() {
-            if entry.truncated || env.inline_payload.is_empty() {
+        let env = entry
+          .decode_envelope()
+          .map_err(|_| Error::InvalidRow("corrupt trigger outbox envelope"))?;
+        if env.engine_id == EngineId::MAIL.get() {
+          if entry.truncated {
+            record_truncated_mail_event_locator(
+              &mut ref_set,
+              filter,
+              entry.tenant_id,
+              &env.locator,
+            )?;
+          } else {
+            if env.inline_payload.is_empty() {
               return Err(Error::InvalidRow("missing inline mail event payload"));
             }
             let ev = MailEventPayload::decode(&env.inline_payload)?;

@@ -35,6 +35,7 @@ fn opt_not_found<T>(res: Result<T, ObjErr>) -> WorkerResult<Option<T>> {
   }
 }
 
+#[cfg(feature = "test-support")]
 #[derive(Clone, Default)]
 enum UploadClock {
   #[default]
@@ -50,6 +51,7 @@ pub struct ObjHostAdapter<S> {
   store: S,
   scope_prefix: Option<Box<str>>,
   read_only: bool,
+  #[cfg(feature = "test-support")]
   clock: UploadClock,
   meta_cache: Rc<MetaCacheCell>,
   reclaim: Rc<ReclaimSlot>,
@@ -62,6 +64,7 @@ impl<S: ObjStore> ObjHostAdapter<S> {
       store,
       scope_prefix,
       read_only,
+      #[cfg(feature = "test-support")]
       clock: UploadClock::System,
       meta_cache: Rc::new(MetaCacheCell::default()),
       reclaim: Rc::new(ReclaimSlot::new()),
@@ -128,16 +131,18 @@ impl<S: ObjStore> ObjHostAdapter<S> {
   }
 
   /// Overrides the millisecond clock used to record upload timestamps on `put`.
+  #[cfg(feature = "test-support")]
   pub fn with_clock(mut self, clock: impl Fn() -> u64 + 'static) -> Self {
     self.clock = UploadClock::Custom(Rc::new(clock));
     self
   }
 
   fn now_ms(&self) -> u64 {
-    match &self.clock {
-      UploadClock::Custom(clock) => clock(),
-      UploadClock::System => anydb_base::now_ms(),
+    #[cfg(feature = "test-support")]
+    if let UploadClock::Custom(clock) = &self.clock {
+      return clock();
     }
+    anydb_base::now_ms()
   }
 
   #[inline]

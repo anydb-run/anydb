@@ -1,12 +1,7 @@
 //! Shared mail-table fixtures for DNS server integration tests.
 
-use core::{
-  future::Future,
-  hint::spin_loop,
-  net::SocketAddr,
-  pin::pin,
-  task::{Context, Poll, Waker},
-};
+use core::{future::Future, net::SocketAddr};
+use std::rc::Rc;
 
 use anydb_dns_core::register_dns_schemas;
 use anydb_mock_kv::MemKvStore;
@@ -15,6 +10,9 @@ use anydb_spi_type::{DatabaseId, SchemaId};
 use anydb_store::KvRelEngine;
 use dns_wire::QType;
 use hio_dns::DnsQuery;
+use hio_exec::Executor;
+use hio_mock::MockDriver;
+use hio_trait::DriverCfg;
 use rel_derive::RelTable;
 
 #[derive(Debug, Clone, RelTable)]
@@ -101,14 +99,9 @@ pub struct TestCnameBaseRow {
 }
 
 pub fn block_on<F: Future>(fut: F) -> F::Output {
-  let mut fut = pin!(fut);
-  let mut cx = Context::from_waker(Waker::noop());
-  loop {
-    if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
-      return out;
-    }
-    spin_loop();
-  }
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec: Executor<MockDriver, Rc<MockDriver>> = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(fut)
 }
 
 pub fn query<'a>(name: &'a str, qtype: QType) -> DnsQuery<'a> {

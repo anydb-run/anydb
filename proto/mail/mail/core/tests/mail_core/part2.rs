@@ -679,3 +679,27 @@ fn if113_concurrent_quota_uid_atomic_delete_and_narrow_attachment_scan() {
     assert_eq!(intact_att.size_byte, att_data2.len() as u64);
   }));
 }
+
+#[test]
+fn gv10_36_create_cname_base_rejects_unknown_scope_values() {
+  block_on(Box::pin(async {
+    let p = plane();
+    let t_root = tenant(1);
+    for invalid_scope in [3_u8, 4, 128, u8::MAX] {
+      assert!(
+        matches!(
+          p.create_cname_base(t_root, "bad-scope.example", invalid_scope, false, 1)
+            .await,
+          Err(Error::InvalidArgument(_))
+        ),
+        "unknown scope {invalid_scope} must fail closed"
+      );
+      assert!(
+        p.cname_base_by_name(t_root, "bad-scope.example")
+          .await
+          .expect("lookup")
+          .is_none()
+      );
+    }
+  }));
+}

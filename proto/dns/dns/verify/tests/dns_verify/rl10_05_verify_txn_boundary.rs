@@ -329,7 +329,9 @@ fn rl10_05_external_dns_lookups_hold_zero_active_kv_transactions() {
     let dkim_txt = rsa.dkim_txt_value().expect("txt");
     let keyring = DkimKeyring::with_key(1, [0x66_u8; 32]);
     let aad = mail_auth_core::dkim_aad(tenant_id.get(), domain_id, 0, 1, 1);
-    let enc_secret = anydb_dns_core::seal_dkim_secret(&keyring, 1, &aad, &seed_rsa).expect("seal");
+    let enc_secret =
+      anydb_dns_core::seal_dkim_secret(&keyring, tenant_id.get(), 0, 1, &aad, &seed_rsa)
+        .expect("seal");
 
     let mut txn = rel
       .begin(

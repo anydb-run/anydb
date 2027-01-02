@@ -246,8 +246,19 @@ fn expired_and_not_yet_valid_updates_fall_back_to_lkg() -> TestResult {
     not_after_ms: 20_000,
     now_ms: 5_000,
   })?);
-  bare.set_now_ms(25_000);
-  assert!(bare.load_sync(Some("bare.example.org")).is_none());
+  #[cfg(feature = "test-support")]
+  {
+    bare.set_now_ms(25_000);
+    assert!(bare.load_sync(Some("bare.example.org")).is_none());
+  }
+  #[cfg(not(feature = "test-support"))]
+  {
+    assert!(
+      bare
+        .load_sync_at(Some("bare.example.org"), 25_000)
+        .is_none()
+    );
+  }
   assert_eq!(bare.reject_cnt(), 1);
   Ok(())
 }

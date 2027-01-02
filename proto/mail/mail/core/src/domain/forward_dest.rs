@@ -670,10 +670,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         .get_forward_dest(tenant_id, raw_dest)
         .await?
         .is_some_and(|row| {
-          !matches!(
-            row.verify_state,
-            FWD_DEST_REVOKED | FWD_DEST_EXPIRED | FWD_DEST_BOUNCED
-          ) && (row.verify_state == FWD_DEST_VERIFIED || row.admin_bypass)
+          matches!(
+            (row.verify_state, row.admin_bypass),
+            (FWD_DEST_VERIFIED, _) | (FWD_DEST_PENDING, true)
+          )
         }),
     )
   }

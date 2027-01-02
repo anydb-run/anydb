@@ -22,6 +22,7 @@ workspace = true
 
 [features]
 default = ["send", "recv"]
+test-support = ["hio_cert/test-support"]
 send = ["hio_smtp/send", "mail_auth_core/send", "dns"]
 recv = ["hio_smtp/recv", "mail_auth_core/verify"]
 dns = ["recv"]
@@ -30,6 +31,7 @@ dns = ["recv"]
 workspace = true
 
 [dependencies]
+anydb_alg_base.workspace = true
 anydb_mail_core.workspace = true
 anydb_mail_route.workspace = true
 anydb_rel_sys.workspace = true

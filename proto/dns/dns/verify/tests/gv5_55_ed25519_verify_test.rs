@@ -126,7 +126,8 @@ fn gv5_55_verify_domain_accepts_ed25519_dkim_and_rejects_mismatch() {
 
     let keyring = DkimKeyring::with_key(1, [0x77_u8; 32]);
     let aad = dkim_aad(tenant_id.get(), domain_id, 0, 1, 1);
-    let enc_secret = seal_dkim_secret(&keyring, 1, &aad, &seed).expect("seal ed25519");
+    let enc_secret =
+      seal_dkim_secret(&keyring, tenant_id.get(), 0, 1, &aad, &seed).expect("seal ed25519");
 
     let mut txn = rel
       .begin(

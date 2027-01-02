@@ -269,29 +269,29 @@ fn dkim_secret_tag_and_aad_are_verified() {
   let ring = DkimKeyring::with_key(1, [7u8; 32]);
   let aad = dkim_aad(1, 2, 0, 3, 1);
   assert!(matches!(
-    encrypt_secret(&empty_ring, 1, &aad, b"secret material"),
+    encrypt_secret(&empty_ring, 1, 0, 1, &aad, b"secret material"),
     Err(Error::Crypto)
   ));
-  let encrypted = encrypt_secret(&ring, 1, &aad, b"secret material").expect("encrypt");
+  let encrypted = encrypt_secret(&ring, 1, 0, 1, &aad, b"secret material").expect("encrypt");
   assert_eq!(
     encrypted.len(),
     b"secret material".len() + SECRET_OVERHEAD_LEN
   );
-  let plain = decrypt_secret(&ring, 1, &aad, &encrypted).expect("decrypt");
-  assert_eq!(plain, b"secret material");
+  let plain = decrypt_secret(&ring, 1, 0, 1, &aad, &encrypted).expect("decrypt");
+  assert_eq!(plain.as_slice(), b"secret material");
 
   // Missing keyring or wrong enc_key_ver must fail closed with Error::Crypto.
   assert!(matches!(
-    decrypt_secret(&empty_ring, 1, &aad, &encrypted),
+    decrypt_secret(&empty_ring, 1, 0, 1, &aad, &encrypted),
     Err(Error::Crypto)
   ));
   let wrong_ver_ring = DkimKeyring::with_key(2, [7u8; 32]);
   assert!(matches!(
-    decrypt_secret(&wrong_ver_ring, 1, &aad, &encrypted),
+    decrypt_secret(&wrong_ver_ring, 1, 0, 1, &aad, &encrypted),
     Err(Error::Crypto)
   ));
   assert!(matches!(
-    decrypt_secret(&wrong_ver_ring, 2, &aad, &encrypted),
+    decrypt_secret(&wrong_ver_ring, 1, 0, 2, &aad, &encrypted),
     Err(Error::Crypto)
   ));
 
@@ -305,13 +305,13 @@ fn dkim_secret_tag_and_aad_are_verified() {
     let mut tampered = encrypted.clone();
     tampered[offset] ^= 0x01;
     assert!(matches!(
-      decrypt_secret(&ring, 1, &aad, &tampered),
+      decrypt_secret(&ring, 1, 0, 1, &aad, &tampered),
       Err(Error::Crypto)
     ));
   }
   let wrong_aad = dkim_aad(1, 2, 1, 3, 1);
   assert!(matches!(
-    decrypt_rsa_secret(&ring, 1, &wrong_aad, &encrypted),
+    decrypt_rsa_secret(&ring, 1, 0, 1, &wrong_aad, &encrypted),
     Err(Error::Crypto)
   ));
 

@@ -124,7 +124,7 @@ pub(crate) struct DomainCols {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CnameBaseCols {
   pub(crate) base_domain_norm: ColId,
-  pub(crate) scope: Option<ColId>,
+  pub(crate) scope: ColId,
 }
 
 /// Cached `ColId` slots resolved at startup from `RelCatalog::static_schema`.
@@ -161,7 +161,7 @@ impl MailDynamicCols {
       .map(|schema| -> Result<CnameBaseCols> {
         Ok(CnameBaseCols {
           base_domain_norm: require_col(schema, "base_domain_norm", MISSING_COL)?,
-          scope: schema.find_col("scope"),
+          scope: require_col(schema, "scope", MISSING_COL)?,
         })
       })
       .transpose()?;

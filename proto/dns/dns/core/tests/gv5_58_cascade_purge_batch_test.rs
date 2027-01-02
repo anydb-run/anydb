@@ -328,7 +328,7 @@ fn gv5_55_core_dkim_decrypt_supports_rsa2048_and_ed25519() {
   let rsa_txt = rsa.dkim_txt_value().expect("rsa txt");
   let rsa_pq = rsa.to_pq_bytes().expect("pq");
   let aad_rsa = dkim_aad(tid, dom_id, 0, 1, 1);
-  let enc_rsa = seal_dkim_secret(&keyring, 1, &aad_rsa, &rsa_pq).expect("seal rsa");
+  let enc_rsa = seal_dkim_secret(&keyring, tid, 0, 1, &aad_rsa, &rsa_pq).expect("seal rsa");
   let got_rsa = decrypt_dkim_txt_value(
     &keyring,
     &DkimOpenReq {
@@ -348,7 +348,7 @@ fn gv5_55_core_dkim_decrypt_supports_rsa2048_and_ed25519() {
   let ed = ed25519_from_seed(&seed);
   let ed_txt = ed.dkim_txt_value();
   let aad_ed = dkim_aad(tid, dom_id, 1, 2, 1);
-  let enc_ed = seal_dkim_secret(&keyring, 1, &aad_ed, &seed).expect("seal ed25519");
+  let enc_ed = seal_dkim_secret(&keyring, tid, 0, 1, &aad_ed, &seed).expect("seal ed25519");
   let got_ed = decrypt_dkim_txt_value(
     &keyring,
     &DkimOpenReq {
@@ -366,15 +366,27 @@ fn gv5_55_core_dkim_decrypt_supports_rsa2048_and_ed25519() {
   assert!(got_ed.starts_with("v=DKIM1; k=ed25519; p="));
   assert_eq!(&enc_ed[..5], b"CENV\x02");
   assert_eq!(
-    open_dkim_secret(&keyring, 1, &aad_ed, &enc_ed).expect("open ed"),
+    open_dkim_secret(&keyring, tid, 0, 1, &aad_ed, &enc_ed)
+      .expect("open ed")
+      .as_slice(),
     seed
   );
+
+  // Wrong tenant_id or kek_id in CENV v2 header check must fail closed.
+  assert!(matches!(
+    open_dkim_secret(&keyring, tid + 1, 0, 1, &aad_ed, &enc_ed),
+    Err(Error::Crypto)
+  ));
+  assert!(matches!(
+    open_dkim_secret(&keyring, tid, 1, 1, &aad_ed, &enc_ed),
+    Err(Error::Crypto)
+  ));
 
   // Bit-flip, wrong AAD, wrong version, and legacy ADK1 payloads must fail closed.
   let mut tampered = enc_ed.clone();
   tampered[0] ^= 0x01;
   assert!(matches!(
-    open_dkim_secret(&keyring, 1, &aad_ed, &tampered),
+    open_dkim_secret(&keyring, tid, 0, 1, &aad_ed, &tampered),
     Err(Error::Crypto)
   ));
   assert!(matches!(
@@ -395,7 +407,7 @@ fn gv5_55_core_dkim_decrypt_supports_rsa2048_and_ed25519() {
   let mut legacy_adk1 = vec![0_u8; 64 + seed.len()];
   legacy_adk1[..4].copy_from_slice(b"ADK1");
   assert!(matches!(
-    open_dkim_secret(&keyring, 1, &aad_ed, &legacy_adk1),
+    open_dkim_secret(&keyring, tid, 0, 1, &aad_ed, &legacy_adk1),
     Err(Error::Crypto)
   ));
 

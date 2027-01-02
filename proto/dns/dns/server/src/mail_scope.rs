@@ -132,24 +132,12 @@ async fn cname_base_domain<S: KvStore + Clone, T: RelTxn>(
   let had_row = row.is_some();
   let candidate_li = tenant_candidates(owner_tenant, Some(zone_tenant), row.as_ref())?;
   let handle = Handle::from_i64(base_id as i64);
-  let mut proj = [cbase.base_domain_norm; 2];
-  let proj_len = match cbase.scope {
-    Some(col) => {
-      proj[1] = col;
-      2
-    }
-    None => 1,
-  };
+  let proj = [cbase.base_domain_norm, cbase.scope];
   let mut scratch = RowScratch::new();
   for candidate in candidate_li {
     let shard = ShardKey::from_u64(candidate.get());
     let Some(buf) = txn
-      .get(
-        sys_table_id::MAIL_CNAME_BASE,
-        &shard,
-        &handle,
-        &proj[..proj_len],
-      )
+      .get(sys_table_id::MAIL_CNAME_BASE, &shard, &handle, &proj)
       .await?
     else {
       continue;
@@ -162,10 +150,7 @@ async fn cname_base_domain<S: KvStore + Clone, T: RelTxn>(
       &mut scratch,
       |row| {
         let base_domain = get_str(row, cbase.base_domain_norm)?.to_owned();
-        let scope = match cbase.scope {
-          Some(col) => Some(get_u8(row, col)?),
-          None => None,
-        };
+        let scope = get_u8(row, cbase.scope)?;
         Ok((base_domain, scope))
       },
     )?;

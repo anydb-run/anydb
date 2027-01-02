@@ -1,12 +1,7 @@
 //! RL10_01 regression tests: authoritative NODATA vs NXDOMAIN, single find_zone
 //! per cache miss, bounded generation invalidation, and CNAME target invalidation.
 
-use core::{
-  future::Future,
-  hint::spin_loop,
-  pin::pin,
-  task::{Context, Poll, Waker},
-};
+use core::future::Future;
 use std::{cell::Cell, net::SocketAddr, rc::Rc};
 
 use anydb_dns_core::{DnsPlane, RecordReq, encode_name_wire};
@@ -19,17 +14,15 @@ use anydb_spi_kv::{
 use anydb_spi_type::{DeadlineMs, Epoch, TenantId};
 use dns_wire::{QType, RCode, RData};
 use hio_dns::{DnsQuery, DnsZoneSpi};
+use hio_exec::Executor;
+use hio_mock::MockDriver;
+use hio_trait::DriverCfg;
 use hlc_clock::HlcTs;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
-  let mut fut = pin!(fut);
-  let mut cx = Context::from_waker(Waker::noop());
-  loop {
-    if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
-      return out;
-    }
-    spin_loop();
-  }
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec: Executor<MockDriver, Rc<MockDriver>> = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(fut)
 }
 
 fn tenant(raw: u64) -> TenantId {

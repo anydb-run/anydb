@@ -1,14 +1,7 @@
 //! `GV1_43` regression tests: zero cluster-wide shard scan on missing DKIM selectors,
 //! bounded negative caching, RDATA-weighted cache eviction, and incremental gen bounds.
 
-use core::{
-  cell::Cell,
-  future::Future,
-  hint::spin_loop,
-  net::SocketAddr,
-  pin::pin,
-  task::{Context, Poll, Waker},
-};
+use core::{cell::Cell, future::Future, net::SocketAddr};
 use std::rc::Rc;
 
 use anydb_dns_core::{
@@ -28,6 +21,9 @@ use anydb_spi_type::{DatabaseId, DeadlineMs, EngineId, Epoch, SchemaId, TenantId
 use anydb_store::KvRelEngine;
 use dns_wire::{QType, RCode, RData, encode_txt};
 use hio_dns::{DnsQuery, DnsZoneSpi};
+use hio_exec::Executor;
+use hio_mock::MockDriver;
+use hio_trait::DriverCfg;
 use hlc_clock::HlcTs;
 use mail_auth_core::{RsaKeyPair, dkim_aad};
 use rel_derive::RelTable;
@@ -131,14 +127,9 @@ struct TestGlobalNameRow {
 }
 
 fn block_on<F: Future>(fut: F) -> F::Output {
-  let mut fut = pin!(fut);
-  let mut cx = Context::from_waker(Waker::noop());
-  loop {
-    if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
-      return out;
-    }
-    spin_loop();
-  }
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec: Executor<MockDriver, Rc<MockDriver>> = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(fut)
 }
 
 fn query<'a>(name: &'a str, qtype: QType) -> DnsQuery<'a> {
@@ -483,7 +474,15 @@ fn missing_dkim_selectors_never_scan_cluster_and_hit_negative_cache() {
     let rsa = RsaKeyPair::generate().expect("rsa");
     let exp = rsa.dkim_txt_value().expect("txt");
     let aad = dkim_aad(owner_t.get(), dom_id, 0, 1, 1);
-    let sec = seal_dkim_secret(&keyring, 1, &aad, &rsa.to_pq_bytes().expect("pq")).expect("seal");
+    let sec = seal_dkim_secret(
+      &keyring,
+      owner_t.get(),
+      0,
+      1,
+      &aad,
+      &rsa.to_pq_bytes().expect("pq"),
+    )
+    .expect("seal");
     let mut txn = mail_rel
       .begin(
         owner_t,

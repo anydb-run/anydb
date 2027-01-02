@@ -3,6 +3,7 @@
 
 use core::{fmt::Write as _, net::IpAddr, str::from_utf8};
 
+use anydb_alg_base::percent_codec::{PercentMode, decode_str};
 use anydb_mail_core::{
   Error as CoreError, FWD_TOKEN_CONFIRM, FWD_TOKEN_OPTOUT, MailAllocCategory, MailBlobCoord,
   MailForwardDestRecord, MailPlane, OutboxRecord, OutboxReq, coord_blob_ref, forward_object_key,
@@ -14,7 +15,7 @@ use anydb_spi_proto::EventEmitSpi;
 use anydb_spi_rel::{RelKey, RelRow, RowBuilder, StaticTable, row_key, static_row_aad_key};
 use anydb_spi_tenant::TriggerCtx;
 use anydb_spi_type::{EngineId, KeyspaceId, RowKeyAad, TenantId};
-use byte_hex::{decode_hex_array, encode_hex, hex_digit};
+use byte_hex::{decode_hex_array, encode_hex};
 #[cfg(feature = "send")]
 use mail_auth_core::DkimSigner;
 use serde::Deserialize;
@@ -143,35 +144,18 @@ pub fn decode_forward_token_hex(raw_hex: &str) -> Option<Vec<u8>> {
   decode_hex_array::<TOKEN_BYTE_LEN>(raw_hex.trim().as_bytes()).map(|bytes| bytes.to_vec())
 }
 
-fn percent_decode(raw: &str, plus_as_space: bool) -> Option<String> {
-  let b = raw.as_bytes();
-  let (mut out, mut i) = (Vec::with_capacity(b.len()), 0usize);
-  while i < b.len() {
-    match b[i] {
-      b'%' => {
-        out.push((hex_digit(*b.get(i + 1)?)? << 4) | hex_digit(*b.get(i + 2)?)?);
-        i += 3;
-      }
-      b'+' if plus_as_space => {
-        out.push(b' ');
-        i += 1;
-      }
-      byte => {
-        out.push(byte);
-        i += 1;
-      }
-    }
-  }
-  String::from_utf8(out).ok()
-}
-
 fn find_kv_param(encoded: &str, key: &str, plus_as_space: bool) -> Option<String> {
+  let mode = if plus_as_space {
+    PercentMode::PlusAsSpace
+  } else {
+    PercentMode::Strict
+  };
   for pair in encoded.trim_start_matches('?').split('&') {
     if let Some((k, v)) = pair.split_once('=')
-      && let Some(dk) = percent_decode(k, plus_as_space)
+      && let Ok(dk) = decode_str(k, mode)
       && dk.eq_ignore_ascii_case(key)
     {
-      return percent_decode(v, plus_as_space);
+      return decode_str(v, mode).ok();
     }
   }
   None

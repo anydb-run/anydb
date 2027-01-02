@@ -8,8 +8,8 @@ use core::{
 };
 
 use anydb_dns_core::{
-  GLOBAL_NAME_KIND_MAIL_DOMAIN, GLOBAL_NAME_KIND_MAIL_DOMAIN_ID, lookup_mail_domain_tenant,
-  register_dns_schemas,
+  CnameBaseScope, GLOBAL_NAME_KIND_MAIL_DOMAIN, GLOBAL_NAME_KIND_MAIL_DOMAIN_ID,
+  lookup_mail_domain_tenant, register_dns_schemas, scope_allowed,
 };
 use anydb_mock_kv::MemKvStore;
 use anydb_rel_sys::GlobalNameRow;
@@ -143,4 +143,25 @@ fn lookup_mail_domain_tenant_rejects_zero_tenant_id_on_slug_and_name() {
       Some(valid_tenant)
     );
   }));
+}
+
+#[test]
+fn gv10_36_scope_allowed_fails_closed_on_unknown_scope() {
+  let owner = TenantId::new(10).expect("owner");
+  let zone = TenantId::new(20).expect("zone");
+  for bad in [3_u8, 4, 128, u8::MAX] {
+    assert!(CnameBaseScope::try_from(bad).is_err());
+    assert!(!scope_allowed(bad, owner, owner, Some(zone), true));
+    assert!(!scope_allowed(
+      bad,
+      TenantId::ROOT,
+      owner,
+      Some(zone),
+      false
+    ));
+    assert!(!scope_allowed(bad, zone, owner, Some(zone), true));
+  }
+  assert!(scope_allowed(1, owner, owner, Some(zone), true));
+  assert!(scope_allowed(1, zone, owner, Some(zone), true));
+  assert!(!scope_allowed(2, zone, owner, Some(zone), true));
 }

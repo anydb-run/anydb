@@ -1,13 +1,8 @@
 //! Regression tests for `EX2_04`: a tampered mail row surfaces through
 //! `SynthOutcome::err` instead of silently synthesizing "no record".
 
-use core::{
-  future::Future,
-  hint::spin_loop,
-  net::SocketAddr,
-  pin::pin,
-  task::{Context, Poll, Waker},
-};
+use core::{future::Future, net::SocketAddr};
+use std::rc::Rc;
 
 use anydb_dns_core::DnsPlane;
 use anydb_dns_server::{AuthorityService, DnsServerConfig, DynamicZoneSpi, Error, MailDynamic};
@@ -21,6 +16,9 @@ use anydb_spi_type::{DatabaseId, Datum, KeyspaceId, SchemaId, TableId, TenantId,
 use anydb_store::{KvRelEngine, rel_table_range};
 use dns_wire::{QType, RCode, RData};
 use hio_dns::{DnsQuery, DnsZoneSpi};
+use hio_exec::Executor;
+use hio_mock::MockDriver;
+use hio_trait::DriverCfg;
 use rel_derive::RelTable;
 
 #[derive(Debug, Clone, RelTable)]
@@ -88,14 +86,9 @@ struct TestHostIpRow {
 }
 
 fn block_on<F: Future>(fut: F) -> F::Output {
-  let mut fut = pin!(fut);
-  let mut cx = Context::from_waker(Waker::noop());
-  loop {
-    if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
-      return out;
-    }
-    spin_loop();
-  }
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec: Executor<MockDriver, Rc<MockDriver>> = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(fut)
 }
 
 fn mail_rel() -> KvRelEngine<MemKvStore> {

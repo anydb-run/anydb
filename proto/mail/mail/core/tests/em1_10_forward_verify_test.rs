@@ -641,3 +641,60 @@ fn plus_tag_bounce_and_complaint_block_readd_and_resend() {
     ));
   }));
 }
+
+#[test]
+fn gv10_37_is_forward_dest_allowed_rejects_unknown_state_under_admin_bypass() {
+  use anydb_mail_core::MailForwardDestRecord;
+
+  block_on(Box::pin(async {
+    let p = plane();
+    let tid = tenant(44);
+    let ts = 1_700_000_000_000_u64;
+    let (..) = p
+      .add_forward_dest(tid, "bypass-probe@ext.example", ts)
+      .await
+      .expect("add dest");
+    let mut row = p
+      .get_forward_dest(tid, "bypass-probe@ext.example")
+      .await
+      .expect("get")
+      .expect("exists");
+
+    // Pending with admin_bypass = true is allowed; revoked/expired/bounced/unknown states must be rejected.
+    row.admin_bypass = true;
+    for (state, expected) in [
+      (FWD_DEST_PENDING, true),
+      (FWD_DEST_VERIFIED, true),
+      (FWD_DEST_REVOKED, false),
+      (TEST_FWD_DEST_EXPIRED, false),
+      (TEST_FWD_DEST_BOUNCED, false),
+      (5_u8, false),
+      (6_u8, false),
+      (12_u8, false),
+      (u8::MAX, false),
+    ] {
+      row.verify_state = state;
+      let mut txn = p
+        .rel()
+        .begin(
+          tid,
+          DatabaseId::new(1),
+          SchemaId::new(1),
+          MailForwardDestRecord::TABLE,
+        )
+        .await
+        .expect("txn");
+      MailForwardDestRecord::put(&mut txn, &row)
+        .await
+        .expect("put");
+      txn.commit().await.expect("commit");
+      assert_eq!(
+        p.is_forward_dest_allowed(tid, "bypass-probe@ext.example")
+          .await
+          .expect("allowed check"),
+        expected,
+        "unexpected result for verify_state={state} with admin_bypass=true"
+      );
+    }
+  }));
+}

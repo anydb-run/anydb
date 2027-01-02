@@ -8,7 +8,9 @@ use anydb_dns_server::{
 };
 use anydb_mock_kv::MemKvStore;
 use anydb_spi_kv::{CdcEvent, CdcOp};
-use anydb_spi_rel::{Handle, RelErr, RelRow, RelStaticTable, RelTable, RelTxn, ShardKey};
+use anydb_spi_rel::{
+  Handle, RelErr, RelRow, RelStaticTable, RelTable, RelTxn, ShardKey, StaticTable, TableSchema,
+};
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DatabaseId, SchemaId, TenantId};
 use anydb_store::KvRelEngine;
@@ -16,6 +18,7 @@ use common::{TestHostIpRow, block_on, query, register_mail_schemas};
 use dns_wire::{QType, RData};
 use hio_dns::DnsZoneSpi;
 use hlc_clock::HlcTs;
+use rel_derive::RelTable;
 
 fn tenant(raw: u64) -> TenantId {
   TenantId::new(raw).expect("tenant")
@@ -259,4 +262,40 @@ fn apply_cdc_event_fails_closed_on_corrupt_key_and_corrupt_zone_payload() {
       RData::A([198, 51, 100, 2])
     );
   }));
+}
+
+#[test]
+fn gv10_36_mail_dynamic_requires_cname_base_scope_col() {
+  #[derive(Debug, Clone, RelTable)]
+  #[rel_table(
+    id = 18,
+    name = "mail_cname_base",
+    shard_by = "tenant_id",
+    pk = "base_id",
+    cdc = "row"
+  )]
+  struct CnameBaseMissingScopeRow {
+    base_id: u64,
+    tenant_id: u64,
+    base_domain_norm: String,
+    is_root_ptr_base: bool,
+    ns_verified: bool,
+    created_ms: u64,
+    updated_ms: u64,
+  }
+
+  let kv = MemKvStore::new();
+  let mail_rel = KvRelEngine::new(kv);
+  register_mail_schemas(&mail_rel, false);
+  const MISSING_SCOPE_SCHEMA: TableSchema = CnameBaseMissingScopeRow::SCHEMA;
+  mail_rel.register_static_table(&MISSING_SCOPE_SCHEMA);
+  mail_rel.register_table(
+    MISSING_SCOPE_SCHEMA
+      .to_table_meta()
+      .with_db_schema(DatabaseId::new(1), SchemaId::new(1)),
+  );
+  assert!(matches!(
+    MailDynamic::new(mail_rel, "root.example"),
+    Err(Error::Config(_))
+  ));
 }

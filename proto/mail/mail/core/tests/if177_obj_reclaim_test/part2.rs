@@ -111,7 +111,7 @@ fn if177_deleted_message_keeps_raw_until_outbox_and_event_refs_release() {
       source_path: String::from("mail/ref.example/bob"),
       event_kind: String::from("send"),
       trace_id: 55,
-      inline_payload: ev_payload.encode(),
+      inline_payload: ev_payload.encode().expect("enc"),
       locator: Vec::new(),
       target_module: String::from("ops"),
       target_sub_path: String::from("/"),
@@ -487,7 +487,7 @@ fn ml18_forward_and_worker_unique_object_keys_reclaim_and_raw_reads() {
       source_path: String::from("mail/fwd.example"),
       event_kind: String::from("inbound"),
       trace_id: 77,
-      inline_payload: worker_ev_payload.encode(),
+      inline_payload: worker_ev_payload.encode().expect("enc"),
       locator: Vec::new(),
       target_module: String::from("ops"),
       target_sub_path: String::from("/"),
@@ -591,7 +591,7 @@ fn mail_event_payload_rejects_corrupt_magic_version_and_bytes() {
     auth_result_mask: 0x05,
     arc_status: 1,
   };
-  let encoded = payload.encode();
+  let encoded = payload.encode().expect("enc");
   assert_eq!(&encoded[..4], &MAIL_EVENT_PAYLOAD_MAGIC);
   assert_eq!(encoded[4], MAIL_EVENT_PAYLOAD_VERSION);
   assert_eq!(
@@ -650,7 +650,7 @@ fn mail_reclaim_rejects_corrupt_event_payload_without_fallback() {
       .expect("register reclaim");
 
     let rel = open_outbox_rel(kv);
-    let mut legacy_payload = MailEventPayload::default().encode();
+    let mut legacy_payload = MailEventPayload::default().encode().expect("enc");
     legacy_payload[4] = 99;
     let ev_entry = OutboxEntry {
       next_attempt_ms: 10,

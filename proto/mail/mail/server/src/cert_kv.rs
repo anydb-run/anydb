@@ -1,6 +1,10 @@
 //! KV row encoding, `DkimKeyring` envelope encryption, and PEM syntax validation for `tls_cert_store`.
 
-use anydb_mail_core::{DkimKeyring, Error as MailCoreErr, decrypt_secret, encrypt_secret};
+use core::str::from_utf8;
+
+use anydb_mail_core::{
+  DkimKeyring, Error as MailCoreErr, Zeroizing, decrypt_secret, encrypt_secret,
+};
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond};
 use anydb_spi_rel::{
   KeyBuilder, RelErr, RowBuilder, RowKeyAad, SpiRowCodec, ordkey, prefix_upper, row_key,
@@ -230,13 +234,27 @@ pub fn decode_sealed_tls_cert_row(kv_key: &[u8], bytes: &[u8]) -> Result<SealedT
   })
 }
 
-/// Decrypts `row.key_enc` with `keyring` and validates UTF-8 PEM encoding.
-pub fn decrypt_sealed_tls_row(keyring: &DkimKeyring, row: &SealedTlsCertRow) -> Result<String> {
+/// Decrypts `row.key_enc` with `keyring` and validates UTF-8 PEM encoding inside zeroized memory.
+pub fn decrypt_sealed_tls_row(
+  keyring: &DkimKeyring,
+  row: &SealedTlsCertRow,
+) -> Result<Zeroizing<String>> {
   let host_norm = normalize_tls_host(&row.host_norm)
     .ok_or(Error::Config("invalid host_norm in sealed tls row"))?;
   let aad = tls_cert_aad(row.tenant_id, &host_norm, row.version, row.enc_key_ver)?;
-  let key_bytes = decrypt_secret(keyring, row.enc_key_ver, &aad, &row.key_enc)?;
-  String::from_utf8(key_bytes).map_err(|_| Error::Config("decrypted tls key is not utf-8"))
+  let key_bytes = decrypt_secret(
+    keyring,
+    row.tenant_id,
+    0,
+    row.enc_key_ver,
+    &aad,
+    &row.key_enc,
+  )?;
+  let key_str =
+    from_utf8(&key_bytes).map_err(|_| Error::Config("decrypted tls key is not utf-8"))?;
+  let mut out = Zeroizing::new(String::with_capacity(key_str.len()));
+  out.push_str(key_str);
+  Ok(out)
 }
 
 /// Validates, seals with `DkimKeyring`, and atomically upserts one certificate into table 56.
@@ -286,8 +304,9 @@ pub async fn upsert_tls_cert_kv<B: KvStore>(
     && prev.cert_pem == cert_pem
   {
     let aad = tls_cert_aad(tenant_id, &host_norm, prev.version, prev.enc_key_ver)?;
-    if let Ok(prev_key_bytes) = decrypt_secret(keyring, prev.enc_key_ver, &aad, &prev.key_enc)
-      && prev_key_bytes == key_pem.as_bytes()
+    if let Ok(prev_key_bytes) =
+      decrypt_secret(keyring, tenant_id, 0, prev.enc_key_ver, &aad, &prev.key_enc)
+      && prev_key_bytes.as_slice() == key_pem.as_bytes()
     {
       // Keep the tenant index consistent with existing rows without a second transaction.
       if txn.get(&index_key, None).await?.is_none() {
@@ -306,7 +325,7 @@ pub async fn upsert_tls_cert_kv<B: KvStore>(
   }
   let next_version = existing.as_ref().map_or(1, |prev| prev.version + 1);
   let aad = tls_cert_aad(tenant_id, &host_norm, next_version, enc_key_ver)?;
-  let key_enc = encrypt_secret(keyring, enc_key_ver, &aad, key_pem.as_bytes())?;
+  let key_enc = encrypt_secret(keyring, tenant_id, 0, enc_key_ver, &aad, key_pem.as_bytes())?;
   let row = SealedTlsCertRow {
     tenant_id,
     host_norm: host_norm.clone(),

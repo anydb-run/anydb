@@ -1,13 +1,8 @@
 //! Integration tests for the authoritative DNS pipeline, cache invalidation
 //! and dynamic synthesis.
 
-use core::{
-  future::Future,
-  hint::spin_loop,
-  pin::pin,
-  task::{Context, Poll, Waker},
-};
-use std::net::SocketAddr;
+use core::future::Future;
+use std::{net::SocketAddr, rc::Rc};
 
 use anydb_dns_core::{DNS_SCHEMA_LI, DnsPlane, RecordReq, encode_name_wire};
 use anydb_dns_server::{
@@ -24,6 +19,9 @@ use anydb_spi_type::{DatabaseId, SchemaId, TenantId};
 use anydb_store::KvRelEngine;
 use dns_wire::{QType, RCode, RData};
 use hio_dns::{DnsQuery, DnsZoneSpi};
+use hio_exec::Executor;
+use hio_mock::MockDriver;
+use hio_trait::DriverCfg;
 use hlc_clock::HlcTs;
 use rel_derive::RelTable;
 
@@ -92,14 +90,9 @@ struct TestHostIpRow {
 }
 
 fn block_on<F: Future>(fut: F) -> F::Output {
-  let mut fut = pin!(fut);
-  let mut cx = Context::from_waker(Waker::noop());
-  loop {
-    if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
-      return out;
-    }
-    spin_loop();
-  }
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec: Executor<MockDriver, Rc<MockDriver>> = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(fut)
 }
 
 fn tenant(raw: u64) -> TenantId {
@@ -466,7 +459,8 @@ fn dynamic_spf_mx_dkim_and_fcrdns() {
     let pq = rsa.to_pq_bytes().expect("pq");
     let mut keyring = DkimKeyring::with_key(1, [0x44_u8; 32]);
     let aad = mail_auth_core::dkim_aad(tenant_id.get(), domain_id, 0, 1, 1);
-    let enc_secret = anydb_dns_core::seal_dkim_secret(&keyring, 1, &aad, &pq).expect("seal");
+    let enc_secret =
+      anydb_dns_core::seal_dkim_secret(&keyring, tenant_id.get(), 0, 1, &aad, &pq).expect("seal");
 
     let mut txn = mail_rel
       .begin(

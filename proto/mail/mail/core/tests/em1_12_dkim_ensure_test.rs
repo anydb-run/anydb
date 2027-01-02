@@ -109,7 +109,7 @@ fn em1_12_dkim_ensure_public_slots_is_idempotent_and_handles_warmup() -> TestRes
     ));
 
     // 5. Public TXT helpers derive valid RSA and Ed25519 records and reject bad lengths.
-    let (rsa_pq, _) = generate_rsa_secret(&keyring, 1, b"test-rsa")?;
+    let (rsa_pq, _) = generate_rsa_secret(&keyring, tid.get(), 0, 1, b"test-rsa")?;
     let rsa_txt = dkim_rsa_public_txt(&rsa_pq)?;
     assert!(rsa_txt.starts_with("v=DKIM1; k=rsa; p="));
     assert!(matches!(
@@ -117,7 +117,7 @@ fn em1_12_dkim_ensure_public_slots_is_idempotent_and_handles_warmup() -> TestRes
       Err(CoreErr::Crypto)
     ));
 
-    let (ed_seed, _) = generate_ed25519_secret(&keyring, 1, b"test-ed")?;
+    let (ed_seed, _) = generate_ed25519_secret(&keyring, tid.get(), 0, 1, b"test-ed")?;
     let ed_txt = dkim_ed25519_public_txt(&ed_seed)?;
     assert!(ed_txt.starts_with("v=DKIM1; k=ed25519; p="));
     assert!(matches!(

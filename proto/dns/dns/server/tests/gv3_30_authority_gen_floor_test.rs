@@ -1,13 +1,8 @@
 //! GV3_30 regression tests: eviction floors preserve generation monotonicity and
 //! single-tenant CDC invalidation keeps unrelated tenant cache entries warm.
 
-use core::{
-  future::Future,
-  hint::spin_loop,
-  pin::pin,
-  task::{Context, Poll, Waker},
-};
-use std::net::SocketAddr;
+use core::future::Future;
+use std::{net::SocketAddr, rc::Rc};
 
 use anydb_dns_core::{DnsPlane, RecordRecord, RecordReq};
 use anydb_dns_server::{AuthorityService, DnsServerConfig, NoDynamic};
@@ -18,17 +13,15 @@ use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DatabaseId, SchemaId, TenantId};
 use dns_wire::{QType, RData};
 use hio_dns::{DnsQuery, DnsZoneSpi};
+use hio_exec::Executor;
+use hio_mock::MockDriver;
+use hio_trait::DriverCfg;
 use hlc_clock::HlcTs;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
-  let mut fut = pin!(fut);
-  let mut cx = Context::from_waker(Waker::noop());
-  loop {
-    if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
-      return out;
-    }
-    spin_loop();
-  }
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec: Executor<MockDriver, Rc<MockDriver>> = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(fut)
 }
 
 fn tenant(raw: u64) -> TenantId {

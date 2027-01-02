@@ -430,7 +430,8 @@ fn ml20_dual_active_rsa_and_ed25519_dkim_material_exports_both_and_verifies_all(
     // Insert slot 1 as an active Ed25519 key (`s2`) alongside RSA-2048 (`s1`).
     let aad = dkim_aad(h.tenant_id.get(), h.domain_id, 1, 1, 1);
     let (_pub_bytes, enc_secret) =
-      generate_ed25519_secret(h.plane.dkim_keyring(), 1, &aad).expect("generate ed25519 secret");
+      generate_ed25519_secret(h.plane.dkim_keyring(), h.tenant_id.get(), 0, 1, &aad)
+        .expect("generate ed25519 secret");
     let ed_row = DkimKeyRecord {
       domain_id: h.domain_id,
       slot: 1,

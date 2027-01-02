@@ -37,10 +37,12 @@ mod thread;
 
 pub use adapter::MailEngineAdapter;
 pub use anydb_rel_sys::{VERIFY_QUEUE_BUCKET_CNT, verify_queue_bucket};
+pub use cname_base::CnameBaseScope;
 pub use dkim::{
   DkimEnsureResult, DkimKeyring, DkimPublicSlot, ED25519_SEED_LEN, RSA_PQ_SECRET_LEN,
-  SECRET_OVERHEAD_LEN, decrypt_rsa_secret, decrypt_secret, dkim_aad, dkim_ed25519_public_txt,
-  dkim_rsa_public_txt, encrypt_secret, generate_ed25519_secret, generate_rsa_secret,
+  SECRET_OVERHEAD_LEN, Zeroizing, decrypt_rsa_secret, decrypt_secret, dkim_aad,
+  dkim_ed25519_public_txt, dkim_rsa_public_txt, dkim_txt_value_from_secret, encrypt_secret,
+  generate_ed25519_secret, generate_rsa_secret,
 };
 pub use dns_read::{DnsRecordCols, DnsRecordView, read_dns_records_for_owner};
 pub use domain::{

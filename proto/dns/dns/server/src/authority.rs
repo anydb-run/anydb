@@ -658,7 +658,7 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
     }
     let qname = dns_wire::normalize_name(req.name_norm)?;
     let qtype_code = req.qtype.code();
-    let now_ms = current_ms();
+    let now_ms_opt = current_ms();
     let cur_epoch = self.cache_epoch.get();
     let cached_selection = self.owner_zone.borrow_mut().get(&qname).cloned();
     let cached_zone_id = cached_selection
@@ -668,7 +668,8 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
     if cached_zone_id.is_none() && cached_selection.is_some() {
       self.owner_zone.borrow_mut().remove(&qname);
     }
-    if let Some(zone_id) = cached_zone_id
+    if let Some(now_ms) = now_ms_opt
+      && let Some(zone_id) = cached_zone_id
       && let Some(reply) = self.cached_reply(zone_id, &qname, qtype_code, now_ms, cur_epoch)
     {
       let mut stats = self.stats.borrow_mut();
@@ -687,36 +688,38 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
     let (reply, deps, suffix_deps) = self
       .build_reply(tenant_id, &zone, &qname, qtype_code, suffix_deps)
       .await?;
-    let ttl_sec = reply
-      .answer_li
-      .iter()
-      .map(|rr| rr.ttl)
-      .min()
-      .unwrap_or_else(|| self.cfg.borrow().soa.minimum);
-    let expire_ms = now_ms.saturating_add(u64::from(ttl_sec.max(1)) * 1000);
-    let weight_byte = 128
-      + reply
+    if let Some(now_ms) = now_ms_opt {
+      let ttl_sec = reply
         .answer_li
         .iter()
-        .chain(reply.authority_li.iter())
-        .chain(reply.additional_li.iter())
-        .map(rr_weight_byte)
-        .sum::<usize>()
-      + deps.len() * 48
-      + suffix_deps
-        .iter()
-        .map(|dep| dep.name.len() + 24)
-        .sum::<usize>();
-    let entry = CacheEntry {
-      reply: reply.clone(),
-      expire_ms,
-      cache_epoch: self.cache_epoch.get(),
-      deps,
-      suffix_deps,
-    };
-    self.cache.borrow_mut().insert(key, entry, weight_byte);
-    let mut stats = self.stats.borrow_mut();
-    stats.miss_cnt = stats.miss_cnt.saturating_add(1);
+        .map(|rr| rr.ttl)
+        .min()
+        .unwrap_or_else(|| self.cfg.borrow().soa.minimum);
+      let expire_ms = now_ms.saturating_add(u64::from(ttl_sec.max(1)) * 1000);
+      let weight_byte = 128
+        + reply
+          .answer_li
+          .iter()
+          .chain(reply.authority_li.iter())
+          .chain(reply.additional_li.iter())
+          .map(rr_weight_byte)
+          .sum::<usize>()
+        + deps.len() * 48
+        + suffix_deps
+          .iter()
+          .map(|dep| dep.name.len() + 24)
+          .sum::<usize>();
+      let entry = CacheEntry {
+        reply: reply.clone(),
+        expire_ms,
+        cache_epoch: self.cache_epoch.get(),
+        deps,
+        suffix_deps,
+      };
+      self.cache.borrow_mut().insert(key, entry, weight_byte);
+      let mut stats = self.stats.borrow_mut();
+      stats.miss_cnt = stats.miss_cnt.saturating_add(1);
+    }
     Ok(reply)
   }
 }

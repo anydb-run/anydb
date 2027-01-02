@@ -190,6 +190,7 @@ pub struct SniCertStore {
   hit_cnt: Rc<Cell<u64>>,
   lkg_fallback_cnt: Rc<Cell<u64>>,
   reject_cnt: Rc<Cell<u64>>,
+  #[cfg(feature = "test-support")]
   now_override_ms: Rc<Cell<u64>>,
 }
 
@@ -203,6 +204,7 @@ impl SniCertStore {
       hit_cnt: Rc::new(Cell::new(0)),
       lkg_fallback_cnt: Rc::new(Cell::new(0)),
       reject_cnt: Rc::new(Cell::new(0)),
+      #[cfg(feature = "test-support")]
       now_override_ms: Rc::new(Cell::new(0)),
     }
   }
@@ -214,6 +216,7 @@ impl SniCertStore {
   }
 
   /// Overrides the logical clock floor in Unix milliseconds for deterministic expiry checks.
+  #[cfg(feature = "test-support")]
   pub fn set_now_ms(&self, now_ms: u64) {
     self.now_override_ms.set(now_ms);
   }
@@ -487,7 +490,10 @@ impl SniCertStore {
     explicit_now_ms: Option<u64>,
   ) -> Option<CertBundle> {
     let wall_now_ms = try_wall_unix_ms();
+    #[cfg(feature = "test-support")]
     let now_override = self.now_override_ms.get();
+    #[cfg(not(feature = "test-support"))]
+    let now_override = 0;
     let mut saw_expired = false;
     let mut st = self.state.borrow_mut();
     if let Some(raw_host) = host

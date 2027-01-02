@@ -614,8 +614,19 @@ fn expired_cert_rejected_on_upsert_and_falls_back_to_lkg_on_load() -> TestResult
     not_after_ms: 20_000,
     now_ms: 5_000,
   })?);
-  bare_store.set_now_ms(25_000);
-  assert!(bare_store.load_sync(Some("mx.example.org"))?.is_none());
+  #[cfg(feature = "test-support")]
+  {
+    bare_store.set_now_ms(25_000);
+    assert!(bare_store.load_sync(Some("mx.example.org"))?.is_none());
+  }
+  #[cfg(not(feature = "test-support"))]
+  {
+    assert!(
+      bare_store
+        .load_sync_at(Some("mx.example.org"), 25_000)?
+        .is_none()
+    );
+  }
   assert_eq!(bare_store.reject_cnt(), 1);
   Ok(())
 }

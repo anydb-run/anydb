@@ -15,10 +15,45 @@ use anydb_spi_type::{Datum, IndexId, RowScratch, TenantId};
 use crate::{
   domain::normalize_domain,
   error::{Error, Result},
-  model::{CnameBaseRecord, CnameBaseRecordKey, SCOPE_PLATFORM_DEFAULT, SCOPE_TENANT_GLOBAL},
+  model::{CnameBaseRecord, CnameBaseRecordKey, SCOPE_PLATFORM_DEFAULT},
   model_infra::MailAllocCategory,
   platform::MailPlane,
 };
+
+/// Closed inheritance scope of a `mail_cname_base` row.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CnameBaseScope {
+  /// Platform default CNAME base scope (`0`).
+  PlatformDefault = 0,
+  /// Tenant-wide global CNAME base scope (`1`).
+  TenantGlobal = 1,
+  /// Per-domain CNAME base scope (`2`).
+  PerDomain = 2,
+}
+
+impl CnameBaseScope {
+  /// Returns the canonical `u8` discriminant for storage encoding.
+  #[must_use]
+  #[inline]
+  pub const fn get(self) -> u8 {
+    self as u8
+  }
+}
+
+impl TryFrom<u8> for CnameBaseScope {
+  type Error = Error;
+
+  #[inline]
+  fn try_from(value: u8) -> Result<Self> {
+    match value {
+      0 => Ok(Self::PlatformDefault),
+      1 => Ok(Self::TenantGlobal),
+      2 => Ok(Self::PerDomain),
+      _ => Err(Error::InvalidArgument("cname base scope")),
+    }
+  }
+}
 
 const CNAME_BASE_IDX_NAME: IndexId = IndexId::new(1);
 const CNAME_BASE_SCAN_BATCH: usize = 64;
@@ -33,10 +68,11 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     is_root_ptr_base: bool,
     now_ms: u64,
   ) -> Result<CnameBaseRecord> {
+    let scope = CnameBaseScope::try_from(scope)?;
     if is_root_ptr_base && !tenant_id.is_root() {
       return Err(Error::PermissionDenied);
     }
-    if scope == SCOPE_PLATFORM_DEFAULT && !tenant_id.is_root() {
+    if scope == CnameBaseScope::PlatformDefault && !tenant_id.is_root() {
       return Err(Error::PermissionDenied);
     }
     let base_domain_norm = normalize_domain(raw_base_domain)?;
@@ -52,11 +88,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       base_id,
       tenant_id: tenant_id.get(),
       base_domain_norm,
-      scope: if scope <= SCOPE_TENANT_GLOBAL || scope == 2 {
-        scope
-      } else {
-        SCOPE_TENANT_GLOBAL
-      },
+      scope: scope.get(),
       is_root_ptr_base,
       ns_verified: false,
       created_ms: now_ms,
@@ -153,12 +185,16 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
               raw.val,
               &mut scratch,
             )?;
-            let inheritable_scope = row.scope == SCOPE_TENANT_GLOBAL
-              || (tid.is_root() && row.scope == SCOPE_PLATFORM_DEFAULT);
+            let Ok(row_scope) = CnameBaseScope::try_from(row.scope) else {
+              continue;
+            };
+            let inheritable_scope = row_scope == CnameBaseScope::TenantGlobal
+              || (tid.is_root() && row_scope == CnameBaseScope::PlatformDefault);
             if row.ns_verified
               && inheritable_scope
               && best.as_ref().is_none_or(|cur| {
-                (row.scope == SCOPE_TENANT_GLOBAL && cur.scope != SCOPE_TENANT_GLOBAL)
+                (row_scope == CnameBaseScope::TenantGlobal
+                  && cur.scope != CnameBaseScope::TenantGlobal.get())
                   || (row.scope == cur.scope && row.base_id < cur.base_id)
               })
             {

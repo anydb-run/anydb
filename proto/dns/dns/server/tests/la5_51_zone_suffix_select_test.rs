@@ -1,13 +1,8 @@
 //! LA5_51 regression tests: a newly created child zone must invalidate cached
 //! parent-zone selections, cached replies and CNAME target selections.
 
-use core::{
-  future::Future,
-  hint::spin_loop,
-  pin::pin,
-  task::{Context, Poll, Waker},
-};
-use std::{net::SocketAddr, thread::sleep, time::Duration};
+use core::future::Future;
+use std::{net::SocketAddr, rc::Rc, thread::sleep, time::Duration};
 
 use anydb_dns_core::{DnsPlane, RecordReq, encode_name_wire};
 use anydb_dns_server::{AuthorityService, DnsServerConfig, NoDynamic};
@@ -18,16 +13,14 @@ use anydb_spi_type::TenantId;
 use anydb_store::decode_kv_key;
 use dns_wire::{QType, RData};
 use hio_dns::{DnsQuery, DnsZoneReply, DnsZoneSpi};
+use hio_exec::Executor;
+use hio_mock::MockDriver;
+use hio_trait::DriverCfg;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
-  let mut fut = pin!(fut);
-  let mut cx = Context::from_waker(Waker::noop());
-  loop {
-    if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
-      return out;
-    }
-    spin_loop();
-  }
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec: Executor<MockDriver, Rc<MockDriver>> = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(fut)
 }
 
 fn tenant(raw: u64) -> TenantId {
