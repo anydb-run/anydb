@@ -3,9 +3,7 @@
 #[cfg(feature = "alloc")]
 use alloc::{string::String, vec::Vec};
 
-use crate::{
-  B64_ORD, Error, build_decode_table, decode_unpadded_slice, encode_len_checked, encode_slice_with,
-};
+use crate::{B64_ORD, Error, build_decode_table, decode_unpadded_slice, encode_slice_with};
 #[cfg(feature = "alloc")]
 use crate::{append_str_with, decoded_len_upper, write_vec_with};
 
@@ -119,7 +117,7 @@ pub fn decode_ord_u64(raw: &[u8]) -> Option<(u64, usize)> {
     return Some(((((u64::from(tag - 241)) << 8) | u64::from(b1)) + 241, 2));
   }
   if tag == 249 {
-    let &[b1, b2] = rest.first_chunk::<2>()?.0;
+    let &[b1, b2] = rest.first_chunk::<2>()?;
     return Some((((u64::from(b1) << 8) | u64::from(b2)) + 2289, 3));
   }
   let len = usize::from(tag - 247);

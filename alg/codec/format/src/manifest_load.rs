@@ -203,10 +203,7 @@ where
 
   poll_fn(|cx| {
     for slot in &mut slots {
-      loop {
-        let Some((item_idx, fut)) = slot.as_mut() else {
-          break;
-        };
+      while let Some((item_idx, fut)) = slot.as_mut() {
         match fut.as_mut().poll(cx) {
           Poll::Pending => break,
           Poll::Ready(Ok(val)) => {

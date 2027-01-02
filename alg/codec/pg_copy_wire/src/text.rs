@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use record_boundary::Scanner;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// Decoded field from a text or CSV `COPY` record.
 ///
