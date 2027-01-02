@@ -1,6 +1,6 @@
 //! Configuration, stats, and serial persistence queue types for `WitnessNode`.
 
-use std::{cell::RefCell, collections::VecDeque, mem::take, pin::pin, rc::Rc};
+use std::{collections::VecDeque, mem::take, pin::pin, rc::Rc};
 
 use hio_exec::{Deadline, Either, select, timeout_at};
 use hio_rpc::RpcConn;
@@ -479,7 +479,6 @@ pub(super) async fn persist_loop<
           if let Some(reader) = guard.slots[0].spool_reader.take() {
             finish_spool_cleanup(reader, &inner.snap_spool_cleanup_errs).await;
           }
-          let id = guard.slots[0].id;
           let permit = guard.slots[0].permit.take();
           if inner.replica.borrow().is_fenced() {
             drop(permit);
@@ -490,8 +489,12 @@ pub(super) async fn persist_loop<
             inner.sync_read_barrier_wake();
             break 'persist;
           }
-          let follow = inner.replica.borrow_mut().abort_stale_replace(id);
-          inner.apply_actions(follow, permit.into_iter().collect());
+          if let Some(id) = guard.slots[0].id {
+            let follow = inner.replica.borrow_mut().abort_stale_replace(id);
+            inner.apply_actions(follow, permit.into_iter().collect());
+          } else {
+            drop(permit);
+          }
           guard.finish_all(Err(DriverErr::Consensus(ConsensusErr::StaleSnapshot {
             snap_slot: Slot(meta_next),
             local_slot: local_next,
@@ -560,7 +563,6 @@ pub(super) async fn persist_loop<
             break 'persist;
           }
           let then = take(&mut guard.slots[idx].then);
-          let id = guard.slots[idx].id;
           inner.send_envelopes(then);
           let mut permits = Vec::new();
           if let Some(p) = guard.slots[idx].permit.take() {
