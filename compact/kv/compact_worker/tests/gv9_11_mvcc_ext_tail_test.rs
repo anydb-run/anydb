@@ -17,7 +17,7 @@ use anydb_kv_format::{
   parse_mvcc_live_val_canonical,
 };
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_compact::{CompactionManifestFence, SstId};
+use anydb_spi_compact::{CompactScheduler, CompactionManifestFence, SstId};
 use anydb_spi_obj::{ObjStore, PutCond};
 use anydb_spi_type::{Epoch, ShardId, TSO_LOGICAL_BIT, tso_to_hlc_u64};
 use hio::Runtime;

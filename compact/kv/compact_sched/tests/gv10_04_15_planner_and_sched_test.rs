@@ -183,7 +183,7 @@ fn gv10_15_settled_watermarks_index_handles_multiple_committed_jobs() -> TestRes
       tombstone_pct: 30,
       max_level: 2,
     };
-    let mut sched = CompactionScheduler::new(store.clone(), policy, FilterKeyDomain::UserKeyPrefix)
+    let sched = CompactionScheduler::new(store.clone(), policy, FilterKeyDomain::UserKeyPrefix)
       .with_gc_safe_point(500);
 
     let snap = LevelSnapshot {
