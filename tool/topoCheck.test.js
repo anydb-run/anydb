@@ -197,3 +197,96 @@ test('CG1_20: enforces spi/* purity (blocks hio_exec/std::fs/std::net IO, whitel
     expect(res.violations.some((v) => v.from === 'spi/type')).toBe(false)
   })
 })
+
+test('reads conf/layers.json from the target root instead of main anydb conf/layers.json', () => {
+  withTempRoot((dir) => {
+    put(
+      dir,
+      'conf/layers.json',
+      JSON.stringify({
+        LAYER_SPEC_LI: [
+          ['alg/hash', 10, 'alg-hash'],
+          ['kv', 5, 'anydb-kv'],
+          ['engine', 9, 'anydb-rel'],
+          ['spi', 4, 'spi'],
+          ['proto/custom_a', 11, 'custom-fe-a'],
+          ['proto/custom_b', 11, 'custom-fe-b']
+        ],
+        FRONTEND_GROUP_SET: ['custom-fe-a', 'custom-fe-b'],
+        SPI_FORBIDDEN_EXT_SET: ['custom_forbidden_ext'],
+        SPI_FORBIDDEN_HIO_SET: ['custom_hio'],
+        SPI_ALLOWED_STD_NET_TYPES: ['TcpStream']
+      })
+    )
+
+    put(dir, 'engine/x/Cargo.toml', '[package]\nname = "engine_x"\n')
+    put(dir, 'engine/x/src/lib.rs', 'pub fn e() {}\n')
+
+    put(
+      dir,
+      'kv/a/Cargo.toml',
+      '[package]\nname = "kv_a"\n[dependencies]\nengine_x = { path = "../../engine/x" }\n'
+    )
+    put(dir, 'kv/a/src/lib.rs', 'pub fn k() {}\n')
+
+    // Under anydb/conf/layers.json (alg/hash=L0, kv=L9) this would fail reverse_layer,
+    // but dir/conf/layers.json moves alg/hash to L10 above kv (L5).
+    put(
+      dir,
+      'alg/hash/low/Cargo.toml',
+      '[package]\nname = "alg_low"\n[dependencies]\nkv_a = { path = "../../../kv/a" }\n'
+    )
+    put(dir, 'alg/hash/low/src/lib.rs', 'pub fn l() {}\n')
+
+    put(dir, 'proto/custom_a/Cargo.toml', '[package]\nname = "custom_a"\n')
+    put(dir, 'proto/custom_a/src/lib.rs', 'pub fn a() {}\n')
+    put(
+      dir,
+      'proto/custom_b/Cargo.toml',
+      '[package]\nname = "custom_b"\n[dependencies]\ncustom_a = { path = "../custom_a" }\n'
+    )
+    put(dir, 'proto/custom_b/src/lib.rs', 'pub fn b() {}\n')
+
+    put(
+      dir,
+      'spi/custom/Cargo.toml',
+      '[package]\nname = "anydb_spi_custom"\n[dependencies]\ncustom_forbidden_ext = "1"\n'
+    )
+    put(
+      dir,
+      'spi/custom/src/lib.rs',
+      'use std::net::TcpStream;\npub fn s(_: TcpStream) {}\n'
+    )
+
+    const res = topoCheck(dir)
+    expect(res.parse_errors).toEqual([])
+    expect(
+      res.violations.some(
+        (v) => v.kind === 'reverse_layer' && v.from === 'alg/hash/low'
+      )
+    ).toBe(false)
+    expect(res.violations).toContainEqual({
+      kind: 'reverse_layer',
+      from: 'kv/a',
+      to: 'engine/x',
+      detail: 'kv_a(L5) -> engine_x(L9)'
+    })
+    expect(res.violations).toContainEqual({
+      kind: 'cross_frontend',
+      from: 'proto/custom_b',
+      to: 'proto/custom_a',
+      detail: 'custom-fe-b -> custom-fe-a'
+    })
+    expect(res.violations).toContainEqual({
+      kind: 'spi_forbidden_ext',
+      from: 'spi/custom',
+      to: 'custom_forbidden_ext',
+      detail: 'anydb_spi_custom 依赖禁用外部包 custom_forbidden_ext'
+    })
+    expect(
+      res.violations.some(
+        (v) => v.kind === 'spi_forbidden_std_net' && v.from === 'spi/custom'
+      )
+    ).toBe(false)
+  })
+})

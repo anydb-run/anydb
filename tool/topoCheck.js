@@ -15,35 +15,59 @@ const SKIP_DIR_SET = new Set([
 const EXTERNAL = 'worker/workerd'
 
 // R01 repo/layer order (lower rank = lower layer; higher layers may depend on lower layers)
-const LAYERS_PATH = resolve(import.meta.dirname, '../conf/layers.json')
-const {
-  LAYER_SPEC_LI,
-  FRONTEND_GROUP_SET: FRONTEND_GROUP_LIST,
-  SPI_FORBIDDEN_EXT_SET: SPI_FORBIDDEN_EXT_LIST,
-  SPI_FORBIDDEN_HIO_SET: SPI_FORBIDDEN_HIO_LIST = ['hio', 'hio_exec'],
-  SPI_ALLOWED_STD_NET_TYPES: SPI_ALLOWED_STD_NET_LIST = [
-    'IpAddr',
-    'Ipv4Addr',
-    'Ipv6Addr',
-    'SocketAddr',
-    'SocketAddrV4',
-    'SocketAddrV6'
-  ]
-} = JSON.parse(readFileSync(LAYERS_PATH, 'utf8'))
+const DEFAULT_LAYERS_PATH = resolve(import.meta.dirname, '../conf/layers.json')
+const DEFAULT_SPI_FORBIDDEN_HIO_LIST = ['hio', 'hio_exec']
+const DEFAULT_SPI_ALLOWED_STD_NET_LIST = [
+  'IpAddr',
+  'Ipv4Addr',
+  'Ipv6Addr',
+  'SocketAddr',
+  'SocketAddrV4',
+  'SocketAddrV6'
+]
 
-const FRONTEND_GROUP_SET = new Set(FRONTEND_GROUP_LIST)
-const SPI_FORBIDDEN_EXT_SET = new Set(SPI_FORBIDDEN_EXT_LIST)
-const SPI_FORBIDDEN_HIO_SET = new Set(SPI_FORBIDDEN_HIO_LIST)
-const SPI_ALLOWED_STD_NET_SET = new Set(SPI_ALLOWED_STD_NET_LIST)
+const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
-const scanSpiSourcePurity = (root, crate, violations) => {
+export const loadLayersConfig = (root = ROOT) => {
+  const candidate = join(resolve(root), 'conf/layers.json')
+  const layersPath = existsSync(candidate) ? candidate : DEFAULT_LAYERS_PATH
+  const {
+    LAYER_SPEC_LI = [],
+    FRONTEND_GROUP_SET: frontendGroupList = [],
+    SPI_FORBIDDEN_EXT_SET: spiForbiddenExtList = [],
+    SPI_FORBIDDEN_HIO_SET:
+      spiForbiddenHioList = DEFAULT_SPI_FORBIDDEN_HIO_LIST,
+    SPI_ALLOWED_STD_NET_TYPES:
+      spiAllowedStdNetList = DEFAULT_SPI_ALLOWED_STD_NET_LIST
+  } = JSON.parse(readFileSync(layersPath, 'utf8'))
+
+  return {
+    layerSpecLi: LAYER_SPEC_LI,
+    frontendGroupSet: new Set(frontendGroupList),
+    spiForbiddenExtSet: new Set(spiForbiddenExtList),
+    spiForbiddenHioSet: new Set(spiForbiddenHioList),
+    spiAllowedStdNetSet: new Set(spiAllowedStdNetList)
+  }
+}
+
+const scanSpiSourcePurity = (root, crate, violations, layers) => {
+  const { spiForbiddenHioSet, spiAllowedStdNetSet } = layers
+  const hioNames = [...spiForbiddenHioSet].map(escapeRegExp)
+  const hioImportRe =
+    hioNames.length > 0
+      ? new RegExp(
+          `\\b(?:${hioNames.join('|')})::|use\\s+(?:${hioNames.join('|')})\\b`
+        )
+      : null
+
   for (const fp of crate.src_files) {
     const relFile = relative(root, fp).replaceAll('\\', '/')
     const raw = readFileSync(fp, 'utf8')
+    const mayMentionHio = [...spiForbiddenHioSet].some((h) => raw.includes(h))
     if (
       !raw.includes('std::fs') &&
       !raw.includes('std::net') &&
-      !raw.includes('hio')
+      !mayMentionHio
     ) {
       continue
     }
@@ -56,7 +80,7 @@ const scanSpiSourcePurity = (root, crate, violations) => {
         detail: `${relFile}: spi/* 禁止使用 std::fs`
       })
     }
-    if (/\b(?:hio|hio_exec)::|use\s+(?:hio|hio_exec)\b/.test(stripped)) {
+    if (hioImportRe && hioImportRe.test(stripped)) {
       violations.push({
         kind: 'spi_forbidden_hio_import',
         from: crate.rel_dir,
@@ -83,7 +107,7 @@ const scanSpiSourcePurity = (root, crate, violations) => {
             .filter(Boolean)
         : [m[3]]
       for (const name of names) {
-        if (!SPI_ALLOWED_STD_NET_SET.has(name)) {
+        if (!spiAllowedStdNetSet.has(name)) {
           violations.push({
             kind: 'spi_forbidden_std_net',
             from: crate.rel_dir,
@@ -96,8 +120,8 @@ const scanSpiSourcePurity = (root, crate, violations) => {
   }
 }
 
-const matchLayer = (rel_dir) => {
-  for (const [prefix, level, group] of LAYER_SPEC_LI) {
+const matchLayer = (rel_dir, layerSpecLi) => {
+  for (const [prefix, level, group] of layerSpecLi) {
     if (rel_dir === prefix || rel_dir.startsWith(prefix + '/')) {
       return { level, group }
     }
@@ -288,6 +312,7 @@ const tarjanScc = (nodes, adj) => {
 
 export const topoCheck = (base = ROOT) => {
   const root = resolve(base)
+  const layers = loadLayersConfig(root)
   const cargo_path_li = []
   walkCargoFiles(root, root, cargo_path_li)
   const parsed_manifests = []
@@ -311,7 +336,7 @@ export const topoCheck = (base = ROOT) => {
     const rel_dir = relative(root, dir).replaceAll('\\', '/')
     const name = doc.package.name
     const ws_meta = findNearestWorkspace(dir, ws_map)
-    const { level, group } = matchLayer(rel_dir)
+    const { level, group } = matchLayer(rel_dir, layers.layerSpecLi)
     const is_bench =
       group === 'bench' ||
       rel_dir.includes('/bench/') ||
@@ -418,8 +443,8 @@ export const topoCheck = (base = ROOT) => {
         })
       }
       if (
-        FRONTEND_GROUP_SET.has(c.group) &&
-        FRONTEND_GROUP_SET.has(t.group) &&
+        layers.frontendGroupSet.has(c.group) &&
+        layers.frontendGroupSet.has(t.group) &&
         c.group !== t.group
       ) {
         violations.push({
@@ -429,7 +454,7 @@ export const topoCheck = (base = ROOT) => {
           detail: `${c.group} -> ${t.group}`
         })
       }
-      if (c.is_spi && SPI_FORBIDDEN_HIO_SET.has(t.name)) {
+      if (c.is_spi && layers.spiForbiddenHioSet.has(t.name)) {
         violations.push({
           kind: 'spi_forbidden_hio',
           from: c.rel_dir,
@@ -452,9 +477,9 @@ export const topoCheck = (base = ROOT) => {
       }
     }
     if (c.is_spi) {
-      scanSpiSourcePurity(root, c, violations)
+      scanSpiSourcePurity(root, c, violations, layers)
       for (const ext of c.external_prod_deps) {
-        if (SPI_FORBIDDEN_EXT_SET.has(ext)) {
+        if (layers.spiForbiddenExtSet.has(ext)) {
           violations.push({
             kind: 'spi_forbidden_ext',
             from: c.rel_dir,
