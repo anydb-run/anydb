@@ -143,70 +143,6 @@ fn scan_stream_and_deletion_fail_closed_on_corrupt_usage_primary_keys() -> TestR
 }
 
 #[test]
-fn gv11_21_decode_rollup_and_pub_reject_unknown_subject_kind() -> TestResult {
-  let rollup_bad_key = usage_rollup_key(1, 99, 10, EngineId::PG.get(), GRANULARITY_LIFETIME, 0);
-  let rollup_bad = UsageRollupRow {
-    tenant_id: 1,
-    subject_kind: 99,
-    subject_id: 10,
-    engine_id: EngineId::PG.get(),
-    granularity: GRANULARITY_LIFETIME,
-    bucket_ts: 0,
-    ..UsageRollupRow::default()
-  };
-  let rollup_bad_bytes = encode_usage_rollup_row(&rollup_bad)?;
-  assert!(matches!(
-    decode_usage_rollup_row(rollup_bad_key.as_slice(), rollup_bad_bytes.as_slice()),
-    Err(Error::CorruptValue)
-  ));
-
-  let rollup_ok_key = usage_rollup_key(
-    1,
-    SUBJECT_DB,
-    10,
-    EngineId::PG.get(),
-    GRANULARITY_LIFETIME,
-    0,
-  );
-  let rollup_ok = UsageRollupRow {
-    subject_kind: SUBJECT_DB,
-    ..rollup_bad
-  };
-  let rollup_ok_bytes = encode_usage_rollup_row(&rollup_ok)?;
-  assert_eq!(
-    decode_usage_rollup_row(rollup_ok_key.as_slice(), rollup_ok_bytes.as_slice())?,
-    rollup_ok
-  );
-
-  let pub_bad_key = usage_pub_key(1, 99, 10, EngineId::PG.get(), 5);
-  let pub_bad = UsagePubRow {
-    tenant_id: 1,
-    subject_kind: 99,
-    subject_id: 10,
-    engine_id: EngineId::PG.get(),
-    hour_ts: 5,
-    ..UsagePubRow::default()
-  };
-  let pub_bad_bytes = encode_usage_pub_row(&pub_bad)?;
-  assert!(matches!(
-    decode_usage_pub_row(pub_bad_key.as_slice(), pub_bad_bytes.as_slice()),
-    Err(Error::CorruptValue)
-  ));
-
-  let pub_ok_key = usage_pub_key(1, SUBJECT_DB, 10, EngineId::PG.get(), 5);
-  let pub_ok = UsagePubRow {
-    subject_kind: SUBJECT_DB,
-    ..pub_bad
-  };
-  let pub_ok_bytes = encode_usage_pub_row(&pub_ok)?;
-  assert_eq!(
-    decode_usage_pub_row(pub_ok_key.as_slice(), pub_ok_bytes.as_slice())?,
-    pub_ok
-  );
-  Ok(())
-}
-
-#[test]
 fn rollup_decoding_and_store_reads_reject_negative_signed_counts() -> TestResult {
   let valid_row = UsageRollupRow {
     tenant_id: 1,
@@ -371,70 +307,6 @@ fn rollup_decoding_and_store_reads_reject_negative_signed_counts() -> TestResult
 }
 
 #[test]
-fn gv11_21_decode_rollup_and_pub_reject_unknown_subject_kind() -> TestResult {
-  let rollup_bad_key = usage_rollup_key(1, 99, 10, EngineId::PG.get(), GRANULARITY_LIFETIME, 0);
-  let rollup_bad = UsageRollupRow {
-    tenant_id: 1,
-    subject_kind: 99,
-    subject_id: 10,
-    engine_id: EngineId::PG.get(),
-    granularity: GRANULARITY_LIFETIME,
-    bucket_ts: 0,
-    ..UsageRollupRow::default()
-  };
-  let rollup_bad_bytes = encode_usage_rollup_row(&rollup_bad)?;
-  assert!(matches!(
-    decode_usage_rollup_row(rollup_bad_key.as_slice(), rollup_bad_bytes.as_slice()),
-    Err(Error::CorruptValue)
-  ));
-
-  let rollup_ok_key = usage_rollup_key(
-    1,
-    SUBJECT_DB,
-    10,
-    EngineId::PG.get(),
-    GRANULARITY_LIFETIME,
-    0,
-  );
-  let rollup_ok = UsageRollupRow {
-    subject_kind: SUBJECT_DB,
-    ..rollup_bad
-  };
-  let rollup_ok_bytes = encode_usage_rollup_row(&rollup_ok)?;
-  assert_eq!(
-    decode_usage_rollup_row(rollup_ok_key.as_slice(), rollup_ok_bytes.as_slice())?,
-    rollup_ok
-  );
-
-  let pub_bad_key = usage_pub_key(1, 99, 10, EngineId::PG.get(), 5);
-  let pub_bad = UsagePubRow {
-    tenant_id: 1,
-    subject_kind: 99,
-    subject_id: 10,
-    engine_id: EngineId::PG.get(),
-    hour_ts: 5,
-    ..UsagePubRow::default()
-  };
-  let pub_bad_bytes = encode_usage_pub_row(&pub_bad)?;
-  assert!(matches!(
-    decode_usage_pub_row(pub_bad_key.as_slice(), pub_bad_bytes.as_slice()),
-    Err(Error::CorruptValue)
-  ));
-
-  let pub_ok_key = usage_pub_key(1, SUBJECT_DB, 10, EngineId::PG.get(), 5);
-  let pub_ok = UsagePubRow {
-    subject_kind: SUBJECT_DB,
-    ..pub_bad
-  };
-  let pub_ok_bytes = encode_usage_pub_row(&pub_ok)?;
-  assert_eq!(
-    decode_usage_pub_row(pub_ok_key.as_slice(), pub_ok_bytes.as_slice())?,
-    pub_ok
-  );
-  Ok(())
-}
-
-#[test]
 fn try_snapshot_dirty_li_preserves_cancelled_zero_buckets() -> TestResult {
   let mut raw = UnifiedUsageBatch::with_limits(8, 16, 16);
   let raw_k = (OrgId::new(1), DatabaseId::new(2), UserId::new(3), 40);
@@ -533,7 +405,7 @@ fn gv11_21_decode_rollup_and_pub_reject_unknown_subject_kind() -> TestResult {
     subject_id: 10,
     engine_id: EngineId::PG.get(),
     granularity: GRANULARITY_LIFETIME,
-    bucket_ts: 0,
+    period_ts: 0,
     ..UsageRollupRow::default()
   };
   let rollup_bad_bytes = encode_usage_rollup_row(&rollup_bad)?;
@@ -560,13 +432,13 @@ fn gv11_21_decode_rollup_and_pub_reject_unknown_subject_kind() -> TestResult {
     rollup_ok
   );
 
-  let pub_bad_key = usage_pub_key(1, 99, 10, EngineId::PG.get(), 5);
+  let pub_bad_key = usage_pub_key(1, 5, EngineId::PG.get(), 99, 10);
   let pub_bad = UsagePubRow {
     tenant_id: 1,
+    period_ts: 5,
+    engine_id: EngineId::PG.get(),
     subject_kind: 99,
     subject_id: 10,
-    engine_id: EngineId::PG.get(),
-    hour_ts: 5,
     ..UsagePubRow::default()
   };
   let pub_bad_bytes = encode_usage_pub_row(&pub_bad)?;
@@ -575,7 +447,7 @@ fn gv11_21_decode_rollup_and_pub_reject_unknown_subject_kind() -> TestResult {
     Err(Error::CorruptValue)
   ));
 
-  let pub_ok_key = usage_pub_key(1, SUBJECT_DB, 10, EngineId::PG.get(), 5);
+  let pub_ok_key = usage_pub_key(1, 5, EngineId::PG.get(), SUBJECT_DB, 10);
   let pub_ok = UsagePubRow {
     subject_kind: SUBJECT_DB,
     ..pub_bad

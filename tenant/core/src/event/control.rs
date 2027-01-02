@@ -18,9 +18,7 @@ use anydb_spi_tenant::{
   AuthSession, DEFAULT_MAX_DEPTH, EventInputRef, HARD_MAX_DEPTH, MAX_INLINE_PAYLOAD_BYTE,
   TenantErr, TriggerCtx,
 };
-use anydb_spi_type::{
-  ColId, Datum, EngineId, EngineMask, IndexId, TenantId, normalize_fn_module_path,
-};
+use anydb_spi_type::{ColId, Datum, EngineId, IndexId, TenantId, normalize_fn_module_path};
 
 use super::{
   RULE_SCOPE_SELF, RULE_SCOPE_SUBTREE, SourceFilter, commit_rule_txn, compute_rule_flags,
@@ -534,19 +532,10 @@ impl<S: KvStore + Clone> TenantPlane<S> {
 }
 
 fn replay_engine_id(engine_mask: u64) -> u16 {
-  if engine_mask.count_ones() == 1 {
-    for candidate in [
-      EngineId::SYS,
-      EngineId::PG,
-      EngineId::S3,
-      EngineId::MAIL,
-      EngineId::KV,
-      EngineId::VALKEY,
-    ] {
-      if EngineMask::one(candidate).is_some_and(|m| m.raw() == engine_mask) {
-        return candidate.get();
-      }
-    }
+  if engine_mask.count_ones() == 1
+    && let Ok(bit) = u16::try_from(engine_mask.trailing_zeros())
+  {
+    return EngineId::new(bit).get();
   }
   EngineId::SYS.get()
 }
