@@ -49,10 +49,10 @@ use anydb_kv_lsm::LsmEngine;
 
 use crate::{
   cdc::ShardWalCdcCache,
-  participant::scan_intents_in_range,
   participant_cleanup::{
     TxnCleanupSafePoint, TxnCleanupStats, cleanup_txns_with_filter, participant_pending_shards,
   },
+  participant_read::scan_intents_in_range,
   ts::prev_ts,
 };
 

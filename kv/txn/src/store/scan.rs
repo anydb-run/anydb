@@ -24,10 +24,8 @@ use crate::{
     decode_intent_key_slice, decode_mvcc_key, decode_mvcc_val, encode_mvcc_key, encode_user_end,
     encode_user_prefix, is_meta_key,
   },
-  participant::{
-    IntentOp, IntentReadAction, IntentRecord, bound_intent_window, check_intent_for_read,
-    find_blocking_intent_in_window, map_lsm_err,
-  },
+  participant::{IntentOp, IntentReadAction, IntentRecord, check_intent_for_read, map_lsm_err},
+  participant_read::{bound_intent_window, find_blocking_intent_in_window},
 };
 
 const MIN_PAGE_WINDOW: usize = 16;

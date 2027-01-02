@@ -582,7 +582,7 @@ async fn os3_05_concurrent_truncate_flush_cancel_reopen_and_skip_internal_gets()
     assert_eq!(snap.get_calls, 0);
     assert!(snap.get_keys.is_empty());
 
-    // Pause truncate(30) in flight after deleting 10..=14 and before deleting 15.
+    // Pause truncate(30) in flight on 15 while bounded concurrent peers (10..=14, 16..=29) finish.
     obj.stats.borrow_mut().pause_delete_key =
       Some(format!("shard/{shard_id}/wal/00000000000000000015"));
     let cancel_trunc1 = Rc::new(Notify::new());
@@ -623,11 +623,11 @@ async fn os3_05_concurrent_truncate_flush_cancel_reopen_and_skip_internal_gets()
     yield_now().await;
     yield_now().await;
 
-    // Concurrent truncate to 60 deletes 15..=57 without GETting internal segments.
+    // Concurrent truncate to 60 deletes remaining 15 and 30..=57 (29 segments) without GETting internal segments.
     obj.reset_counters();
     let del_2 = eng.truncate_wal_before(60).await.unwrap();
     assert_eq!(eng.low_watermark_seq(), 60);
-    assert_eq!(del_2, 43);
+    assert_eq!(del_2, 29);
     let snap = obj.snapshot();
     assert_eq!(snap.get_calls, 1);
     assert_eq!(

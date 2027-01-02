@@ -111,7 +111,8 @@ async fn st1_15_shard_backup_span_li_covers_all_held_shards_in_order() -> TestRe
   const WALL_NOW_MS: u64 = 1_770_000_000_000;
   let single_span = mgr.backup_span_meta(shard_a, WALL_NOW_MS).await?;
   assert_eq!(single_span.shard_id, shard_a.0);
-  assert_eq!(single_span.created_wall_ms, WALL_NOW_MS);
+  assert_eq!(single_span.epoch, 1);
+  assert_eq!(single_span.wal_flushed_seq, 1);
 
   let span_li = mgr.backup_span_li(WALL_NOW_MS).await?;
   assert_eq!(
@@ -124,7 +125,6 @@ async fn st1_15_shard_backup_span_li_covers_all_held_shards_in_order() -> TestRe
     assert_eq!(span.wal_flushed_seq, 1);
     assert_eq!(span.wal_retained_min_seq, 1);
     assert_eq!(span.wal_replay_start_seq, 2);
-    assert_eq!(span.created_wall_ms, WALL_NOW_MS);
   }
 
   // A missing shard rejects the whole snapshot instead of returning a partial view.

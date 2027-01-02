@@ -14,10 +14,8 @@ use hlc_clock::HlcTs;
 
 use super::{CachedDecodedSeg, CdcPollErr, SegSummary};
 use crate::{
-  mvcc::decode_intent_key_slice,
-  participant::{map_lsm_err, scan_intents_in_range},
-  participant_codec::decode_intent_start_ts,
-  ts::prev_ts,
+  mvcc::decode_intent_key_slice, participant::map_lsm_err,
+  participant_codec::decode_intent_start_ts, participant_read::scan_intents_in_range, ts::prev_ts,
 };
 
 pub(super) const MAX_WAL_SEG_SUMMARIES: usize = 16_384;
