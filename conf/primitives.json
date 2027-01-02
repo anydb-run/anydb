@@ -696,7 +696,7 @@
       "src_files": 3,
       "src_lines": 591,
       "is_micro_crate": false,
-      "prod_callers_count": 4,
+      "prod_callers_count": 7,
       "dev_callers_count": 0,
       "forbidden_alternatives": []
     },
@@ -798,7 +798,7 @@
       "src_files": 3,
       "src_lines": 943,
       "is_micro_crate": false,
-      "prod_callers_count": 15,
+      "prod_callers_count": 14,
       "dev_callers_count": 1,
       "forbidden_alternatives": [
         "base64 crate",
@@ -954,7 +954,7 @@
       "src_files": 1,
       "src_lines": 9,
       "is_micro_crate": true,
-      "prod_callers_count": 25,
+      "prod_callers_count": 26,
       "dev_callers_count": 0,
       "forbidden_alternatives": [
         "crc32fast crate",
@@ -1155,7 +1155,7 @@
       "src_files": 31,
       "src_lines": 11006,
       "is_micro_crate": false,
-      "prod_callers_count": 33,
+      "prod_callers_count": 34,
       "dev_callers_count": 1,
       "forbidden_alternatives": [
         "bincode/postcard for internal wire/persistence binary encoding"
@@ -2069,7 +2069,7 @@
       "src_files": 36,
       "src_lines": 7376,
       "is_micro_crate": false,
-      "prod_callers_count": 109,
+      "prod_callers_count": 110,
       "dev_callers_count": 2,
       "forbidden_alternatives": [
         "std::collections::HashMap",
