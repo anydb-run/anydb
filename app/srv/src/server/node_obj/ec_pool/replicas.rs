@@ -259,30 +259,6 @@ pub(super) async fn resolve(
       let stored = restore_order(hosts, raw, (config.ec_k, config.ec_m))?;
       let local_li = local_drive_li(hosts);
       verify_local_li(&local_li, &stored, None).await?;
-    } else {
-      let local_li = local_drive_li(hosts);
-      let all_fresh_local = local_li.iter().all(|(d, _)| d.formatted_here());
-      let mut retry = false;
-      for &(drive, _) in &local_li {
-        if let Some(raw) = local_ec_claim(drive).await? {
-          // A lagging fresh cold-start node can observe a peer's replicated
-          // layout slot before that peer's layout is visible to the scan.
-          if all_fresh_local
-            && matches!(raw, MPOOL_LAYOUT_KEY | MPOOL_INIT_INTENT_KEY)
-            && attempt + 1 < MAX_DISCOVERY_ATTEMPTS
-          {
-            retry = true;
-            break;
-          }
-          return Err(invalid(&format!(
-            "local EC volume already claimed by `{raw}`"
-          )));
-        }
-      }
-      if retry {
-        cold_start_backoff(writer, attempt, stop).await?;
-        continue;
-      }
     }
     let group = selected(hosts)?;
     if votes
@@ -307,6 +283,25 @@ pub(super) async fn resolve(
       let store = NodePoolMetaStore::replicated(replicas, writer)
         .map_err(|err| Error::Invalid(format!("init replicated pool metadata failed: {err}")))?;
       return Ok((store, layout));
+    }
+    // Non-fresh volumes lacking a verified layout majority must fail closed instead of
+    // retrying past an orphaned inline `m/sys/node/pool_layout` or `sys/node/vol_owner`.
+    let local_li = local_drive_li(hosts);
+    let all_fresh_local = local_li.iter().all(|(d, _)| d.formatted_here());
+    for &(drive, _) in &local_li {
+      if let Some(raw) = local_ec_claim(drive).await? {
+        // A lagging fresh cold-start node can observe a peer's replicated
+        // layout slot before that peer's layout is visible to the scan.
+        if all_fresh_local
+          && matches!(raw, MPOOL_LAYOUT_KEY | MPOOL_INIT_INTENT_KEY)
+          && attempt + 1 < MAX_DISCOVERY_ATTEMPTS
+        {
+          break;
+        }
+        return Err(invalid(&format!(
+          "local EC volume already claimed by `{raw}`"
+        )));
+      }
     }
     cold_start_backoff(writer, attempt, stop).await?;
   }

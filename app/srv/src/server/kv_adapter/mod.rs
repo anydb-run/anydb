@@ -12,12 +12,14 @@ use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
 use hio_sync::Notify;
 use hlc_clock::HlcTs;
 
+mod bootstrap_probe;
 #[cfg(feature = "role-kv")]
 mod bypass;
 mod cdc;
 mod local;
 mod txn;
 
+pub(in crate::server) use bootstrap_probe::run_passive_bootstrap_wait;
 pub use local::NodeLocalKv;
 pub use txn::NodeKvTxn;
 
@@ -40,7 +42,7 @@ pub(super) fn log_kv_err(op: &str, err: KvErr) -> KvErr {
   err
 }
 
-fn map_route_err(err: RouteErr) -> KvErr {
+pub(super) fn map_route_err(err: RouteErr) -> KvErr {
   match err {
     RouteErr::StaleEpoch { expected, .. } => KvErr::StaleEpoch {
       expected,

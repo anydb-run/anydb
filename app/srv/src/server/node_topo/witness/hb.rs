@@ -29,7 +29,7 @@ use super::{
     state::{TopoMutOut, TopoState},
     witness_rpc::WitnessTopoRpcHandler,
   },
-  DropGuard, HbEntry, WireTopoCmd, WireTopoLog, WitnessTopoHooks, WitnessTopoHost,
+  DropGuard, HbEntry, WireTopoCmd, WireTopoLog, WitnessTopoHooks, WitnessTopoHost, elapsed_ms_sat,
 };
 use crate::{
   config::DaemonCfg,
@@ -377,11 +377,7 @@ async fn revoke_down_leases(
     {
       return;
     }
-    let elapsed_ms = match u64::try_from(started.elapsed().as_millis()) {
-      Ok(ms) => ms,
-      Err(_err) => u64::MAX,
-    }
-    .max(target_ttl);
+    let elapsed_ms = elapsed_ms_sat(started).max(target_ttl);
     let batch_start = idx;
     while idx < pending.len() && pending[idx].2 <= elapsed_ms {
       idx += 1;

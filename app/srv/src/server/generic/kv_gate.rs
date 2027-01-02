@@ -13,9 +13,7 @@ use hio_conn::CoreStat as ServerStat;
 use sd_reload::DrainGate;
 
 use super::ModuleServiceMask;
-pub(super) use super::core_loop::AdminDeployHandle;
-#[cfg(feature = "mail_send")]
-use crate::server::admin_uds::AdminMailInitCfg;
+pub(super) use super::{ServicePreload, core_loop::AdminDeployHandle};
 #[cfg(feature = "role-compact")]
 use crate::server::node::spawn_compact_worker;
 #[cfg(feature = "worker_workerd")]
@@ -30,8 +28,6 @@ use crate::server::stat::OutboxProbeSlot;
   feature = "mail_send"
 ))]
 use crate::server::{node_obj::boot_node_obj_with_cache, obj_adapter::NodeObjStore};
-#[cfg(feature = "mail_send")]
-use crate::service::admin_mail_init_from_preloaded;
 use crate::{
   config::DaemonCfg,
   error::Result,
@@ -42,57 +38,6 @@ use crate::{
     node_witness::WitnessCtrlTx, scope::ModuleScope,
   },
 };
-#[cfg(any(feature = "dns", feature = "mail_send"))]
-use crate::{
-  error::Error,
-  service::{PreloadedServices, validate_startup_for_cfg},
-};
-
-/// Validates standalone non-SQL protocol configuration when no KV backend is active.
-pub(super) fn validate_missing_kv_services(cfg: &DaemonCfg, mask: ModuleServiceMask) -> Result<()> {
-  #[cfg(any(feature = "dns", feature = "mail_send"))]
-  {
-    let dns_active = mask.dns && cfg.has_dns_nt();
-    let mail_active = mask.mail && cfg.has_mail_nt();
-    if dns_active || mail_active {
-      validate_startup_for_cfg(cfg, dns_active, mail_active)?;
-      return Err(Error::Invalid(String::from(
-        "standalone non-pg protocol listeners require a configured storage backend",
-      )));
-    }
-  }
-  #[cfg(not(any(feature = "dns", feature = "mail_send")))]
-  let _ = (cfg, mask);
-  Ok(())
-}
-
-/// Optional preloaded DNS/Mail service configs carried into each generic core.
-#[derive(Clone)]
-pub(super) struct ServicePreload {
-  #[cfg(any(feature = "dns", feature = "mail_send"))]
-  pub(super) inner: PreloadedServices,
-}
-
-impl ServicePreload {
-  pub(super) fn load(cfg: &DaemonCfg, mask: ModuleServiceMask) -> Result<Self> {
-    #[cfg(any(feature = "dns", feature = "mail_send"))]
-    {
-      Ok(Self {
-        inner: PreloadedServices::from_cfg(cfg, mask.dns, mask.mail)?,
-      })
-    }
-    #[cfg(not(any(feature = "dns", feature = "mail_send")))]
-    {
-      let _ = (cfg, mask);
-      Ok(Self {})
-    }
-  }
-
-  #[cfg(feature = "mail_send")]
-  pub(super) fn admin_mail_init_cfg<O>(&self, obj: Option<O>) -> AdminMailInitCfg<O> {
-    admin_mail_init_from_preloaded(Some(&self.inner), obj)
-  }
-}
 
 /// Shared per-core boot identity and shutdown context.
 #[derive(Clone, Copy)]
@@ -227,6 +172,9 @@ mod kv_imp {
   use std::rc::Rc;
 
   use anydb_net::Shutdown;
+  use hio_exec::{cold_pin, try_spawn_local_in};
+  #[cfg(feature = "worker_workerd")]
+  use hio_sync::Notify;
   #[cfg(any(
     feature = "role-kv",
     feature = "role-sql",
@@ -236,10 +184,10 @@ mod kv_imp {
     feature = "dns",
     feature = "mail_send"
   ))]
-  use anydb_tenant::TenantPlane;
-  use hio_exec::{cold_pin, try_spawn_local_in};
-  #[cfg(feature = "worker_workerd")]
-  use hio_sync::Notify;
+  use {
+    crate::server::admin_uds::{AdminUdsCtrl, witness::start_admin_uds_boot},
+    anydb_tenant::TenantPlane,
+  };
 
   #[cfg(feature = "role-s3")]
   use super::super::s3_accept::SharedListener;
@@ -251,28 +199,6 @@ mod kv_imp {
   };
   #[cfg(feature = "role-consensus")]
   use crate::server::admin_uds::start_witness_admin_uds_task;
-  #[cfg(any(
-    feature = "role-kv",
-    feature = "role-sql",
-    feature = "role-s3",
-    feature = "role-worker",
-    feature = "role-cron",
-    feature = "dns",
-    feature = "mail_send"
-  ))]
-  use crate::server::admin_uds::witness::start_admin_uds_boot;
-  #[cfg(any(
-    feature = "role-kv",
-    feature = "role-sql",
-    feature = "role-s3",
-    feature = "role-worker",
-    feature = "role-cron",
-    feature = "dns",
-    feature = "mail_send"
-  ))]
-  use crate::server::admin_uds::{
-    AdminUdsCtrl, ensure_startup_bootstrap_wait, spawn_bootstrap_poll_watcher,
-  };
   #[cfg(feature = "role-kv")]
   use crate::server::node_kv::NodeCacheCtrl;
   use crate::{
@@ -282,7 +208,7 @@ mod kv_imp {
     role::ResolvedRoles,
     server::{
       bootstrap::{ListenerHandle, WorkerHandle},
-      kv_adapter::NodeKvBackend,
+      kv_adapter::{NodeKvBackend, run_passive_bootstrap_wait},
       node,
       node_kv::{KvNodeMesh, NodeKvBootOpts},
       node_witness::WitnessCtrlTx,
@@ -558,16 +484,38 @@ mod kv_imp {
             None
           };
           #[cfg(not(feature = "mail_send"))]
-          let _ = (obj, preloaded);
-          if let Err(err) = spawn_bootstrap_poll_watcher(&plane, boot_gate, stop) {
-            stop.trigger();
-            if let Some(handle) = admin_uds_handle {
-              let _ = handle.await;
-            }
-            return Err(err);
-          }
+          // reason: preloaded is only forwarded to admin_mail_init_cfg under mail_send
+          let _ = preloaded;
+          #[cfg(not(any(
+            feature = "role-obj",
+            feature = "role-kv",
+            feature = "role-sql",
+            feature = "role-s3",
+            feature = "role-worker",
+            feature = "role-compact",
+            feature = "mail_send"
+          )))]
+          // reason: obj is empty when no object-store feature is compiled
+          let _ = obj;
           let multi_node = !cfg.node.consensus_peer_li.is_empty();
-          match cold_pin(|| ensure_startup_bootstrap_wait(&plane, multi_node, stop)).await {
+          match run_passive_bootstrap_wait(
+            kv_backend,
+            #[cfg(any(
+              feature = "role-obj",
+              feature = "role-kv",
+              feature = "role-sql",
+              feature = "role-s3",
+              feature = "role-worker",
+              feature = "role-compact",
+              feature = "mail_send"
+            ))]
+            obj.inner.clone(),
+            boot_gate,
+            multi_node,
+            stop,
+          )
+          .await
+          {
             Ok(true) => boot_gate.mark_ready(),
             Ok(false) => {}
             Err(_) if stop.hit() => {}

@@ -32,7 +32,7 @@ mod worker;
 use self::{
   coord::CoreCoordBus,
   core_loop::{GenericCoreArgs, drive_generic_core},
-  kv_gate::{MeshHandle, ServicePreload, validate_missing_kv_services},
+  kv_gate::MeshHandle,
 };
 #[cfg(feature = "role-sql")]
 pub(crate) use super::module::CoreModuleListener;
@@ -43,14 +43,68 @@ use super::node::s3_listen_addr;
 use super::node_topo::DEFAULT_VIRTUAL_SHARD_CNT;
 #[cfg(not(feature = "role-sql"))]
 use crate::role::{CompiledRoleMask, validate_node_roles};
+#[cfg(feature = "mail_send")]
+use crate::server::admin_uds::AdminMailInitCfg;
 #[cfg(not(feature = "role-sql"))]
 use crate::server::platform_pinned_os;
+#[cfg(feature = "mail_send")]
+use crate::service::admin_mail_init_from_preloaded;
+#[cfg(any(feature = "dns", feature = "mail_send"))]
+use crate::service::{PreloadedServices, validate_startup_for_cfg};
 use crate::{
   config::DaemonCfg,
   error::{Error, Result},
   role::{RawDevCache, ResolvedRoles},
   server::node_obj::core_io_ctx_cfg_for_core_with_cache,
 };
+
+/// Validates standalone non-SQL protocol configuration when no KV backend is active.
+pub(super) fn validate_missing_kv_services(cfg: &DaemonCfg, mask: ModuleServiceMask) -> Result<()> {
+  #[cfg(any(feature = "dns", feature = "mail_send"))]
+  {
+    let dns_active = mask.dns && cfg.has_dns_nt();
+    let mail_active = mask.mail && cfg.has_mail_nt();
+    if dns_active || mail_active {
+      validate_startup_for_cfg(cfg, dns_active, mail_active)?;
+      return Err(Error::Invalid(String::from(
+        "standalone non-pg protocol listeners require a configured storage backend",
+      )));
+    }
+  }
+  #[cfg(not(any(feature = "dns", feature = "mail_send")))]
+  // reason: standalone protocol validation is a no-op without dns/mail features
+  let _ = (cfg, mask);
+  Ok(())
+}
+
+/// Optional preloaded DNS/Mail service configs carried into each generic core.
+#[derive(Clone)]
+pub(super) struct ServicePreload {
+  #[cfg(any(feature = "dns", feature = "mail_send"))]
+  pub(super) inner: PreloadedServices,
+}
+
+impl ServicePreload {
+  pub(super) fn load(cfg: &DaemonCfg, mask: ModuleServiceMask) -> Result<Self> {
+    #[cfg(any(feature = "dns", feature = "mail_send"))]
+    {
+      Ok(Self {
+        inner: PreloadedServices::from_cfg(cfg, mask.dns, mask.mail)?,
+      })
+    }
+    #[cfg(not(any(feature = "dns", feature = "mail_send")))]
+    {
+      // reason: preloading only applies when dns or mail features are enabled
+      let _ = (cfg, mask);
+      Ok(Self {})
+    }
+  }
+
+  #[cfg(feature = "mail_send")]
+  pub(super) fn admin_mail_init_cfg<O>(&self, obj: Option<O>) -> AdminMailInitCfg<O> {
+    admin_mail_init_from_preloaded(Some(&self.inner), obj)
+  }
+}
 
 /// Default virtual shard count fallback when topology roles are not compiled.
 #[cfg(not(any(feature = "role-kv", feature = "role-consensus", feature = "role-sql")))]

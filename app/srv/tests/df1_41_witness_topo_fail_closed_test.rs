@@ -29,6 +29,7 @@ use anydb_srv::{
   config::{DaemonCfg, FileCfg, build_cfg, configure_cmd},
   role::{CompiledRoleMask, NodeRole, NodeRoleCfg, ResolvedRoles, validate_node_roles},
   server::{
+    ListenerHandle,
     node_topo::{
       M_TOPO_LIFECYCLE, M_TOPO_WAIT_UPDATE, SVC_TOPO, WireLifecycleReq, WireSnapReq, WireSyncResp,
       WireTopoSnapshotBlob,
@@ -44,7 +45,7 @@ async fn boot_witness(
   roles: ResolvedRoles,
   relay: WitnessRelayMesh,
   stop: &Shutdown,
-) -> anydb_srv::server::ListenerHandle {
+) -> ListenerHandle {
   boot_node_witness_with_relay_and_cluster_identity(
     cfg,
     roles,

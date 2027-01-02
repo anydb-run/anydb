@@ -528,6 +528,21 @@ impl TopoState {
         if op_li.is_empty() {
           return Ok(TopoMutOut::Changed(false));
         }
+        for op in &op_li {
+          match op {
+            TopoOp::UpsertMember { id, .. } if id.0 == 0 => {
+              return Err(invalid(String::from("member node_id must be non-zero")));
+            }
+            TopoOp::SetShardOverride { entry, .. } | TopoOp::SetPrefixOverride { entry, .. }
+              if entry.owner.0 == 0 =>
+            {
+              return Err(invalid(String::from(
+                "shard owner node_id must be non-zero",
+              )));
+            }
+            _ => {}
+          }
+        }
         let next_ver = TopoVer(self.view.ver().0.saturating_add(1));
         let out = self
           .view

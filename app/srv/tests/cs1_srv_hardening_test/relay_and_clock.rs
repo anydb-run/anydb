@@ -211,7 +211,7 @@ fn cs1_29_server_clock_override_unknown_member_reject_and_wake_reliability() -> 
         M_TOPO_ALLOC_INC,
         &WireAllocIncReq {
           id: 1,
-          locality: locality.clone(),
+          locality,
           endpoint_li: endpoint_li.clone(),
           roles: NodeRoleMask::DATA.raw(),
           ready_roles: NodeRoleMask::DATA.raw(),

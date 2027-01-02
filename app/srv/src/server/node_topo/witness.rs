@@ -135,6 +135,14 @@ impl Default for WireTopoCmd {
   }
 }
 
+#[inline]
+pub(super) fn elapsed_ms_sat(started: Instant) -> u64 {
+  let Ok(ms) = u64::try_from(started.elapsed().as_millis()) else {
+    return u64::MAX;
+  };
+  ms
+}
+
 fn send_mut_reply(tx: MutReply, res: Result<TopoMutOut>) {
   if tx.try_send(res).is_err() {
     log::debug!("witness topo reply channel closed before completion");

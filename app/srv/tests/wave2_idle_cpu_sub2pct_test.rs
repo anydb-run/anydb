@@ -3,6 +3,8 @@
 #![cfg(feature = "role-consensus")]
 
 use core::{cell::Cell, error::Error as CoreError, time::Duration};
+#[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus"))]
+use std::os::unix::net::UnixStream as StdUnixStream;
 use std::{
   env, fs,
   io::{Read, Write},
@@ -13,8 +15,14 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus"))]
+use anydb_admin_proto::{
+  UDS_FRAME_LEN_PREFIX_BYTE, decode_uds_frame_len, decode_uds_payload, encode_uds_frame,
+};
 use anydb_net::Shutdown;
 use anydb_spi_type::EngineId;
+#[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus"))]
+use anydb_srv::server::admin_uds::{AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse};
 use anydb_srv::{
   config::{DaemonCfg, FileCfg, build_cfg, configure_cmd},
   error::Error as SrvError,
@@ -201,21 +209,65 @@ fn witness_rejects_zero_heartbeat_ms_in_config_and_boot() -> TestResult {
 }
 
 #[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus"))]
+fn send_uds_init(sock: &Path) -> TestResult {
+  let mut stream = None;
+  for _ in 0..160 {
+    if let Ok(conn) = StdUnixStream::connect(sock) {
+      stream = Some(conn);
+      break;
+    }
+    std_sleep(Duration::from_millis(25));
+  }
+  let mut conn = stream.ok_or("admin UDS never became connectable")?;
+  conn.set_read_timeout(Some(Duration::from_secs(5)))?;
+  let mut hdr = [0_u8; UDS_FRAME_LEN_PREFIX_BYTE];
+  conn.read_exact(&mut hdr)?;
+  let ch_len = decode_uds_frame_len(hdr)?;
+  let mut ch_buf = vec![0_u8; ch_len];
+  conn.read_exact(&mut ch_buf)?;
+  let _challenge: AdminUdsChallenge = decode_uds_payload(&ch_buf)?;
+  let frame = encode_uds_frame(&AdminUdsRequest::Init {
+    admin_user: String::from("admin"),
+    password: String::from("Wave2IdleInit!"),
+    engine_mask: u64::MAX,
+  })?;
+  conn.write_all(&frame)?;
+  conn.flush()?;
+  conn.read_exact(&mut hdr)?;
+  let resp_len = decode_uds_frame_len(hdr)?;
+  let mut resp_buf = vec![0_u8; resp_len];
+  conn.read_exact(&mut resp_buf)?;
+  let resp: AdminUdsResponse = decode_uds_payload(&resp_buf)?;
+  if !resp.ok {
+    return Err(format!("admin UDS init failed: {}", resp.message).into());
+  }
+  Ok(())
+}
+
+#[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus"))]
 #[test]
 fn single_node_idle_topology_survives_reclaim_decay_and_shuts_down_cleanly() -> TestResult {
   let dir = TempDir::new("idle_topo")?;
   let peer_base = free_peer_block()?;
   let mut cfg = witness_cfg(dir.path(), 1, peer_base)?;
+  let sock = dir.path().join("admin.sock");
   cfg.node.enabled_role_li = vec![NodeRole::Obj, NodeRole::Kv, NodeRole::Consensus];
   cfg.node.shard_count = Some(2);
   cfg.node.init_shard_li = Some(vec![0, 1]);
-  cfg.admin_uds = None;
+  cfg.admin_uds = Some(sock.clone());
   let admin = cfg.admin_listen;
 
   let (stop_tx, stop_rx) = mpmc::null_async();
   let handle = ThreadBuilder::new()
     .stack_size(8 * 1024 * 1024)
     .spawn(move || run_generic_topology_until_unpinned(cfg, stop_rx))?;
+
+  if let Err(err) = send_uds_init(&sock) {
+    drop(stop_tx);
+    let _ = handle.join();
+    return Err(err);
+  }
+  let _ = fs::remove_file(&sock);
 
   let req = format!("GET /healthz HTTP/1.1\r\nHost: {admin}\r\nConnection: close\r\n\r\n");
   let mut ready = false;

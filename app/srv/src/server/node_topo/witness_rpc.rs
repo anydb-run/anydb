@@ -27,7 +27,9 @@ use super::{
   },
   format::{serve_init_format, validate_shard_format},
   state::TopoMutOut,
-  witness::{DropGuard, WireTopoCmd, WitnessTopoHost, propose_topo_cmd_with_cancel},
+  witness::{
+    DropGuard, WireTopoCmd, WitnessTopoHost, elapsed_ms_sat, propose_topo_cmd_with_cancel,
+  },
 };
 use crate::{
   error::Error,
@@ -670,10 +672,7 @@ async fn serve_drain_batch_report<St: RpcStream>(
       if rem.is_zero() {
         break None;
       }
-      let elapsed_ms = match u64::try_from(start.elapsed().as_millis()) {
-        Ok(ms) => ms,
-        Err(_err) => u64::MAX,
-      };
+      let elapsed_ms = elapsed_ms_sat(start);
       let cur_ms = base_now_ms.saturating_add(elapsed_ms);
       if cur_ms >= resp.deadline_ms {
         break Some(cur_ms);

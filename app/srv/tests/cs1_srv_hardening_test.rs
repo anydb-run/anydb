@@ -249,7 +249,7 @@ fn cs1_04_set_shard_count_and_init_format_enforce_bounds_and_preflight() -> Test
     assert!(!st.fenced);
     assert_eq!(st.committed_slot, None);
     assert!(st.term >= 1);
-    assert!(st.member_epoch >= 1);
+    assert_eq!(st.member_epoch, 0);
 
     let bad_init: WireInitFormatResp = rpc
       .unary_with_opts(
@@ -348,8 +348,13 @@ fn cs1_44_timing_clamps_snapshot_single_format_and_pf2_13_witness_status_contrac
   Runtime::new()?.block_on(Box::pin(async {
     // 1. heartbeat_ms = 0 is rejected; heartbeat_ms = 2 succeeds with bounded tick (>= 10ms) and exposes PF2_13 fields.
     let dir_zero = TempDir::new("cs1_44_hb0")?;
-    let (cfg_zero, roles_zero) =
-      witness_cfg(dir_zero.path(), free_peer_block()?, Some(8), Some(0))?;
+    let (mut cfg_zero, roles_zero) =
+      witness_cfg(dir_zero.path(), free_peer_block()?, Some(8), None)?;
+    cfg_zero.dir_services.heartbeat_ms = Some(0);
+    let cfg_err = validate_node_roles(&cfg_zero, CompiledRoleMask::current(), &[])
+      .err()
+      .ok_or("config heartbeat_ms=0 must fail")?;
+    assert!(matches!(cfg_err, SrvError::Invalid(ref msg) if msg.contains("heartbeat_ms")));
     let stop_zero = Shutdown::new();
     let err = boot_node_witness_with_relay_and_cluster_identity(
       &cfg_zero,
@@ -423,7 +428,7 @@ fn cs1_44_timing_clamps_snapshot_single_format_and_pf2_13_witness_status_contrac
     assert_eq!(val["fenced"].as_bool(), Some(false));
     assert!(val["committed_slot"].as_u64().is_some());
     assert!(val["term"].as_u64().is_some_and(|t| t >= 1));
-    assert!(val["member_epoch"].as_u64().is_some_and(|e| e >= 1));
+    assert_eq!(val["member_epoch"].as_u64(), Some(0));
 
     conn_fast.close().await;
     stop_fast.trigger();
