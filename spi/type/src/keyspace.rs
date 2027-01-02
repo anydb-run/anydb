@@ -352,14 +352,13 @@ const VALKEY_SPACE_ROTATION: u8 = 1;
 const VALKEY_META_TAG: u8 = b'M';
 const VALKEY_EXPIRE_INDEX_TAG: u8 = b'X';
 const VALKEY_HASH_LEN: usize = 8;
-const VALKEY_EXPIRE_BUCKET_MS: u64 = 1_000;
 
 /// Extracts the shared `fnv1a64(raw_key)` routing anchor from Valkey metadata,
 /// collection subkey, and expiry index keys without changing physical key bytes.
 ///
 /// Both `v{org}{gen}{space}{db}M{hash8}{raw_key}[subkey...]` and
-/// `v{org}{gen}{space}{db}X{bucket8}{expire_at_ms8}{hash8}{raw_key}` store the
-/// same 8-byte key hash, so colocating on that anchor keeps single-key TTL
+/// `v{org}{gen}{space}{db}X{expire_at_ms8}{hash8}{raw_key}` store the same
+/// 8-byte key hash, so colocating on that anchor keeps single-key TTL
 /// mutations and collection subkeys on one shard for 1PC while preserving the
 /// physical lexicographic order of `M..N` and `X..Y` range scans.
 ///
@@ -384,15 +383,10 @@ fn valkey_colocation_shard_slice(key: &[u8]) -> Option<&[u8]> {
   match tag {
     VALKEY_META_TAG => payload.get(..VALKEY_HASH_LEN),
     VALKEY_EXPIRE_INDEX_TAG => {
-      let (&bucket_bytes, payload) = payload.split_first_chunk::<8>()?;
       let (&ts_bytes, payload) = payload.split_first_chunk::<8>()?;
       let hash = payload.get(..VALKEY_HASH_LEN)?;
-      let bucket = u64::from_be_bytes(bucket_bytes);
       let expire_at_ms = u64::from_be_bytes(ts_bytes);
-      if expire_at_ms == 0
-        || expire_at_ms > i64::MAX as u64
-        || bucket != expire_at_ms / VALKEY_EXPIRE_BUCKET_MS
-      {
+      if expire_at_ms == 0 || expire_at_ms > i64::MAX as u64 {
         return None;
       }
       Some(hash)

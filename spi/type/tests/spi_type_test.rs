@@ -422,10 +422,8 @@ fn keyspace_id_layout_and_codec_contracts() {
   subkey.extend_from_slice(b"field1");
 
   let ts = 1_700_000_012_345_u64;
-  let bucket = ts / 1_000;
   let mut index_key = db_head.clone();
   index_key.push(b'X');
-  index_key.extend_from_slice(&bucket.to_be_bytes());
   index_key.extend_from_slice(&ts.to_be_bytes());
   index_key.extend_from_slice(&hash8);
   index_key.extend_from_slice(b"user:{1}:k");
@@ -440,7 +438,6 @@ fn keyspace_id_layout_and_codec_contracts() {
   empty_meta.extend_from_slice(&hash8);
   let mut empty_idx = db_head.clone();
   empty_idx.push(b'X');
-  empty_idx.extend_from_slice(&bucket.to_be_bytes());
   empty_idx.extend_from_slice(&ts.to_be_bytes());
   empty_idx.extend_from_slice(&hash8);
   assert_eq!(
@@ -464,11 +461,17 @@ fn keyspace_id_layout_and_codec_contracts() {
     colocation_shard_slice(&version_key).expect("version"),
     version_key.as_slice()
   );
-  let mut bad_bucket_idx = index_key.clone();
-  bad_bucket_idx[27] ^= 0xff;
+  let mut zero_ts_idx = index_key.clone();
+  zero_ts_idx[27..35].fill(0);
   assert_eq!(
-    colocation_shard_slice(&bad_bucket_idx).expect("bad bucket fallback"),
-    bad_bucket_idx.as_slice()
+    colocation_shard_slice(&zero_ts_idx).expect("zero ts fallback"),
+    zero_ts_idx.as_slice()
+  );
+  let mut overflow_ts_idx = index_key.clone();
+  overflow_ts_idx[27] |= 0x80;
+  assert_eq!(
+    colocation_shard_slice(&overflow_ts_idx).expect("overflow ts fallback"),
+    overflow_ts_idx.as_slice()
   );
 }
 
