@@ -247,7 +247,7 @@ impl PluginHost for ContribHost {
       return Ok(PluginSqlResult::default());
     }
     self.stmt_log.push(stmt.to_owned());
-    if let Some(def) = parse_created_type_def(stmt) {
+    if let Some(def) = parse_created_type_def(stmt)? {
       self.registry.register_type(def);
       return Ok(PluginSqlResult::default());
     }

@@ -589,7 +589,7 @@ pub(super) async fn exec_create_extension<
       // Script-declared types are registered before the catalog row so a later
       // failure can undo them through the same delta as every other object.
       let type_name_li = if needs_script {
-        register_script_type_li(engine, scope, plugin_txn, &prepared.stmt_li)
+        register_script_type_li(engine, scope, plugin_txn, &prepared.stmt_li)?
       } else {
         Vec::new()
       };

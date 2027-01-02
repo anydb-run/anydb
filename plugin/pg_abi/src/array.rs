@@ -6,13 +6,17 @@
 use core::{
   ffi::{c_int, c_void},
   ptr::{null_mut, read_unaligned},
+  str::from_utf8,
 };
 
-use anydb_plugin_core::{SQLSTATE_DATA_EXCEPTION, SqlArray, SqlArrayRef};
+use anydb_plugin_core::{
+  SQLSTATE_CHARACTER_NOT_IN_REPERTOIRE, SQLSTATE_DATA_EXCEPTION, SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+  SqlArray, SqlArrayRef,
+};
 use anydb_spi_type::{ArrayRef, OwnedArray, OwnedDatum, SqlType};
 
 use crate::{
-  abi_type::{PgDatum, PgOid},
+  abi_type::{MAXIMUM_ALIGNOF, PgDatum, PgOid},
   err_table::PgDiag,
   error::{AbiError, Result},
   oid_map::{Oid, OidMap},
@@ -24,6 +28,8 @@ pub(crate) mod scan;
 
 /// PostgreSQL `MaxAllocSize`: the largest single `palloc` request (`1 GiB - 1`).
 pub const MAX_ALLOC_SIZE: usize = 0x3fff_ffff;
+/// PostgreSQL `MAXDIM`: maximum allowed array dimensionality.
+pub const MAX_ARRAY_DIM: usize = 6;
 
 /// Mirrors PostgreSQL `ArrayType` fixed header (`utils/array.h`).
 /// Followed in memory by `dims[ndim]` (`c_int`), `lbound[ndim]` (`c_int`), optional null bitmap,
@@ -42,6 +48,154 @@ pub struct PgArrayHeader {
 
 /// Size of the fixed `ArrayType` header.
 pub const ARR_HDR_LEN: usize = size_of::<PgArrayHeader>();
+
+/// Validated `ArrayType` header and layout bounds checked against `vl_len_`.
+pub(crate) struct ValidatedArrayHeader {
+  pub(crate) total_len: usize,
+  pub(crate) ndim: usize,
+  pub(crate) nelems: usize,
+  pub(crate) nelems_c_int: c_int,
+  pub(crate) bitmap_offset: usize,
+  pub(crate) dataoffset: usize,
+  pub(crate) has_null: bool,
+  pub(crate) elemtype: PgOid,
+}
+
+fn array_data_err(msg: impl Into<String>) -> AbiError {
+  AbiError::PgError(Box::new(PgDiag::new(SQLSTATE_DATA_EXCEPTION, msg)))
+}
+
+fn array_limit_err(msg: impl Into<String>) -> AbiError {
+  AbiError::PgError(Box::new(PgDiag::new(SQLSTATE_PROGRAM_LIMIT_EXCEEDED, msg)))
+}
+
+/// Validates a PostgreSQL `ArrayType` header, dimension counts, null bitmap bounds,
+/// and `dataoffset` against the `vl_len_` total byte length.
+///
+/// # Safety
+/// `array` must be non-null and point to at least `ARR_HDR_LEN` readable bytes (and at
+/// least `total_len` bytes when the `vl_len_` header is well-formed).
+pub(crate) unsafe fn validate_array_header(array: *const c_void) -> Result<ValidatedArrayHeader> {
+  // SAFETY: Caller guarantees `array` holds at least `ARR_HDR_LEN` readable bytes.
+  let hdr = unsafe { read_unaligned(array.cast::<PgArrayHeader>()) };
+  let vl_raw = hdr.vl_len_.cast_unsigned();
+  if (vl_raw & 0x03) != 0 {
+    return Err(array_data_err(
+      "corrupt ArrayType header: compressed or short varlena header is invalid",
+    ));
+  }
+  let total_len = ((vl_raw >> 2) & 0x3FFF_FFFF) as usize;
+  if total_len < ARR_HDR_LEN || total_len > MAX_ALLOC_SIZE {
+    return Err(array_data_err(format!(
+      "corrupt ArrayType header: invalid total length {total_len}"
+    )));
+  }
+  if hdr.ndim < 0 {
+    return Err(array_data_err(format!(
+      "corrupt ArrayType header: negative ndim {}",
+      hdr.ndim
+    )));
+  }
+  let ndim = hdr.ndim as usize;
+  if ndim > MAX_ARRAY_DIM {
+    return Err(array_limit_err(format!(
+      "number of array dimensions ({ndim}) exceeds maximum allowed ({MAX_ARRAY_DIM})"
+    )));
+  }
+  if ndim == 0 {
+    if hdr.dataoffset != 0 {
+      return Err(array_data_err(format!(
+        "corrupt ArrayType header: zero-dimensional array has non-zero dataoffset {}",
+        hdr.dataoffset
+      )));
+    }
+    return Ok(ValidatedArrayHeader {
+      total_len,
+      ndim: 0,
+      nelems: 0,
+      nelems_c_int: 0,
+      bitmap_offset: ARR_HDR_LEN,
+      dataoffset: ARR_HDR_LEN,
+      has_null: false,
+      elemtype: hdr.elemtype,
+    });
+  }
+  let Some(ndim_bytes) = ndim.checked_mul(8) else {
+    return Err(array_limit_err("array dimension table overflow"));
+  };
+  let Some(bitmap_offset) = ARR_HDR_LEN.checked_add(ndim_bytes) else {
+    return Err(array_limit_err("array bitmap offset overflow"));
+  };
+  if bitmap_offset > total_len {
+    return Err(array_data_err(format!(
+      "corrupt ArrayType header: dimension table ({bitmap_offset} bytes) exceeds total length {total_len}"
+    )));
+  }
+  let base = array.cast::<u8>();
+  let mut nelems = 1usize;
+  for d in 0..ndim {
+    let offset = ARR_HDR_LEN + d * 4;
+    // SAFETY: `offset + 4 <= bitmap_offset <= total_len`.
+    let dim_val = unsafe { read_unaligned(base.add(offset).cast::<i32>()) };
+    let Ok(dim_usize) = usize::try_from(dim_val) else {
+      return Err(array_data_err(format!(
+        "corrupt ArrayType header: negative dimension {dim_val}"
+      )));
+    };
+    let Some(next) = nelems.checked_mul(dim_usize) else {
+      return Err(array_limit_err("array element count overflow"));
+    };
+    nelems = next;
+  }
+  let Ok(nelems_c_int) = c_int::try_from(nelems) else {
+    return Err(array_limit_err("array element count exceeds c_int::MAX"));
+  };
+  if hdr.dataoffset < 0 {
+    return Err(array_data_err(format!(
+      "corrupt ArrayType header: negative dataoffset {}",
+      hdr.dataoffset
+    )));
+  }
+  let has_null = hdr.dataoffset != 0;
+  let dataoffset = if has_null {
+    let data_off = hdr.dataoffset as usize;
+    if data_off < bitmap_offset {
+      return Err(array_data_err(format!(
+        "corrupt ArrayType header: dataoffset {data_off} precedes bitmap offset {bitmap_offset}"
+      )));
+    }
+    let bitmap_len = nelems.div_ceil(8);
+    let Some(bitmap_end) = bitmap_offset.checked_add(bitmap_len) else {
+      return Err(array_limit_err("array null bitmap overflow"));
+    };
+    if bitmap_end > data_off {
+      return Err(array_data_err(format!(
+        "corrupt ArrayType header: null bitmap end {bitmap_end} exceeds dataoffset {data_off}"
+      )));
+    }
+    data_off
+  } else {
+    let Some(aligned) = align_up(bitmap_offset, MAXIMUM_ALIGNOF) else {
+      return Err(array_limit_err("array payload offset overflow"));
+    };
+    aligned
+  };
+  if dataoffset > total_len {
+    return Err(array_data_err(format!(
+      "corrupt ArrayType header: dataoffset {dataoffset} exceeds total length {total_len}"
+    )));
+  }
+  Ok(ValidatedArrayHeader {
+    total_len,
+    ndim,
+    nelems,
+    nelems_c_int,
+    bitmap_offset,
+    dataoffset,
+    has_null,
+    elemtype: hdr.elemtype,
+  })
+}
 
 /// Aligns `val` up to `align`, returning `None` instead of overflowing.
 #[inline]
@@ -136,7 +290,13 @@ pub fn pg_array_from_view(arr: ArrayRef<'_>) -> Result<*mut c_void> {
         }
         SqlType::Bytea => OwnedDatum::Bytea(raw.to_vec().into()),
         SqlType::Text | SqlType::Varchar | SqlType::Bpchar | SqlType::Name => {
-          OwnedDatum::Text(String::from_utf8_lossy(raw).into_owned().into())
+          let text = from_utf8(raw).map_err(|_| {
+            AbiError::PgError(Box::new(PgDiag::new(
+              SQLSTATE_CHARACTER_NOT_IN_REPERTOIRE,
+              "invalid byte sequence for encoding \"UTF8\"",
+            )))
+          })?;
+          OwnedDatum::Text(text.to_owned().into())
         }
         other => {
           return Err(AbiError::UnsupportedType(format!(
@@ -178,28 +338,12 @@ pub unsafe fn owned_from_pg_array(ptr: *const c_void) -> Result<OwnedArray> {
     return SqlArray::try_empty(SqlType::Text)
       .map_err(|e| AbiError::UnsupportedType(e.to_string()));
   }
-  // SAFETY: Reads fixed PG `ArrayType` header.
-  let hdr = unsafe { read_unaligned(ptr.cast::<PgArrayHeader>()) };
+  let hdr = unsafe { validate_array_header(ptr) }?;
   let elem_oid = hdr.elemtype;
   let elem_ty = OidMap::from_oid(Oid(elem_oid))
     .ok_or_else(|| AbiError::UnsupportedType(format!("unknown array element OID {elem_oid}")))?;
-  if hdr.ndim < 0 {
-    return Err(AbiError::PgError(Box::new(PgDiag::new(
-      SQLSTATE_DATA_EXCEPTION,
-      format!("corrupt PG ArrayType: negative ndim {}", hdr.ndim),
-    ))));
-  }
   let (elmlen, elmbyval, elmalign) = builtin_elem_layout(elem_oid)?;
   if hdr.ndim == 0 {
-    if hdr.dataoffset != 0 {
-      return Err(AbiError::PgError(Box::new(PgDiag::new(
-        SQLSTATE_DATA_EXCEPTION,
-        format!(
-          "corrupt PG ArrayType: zero-dimensional array has non-zero dataoffset {}",
-          hdr.dataoffset
-        ),
-      ))));
-    }
     return SqlArray::try_empty(elem_ty).map_err(|e| AbiError::UnsupportedType(e.to_string()));
   }
   let mut elems_ptr: *mut PgDatum = null_mut();

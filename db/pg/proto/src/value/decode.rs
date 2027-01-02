@@ -423,6 +423,8 @@ fn parse_f64(text: &str) -> Result<f64> {
   text.parse().map_err(|_| ProtoError::BadValue("float8"))
 }
 
+const MAX_VECTOR_DIM: usize = 16_000;
+
 /// Parses pgvector's `[x,y,z]` text form.
 fn parse_vector<'a>(text: &'a str, scratch: &'a mut Vec<f32>) -> Result<&'a [f32]> {
   let inner = text
@@ -432,9 +434,12 @@ fn parse_vector<'a>(text: &'a str, scratch: &'a mut Vec<f32>) -> Result<&'a [f32
     .ok_or(ProtoError::BadValue("vector"))?;
   scratch.clear();
   if inner.trim_ascii().is_empty() {
-    return Ok(scratch.as_slice());
+    return Err(ProtoError::BadValue("vector"));
   }
   for part in inner.split(',') {
+    if scratch.len() >= MAX_VECTOR_DIM {
+      return Err(ProtoError::BadValue("vector"));
+    }
     let value = part
       .trim_ascii()
       .parse::<f32>()
@@ -447,11 +452,18 @@ fn parse_vector<'a>(text: &'a str, scratch: &'a mut Vec<f32>) -> Result<&'a [f32
   Ok(scratch.as_slice())
 }
 
-/// Decodes pgvector's binary form: a dimension word, an unused word, floats.
+/// Decodes pgvector's binary form: `i16_be(dim)`, `i16_be(reserved = 0)`, then `f32_be[]`.
 fn decode_vector<'a>(raw: &'a [u8], scratch: &'a mut Vec<f32>) -> Result<&'a [f32]> {
   let mut r = Reader::new(raw);
-  let dim = usize::from(r.u16()?);
-  let _unused = r.u16()?;
+  let dim_i16 = r.u16()? as i16;
+  if dim_i16 < 1 || (dim_i16 as usize) > MAX_VECTOR_DIM {
+    return Err(ProtoError::BadValue("vector"));
+  }
+  let dim = dim_i16 as usize;
+  let reserved = r.u16()?;
+  if reserved != 0 {
+    return Err(ProtoError::BadValue("vector"));
+  }
   let need = dim.checked_mul(4).ok_or(ProtoError::BadValue("vector"))?;
   if r.remaining() != need {
     return Err(ProtoError::BadValue("vector"));

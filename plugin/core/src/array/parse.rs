@@ -5,10 +5,13 @@ use core::str::from_utf8;
 use anydb_spi_plugin::PluginResult;
 use anydb_spi_type::{OwnedArray, SqlType};
 
-use super::{SqlArray, SqlArrayBuilder, is_text_elem};
+use super::{MAX_ARRAY_DIM, SqlArray, SqlArrayBuilder, is_text_elem};
 use crate::{
   datum::plugin_err,
-  sqlstate::{SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION},
+  sqlstate::{
+    SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION,
+    SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+  },
 };
 
 /// Parses PostgreSQL `{...}` array text syntax for `elem_ty`.
@@ -85,6 +88,12 @@ fn parse_array_group(
   dim_li: &mut Vec<i32>,
   out: &mut Vec<Option<String>>,
 ) -> PluginResult<usize> {
+  if depth >= MAX_ARRAY_DIM {
+    return Err(plugin_err(
+      SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+      format!("number of array dimensions exceeds maximum allowed ({MAX_ARRAY_DIM})"),
+    ));
+  }
   if bytes.get(*pos) != Some(&b'{') {
     return Err(plugin_err(
       SQLSTATE_INVALID_TEXT_REPRESENTATION,
@@ -100,17 +109,33 @@ fn parse_array_group(
     return Ok(0);
   }
   let mut count = 0_usize;
+  let mut saw_subarray = false;
+  let mut saw_scalar = false;
   loop {
     while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
       *pos += 1;
     }
     if bytes.get(*pos) == Some(&b'{') {
+      if saw_scalar {
+        return Err(plugin_err(
+          SQLSTATE_INVALID_TEXT_REPRESENTATION,
+          "malformed array literal: mixed array and scalar elements",
+        ));
+      }
+      saw_subarray = true;
       if dim_li.len() <= depth {
         dim_li.push(0);
       }
       let _ = parse_array_group(bytes, pos, depth + 1, dim_li, out)?;
       count += 1;
     } else {
+      if saw_subarray {
+        return Err(plugin_err(
+          SQLSTATE_INVALID_TEXT_REPRESENTATION,
+          "malformed array literal: mixed array and scalar elements",
+        ));
+      }
+      saw_scalar = true;
       let val = parse_array_scalar(bytes, pos)?;
       out.push(val);
       count += 1;
@@ -135,7 +160,12 @@ fn parse_array_group(
   if dim_li.len() <= depth {
     dim_li.resize(depth + 1, 0);
   }
-  let dim_val = i32::try_from(count).unwrap_or(i32::MAX);
+  let dim_val = i32::try_from(count).map_err(|_| {
+    plugin_err(
+      SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+      "array dimension exceeds i32::MAX",
+    )
+  })?;
   if dim_li[depth] == 0 {
     dim_li[depth] = dim_val;
   } else if dim_li[depth] != dim_val {
@@ -150,18 +180,26 @@ fn parse_array_group(
 fn parse_array_scalar(bytes: &[u8], pos: &mut usize) -> PluginResult<Option<String>> {
   if bytes.get(*pos) == Some(&b'"') {
     *pos += 1;
-    let mut out = String::new();
+    let mut raw_buf = Vec::new();
     while *pos < bytes.len() {
       let byte = bytes[*pos];
       *pos += 1;
       if byte == b'"' {
-        return Ok(Some(out));
+        let text = String::from_utf8(raw_buf)
+          .map_err(|_| plugin_err(SQLSTATE_INVALID_TEXT_REPRESENTATION, "invalid UTF-8"))?;
+        return Ok(Some(text));
       }
-      if byte == b'\\' && *pos < bytes.len() {
-        out.push(char::from(bytes[*pos]));
+      if byte == b'\\' {
+        if *pos >= bytes.len() {
+          return Err(plugin_err(
+            SQLSTATE_INVALID_TEXT_REPRESENTATION,
+            "unterminated escape in quoted array element",
+          ));
+        }
+        raw_buf.push(bytes[*pos]);
         *pos += 1;
       } else {
-        out.push(char::from(byte));
+        raw_buf.push(byte);
       }
     }
     return Err(plugin_err(
@@ -171,11 +209,23 @@ fn parse_array_scalar(bytes: &[u8], pos: &mut usize) -> PluginResult<Option<Stri
   }
   let start = *pos;
   while *pos < bytes.len() && bytes[*pos] != b',' && bytes[*pos] != b'}' {
+    if bytes[*pos] == b'"' {
+      return Err(plugin_err(
+        SQLSTATE_INVALID_TEXT_REPRESENTATION,
+        "unexpected quote in unquoted array element",
+      ));
+    }
     *pos += 1;
   }
   let raw = from_utf8(&bytes[start..*pos])
     .map_err(|_| plugin_err(SQLSTATE_INVALID_TEXT_REPRESENTATION, "invalid UTF-8"))?
     .trim();
+  if raw.is_empty() {
+    return Err(plugin_err(
+      SQLSTATE_INVALID_TEXT_REPRESENTATION,
+      "empty unquoted array element",
+    ));
+  }
   if raw.eq_ignore_ascii_case("NULL") {
     Ok(None)
   } else {

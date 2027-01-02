@@ -261,16 +261,9 @@ struct NumericView<'a> {
 }
 
 impl<'a> NumericView<'a> {
-  fn parse(payload: &'a [u8]) -> Self {
-    let zero = Self {
-      rank: 2,
-      negative: false,
-      weight: 0,
-      digits: &[],
-      ndigit_cnt: 0,
-    };
+  fn parse(payload: &'a [u8]) -> Result<Self, &'static str> {
     if payload.len() < 2 {
-      return zero;
+      return Err("corrupt numeric datum: truncated header");
     }
     let hdr = read_u16_ne(payload, 0);
     match hdr & NUMERIC_SIGN_MASK {
@@ -280,9 +273,18 @@ impl<'a> NumericView<'a> {
           NUMERIC_PINF => 4,
           _ => 5,
         };
-        Self { rank, ..zero }
+        Ok(Self {
+          rank,
+          negative: false,
+          weight: 0,
+          digits: &[],
+          ndigit_cnt: 0,
+        })
       }
       NUMERIC_SHORT => {
+        if !(payload.len() - 2).is_multiple_of(2) {
+          return Err("corrupt short numeric datum: odd digit byte count");
+        }
         let negative = (hdr & NUMERIC_SHORT_SIGN_MASK) != 0;
         let weight_mag = (hdr & NUMERIC_SHORT_WEIGHT_MASK) as i16;
         let weight = if (hdr & NUMERIC_SHORT_WEIGHT_SIGN_MASK) != 0 {
@@ -290,8 +292,8 @@ impl<'a> NumericView<'a> {
         } else {
           weight_mag
         };
-        let ndigit_cnt = payload.len().saturating_sub(2) / 2;
-        Self {
+        let ndigit_cnt = (payload.len() - 2) / 2;
+        Ok(Self {
           rank: if ndigit_cnt == 0 {
             2
           } else if negative {
@@ -303,13 +305,16 @@ impl<'a> NumericView<'a> {
           weight,
           digits: &payload[2..],
           ndigit_cnt,
-        }
+        })
       }
       _ => {
+        if payload.len() < 4 || !(payload.len() - 4).is_multiple_of(2) {
+          return Err("corrupt long numeric datum: truncated header or odd digit byte count");
+        }
         let negative = (hdr & NUMERIC_NEG) != 0;
         let weight = read_i16_ne(payload, 2);
-        let ndigit_cnt = payload.len().saturating_sub(4) / 2;
-        Self {
+        let ndigit_cnt = (payload.len() - 4) / 2;
+        Ok(Self {
           rank: if ndigit_cnt == 0 {
             2
           } else if negative {
@@ -321,7 +326,7 @@ impl<'a> NumericView<'a> {
           weight,
           digits: &payload[4..],
           ndigit_cnt,
-        }
+        })
       }
     }
   }
@@ -359,8 +364,14 @@ fn numeric_magnitude_cmp(left: &NumericView<'_>, right: &NumericView<'_>) -> i32
 pub(super) unsafe fn numeric_value_cmp(a: *const c_void, b: *const c_void) -> i32 {
   // SAFETY: Both pointers are valid `numeric` varlena arguments.
   let (left_raw, right_raw) = unsafe { (varlena_payload(a), varlena_payload(b)) };
-  let left = NumericView::parse(left_raw);
-  let right = NumericView::parse(right_raw);
+  let left = match NumericView::parse(left_raw) {
+    Ok(view) => view,
+    Err(msg) => raise_now(SQLSTATE_DATA_EXCEPTION, msg),
+  };
+  let right = match NumericView::parse(right_raw) {
+    Ok(view) => view,
+    Err(msg) => raise_now(SQLSTATE_DATA_EXCEPTION, msg),
+  };
   if left.rank != right.rank {
     return left.rank.cmp(&right.rank) as i32;
   }

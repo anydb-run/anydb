@@ -36,10 +36,12 @@ pub(super) fn register_script_type_li<B: KvStore + Clone + 'static, P: TenantPla
   scope: PluginScope,
   plugin_txn: &Rc<RefCell<PluginTxnState>>,
   stmt_li: &[String],
-) -> Vec<String> {
+) -> PgResult<Vec<String>> {
   let mut type_li: Vec<PluginTypeDef> = Vec::new();
   for stmt in stmt_li {
-    let Some(def) = parse_created_type_def(stmt) else {
+    let Some(def) = parse_created_type_def(stmt)
+      .map_err(|err| pg_error(SQLSTATE_FEATURE_NOT_SUPPORTED, err.to_string()))?
+    else {
       continue;
     };
     match type_li.iter_mut().find(|prev| prev.name == def.name) {
@@ -61,7 +63,7 @@ pub(super) fn register_script_type_li<B: KvStore + Clone + 'static, P: TenantPla
     }
     engine.plugin.host.bump_epoch();
   }
-  type_li.into_iter().map(|ty| ty.name.to_string()).collect()
+  Ok(type_li.into_iter().map(|ty| ty.name.to_string()).collect())
 }
 
 #[cfg(feature = "pg_abi")]
@@ -213,7 +215,7 @@ pub(super) async fn install_named_extension<
     // Register script types before persisting so a later failure rolls them
     // back through the statement transaction log.
     let type_name_li = if needs_script {
-      register_script_type_li(engine, scope, plugin_txn, &prepared.stmt_li)
+      register_script_type_li(engine, scope, plugin_txn, &prepared.stmt_li)?
     } else {
       Vec::new()
     };

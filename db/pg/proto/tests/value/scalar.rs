@@ -621,3 +621,35 @@ fn hash16_and_hash32_round_trip() {
   encode_datum_binary(Datum::Hash32(&raw32), &mut bin_out).unwrap();
   assert_eq!(bin_out, raw32);
 }
+
+#[test]
+fn gv7_51_vector_codec_enforces_dim_reserved_and_neg_zero() {
+  let mut buf = DecodeBuf::new();
+  assert!(matches!(
+    buf.decode_text(SqlType::Vector, b"[]"),
+    Err(ProtoError::BadValue("vector"))
+  ));
+
+  let normalized = buf.decode_text(SqlType::Vector, b"[-0.0, 1.5]").unwrap();
+  let Datum::Vector(vals) = normalized else {
+    panic!("expected Datum::Vector");
+  };
+  assert_eq!(vals[0].to_bits(), 0.0_f32.to_bits());
+  assert_eq!(vals[1], 1.5);
+
+  // dim = 0, reserved = 0
+  assert!(matches!(
+    buf.decode_binary(SqlType::Vector, &[0, 0, 0, 0]),
+    Err(ProtoError::BadValue("vector"))
+  ));
+  // dim = 1, reserved = 1 (non-zero reserved must be rejected)
+  assert!(matches!(
+    buf.decode_binary(SqlType::Vector, &[0, 1, 0, 1, 0, 0, 0, 0]),
+    Err(ProtoError::BadValue("vector"))
+  ));
+  // dim = 40_000 (> MAX_VECTOR_DIM = 16_000, negative as i16)
+  assert!(matches!(
+    buf.decode_binary(SqlType::Vector, &[0x9c, 0x40, 0, 0]),
+    Err(ProtoError::BadValue("vector"))
+  ));
+}

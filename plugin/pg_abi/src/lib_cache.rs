@@ -13,7 +13,7 @@ use ihash::{HashMap, HashSet};
 use crate::{
   PgAbiHost, clear_db_guc, clear_db_mem, clear_scope_guc, clear_scope_mem, deregister_db_fn_li,
   deregister_scope_fn_li, error::Result, loader::PgSharedLib as SharedLib,
-  reset_pending_error_for_scope,
+  reset_pending_error_for_db, reset_pending_error_for_scope,
 };
 
 /// Default cap on cached shared-library handles retained in [`PgAbiHost::lib_map`].
@@ -32,6 +32,7 @@ pub fn clear_db_runtime(tenant_id: TenantId, db_id: DatabaseId) {
   clear_db_guc(tenant_id, db_id);
   let _ = deregister_db_fn_li(tenant_id, db_id);
   clear_db_mem(tenant_id, db_id);
+  reset_pending_error_for_db(tenant_id, db_id);
 }
 
 pub(crate) struct LibCacheEntry {
@@ -195,7 +196,10 @@ impl PgAbiHost {
     lib_order.touch(path, seq, lib_map, max_cnt);
   }
 
-  /// Evicts cached handles down to `limit`, prioritizing unreferenced (`strong_count == 1`) LRU entries.
+  /// Evicts unreferenced (`strong_count <= 1`) cached handles down to `limit`.
+  ///
+  /// Active entries (`strong_count > 1`) are never force-evicted while live closures
+  /// still hold `Rc<SharedLib>` handles, preventing premature GUC/OID deregistration.
   pub(crate) fn evict_excess_lib_li(&mut self, limit: usize) {
     if self.lib_map.len() <= limit {
       return;
@@ -220,28 +224,28 @@ impl PgAbiHost {
         self.lib_order.push_live(path, seq);
       }
     }
-    while self.lib_map.len() > limit {
+    let live_passes = self.lib_order.live_li.len();
+    for _ in 0..live_passes {
+      if self.lib_map.len() <= limit {
+        break;
+      }
       let Some((path, seq)) = self.lib_order.pop_live() else {
         break;
       };
-      let fresh = self
-        .lib_map
-        .get(&path)
-        .is_some_and(|entry| entry.last_used == seq);
-      if fresh {
-        self.lib_map.remove(&path);
-      }
-    }
-    while self.lib_map.len() > limit {
-      let victim = self
-        .lib_map
-        .iter()
-        .min_by_key(|(_, entry)| entry.last_used)
-        .map(|(path, _)| path.clone());
-      let Some(path) = victim else {
-        break;
+      let (stale, unused) = {
+        let Some(entry) = self.lib_map.get(&path) else {
+          continue;
+        };
+        (entry.last_used != seq, Rc::strong_count(&entry.lib) <= 1)
       };
-      self.lib_map.remove(&path);
+      if stale {
+        continue;
+      }
+      if unused {
+        self.lib_map.remove(&path);
+      } else {
+        self.lib_order.push_live(path, seq);
+      }
     }
     self.lib_order.compact(&self.lib_map);
   }

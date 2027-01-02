@@ -6,6 +6,7 @@ use anydb_plugin_core::{InstallExtOpt, InstalledExtension, PluginRegistry, norma
 use anydb_spi_plugin::{PluginHost, PluginTypeDef};
 use anydb_spi_type::SqlType;
 use ihash::{HashMap, HashMapExt};
+use pg_sql_lex::{Lexer, TokenKind};
 
 use crate::{
   PgAbiHost,
@@ -177,7 +178,7 @@ impl PgAbiHost {
     let before_op_li = registry.explicit_op_li_in(scope);
     let before_guc_li = registry.explicit_guc_def_li_in(scope);
     let before_am_li = registry.explicit_index_am_li_in(scope);
-    let type_def_li = parse_created_type_li(&stmt_li);
+    let type_def_li = parse_created_type_li(&stmt_li)?;
 
     for stmt in stmt_li {
       host.exec_sql(&stmt, false, 0).map_err(AbiError::from)?;
@@ -374,10 +375,10 @@ pub fn prepare_control_update_from_input(
 
 /// Extracts `CREATE TYPE` declarations from an extension install script so the registry can
 /// describe the extension's SQL types (`citext`, `ltree`, `ean13`, ...).
-fn parse_created_type_li(stmt_li: &[String]) -> Vec<PluginTypeDef> {
+fn parse_created_type_li(stmt_li: &[String]) -> Result<Vec<PluginTypeDef>> {
   let mut type_li: Vec<PluginTypeDef> = Vec::new();
   for stmt in stmt_li {
-    let Some(def) = parse_created_type_def(stmt) else {
+    let Some(def) = parse_created_type_def(stmt)? else {
       continue;
     };
     match type_li.iter_mut().find(|prev| prev.name == def.name) {
@@ -387,89 +388,170 @@ fn parse_created_type_li(stmt_li: &[String]) -> Vec<PluginTypeDef> {
       None => type_li.push(def),
     }
   }
-  type_li
+  Ok(type_li)
 }
 
-/// Parses one `CREATE TYPE name (...)` / shell `CREATE TYPE name;` statement.
+fn token_word<'a>(tok: &'a TokenKind<'a>) -> Option<&'a str> {
+  match tok {
+    TokenKind::Ident { name, .. } => Some(name.as_ref()),
+    TokenKind::Keyword { text, .. } => Some(*text),
+    _ => None,
+  }
+}
+
+fn parse_qualified_name<'a>(tokens: &[TokenKind<'a>], idx: &mut usize) -> Option<String> {
+  let mut last = token_word(tokens.get(*idx)?)?.to_ascii_lowercase();
+  *idx += 1;
+  while matches!(tokens.get(*idx), Some(TokenKind::Dot)) {
+    *idx += 1;
+    let next = token_word(tokens.get(*idx)?)?;
+    last = next.to_ascii_lowercase();
+    *idx += 1;
+  }
+  (!last.is_empty()).then_some(last)
+}
+
+fn map_like_base_type(like_name: &str, type_name: &str) -> Result<SqlType> {
+  match like_name {
+    "int8" | "bigint" => Ok(SqlType::Int8),
+    "int4" | "integer" => Ok(SqlType::Int4),
+    "int2" | "smallint" => Ok(SqlType::Int2),
+    "float8" => Ok(SqlType::Float8),
+    "float4" => Ok(SqlType::Float4),
+    "bool" | "boolean" => Ok(SqlType::Bool),
+    "bytea" => Ok(SqlType::Bytea),
+    "text" | "varchar" | "cstring" | "any" => Ok(SqlType::Text),
+    _ => Err(AbiError::ControlParse(format!(
+      "unsupported LIKE base type \"{like_name}\" in CREATE TYPE \"{type_name}\""
+    ))),
+  }
+}
+
+/// Parses one `CREATE TYPE name (...)` / shell `CREATE TYPE name;` statement using
+/// `pg_sql_lex` tokens rather than substring matching.
 ///
-/// Custom extension types are mapped onto the closest host storage type: `LIKE = int8`
-/// becomes [`SqlType::Int8`], every other declaration stays [`SqlType::Text`] (the varlena
-/// family used by `ltree`, `citext`, and `hstore`).
-#[must_use]
-pub fn parse_created_type_def(stmt: &str) -> Option<PluginTypeDef> {
-  const PREFIX: &str = "create type ";
-  let trimmed = stmt.trim_start();
-  let lower = trimmed.to_ascii_lowercase();
-  if !lower.starts_with(PREFIX) {
-    return None;
+/// Custom extension types are mapped onto the closest host storage type (`LIKE = int8` ->
+/// [`SqlType::Int8`], default [`SqlType::Text`]); unrecognized `LIKE` base types return an
+/// error instead of silently collapsing to `SqlType::Text`.
+pub fn parse_created_type_def(stmt: &str) -> Result<Option<PluginTypeDef>> {
+  let mut lexer = Lexer::new(stmt);
+  let mut tokens = Vec::new();
+  loop {
+    let tok = lexer
+      .next_token()
+      .map_err(|err| AbiError::ControlParse(format!("CREATE TYPE lex error: {err}")))?;
+    if matches!(tok.kind, TokenKind::Eof) {
+      break;
+    }
+    tokens.push(tok.kind);
   }
-  let rest = trimmed.get(PREFIX.len()..)?;
-  let rest_lower = lower.get(PREFIX.len()..).unwrap_or_default();
-  let name = parse_identifier(rest, 0)?.to_ascii_lowercase();
-  if name.is_empty() {
-    return None;
+  if !tokens
+    .first()
+    .and_then(token_word)
+    .is_some_and(|w| w.eq_ignore_ascii_case("create"))
+    || !tokens
+      .get(1)
+      .and_then(token_word)
+      .is_some_and(|w| w.eq_ignore_ascii_case("type"))
+  {
+    return Ok(None);
   }
-  let base_ty = if lower.contains("like = pg_catalog.int8") || lower.contains("like = int8") {
-    SqlType::Int8
-  } else {
-    SqlType::Text
+  let mut idx = 2_usize;
+  let Some(name) = parse_qualified_name(&tokens, &mut idx) else {
+    return Err(AbiError::ControlParse(String::from(
+      "CREATE TYPE missing type name",
+    )));
   };
-  Some(PluginTypeDef {
-    case_insensitive: name == "citext",
-    input_func: type_routine_name(rest, rest_lower, "input").map(Cow::Owned),
-    output_func: type_routine_name(rest, rest_lower, "output").map(Cow::Owned),
+  let case_insensitive = name == "citext";
+  match tokens.get(idx) {
+    None | Some(TokenKind::Semicolon) => {
+      return Ok(Some(PluginTypeDef {
+        case_insensitive,
+        input_func: None,
+        output_func: None,
+        base_ty: SqlType::Text,
+        name: Cow::Owned(name),
+      }));
+    }
+    Some(TokenKind::LParen) => idx += 1,
+    Some(_) => return Ok(None),
+  }
+
+  let mut input_func = None;
+  let mut output_func = None;
+  let mut base_ty = SqlType::Text;
+  let mut depth = 1_usize;
+  while idx < tokens.len() && depth > 0 {
+    if matches!(tokens[idx], TokenKind::RParen) {
+      depth -= 1;
+      idx += 1;
+      continue;
+    }
+    if matches!(tokens[idx], TokenKind::Comma) {
+      idx += 1;
+      continue;
+    }
+    if depth != 1 {
+      match tokens[idx] {
+        TokenKind::LParen => depth += 1,
+        TokenKind::RParen => depth -= 1,
+        _ => {}
+      }
+      idx += 1;
+      continue;
+    }
+    let Some(opt_key) = token_word(&tokens[idx]).map(str::to_ascii_lowercase) else {
+      idx += 1;
+      continue;
+    };
+    idx += 1;
+    if !matches!(tokens.get(idx), Some(TokenKind::Eq)) {
+      continue;
+    }
+    idx += 1;
+    match opt_key.as_str() {
+      "input" => {
+        if let Some(routine) = parse_qualified_name(&tokens, &mut idx) {
+          input_func = Some(Cow::Owned(routine));
+        }
+      }
+      "output" => {
+        if let Some(routine) = parse_qualified_name(&tokens, &mut idx) {
+          output_func = Some(Cow::Owned(routine));
+        }
+      }
+      "like" => {
+        let Some(like_name) = parse_qualified_name(&tokens, &mut idx) else {
+          return Err(AbiError::ControlParse(format!(
+            "CREATE TYPE \"{name}\" LIKE option missing base type"
+          )));
+        };
+        base_ty = map_like_base_type(&like_name, &name)?;
+      }
+      _ => {
+        while idx < tokens.len() {
+          match tokens[idx] {
+            TokenKind::LParen => depth += 1,
+            TokenKind::RParen if depth > 1 => depth -= 1,
+            TokenKind::RParen => break,
+            TokenKind::Comma if depth == 1 => break,
+            _ => {}
+          }
+          idx += 1;
+        }
+      }
+    }
+  }
+  if depth != 0 {
+    return Err(AbiError::ControlParse(format!(
+      "CREATE TYPE \"{name}\" has unterminated option list"
+    )));
+  }
+  Ok(Some(PluginTypeDef {
+    case_insensitive,
+    input_func,
+    output_func,
     base_ty,
     name: Cow::Owned(name),
-  })
-}
-
-/// Reads `KEY = routine` from a `CREATE TYPE (...)` option list with word boundaries.
-fn type_routine_name(original: &str, lower: &str, key: &str) -> Option<String> {
-  let key_pos = find_word(lower, key)?;
-  let after_key = lower.get(key_pos + key.len()..)?;
-  let eq_pos = after_key.find('=')?;
-  let value_start = key_pos + key.len() + eq_pos + 1;
-  let value_offset = original.get(..value_start)?.len();
-  // `to_ascii_lowercase` preserves byte offsets, so the original can be sliced at the same point.
-  let tail = original.get(value_offset..)?;
-  let skip = tail.len() - tail.trim_start().len();
-  let ident = parse_identifier(tail, skip)?;
-  (!ident.is_empty()).then(|| ident.to_ascii_lowercase())
-}
-
-/// Parses an identifier at `offset`, stripping a schema qualifier and double quotes.
-fn parse_identifier(text: &str, offset: usize) -> Option<&str> {
-  let rest = text.get(offset..)?.trim_start();
-  let raw = if let Some(stripped) = rest.strip_prefix('"') {
-    &stripped[..stripped.find('"')?]
-  } else {
-    let end = rest
-      .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '.'))
-      .unwrap_or(rest.len());
-    &rest[..end]
-  };
-  Some(raw.rsplit('.').next().unwrap_or(raw))
-}
-
-/// Finds a standalone SQL keyword/identifier `word` in `haystack`.
-fn find_word(haystack: &str, word: &str) -> Option<usize> {
-  let bytes = haystack.as_bytes();
-  let mut from = 0usize;
-  while let Some(rel) = haystack.get(from..)?.find(word) {
-    let start = from + rel;
-    let before_ok = start == 0
-      || !bytes
-        .get(start - 1)
-        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
-    let after = start + word.len();
-    let after_ok = after >= bytes.len()
-      || !bytes
-        .get(after)
-        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
-    if before_ok && after_ok {
-      return Some(start);
-    }
-    from = start + word.len();
-  }
-  None
+  }))
 }

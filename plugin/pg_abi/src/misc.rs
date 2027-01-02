@@ -5,7 +5,7 @@
 use core::{
   ffi::{c_char, c_int, c_uint, c_void},
   mem::size_of,
-  ptr::{copy_nonoverlapping, null_mut, read_unaligned, write_unaligned},
+  ptr::{copy_nonoverlapping, null_mut, write_unaligned},
   slice,
 };
 
@@ -15,8 +15,8 @@ use anydb_plugin_core::{
 use crc32c_simd::CRC32_IEEE_TABLE;
 
 use crate::{
-  array::PgArrayHeader,
-  error_shim::{raise_error, raise_now},
+  array::{MAX_ALLOC_SIZE, validate_array_header},
+  error_shim::{raise_abi_error, raise_error, raise_now},
   ffi::ffi_guard,
   memctx::{palloc, palloc0, repalloc},
   spi_shim::active_host_abort,
@@ -161,39 +161,18 @@ pub unsafe extern "C" fn array_contains_nulls(array: *const c_void) -> bool {
       return false;
     }
     // SAFETY: Caller guarantees a valid `ArrayType` header.
-    let header = unsafe { read_unaligned(array.cast::<PgArrayHeader>()) };
-    if header.ndim < 0 {
-      raise_now(
-        SQLSTATE_DATA_EXCEPTION,
-        "corrupt ArrayType header: negative ndim",
-      );
-    }
-    if header.dataoffset < 0 {
-      raise_now(
-        SQLSTATE_DATA_EXCEPTION,
-        "corrupt ArrayType header: negative dataoffset",
-      );
-    }
-    if header.ndim == 0 || header.dataoffset == 0 {
+    let hdr = match unsafe { validate_array_header(array) } {
+      Ok(hdr) => hdr,
+      Err(err) => raise_abi_error(err),
+    };
+    if hdr.ndim == 0 || !hdr.has_null || hdr.nelems == 0 {
       return false;
     }
-    // SAFETY: Dimension vector follows the fixed header inside the same allocation.
-    let dims = unsafe { array.cast::<u8>().add(size_of::<PgArrayHeader>()) };
-    // SAFETY: `dims` points at `ndim` readable dimension values.
-    let count = unsafe { array_get_n_items(header.ndim, dims) };
-    if count <= 0 {
-      return false;
-    }
-    // The null bitmap starts after `sizeof(ArrayType) + 2 * sizeof(int) * ndim`, not at
-    // `dataoffset` (which points at the payload after the bitmap).  Bit 1 means NOT NULL and
-    // bit 0 means NULL, matching PostgreSQL's tuple bitmap convention.
-    let bitmap_offset =
-      size_of::<PgArrayHeader>() + 2 * size_of::<c_int>() * (header.ndim as usize);
-    let bitmap_len = (count as usize).div_ceil(8);
-    // SAFETY: `bitmap_offset` and `bitmap_len` stay inside a valid `ArrayType` allocation.
+    let bitmap_len = hdr.nelems.div_ceil(8);
+    // SAFETY: `validate_array_header` verified `bitmap_offset + bitmap_len <= dataoffset <= total_len`.
     let bitmap =
-      unsafe { slice::from_raw_parts(array.cast::<u8>().add(bitmap_offset), bitmap_len) };
-    (0..count as usize).any(|idx| (bitmap[idx >> 3] & (1 << (idx & 7))) == 0)
+      unsafe { slice::from_raw_parts(array.cast::<u8>().add(hdr.bitmap_offset), bitmap_len) };
+    (0..hdr.nelems).any(|idx| (bitmap[idx >> 3] & (1 << (idx & 7))) == 0)
   })
 }
 
@@ -466,11 +445,20 @@ pub unsafe extern "C" fn pq_endtypsend(buf: *mut StringInfoData) -> *mut c_void 
     }
     // SAFETY: Caller provides a valid `StringInfoData`.
     let info = unsafe { &mut *buf };
-    if info.data.is_null() || info.len < 4 {
+    let Ok(len_usize) = usize::try_from(info.len) else {
+      return null_mut();
+    };
+    if info.data.is_null() || len_usize < 4 {
       return null_mut();
     }
+    if len_usize > MAX_ALLOC_SIZE {
+      raise_now(
+        SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+        "pq_endtypsend buffer exceeds MaxAllocSize",
+      );
+    }
     // SAFETY: Writes the 4-byte varlena header into the palloc'd data buffer.
-    unsafe { write_unaligned(info.data.cast::<u32>(), (info.len as u32) << 2) };
+    unsafe { write_unaligned(info.data.cast::<u32>(), (len_usize as u32) << 2) };
     info.data.cast::<c_void>()
   })
 }

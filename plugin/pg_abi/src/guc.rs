@@ -21,10 +21,7 @@ pub use store::{
 };
 
 use crate::{
-  error::AbiError,
-  error_shim::raise_pg_error_owned,
-  ffi::ffi_guard,
-  memctx::{MemErr, pfree},
+  error::AbiError, error_shim::raise_pg_error_owned, ffi::ffi_guard, memctx::MemErr,
   spi_shim::notify_host_guc,
 };
 
@@ -158,29 +155,47 @@ fn set_abi_guc_with(
   let key = name.to_ascii_lowercase();
   GUC_STORE.with(|store| {
     let mut store = store.borrow_mut();
-    let Some(entry) = store.def_map.get_mut(&key) else {
+    let Some(entry) = store.def_map.get(&key) else {
       return Ok(false);
     };
-    match entry.target {
-      GucTarget::Str(ptr) if !ptr.is_null() => {
-        let buf = match allocate(value) {
+    let str_target = match entry.target {
+      GucTarget::Str(ptr) if !ptr.is_null() => Some(ptr),
+      GucTarget::Str(_) => return Ok(false),
+      _ => None,
+    };
+    if let Some(ptr) = str_target {
+      let pool_key = (key.clone(), value.to_owned());
+      let buf = if let Some(&cached) = store.pinned_str_map.get(&pool_key) {
+        cached
+      } else {
+        let allocated = match allocate(value) {
           Ok(buf) => buf,
           Err(err) => {
-            // `err.raise` longjmps and would skip both drops.
+            // `err.raise` longjmps and would skip heap drops.
+            drop(pool_key);
             drop(store);
             drop(key);
             return Err(err);
           }
         };
-        // SAFETY: Frees the previous host-owned buffer and updates the extension's `char *`.
-        unsafe {
-          if !entry.owned_str.is_null() {
-            pfree(entry.owned_str.cast::<c_void>());
-          }
-          entry.owned_str = buf;
-          *ptr = buf;
-        }
+        store.pinned_str_map.insert(pool_key, allocated);
+        allocated
+      };
+      if let Some(entry) = store.def_map.get_mut(&key) {
+        entry.owned_str = buf;
       }
+      // SAFETY: `buf` stays pinned for `.so` process lifetime and `*ptr` points to `.so` GUC slot.
+      unsafe { *ptr = buf };
+      if persist_scope {
+        store.set_scoped_val(scope, &key, value.to_owned());
+      }
+      return Ok(true);
+    }
+    let Some(entry) = store.def_map.get_mut(&key) else {
+      return Ok(false);
+    };
+    match entry.target {
+      GucTarget::Str(_) => return Ok(false),
       GucTarget::Int(ptr) if !ptr.is_null() => {
         let Ok(parsed) = value.trim().parse::<c_int>() else {
           return Ok(false);
@@ -271,7 +286,7 @@ fn register_entry(
   let owner = CURRENT_LIB.with(|slot| slot.borrow().clone());
   GUC_STORE.with(|store| {
     let mut store = store.borrow_mut();
-    if let Some(prev) = store.def_map.insert(
+    store.def_map.insert(
       key.clone(),
       GucDefEntry {
         def: PluginGucDef {
@@ -288,12 +303,7 @@ fn register_entry(
         owned_str,
         owner,
       },
-    ) && !prev.owned_str.is_null()
-      && prev.owned_str != owned_str
-    {
-      // SAFETY: Frees superseded host-owned GUC string on re-registration.
-      unsafe { pfree(prev.owned_str.cast::<c_void>()) };
-    }
+    );
   });
 }
 
@@ -384,14 +394,42 @@ pub unsafe extern "C" fn anydb_abi_define_custom_guc(req: *const DefineCustomGuc
       3 => {
         let ptr = r.value_addr.cast::<*mut c_char>();
         // SAFETY: `cstr_opt` guards null.
-        let boot = unsafe { cstr_opt(r.str_boot) }.unwrap_or_default();
-        // SAFETY: Allocates the boot string in host TopMemoryContext so it outlives the call arena.
-        let owned = match unsafe { try_cstr_in_top_host(&boot) } {
-          Ok(owned) => owned,
-          Err(err) => {
-            drop(boot);
-            err.raise()
-          }
+        let Some(name_raw) = (unsafe { cstr_opt(r.name) }) else {
+          return;
+        };
+        let guc_key = name_raw.to_ascii_lowercase();
+        drop(name_raw);
+        // SAFETY: `cstr_opt` guards null.
+        let boot = match unsafe { cstr_opt(r.str_boot) } {
+          Some(s) => s,
+          None => String::new(),
+        };
+        let cached = GUC_STORE.with(|store| {
+          store
+            .borrow()
+            .pinned_str_map
+            .get(&(guc_key.clone(), boot.clone()))
+            .copied()
+        });
+        let owned = if let Some(cached_ptr) = cached {
+          cached_ptr
+        } else {
+          // SAFETY: Allocates the boot string in host TopMemoryContext so it outlives the call arena.
+          let alloc = match unsafe { try_cstr_in_top_host(&boot) } {
+            Ok(owned) => owned,
+            Err(err) => {
+              drop(guc_key);
+              drop(boot);
+              err.raise()
+            }
+          };
+          GUC_STORE.with(|store| {
+            store
+              .borrow_mut()
+              .pinned_str_map
+              .insert((guc_key, boot.clone()), alloc);
+          });
+          alloc
         };
         if !ptr.is_null() {
           // SAFETY: Writes the top-context boot string pointer into the extension variable.

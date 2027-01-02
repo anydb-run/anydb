@@ -1,8 +1,10 @@
 //! Strict C-ABI bounds checks for function arguments and SPI column types.
 
-use anydb_pg_abi::{AbiError, datum_to_spi_text, fmgr_arg_type, spi_col_type};
+use anydb_pg_abi::{
+  AbiError, datum_to_spi_text, fmgr_arg_type, parse_created_type_def, spi_col_type,
+};
 use anydb_plugin_core::{SQLSTATE_DATA_EXCEPTION, jsonb_from_json_str};
-use anydb_spi_type::{Hash16, Hash32, OwnedDatum, OwnedJsonb, SqlType};
+use anydb_spi_type::{Hash16, Hash32, OwnedDatum, OwnedDecimal, OwnedJsonb, SqlType};
 
 #[test]
 fn missing_argument_type_is_rejected_before_the_c_call() {
@@ -62,4 +64,42 @@ fn datum_to_spi_text_formats_hashes_with_single_hex_prefix() {
     datum_to_spi_text(&OwnedDatum::Hash32(Box::new(hash32))).expect("hash32 text"),
     Some(format!("\\x{}", "cd".repeat(32)))
   );
+}
+
+#[test]
+fn gv7_72_datum_to_spi_text_uses_pg_bytea_hex_and_rejects_debug_fallback() {
+  assert_eq!(
+    datum_to_spi_text(&OwnedDatum::Bytea(vec![0xff, 0x00, 0xfe].into()))
+      .expect("bytea formats as pg hex"),
+    Some(String::from("\\xff00fe"))
+  );
+  assert_eq!(
+    datum_to_spi_text(&OwnedDatum::Date(0)).expect("epoch date formats canonically"),
+    Some(String::from("1970-01-01"))
+  );
+  let err = datum_to_spi_text(&OwnedDatum::Numeric(OwnedDecimal::from(vec![1, 2, 3])))
+    .expect_err("opaque numeric without formatter must return explicit error");
+  assert!(matches!(err, AbiError::UnsupportedType(_)), "{err:?}");
+}
+
+#[test]
+fn gv7_77_parse_created_type_def_uses_sql_tokens_and_rejects_unknown_like() {
+  let quoted = parse_created_type_def(
+    "CREATE TYPE /* like = int8 */ ext.my_id ( INPUT = ext.my_in, OUTPUT = ext.my_out, LIKE = pg_catalog.int8 )",
+  )
+  .expect("valid LIKE = int8")
+  .expect("create type def");
+  assert_eq!(quoted.name.as_ref(), "my_id");
+  assert_eq!(quoted.base_ty, SqlType::Int8);
+  assert_eq!(quoted.input_func.as_deref(), Some("my_in"));
+  assert_eq!(quoted.output_func.as_deref(), Some("my_out"));
+
+  let no_space = parse_created_type_def("CREATE TYPE my_compact (LIKE=int8)")
+    .expect("valid compact LIKE=int8")
+    .expect("create type def");
+  assert_eq!(no_space.base_ty, SqlType::Int8);
+
+  let err = parse_created_type_def("CREATE TYPE bad_ext (LIKE = custom_unknown_type)")
+    .expect_err("unknown LIKE base type must error instead of collapsing to text");
+  assert!(matches!(err, AbiError::ControlParse(_)), "{err:?}");
 }

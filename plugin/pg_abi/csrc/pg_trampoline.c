@@ -651,9 +651,7 @@ int64_t GetCurrentTimestamp(void) {
 int GetDatabaseEncoding(void) { return 6; /* PG_UTF8 */ }
 uint32_t GetUserId(void) { return 10; }
 bool has_privs_of_role(uint32_t member, uint32_t role) {
-  (void) member;
-  (void) role;
-  return true;
+  return member == role;
 }
 
 int64_t hash_get_num_entries(void *hash) { (void) hash; return 0; }

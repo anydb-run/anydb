@@ -425,10 +425,10 @@ fn l2_normalize_has_no_negative_zero() {
 }
 
 #[test]
-fn text_parse_preserves_negative_zero() {
+fn text_parse_normalizes_negative_zero() {
   let registry = registry();
   let result = as_vec(eval(&registry, "vector_in", &[text("[-0.0, 1.0]")]));
-  assert_eq!(result[0].to_bits(), (-0.0_f32).to_bits());
+  assert_eq!(result[0].to_bits(), 0.0_f32.to_bits());
   assert_eq!(result[1], 1.0);
 }
 

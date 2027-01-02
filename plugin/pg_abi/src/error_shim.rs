@@ -13,6 +13,7 @@ use anydb_plugin_core::{
   SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
 };
 use anydb_spi_plugin::PluginScope;
+use anydb_spi_type::{DatabaseId, TenantId};
 
 use crate::{
   err_table::{PG_ERR_TABLE, PgDiag},
@@ -81,6 +82,17 @@ pub fn reset_pending_error_for_scope(scope: PluginScope) {
   ERR_STATE.with(|st| {
     let mut st = st.borrow_mut();
     if st.owner_scope == Some(scope) {
+      *st = PendingError::default();
+    }
+  });
+}
+
+/// Clears pending error state recorded by any generation of `(tenant_id, db_id)`.
+pub fn reset_pending_error_for_db(tenant_id: TenantId, db_id: DatabaseId) {
+  let target = PluginScope::new(tenant_id, db_id);
+  ERR_STATE.with(|st| {
+    let mut st = st.borrow_mut();
+    if st.owner_scope.is_some_and(|scope| scope.same_db(target)) {
       *st = PendingError::default();
     }
   });

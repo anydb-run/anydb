@@ -10,7 +10,7 @@ use anydb_plugin_core::{SQLSTATE_OUT_OF_MEMORY, SQLSTATE_PROGRAM_LIMIT_EXCEEDED}
 
 use crate::{
   array::MAX_ALLOC_SIZE,
-  error_shim::raise_pg_error,
+  error_shim::{raise_now, raise_pg_error},
   ffi::ffi_guard,
   memctx::{palloc, repalloc},
 };
@@ -181,11 +181,13 @@ pub unsafe extern "C" fn append_string_info_string(str_ptr: *mut StringInfoData,
     // SAFETY: Measures C string and delegates to `append_binary_string_info`.
     unsafe {
       let bytes = CStr::from_ptr(s).to_bytes();
-      append_binary_string_info(
-        str_ptr,
-        bytes.as_ptr().cast::<c_void>(),
-        bytes.len() as c_int,
-      );
+      let Ok(len) = c_int::try_from(bytes.len()) else {
+        raise_now(
+          SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+          "StringInfo string length exceeds c_int::MAX",
+        );
+      };
+      append_binary_string_info(str_ptr, bytes.as_ptr().cast::<c_void>(), len);
     }
   });
 }

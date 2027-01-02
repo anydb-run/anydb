@@ -1,17 +1,19 @@
 //! `ArrayType` scanning: element extraction, array iterators and their C entries.
 
 use core::{
-  ffi::{CStr, c_char, c_int, c_void},
+  ffi::{c_int, c_void},
   mem::size_of,
   ptr::{copy_nonoverlapping, null_mut, read_unaligned},
+  slice,
 };
 
 use anydb_plugin_core::SQLSTATE_DATA_EXCEPTION;
 
 use crate::{
-  abi_type::{MAXIMUM_ALIGNOF, PgDatum, PgOid},
+  abi_type::{PgDatum, PgOid},
   array::{
-    ARR_HDR_LEN, MAX_ALLOC_SIZE, PgArrayHeader, align_up, builtin_elem_layout, pg_align_byte,
+    MAX_ALLOC_SIZE, PgArrayHeader, align_up, builtin_elem_layout, pg_align_byte,
+    validate_array_header,
   },
   err_table::PgDiag,
   error::{AbiError, Result},
@@ -85,101 +87,22 @@ pub(super) unsafe fn deconstruct_array_impl(req: &DeconstructArrayReq) -> Result
       req.elmlen
     )));
   }
-  // SAFETY: Reads PG `ArrayType` header.
-  let hdr = unsafe { read_unaligned(req.array.cast::<PgArrayHeader>()) };
-  if hdr.ndim < 0 {
-    return Err(array_data_err(format!(
-      "corrupt ArrayType header: negative ndim {}",
-      hdr.ndim
-    )));
-  }
-  if hdr.ndim == 0 {
-    if hdr.dataoffset != 0 {
-      return Err(array_data_err(format!(
-        "corrupt ArrayType header: zero-dimensional array has non-zero dataoffset {}",
-        hdr.dataoffset
-      )));
-    }
+  // SAFETY: Validates header, dimension table, null bitmap, and dataoffset against `vl_len_`.
+  let hdr = unsafe { validate_array_header(req.array) }?;
+  if hdr.nelems == 0 {
     // SAFETY: Valid output pointers per the C ABI contract.
     unsafe { publish_empty(req) };
     return Ok(());
   }
-  let Ok(ndim) = usize::try_from(hdr.ndim) else {
-    return Err(array_data_err(format!(
-      "corrupt ArrayType header: invalid ndim {}",
-      hdr.ndim
-    )));
-  };
   let base = req.array.cast::<u8>();
-  let mut nelems = 1usize;
-  for d in 0..ndim {
-    let Some(offset) = d
-      .checked_mul(4)
-      .and_then(|bytes| ARR_HDR_LEN.checked_add(bytes))
-    else {
-      return Err(AbiError::Memory(String::from(
-        "array dimension offset overflow",
-      )));
-    };
-    // SAFETY: Reads dimension `d` count immediately following `PgArrayHeader`.
-    let dim_val = unsafe { read_unaligned(base.add(offset).cast::<i32>()) };
-    let Ok(dim_usize) = usize::try_from(dim_val) else {
-      return Err(array_data_err(format!(
-        "corrupt ArrayType header: negative dimension {dim_val}"
-      )));
-    };
-    let Some(next) = nelems.checked_mul(dim_usize) else {
-      return Err(AbiError::Memory(String::from(
-        "array element count overflow",
-      )));
-    };
-    nelems = next;
-  }
-  let Ok(nelems_c_int) = c_int::try_from(nelems) else {
-    return Err(AbiError::Memory(String::from(
-      "array element count exceeds c_int::MAX",
-    )));
-  };
-  if nelems == 0 {
-    // SAFETY: Valid output pointers per the C ABI contract.
-    unsafe { publish_empty(req) };
-    return Ok(());
-  }
   let align = pg_align_byte(req.elmalign);
-  let Some(ndim_bytes) = ndim.checked_mul(8) else {
-    return Err(AbiError::Memory(String::from(
-      "array dimension table overflow",
-    )));
-  };
-  let Some(bitmap_offset) = ARR_HDR_LEN.checked_add(ndim_bytes) else {
-    return Err(AbiError::Memory(String::from(
-      "array bitmap offset overflow",
-    )));
-  };
-  // A negative or too-small `dataoffset` cannot describe our null bitmap layout.
-  if hdr.dataoffset < 0 || (hdr.dataoffset != 0 && (hdr.dataoffset as usize) < bitmap_offset) {
-    return Err(array_data_err(format!(
-      "corrupt ArrayType header: invalid dataoffset {}",
-      hdr.dataoffset
-    )));
-  }
-  let has_null = hdr.dataoffset != 0;
-  let mut cursor = if has_null {
-    hdr.dataoffset as usize
-  } else {
-    let Some(aligned) = align_up(bitmap_offset, MAXIMUM_ALIGNOF) else {
-      return Err(AbiError::Memory(String::from(
-        "array payload offset overflow",
-      )));
-    };
-    aligned
-  };
-  let Some(elems_size) = nelems.checked_mul(size_of::<PgDatum>()) else {
+  let mut cursor = hdr.dataoffset;
+  let Some(elems_size) = hdr.nelems.checked_mul(size_of::<PgDatum>()) else {
     return Err(AbiError::Memory(String::from(
       "array datum buffer overflow",
     )));
   };
-  let Some(nulls_size) = nelems.checked_mul(size_of::<bool>()) else {
+  let Some(nulls_size) = hdr.nelems.checked_mul(size_of::<bool>()) else {
     return Err(AbiError::Memory(String::from(
       "array null-map buffer overflow",
     )));
@@ -205,10 +128,10 @@ pub(super) unsafe fn deconstruct_array_impl(req: &DeconstructArrayReq) -> Result
     }
   };
 
-  for i in 0..nelems {
-    let isnull = if has_null {
-      // SAFETY: Reads null bit within null bitmap range.
-      let b = unsafe { *base.add(bitmap_offset + (i >> 3)) };
+  for i in 0..hdr.nelems {
+    let isnull = if hdr.has_null {
+      // SAFETY: `validate_array_header` verified bitmap fits within `dataoffset <= total_len`.
+      let b = unsafe { *base.add(hdr.bitmap_offset + (i >> 3)) };
       ((b >> (i & 7)) & 1) == 0
     } else {
       false
@@ -228,10 +151,29 @@ pub(super) unsafe fn deconstruct_array_impl(req: &DeconstructArrayReq) -> Result
       )));
     };
     cursor = aligned;
-    // SAFETY: Advances through aligned elements within allocated `ArrayType`.
+    if cursor > hdr.total_len {
+      // SAFETY: Releases temporary output arrays on out-of-bounds cursor.
+      unsafe { free_outputs(out_elems, out_nulls) };
+      return Err(array_data_err(
+        "corrupt ArrayType: element alignment exceeds total length",
+      ));
+    }
+    // SAFETY: Every read below is bounded against `hdr.total_len` before dereferencing.
     let step = unsafe {
       if req.elmlen > 0 {
         let sz = req.elmlen as usize;
+        let Some(next) = cursor.checked_add(sz) else {
+          free_outputs(out_elems, out_nulls);
+          return Err(AbiError::Memory(String::from(
+            "array payload cursor overflow",
+          )));
+        };
+        if next > hdr.total_len {
+          free_outputs(out_elems, out_nulls);
+          return Err(array_data_err(
+            "corrupt ArrayType: fixed-size element exceeds total length",
+          ));
+        }
         if req.elmbyval {
           let mut word_bytes = [0u8; size_of::<usize>()];
           copy_nonoverlapping(
@@ -243,16 +185,67 @@ pub(super) unsafe fn deconstruct_array_impl(req: &DeconstructArrayReq) -> Result
         } else {
           *out_elems.add(i) = base.add(cursor) as PgDatum;
         }
-        cursor.checked_add(sz)
+        Some(next)
       } else if req.elmlen == -1 {
+        if cursor >= hdr.total_len {
+          free_outputs(out_elems, out_nulls);
+          return Err(array_data_err(
+            "corrupt ArrayType: varlena element starts past total length",
+          ));
+        }
         let raw_ptr = base.add(cursor).cast::<c_void>();
         let first = *base.add(cursor);
-        let physical_len = if (first & 0x01) != 0 {
-          usize::from(first >> 1).max(1)
+        let physical_len = if first == 0x01 {
+          free_outputs(out_elems, out_nulls);
+          return Err(AbiError::UnsupportedType(String::from(
+            "external TOAST varlena cannot be decoded by the ABI host",
+          )));
+        } else if (first & 0x01) != 0 {
+          let len = usize::from(first >> 1);
+          if len < 1 {
+            free_outputs(out_elems, out_nulls);
+            return Err(array_data_err(
+              "corrupt ArrayType: zero-length 1-byte varlena element",
+            ));
+          }
+          len
+        } else if (first & 0x03) == 0x02 {
+          free_outputs(out_elems, out_nulls);
+          return Err(AbiError::UnsupportedType(String::from(
+            "compressed varlena cannot be decoded by the ABI host",
+          )));
         } else {
+          if cursor
+            .checked_add(VARHDRSZ)
+            .is_none_or(|end| end > hdr.total_len)
+          {
+            free_outputs(out_elems, out_nulls);
+            return Err(array_data_err(
+              "corrupt ArrayType: truncated 4-byte varlena header",
+            ));
+          }
           let hdr_raw = read_unaligned(base.add(cursor).cast::<u32>());
-          (((hdr_raw >> 2) & 0x3FFF_FFFF) as usize).max(VARHDRSZ)
+          let len = ((hdr_raw >> 2) & 0x3FFF_FFFF) as usize;
+          if len < VARHDRSZ {
+            free_outputs(out_elems, out_nulls);
+            return Err(array_data_err(
+              "corrupt ArrayType: 4-byte varlena length smaller than header",
+            ));
+          }
+          len
         };
+        let Some(next) = cursor.checked_add(physical_len) else {
+          free_outputs(out_elems, out_nulls);
+          return Err(AbiError::Memory(String::from(
+            "array payload cursor overflow",
+          )));
+        };
+        if next > hdr.total_len {
+          free_outputs(out_elems, out_nulls);
+          return Err(array_data_err(
+            "corrupt ArrayType: varlena element exceeds total length",
+          ));
+        }
         let raw = match try_varlena_to_bytes(raw_ptr) {
           Ok(raw) => raw,
           Err(err) => {
@@ -268,12 +261,17 @@ pub(super) unsafe fn deconstruct_array_impl(req: &DeconstructArrayReq) -> Result
           }
         };
         *out_elems.add(i) = copied as PgDatum;
-        cursor.checked_add(physical_len)
+        Some(next)
       } else if req.elmlen == -2 {
-        let ptr = base.add(cursor).cast::<c_char>();
-        *out_elems.add(i) = ptr as PgDatum;
-        let len = CStr::from_ptr(ptr).to_bytes_with_nul().len();
-        cursor.checked_add(len)
+        let rest = slice::from_raw_parts(base.add(cursor), hdr.total_len - cursor);
+        let Some(nul_pos) = rest.iter().position(|&b| b == 0) else {
+          free_outputs(out_elems, out_nulls);
+          return Err(array_data_err(
+            "corrupt ArrayType: unterminated cstring element",
+          ));
+        };
+        *out_elems.add(i) = base.add(cursor) as PgDatum;
+        cursor.checked_add(nul_pos + 1)
       } else {
         None
       }
@@ -299,7 +297,7 @@ pub(super) unsafe fn deconstruct_array_impl(req: &DeconstructArrayReq) -> Result
   }
   if !req.nelemsp.is_null() {
     // SAFETY: Caller supplied writable output pointer.
-    unsafe { *req.nelemsp = nelems_c_int };
+    unsafe { *req.nelemsp = hdr.nelems_c_int };
   }
   Ok(())
 }
@@ -363,6 +361,7 @@ pub struct PgArrayIterator {
   nulls: *mut bool,
   nelems: c_int,
   next_idx: c_int,
+  elmlen: i16,
 }
 
 /// Exported PostgreSQL `array_create_iterator`.
@@ -382,6 +381,10 @@ pub unsafe extern "C" fn array_create_iterator(
     // SAFETY: Reads element OID from header and deconstructs elements into iterator.
     unsafe {
       let hdr = read_unaligned(arr.cast::<PgArrayHeader>());
+      let elmlen = match builtin_elem_layout(hdr.elemtype) {
+        Ok((elmlen, ..)) => elmlen,
+        Err(err) => raise_abi_error(err),
+      };
       let mut elems = null_mut();
       let mut nulls = null_mut();
       let mut nelems = 0;
@@ -393,15 +396,41 @@ pub unsafe extern "C" fn array_create_iterator(
         &raw mut nelems,
       );
       let it = palloc(size_of::<PgArrayIterator>()).cast::<PgArrayIterator>();
-      if !it.is_null() {
-        (*it).elems = elems;
-        (*it).nulls = nulls;
-        (*it).nelems = nelems;
-        (*it).next_idx = 0;
+      if it.is_null() {
+        free_varlena_elems(elems, nulls, nelems, elmlen);
+        free_outputs(elems, nulls);
+        return null_mut();
       }
+      (*it).elems = elems;
+      (*it).nulls = nulls;
+      (*it).nelems = nelems;
+      (*it).next_idx = 0;
+      (*it).elmlen = elmlen;
       it
     }
   })
+}
+
+/// Frees copied varlena elements allocated by `deconstruct_array_impl` for `elmlen == -1`.
+///
+/// # Safety
+/// `elems` and `nulls` must come from `deconstruct_array_impl` with `nelems` entries.
+unsafe fn free_varlena_elems(elems: *mut PgDatum, nulls: *mut bool, nelems: c_int, elmlen: i16) {
+  if elmlen != -1 || elems.is_null() || nelems <= 0 {
+    return;
+  }
+  for idx in 0..nelems as usize {
+    // SAFETY: `nulls` and `elems` hold `nelems` initialized entries when non-null.
+    unsafe {
+      let isnull = !nulls.is_null() && *nulls.add(idx);
+      if !isnull {
+        let ptr = *elems.add(idx) as *mut c_void;
+        if !ptr.is_null() {
+          pfree(ptr);
+        }
+      }
+    }
+  }
 }
 
 /// Exported PostgreSQL `array_iterate`.
@@ -442,6 +471,17 @@ pub unsafe extern "C" fn array_iterate(
 /// # Safety
 /// `iterator` must originate from `array_create_iterator` or be null.
 #[unsafe(export_name = "array_free_iterator")]
-pub unsafe extern "C" fn array_free_iterator(_iterator: *mut PgArrayIterator) {
-  ffi_guard((), || {});
+pub unsafe extern "C" fn array_free_iterator(iterator: *mut PgArrayIterator) {
+  ffi_guard((), || {
+    if iterator.is_null() {
+      return;
+    }
+    // SAFETY: `iterator` was allocated by `array_create_iterator` in the active `MemoryContext`.
+    unsafe {
+      let it = &*iterator;
+      free_varlena_elems(it.elems, it.nulls, it.nelems, it.elmlen);
+      free_outputs(it.elems, it.nulls);
+      pfree(iterator.cast::<c_void>());
+    }
+  });
 }

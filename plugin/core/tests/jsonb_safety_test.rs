@@ -1,8 +1,10 @@
 use anydb_plugin_core::{
-  MAX_JSONB_DEPTH, SQLSTATE_DATA_EXCEPTION, err_sqlstate, jsonb_build_object, jsonb_from_json_str,
-  try_jsonb_from_vec, try_jsonb_to_string,
+  MAX_JSONB_DEPTH, SQLSTATE_DATA_EXCEPTION, SQLSTATE_FEATURE_NOT_SUPPORTED,
+  SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SqlArray, SqlArrayRef,
+  err_sqlstate, jsonb_build_object, jsonb_from_json_str, try_jsonb_from_vec, try_jsonb_to_string,
+  write_datum_json,
 };
-use anydb_spi_type::{Datum, JsonbRef, OwnedJsonb};
+use anydb_spi_type::{Datum, DecimalRef, JsonbRef, OwnedDatum, OwnedJsonb, SqlType};
 
 const COUNT_MASK: u32 = (1 << 30) - 1;
 const OFF_MASK: u32 = (1 << 29) - 1;
@@ -365,4 +367,40 @@ fn r2l8_03_rejects_malformed_number_payloads_and_text() {
   for good_text in ["0", "-0", "42", "1.5", "-2.25e+10", "3E-4"] {
     assert!(parse_doc(good_text).is_some());
   }
+}
+
+#[test]
+fn gv7_33_array_text_preserves_utf8_and_enforces_depth_and_shape() {
+  let utf8_arr = SqlArray::from_text(SqlType::Text, "{\"中\", \"αβ\"}")
+    .expect("quoted multi-byte UTF-8 array elements must decode cleanly");
+  let view = SqlArrayRef::from_ref(utf8_arr.as_view()).expect("array view");
+  assert_eq!(view.get_owned(0), Some(OwnedDatum::Text("中".into())));
+  assert_eq!(view.get_owned(1), Some(OwnedDatum::Text("αβ".into())));
+
+  let deep_err = SqlArray::from_text(SqlType::Int4, "{{{{{{{1}}}}}}}")
+    .expect_err("nesting beyond MAX_ARRAY_DIM (6) must fail");
+  assert_eq!(err_sqlstate(&deep_err), SQLSTATE_PROGRAM_LIMIT_EXCEEDED);
+
+  let mixed_err = SqlArray::from_text(SqlType::Int4, "{{1}, 2}")
+    .expect_err("mixed subarray and scalar elements must fail");
+  assert_eq!(
+    err_sqlstate(&mixed_err),
+    SQLSTATE_INVALID_TEXT_REPRESENTATION
+  );
+}
+
+#[test]
+fn gv7_72_write_datum_json_avoids_debug_exposure() {
+  let mut out = String::new();
+  write_datum_json(Datum::Bytea(&[0xde, 0xad, 0xbe, 0xef]), &mut out)
+    .expect("bytea renders as escaped pg hex");
+  assert_eq!(out, "\"\\\\xdeadbeef\"");
+
+  out.clear();
+  write_datum_json(Datum::Date(0), &mut out).expect("date renders as ISO text");
+  assert_eq!(out, "\"1970-01-01\"");
+
+  let err = write_datum_json(Datum::Numeric(DecimalRef::new(&[1, 2, 3])), &mut out)
+    .expect_err("opaque numeric without formatter must return explicit error");
+  assert_eq!(err_sqlstate(&err), SQLSTATE_FEATURE_NOT_SUPPORTED);
 }

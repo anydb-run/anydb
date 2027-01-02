@@ -199,8 +199,8 @@ fn check_element(token: &str, value: f32) -> PluginResult<()> {
 
 /// Parses pgvector's `vector_in` text form: `[1.0, 2.5, -3]`.
 ///
-/// Elements are stored verbatim, matching upstream `vector.c`, which keeps the
-/// sign of `-0.0`.
+/// Negative zero (`-0.0`) is normalized to `0.0` so text output, equality, and
+/// hashing match `pgext` and `db/pg/proto`.
 fn parse_vec_text(raw: &str) -> PluginResult<Vec<f32>> {
   let bytes = raw.as_bytes();
   let mut pos = skip_space(bytes, 0);
@@ -229,7 +229,7 @@ fn parse_vec_text(raw: &str) -> PluginResult<Vec<f32>> {
       return Err(invalid_text(raw));
     };
     check_element(token, value)?;
-    value_li.push(value);
+    value_li.push(if value == 0.0 { 0.0 } else { value });
     pos = skip_space(bytes, end);
     match bytes.get(pos) {
       Some(b',') => pos += 1,

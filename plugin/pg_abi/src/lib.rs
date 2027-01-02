@@ -71,7 +71,10 @@ pub use crate::{
   },
   err_table::{PG_ERR_TABLE, PgDiag, PgErrorDef, Severity, lookup_condition},
   error::{AbiError, Result},
-  error_shim::{has_pending_error, reset_pending_error, reset_pending_error_for_scope},
+  error_shim::{
+    has_pending_error, reset_pending_error, reset_pending_error_for_db,
+    reset_pending_error_for_scope,
+  },
   fmgr::{
     deregister_db_fn_li, deregister_scope_fn_li, fmgr_arg_type, fn_oid_cnt, free_oid_cnt,
     next_fn_oid,

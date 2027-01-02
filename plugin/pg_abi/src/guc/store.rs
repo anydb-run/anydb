@@ -2,9 +2,9 @@
 
 use core::{
   cell::RefCell,
-  ffi::{c_char, c_int, c_void},
+  ffi::{c_char, c_int},
   mem::replace,
-  ptr::copy_nonoverlapping,
+  ptr::{copy_nonoverlapping, null_mut},
 };
 use std::path::{Path, PathBuf};
 
@@ -14,7 +14,7 @@ use ihash::{HashMap, HashMapExt, HashSet};
 use wsieve::WSieve;
 
 use crate::{
-  memctx::{MemErr, pfree, try_palloc, try_top_host_alloc},
+  memctx::{MemErr, try_palloc, try_top_host_alloc},
   scope::AbiScope,
 };
 
@@ -51,6 +51,9 @@ pub(super) struct GucStore {
   pub(super) def_map: HashMap<String, GucDefEntry>,
   pub(super) scope_map: WSieve<PluginScope, ScopedGucMap>,
   pub(super) unscoped_map: HashMap<String, String>,
+  /// Process-pinned C string buffers keyed by `(canonical_guc_name, value)`.
+  /// Buffers are never freed while `.so` modules stay mapped, preventing cross-core UAF.
+  pub(super) pinned_str_map: HashMap<(String, String), *mut c_char>,
 }
 
 impl GucStore {
@@ -59,6 +62,7 @@ impl GucStore {
       def_map: HashMap::new(),
       scope_map: WSieve::with_capacity_clamped(DEFAULT_MAX_GUC_SCOPE_CNT),
       unscoped_map: HashMap::new(),
+      pinned_str_map: HashMap::new(),
     }
   }
 
@@ -229,13 +233,13 @@ pub fn deregister_library(path: &Path) {
     }
     let key_set: HashSet<&str> = key_li.iter().map(String::as_str).collect();
     for key in &key_li {
-      if let Some(entry) = store.def_map.remove(key) {
-        // SAFETY: `owned_str` always points into host `TopMemoryContext`, not into the library.
-        unsafe {
-          if !entry.owned_str.is_null() {
-            pfree(entry.owned_str.cast::<c_void>());
-          }
-        }
+      if let Some(entry) = store.def_map.remove(key)
+        && let GucTarget::Str(ptr) = entry.target
+        && !ptr.is_null()
+      {
+        // SAFETY: Clear the extension's C global pointer on deregistration while leaving
+        // any pinned buffer alive for concurrent cores holding a prior read.
+        unsafe { *ptr = null_mut() };
       }
       store.unscoped_map.remove(key);
     }

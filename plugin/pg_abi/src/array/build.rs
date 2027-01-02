@@ -6,12 +6,13 @@ use core::{
   slice,
 };
 
-use anydb_plugin_core::SQLSTATE_DATA_EXCEPTION;
+use anydb_plugin_core::{SQLSTATE_DATA_EXCEPTION, SQLSTATE_PROGRAM_LIMIT_EXCEEDED};
 
 use crate::{
   abi_type::{MAXIMUM_ALIGNOF, PgDatum, PgOid},
   array::{
-    ARR_HDR_LEN, MAX_ALLOC_SIZE, PgArrayHeader, align_up, builtin_elem_layout, pg_align_byte,
+    ARR_HDR_LEN, MAX_ALLOC_SIZE, MAX_ARRAY_DIM, PgArrayHeader, align_up, builtin_elem_layout,
+    pg_align_byte,
   },
   err_table::PgDiag,
   error::{AbiError, Result},
@@ -307,6 +308,12 @@ unsafe fn construct_md_array_inner(req: &CConstructMdArrayReq) -> Result<*mut c_
       req.ndims
     )));
   };
+  if ndims > MAX_ARRAY_DIM {
+    return Err(AbiError::PgError(Box::new(PgDiag::new(
+      SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+      format!("number of array dimensions ({ndims}) exceeds maximum allowed ({MAX_ARRAY_DIM})"),
+    ))));
+  }
   if ndims == 0 {
     // SAFETY: Empty-array construction only touches the current MemoryContext.
     let empty = unsafe { construct_empty_array(req.elmtype) };

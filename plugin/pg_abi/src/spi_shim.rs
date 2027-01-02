@@ -1,5 +1,7 @@
 //! PostgreSQL Server Programming Interface (`SPI_connect`, `SPI_execute`, `SPI_getvalue`) shims.
 
+mod text;
+
 use core::{
   cell::RefCell,
   ffi::{CStr, c_char, c_int, c_void},
@@ -10,14 +12,14 @@ use core::{
   str::from_utf8,
 };
 
-use anydb_base::write_mac;
 use anydb_plugin_core::{
   PluginAbort, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
-  SQLSTATE_PROGRAM_LIMIT_EXCEEDED, try_jsonb_to_string,
+  SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
 };
 use anydb_spi_plugin::{PluginErr, PluginHost, PluginSqlResult};
 use anydb_spi_type::{OwnedDatum, SqlType};
 
+pub use self::text::datum_to_spi_text;
 pub use crate::spi_status::spi_result_code_string;
 use crate::{
   abi_type::{PgDatum, PgOid},
@@ -447,46 +449,6 @@ unsafe fn try_palloc_copy(text: &str) -> Result<*mut c_char, MemErr> {
     *buf.add(text.len()) = 0;
   }
   Ok(buf.cast::<c_char>())
-}
-
-/// Formats one SPI column [`OwnedDatum`] into PostgreSQL text (`None` for `NULL`),
-/// propagating binary JSONB decoding errors to the caller.
-pub fn datum_to_spi_text(val: &OwnedDatum) -> StdResult<Option<String>, AbiError> {
-  Ok(Some(match val {
-    OwnedDatum::Null => return Ok(None),
-    OwnedDatum::Bool(b) => String::from(if *b { "t" } else { "f" }),
-    OwnedDatum::Int1(n) => n.to_string(),
-    OwnedDatum::Int2(n) => n.to_string(),
-    OwnedDatum::Int4(n) => n.to_string(),
-    OwnedDatum::Int8(n) => n.to_string(),
-    OwnedDatum::Uint4(n) | OwnedDatum::Oid(n) => n.to_string(),
-    OwnedDatum::Uint8(n) => n.to_string(),
-    OwnedDatum::Float4(f) => f.to_string(),
-    OwnedDatum::Float8(f) => f.to_string(),
-    OwnedDatum::Text(s) => s.to_string(),
-    OwnedDatum::Bytea(b) => String::from_utf8_lossy(b.as_ref()).into_owned(),
-    OwnedDatum::Jsonb(doc) => try_jsonb_to_string(doc.as_view())?,
-    OwnedDatum::MacAddr(bytes) => {
-      let mut out = String::new();
-      let _ = write_mac(&mut out, bytes);
-      out
-    }
-    OwnedDatum::MacAddr8(bytes) => {
-      let mut out = String::new();
-      let _ = write_mac(&mut out, bytes);
-      out
-    }
-    OwnedDatum::Hash16(hash) => pg_bytea::encode(hash.as_slice()),
-    OwnedDatum::Hash32(hash) => pg_bytea::encode(hash.as_slice()),
-    OwnedDatum::Bit(bit) => {
-      let mut out = String::new();
-      let _ = bit.as_view().write_text(&mut out);
-      out
-    }
-    OwnedDatum::TsVector(value) => pg_bytea::encode(value.as_bytes()),
-    OwnedDatum::TsQuery(value) => pg_bytea::encode(value.as_bytes()),
-    other => format!("{other:?}"),
-  }))
 }
 
 /// Resolves the SQL type of one SPI column, rejecting a missing type entry.

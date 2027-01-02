@@ -19,10 +19,10 @@ pub(crate) fn fn_hstore_to_json(arg_li: &[Datum<'_>]) -> PluginResult<OwnedDatum
     if idx > 0 {
       out.push_str(", ");
     }
-    write_datum_json(Datum::Text(key.as_ref()), &mut out);
+    write_datum_json(Datum::Text(key.as_ref()), &mut out)?;
     out.push_str(": ");
     match value.as_deref() {
-      Some(val) => write_datum_json(Datum::Text(val), &mut out),
+      Some(val) => write_datum_json(Datum::Text(val), &mut out)?,
       None => out.push_str("null"),
     }
     idx += 1;
@@ -44,9 +44,9 @@ pub(crate) fn fn_hstore_to_json_loose(arg_li: &[Datum<'_>]) -> PluginResult<Owne
     if idx > 0 {
       out.push_str(", ");
     }
-    write_datum_json(Datum::Text(key.as_ref()), &mut out);
+    write_datum_json(Datum::Text(key.as_ref()), &mut out)?;
     out.push_str(": ");
-    push_loose_json_value(&mut out, value.as_deref());
+    push_loose_json_value(&mut out, value.as_deref())?;
     idx += 1;
   }
   out.push('}');
@@ -94,14 +94,15 @@ fn json_capacity(raw: &str) -> PluginResult<usize> {
 }
 
 /// Writes one loose `json` value; number spellings are emitted verbatim.
-fn push_loose_json_value(out: &mut String, value: Option<&str>) {
+fn push_loose_json_value(out: &mut String, value: Option<&str>) -> PluginResult<()> {
   match value {
     None => out.push_str("null"),
     Some("t") => out.push_str("true"),
     Some("f") => out.push_str("false"),
     Some(val) if is_json_number(val.as_bytes()) => out.push_str(val),
-    Some(val) => write_datum_json(Datum::Text(val), out),
+    Some(val) => write_datum_json(Datum::Text(val), out)?,
   }
+  Ok(())
 }
 
 /// Guesses booleans and numbers like upstream `hstore_to_jsonb_loose`.

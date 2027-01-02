@@ -192,6 +192,32 @@ impl MemRuntime {
 
   /// Resets `ctx_id` by deleting its children and freeing every chunk in its arena.
   pub(super) fn reset_context(&mut self, ctx_id: u64) {
+    if ctx_id == self.top_id {
+      let active = active_scope();
+      let child_li: Vec<u64> = self
+        .ctx_map
+        .get(&ctx_id)
+        .map(|a| {
+          a.child_li
+            .iter()
+            .copied()
+            .filter(|cid| {
+              self.ctx_map.get(cid).is_some_and(|child| {
+                child.scope.is_some() && (active.is_none() || child.scope == active)
+              })
+            })
+            .collect()
+        })
+        .unwrap_or_default();
+      for child in child_li {
+        self.delete_context_unchecked(child);
+      }
+      // Never free host-owned (`scope: None`) TopMemoryContext chunks such as shared GUC strings.
+      self.drain_top_chunks(|entry| {
+        entry.scope.is_some() && (active.is_none() || entry.scope == active)
+      });
+      return;
+    }
     let child_li = self
       .ctx_map
       .get_mut(&ctx_id)
