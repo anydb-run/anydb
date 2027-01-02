@@ -1,6 +1,6 @@
 //! Regressions for Batch-1 (`w0c`) fixes in `anydb_expr`.
 
-use std::{borrow::Cow, str::FromStr};
+use std::str::FromStr;
 
 use anydb_base::{Datum, OwnedDatum, SqlDecimal};
 use anydb_expr::{
@@ -23,6 +23,13 @@ fn eval_cast_text(text: &str, to: SqlType) -> Result<OwnedDatum, Error> {
   let param_li = [Datum::Text(text)];
   let ctx = EvalCtx::new(&[], &param_li);
   eval_row(&ir, ExprId(1), &ctx).map(Datum::into_owned)
+}
+
+fn numeric_text(datum: &OwnedDatum) -> String {
+  match datum.as_datum() {
+    Datum::Numeric(num) => num.to_string(),
+    other => panic!("expected numeric, got {other:?}"),
+  }
 }
 
 #[test]
@@ -79,26 +86,20 @@ fn gv6_52_math_power_domain_and_trunc_edge_cases() {
   // Decimal truncation does not clamp scale at `[-18, 18]`.
   let long_dec =
     SqlDecimal::from_str("123456789012345678901234567890.1234567890123456789099").expect("dec");
-  let truncated = call_params(
-    FuncId::Trunc,
-    &[Datum::Numeric(Cow::Borrowed(&long_dec)), Datum::Int4(20)],
-  )
-  .expect("trunc scale 20");
+  let truncated = call_params(FuncId::Trunc, &[Datum::Numeric(&long_dec), Datum::Int4(20)])
+    .expect("trunc scale 20");
   assert_eq!(
-    truncated.as_datum().as_numeric().expect("num").to_string(),
+    numeric_text(&truncated),
     "123456789012345678901234567890.12345678901234567890"
   );
 
   let small_dec = SqlDecimal::from_str("123.45").expect("dec");
   let zeroed = call_params(
     FuncId::Trunc,
-    &[Datum::Numeric(Cow::Borrowed(&small_dec)), Datum::Int4(-5)],
+    &[Datum::Numeric(&small_dec), Datum::Int4(-5)],
   )
   .expect("trunc scale -5");
-  assert_eq!(
-    zeroed.as_datum().as_numeric().expect("num").to_string(),
-    "0"
-  );
+  assert_eq!(numeric_text(&zeroed), "0");
 }
 
 #[test]
@@ -162,8 +163,5 @@ fn gv7_93_money_cast_rejects_double_signs_and_interior_currency() {
   }
 
   let ok = eval_cast_text("-$1,234.50", SqlType::Money).expect("valid money");
-  assert_eq!(
-    ok.as_datum().as_numeric().expect("num").to_string(),
-    "-1234.50"
-  );
+  assert_eq!(numeric_text(&ok), "-1234.50");
 }

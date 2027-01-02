@@ -83,7 +83,7 @@ fn bytea_array_text_supports_octal_backslash_and_spaced_hex() {
   );
   assert_eq!(
     oct.as_ref().get_owned(1),
-    Some(OwnedDatum::Bytea([b'\\'].into()))
+    Some(OwnedDatum::Bytea((*b"\\").into()))
   );
   assert_eq!(
     oct.as_ref().get_owned(2),

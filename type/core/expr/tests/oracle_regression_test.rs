@@ -538,27 +538,29 @@ fn gv7_93_oracle_to_number_rejects_undeclared_or_stacked_signs() {
     );
   }
 
+  let numeric_text = |datum: &OwnedDatum| match datum.as_datum() {
+    Datum::Numeric(num) => num.to_string(),
+    other => panic!("expected numeric, got {other:?}"),
+  };
+
   let pr = eval_args(
     FuncId::OracleToNumber,
     &[ExprNode::Text("<123>"), ExprNode::Text("999PR")],
   )
   .expect("999PR");
-  assert_eq!(pr.as_datum().as_numeric().expect("num").to_string(), "-123");
+  assert_eq!(numeric_text(&pr), "-123");
 
   let mi = eval_args(
     FuncId::OracleToNumber,
     &[ExprNode::Text("123-"), ExprNode::Text("999MI")],
   )
   .expect("999MI");
-  assert_eq!(mi.as_datum().as_numeric().expect("num").to_string(), "-123");
+  assert_eq!(numeric_text(&mi), "-123");
 
   let cur = eval_args(
     FuncId::OracleToNumber,
     &[ExprNode::Text("-$1,234.50"), ExprNode::Text("$9,999.99")],
   )
   .expect("$9,999.99");
-  assert_eq!(
-    cur.as_datum().as_numeric().expect("num").to_string(),
-    "-1234.50"
-  );
+  assert_eq!(numeric_text(&cur), "-1234.50");
 }
