@@ -3,22 +3,17 @@
 //! race convergence, reused cache directory isolation, and fail-closed zero `vol_uuid` checks.
 #![cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus"))]
 
-use core::{any::Any, cell::Cell, time::Duration};
+use core::{cell::Cell, time::Duration};
 use std::{
   env, fs,
-  io::{Read, Write},
-  net::{IpAddr, Ipv4Addr, Shutdown as StdShutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
-  os::unix::net::UnixStream as StdUnixStream,
+  net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket},
   path::{Path, PathBuf},
   process,
   rc::Rc,
-  thread::{Builder as ThreadBuilder, JoinHandle, sleep as std_sleep},
+  thread::Builder as ThreadBuilder,
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_admin_proto::{
-  UDS_FRAME_LEN_PREFIX_BYTE, decode_uds_frame_len, decode_uds_payload, encode_uds_frame,
-};
 use anydb_cache_hybrid::open_region_cache;
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
@@ -28,11 +23,10 @@ use anydb_spi_obj::{ObjKey, ObjStore, PutCond};
 use anydb_spi_type::EngineId;
 use anydb_srv::{
   config::{self, DaemonCfg, FileCfg},
-  error::{Error as SrvError, Result as SrvResult},
+  error::Result as SrvResult,
   role::{CompiledRoleMask, NodeRole, NvmeDeviceCfg, ResolvedRoles, validate_node_roles},
   server::{
     ListenerHandle,
-    admin_uds::{AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse},
     node::boot_node_obj,
     node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv_with_mesh, clamp_budget_for_dir},
     node_witness::{
@@ -66,7 +60,7 @@ use hio_chan::mpmc;
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use hio_rpc::RpcClient;
 
-use crate::support::bulk_peer;
+use crate::support::{bulk_peer, describe_join, send_uds_init, wait_healthz_ready};
 
 #[path = "st1_09_cache_identity_test/support.rs"]
 mod support;
@@ -162,89 +156,6 @@ fn base_cfg(dir: &Path) -> DaemonCfg {
     pg.enabled = false;
   }
   cfg
-}
-
-fn send_uds_init(sock: &Path, handles: &[&JoinHandle<SrvResult<()>>]) -> SrvResult<()> {
-  let srv = |msg: String| SrvError::Server(msg);
-  macro_rules! step {
-    ($e:expr, $what:literal) => {
-      $e.map_err(|err| srv(format!("{}: {err}", $what)))?
-    };
-  }
-  let mut stream = None;
-  for _ in 0..400 {
-    if handles.iter().any(|h| h.is_finished()) {
-      return Err(srv(format!("node exited before UDS {}", sock.display())));
-    }
-    if let Ok(conn) = StdUnixStream::connect(sock) {
-      stream = Some(conn);
-      break;
-    }
-    std_sleep(Duration::from_millis(25));
-  }
-  let mut conn = stream.ok_or_else(|| srv(format!("connect UDS {}", sock.display())))?;
-  step!(
-    conn.set_read_timeout(Some(Duration::from_secs(3))),
-    "set timeout"
-  );
-  let mut hdr = [0_u8; UDS_FRAME_LEN_PREFIX_BYTE];
-  step!(conn.read_exact(&mut hdr), "read challenge header");
-  let ch_len = step!(decode_uds_frame_len(hdr), "decode challenge len");
-  let mut ch_buf = vec![0_u8; ch_len];
-  step!(conn.read_exact(&mut ch_buf), "read challenge body");
-  let _challenge: AdminUdsChallenge = step!(decode_uds_payload(&ch_buf), "decode challenge");
-  let req = AdminUdsRequest::Init {
-    admin_user: String::from("admin"),
-    password: String::from("TestPassw0rd!"),
-    engine_mask: u64::MAX,
-  };
-  let frame = step!(encode_uds_frame(&req), "encode init req");
-  step!(conn.write_all(&frame), "write init req");
-  step!(conn.flush(), "flush init req");
-  step!(conn.read_exact(&mut hdr), "read response header");
-  let resp_len = step!(decode_uds_frame_len(hdr), "decode response len");
-  let mut resp_buf = vec![0_u8; resp_len];
-  step!(conn.read_exact(&mut resp_buf), "read response body");
-  let resp: AdminUdsResponse = step!(decode_uds_payload(&resp_buf), "decode response");
-  if !resp.ok {
-    return Err(srv(format!("UDS Init failed: {resp:?}")));
-  }
-  Ok(())
-}
-
-fn describe_join(res: Result<SrvResult<()>, Box<dyn Any + Send>>) -> String {
-  match res {
-    Ok(Ok(())) => String::from("clean exit"),
-    Ok(Err(err)) => format!("node error: {err}"),
-    Err(_) => String::from("thread panicked"),
-  }
-}
-
-fn is_healthz_ready(addr: SocketAddr) -> bool {
-  let Ok(mut stream) = TcpStream::connect(addr) else {
-    return false;
-  };
-  let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-  let req = format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-  if stream.write_all(req.as_bytes()).is_err() {
-    return false;
-  }
-  let _ = stream.shutdown(StdShutdown::Write);
-  let mut resp = String::new();
-  stream.read_to_string(&mut resp).is_ok() && resp.starts_with("HTTP/1.1 200")
-}
-
-fn wait_healthz_ready(admin_li: &[SocketAddr], handles: &[&JoinHandle<SrvResult<()>>]) {
-  for _ in 0..400 {
-    if let Some(done) = handles.iter().find(|h| h.is_finished()) {
-      panic!("node thread finished before /healthz became ready: {done:?}");
-    }
-    if admin_li.iter().all(|&a| is_healthz_ready(a)) {
-      return;
-    }
-    std_sleep(Duration::from_millis(25));
-  }
-  panic!("nodes did not become ready on /healthz: {admin_li:?}");
 }
 
 fn read_region_dataset_id(cache_dir: &Path) -> DatasetIdentity {

@@ -76,6 +76,7 @@ pub(crate) fn ensure_plain_peer_mtls_disabled(
     }
   }
   #[cfg(feature = "quic-mtls")]
+  // reason: parameters are only checked when quic-mtls is disabled
   let _ = (addrs, port_offset, peer_mtls, endpoints);
   Ok(())
 }

@@ -15,43 +15,17 @@ use anydb_kv_shard::lease_rpc::{
 use anydb_net::Shutdown;
 use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_srv::{
-  config::DaemonCfg,
-  role::{CompiledRoleMask, NodeRole, ResolvedRoles, validate_node_roles},
+  role::{CompiledRoleMask, NodeRole, validate_node_roles},
   server::{
-    ListenerHandle,
     node::boot_node_obj,
     node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv_with_mesh},
     node_topo::{
       M_SHARD_ACQUIRE, M_TOPO_REMOVE_GRANT_AT_EPOCH, M_TOPO_SHARD_OP, NodeShardCtrlCmd, SVC_TOPO,
       ShardCtrlReq, WireShardOpReq,
     },
-    node_witness::{
-      WitnessBootOpts, WitnessRelayMesh, boot_node_witness_with_relay_and_cluster_identity,
-    },
     run_generic_topology_until_unpinned,
   },
 };
-
-async fn boot_witness(
-  cfg: &DaemonCfg,
-  roles: ResolvedRoles,
-  relay: WitnessRelayMesh,
-  stop: &Shutdown,
-) -> Option<ListenerHandle> {
-  boot_node_witness_with_relay_and_cluster_identity(
-    cfg,
-    roles,
-    WitnessBootOpts {
-      node_id: 1,
-      core_idx: 0,
-      relay: Some(relay),
-      cluster_identity: None,
-    },
-    stop,
-  )
-  .await
-  .expect("witness")
-}
 use hio::{Either, PlatDriver, Runtime, current_net_core, select, spawn_local, time::sleep};
 use hio_chan::{MAsyncTx, mpmc};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainConn, PlainEndpoint, PlainStream};
@@ -61,8 +35,8 @@ use hio_rpc::{
 };
 
 use crate::common::{
-  DataNodeSpec, base_cfg, data_cfg, free_peer_block, peer_offset, send_uds_init, shard_ctrl_rpc,
-  spawn_8m, unique_dir, view_lease, wait_healthz, wait_witness_ready, witness_cfg,
+  DataNodeSpec, base_cfg, boot_witness, data_cfg, free_peer_block, peer_offset, send_uds_init,
+  shard_ctrl_rpc, spawn_8m, unique_dir, view_lease, wait_healthz, wait_witness_ready, witness_cfg,
 };
 
 #[test]

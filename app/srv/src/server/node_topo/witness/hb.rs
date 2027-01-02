@@ -378,7 +378,7 @@ async fn revoke_down_leases(
       return;
     }
     let elapsed_ms = u64::try_from(started.elapsed().as_millis())
-      .unwrap_or(u64::MAX)
+      .map_or(u64::MAX, |ms| ms)
       .max(target_ttl);
     let batch_start = idx;
     while idx < pending.len() && pending[idx].2 <= elapsed_ms {
@@ -409,11 +409,16 @@ async fn revoke_down_leases(
             epoch: lv.epoch,
             seq: lv.seq,
           };
-          let _ = select(
-            select(stop.wait(), abort_tok.aborted()),
-            relay.call_lease(rev),
-          )
-          .await;
+          if matches!(
+            select(
+              select(stop.wait(), abort_tok.aborted()),
+              relay.call_lease(rev),
+            )
+            .await,
+            Either::Left(())
+          ) {
+            return;
+          }
         }
       }
     });
@@ -572,25 +577,24 @@ pub(in super::super) fn boot_witness_topo_impl(
           }
         }
         let compact_target = next_compact_target(&sweep_host.borrow(), &mut gc_state);
-        if let Some(up_to_ver) = compact_target {
-          if let (Ok(permit), Ok(guard)) =
+        if let Some(up_to_ver) = compact_target
+          && let (Ok(permit), Ok(guard)) =
             (sweep_sem.try_acquire_owned(1), sweep_gate.enter_owned())
-          {
-            gc_state.inflight.set(true);
-            let task = propose_compact_tombstones(
-              Rc::clone(&sweep_host),
-              up_to_ver,
-              Rc::clone(&gc_state.inflight),
-              sweep_stop.clone(),
-            );
-            if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
-              let _permit = permit;
-              let _guard = guard;
-              task.await
-            }) {
-              log::warn!("witness topo compact spawn failed up_to={up_to_ver}: {err}");
-              gc_state.inflight.set(false);
-            }
+        {
+          gc_state.inflight.set(true);
+          let task = propose_compact_tombstones(
+            Rc::clone(&sweep_host),
+            up_to_ver,
+            Rc::clone(&gc_state.inflight),
+            sweep_stop.clone(),
+          );
+          if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
+            let _permit = permit;
+            let _guard = guard;
+            task.await
+          }) {
+            log::warn!("witness topo compact spawn failed up_to={up_to_ver}: {err}");
+            gc_state.inflight.set(false);
           }
         }
       }

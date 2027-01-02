@@ -146,17 +146,21 @@ pub(in crate::server) fn decode_topo_write_req(
       }
     }
     M_TOPO_SHARD_OP | M_TOPO_REMOVE_GRANT_AT_EPOCH => {
-      let req = decode_msg::<WireShardOpReq>(payload)
-        .ok()
-        .filter(|req| req.valid_for(method_id))
-        .ok_or_else(|| bad_req("bad shard op req"))?;
+      let Ok(req) = decode_msg::<WireShardOpReq>(payload) else {
+        return Err(bad_req("bad shard op req"));
+      };
+      if !req.valid_for(method_id) {
+        return Err(bad_req("bad shard op req"));
+      }
       Ok(Some(DecodedTopoWrite::ShardOp(req)))
     }
     M_TOPO_REDIRECT_GRANT => {
-      let req = decode_msg::<WireRedirectGrantReq>(payload)
-        .ok()
-        .filter(|req| req.owner != 0 && req.epoch != 0)
-        .ok_or_else(|| bad_req("bad redirect grant req"))?;
+      let Ok(req) = decode_msg::<WireRedirectGrantReq>(payload) else {
+        return Err(bad_req("bad redirect grant req"));
+      };
+      if req.owner == 0 || req.epoch == 0 {
+        return Err(bad_req("bad redirect grant req"));
+      }
       Ok(Some(DecodedTopoWrite::RedirectGrant(req)))
     }
     _ => Ok(None),

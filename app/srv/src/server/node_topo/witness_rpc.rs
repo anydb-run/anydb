@@ -643,7 +643,7 @@ async fn serve_drain_batch_report<St: RpcStream>(
     let wait_dur = Duration::from_millis(req.wait_ms.clamp(10, 10_000));
     let start = Instant::now();
     let wake = Rc::clone(&host.borrow().drain_wake);
-    loop {
+    let expired_ms = loop {
       let mut notified = pin!(wake.notified());
       notified.as_mut().enable();
       let cur_seq = host.borrow().drain_batch.change_seq();
@@ -657,38 +657,23 @@ async fn serve_drain_batch_report<St: RpcStream>(
           Ok(cur) => {
             resp = cur;
             if !resp.found || resp.phase != WireDrainBatchPhase::Pending {
-              break;
+              break None;
             }
           }
           Err(err) => {
             resp = drain_err_resp(err.to_string());
-            break;
+            break None;
           }
         }
       }
       let rem = wait_dur.saturating_sub(start.elapsed());
       if rem.is_zero() {
-        break;
+        break None;
       }
-      let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+      let elapsed_ms = u64::try_from(start.elapsed().as_millis()).map_or(u64::MAX, |ms| ms);
       let cur_ms = base_now_ms.saturating_add(elapsed_ms);
       if cur_ms >= resp.deadline_ms {
-        drop(notified);
-        let Some(expired_resp) = propose_drain_cmd(
-          host,
-          stop,
-          ctx,
-          WireDrainCmd::Expire {
-            batch_id: resp.batch_id,
-            now_ms: cur_ms,
-          },
-        )
-        .await
-        else {
-          return Ok(());
-        };
-        resp = expired_resp;
-        break;
+        break Some(cur_ms);
       }
       let until_dl =
         Duration::from_millis(resp.deadline_ms.saturating_sub(cur_ms).clamp(10, 10_000));
@@ -702,10 +687,26 @@ async fn serve_drain_batch_report<St: RpcStream>(
         Either::Left(Either::Right(())) => return Ok(()),
         Either::Left(Either::Left(())) => {
           resp = drain_err_resp("witness topology stopped");
-          break;
+          break None;
         }
         Either::Right(_) => {}
       }
+    };
+    if let Some(cur_ms) = expired_ms {
+      let Some(expired_resp) = propose_drain_cmd(
+        host,
+        stop,
+        ctx,
+        WireDrainCmd::Expire {
+          batch_id: resp.batch_id,
+          now_ms: cur_ms,
+        },
+      )
+      .await
+      else {
+        return Ok(());
+      };
+      resp = expired_resp;
     }
   }
   write_topo_frame(stream, M_TOPO_DRAIN_BATCH_REPORT, encode_msg(&resp)?).await

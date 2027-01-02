@@ -11,45 +11,15 @@ use anydb_kv_rpc::{KvRpcClient, KvRpcHandler};
 use anydb_net::Shutdown;
 use anydb_spi_cluster::NodeRoleMask;
 use anydb_spi_type::{Epoch, NodeId, ShardId};
-use anydb_srv::{
-  config::DaemonCfg,
-  role::ResolvedRoles,
-  server::{
-    ListenerHandle,
-    kv_adapter::NodeLocalKv,
-    node_topo::{
-      M_TOPO_ALLOC_INC, M_TOPO_ANNOUNCE, M_TOPO_SHARD_OP, NodePeerRpcHandler, NodeTopoCoord,
-      SVC_TOPO, TopoSyncArgs, TrackedPeers, WireAllocIncReq, WireAllocIncResp, WireAnnounceReq,
-      WireShardGrant, WireShardOpReq, WireSyncResp, bind_client_ep_for, fetch_snapshot_from_seeds,
-      spawn_topo_sync_loops,
-    },
-    node_witness::{
-      WitnessBootOpts, WitnessRelayMesh, boot_node_witness_with_relay_and_cluster_identity,
-    },
+use anydb_srv::server::{
+  kv_adapter::NodeLocalKv,
+  node_topo::{
+    M_TOPO_ALLOC_INC, M_TOPO_ANNOUNCE, M_TOPO_SHARD_OP, NodePeerRpcHandler, NodeTopoCoord,
+    SVC_TOPO, TopoSyncArgs, TrackedPeers, WireAllocIncReq, WireAllocIncResp, WireAnnounceReq,
+    WireShardGrant, WireShardOpReq, WireSyncResp, bind_client_ep_for, fetch_snapshot_from_seeds,
+    spawn_topo_sync_loops,
   },
 };
-
-async fn boot_witness(
-  cfg: &DaemonCfg,
-  roles: ResolvedRoles,
-  stop: &Shutdown,
-  label: &str,
-) -> ListenerHandle {
-  boot_node_witness_with_relay_and_cluster_identity(
-    cfg,
-    roles,
-    WitnessBootOpts {
-      node_id: 1,
-      core_idx: 0,
-      relay: Some(WitnessRelayMesh::new(1)),
-      cluster_identity: None,
-    },
-    stop,
-  )
-  .await
-  .expect(label)
-  .expect(label)
-}
 use hio::{
   PlatDriver, Runtime, select, spawn_local,
   time::{sleep, timeout},
@@ -57,8 +27,8 @@ use hio::{
 use hio_rpc::{CallOpts, RpcClient, RpcServer};
 
 use super::support::{
-  MockKvStore, ep_wire, free_peer_block_3, loc_w, loopback_ep, mk_witness_cfg, net_sock, net_str,
-  witness_test_dir,
+  MockKvStore, boot_witness, ep_wire, free_peer_block_3, loc_w, loopback_ep, mk_witness_cfg,
+  net_sock, net_str, witness_test_dir,
 };
 
 #[test]

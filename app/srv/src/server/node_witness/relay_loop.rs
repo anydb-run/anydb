@@ -358,13 +358,30 @@ pub(super) async fn spawn_witness_loops(
           if rem.is_zero() {
             break;
           }
-          let _ = timeout(rem, rx.recv()).await;
+          match timeout(rem, rx.recv()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+              log::debug!("witness kv waiter closed during shutdown: {err}");
+            }
+            Err(err) => {
+              log::debug!("witness kv waiter shutdown timed out: {err}");
+              break;
+            }
+          }
         }
       }
       relay_stop.trigger();
-      let _ = event_handle.await;
-      let _ = ctrl_handle.await;
-      let _ = topo_handle.await;
+      for (name, res) in [
+        ("event", event_handle.await),
+        ("ctrl", ctrl_handle.await),
+        ("topo", topo_handle.await),
+      ] {
+        match res {
+          Ok(Ok(())) => {}
+          Ok(Err(err)) => log::warn!("witness {name} loop exited with error: {err}"),
+          Err(err) => log::warn!("witness {name} loop failed: {err}"),
+        }
+      }
       witness.shutdown().await;
       drop(witness);
       Ok(())

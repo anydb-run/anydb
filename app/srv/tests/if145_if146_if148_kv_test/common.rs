@@ -17,18 +17,23 @@ use anydb_kv_rpc::{KvGetReq, KvGetResp, M_GET, SVC_KV};
 use anydb_kv_shard::lease_rpc::{
   LeaseRpcResp, LeaseViewReq, M_LEASE_VIEW, SVC_LEASE, WireLeaseView,
 };
+use anydb_net::Shutdown;
 use anydb_spi_cluster::{MemberState, NodeRoleMask};
 use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_spi_type::EngineId;
 use anydb_srv::{
   config::{self, DaemonCfg, FileCfg},
-  role::NodeRole,
+  role::{NodeRole, ResolvedRoles},
   server::{
+    ListenerHandle,
     admin_uds::{AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse},
     kv_adapter::NodeKvBackend,
     node_topo::{
       M_SHARD_ACQUIRE, M_SHARD_DRAIN, SVC_TOPO, ShardCtrlReq, ShardCtrlResp, ShardDrainReq,
       fetch_snapshot_from_seeds,
+    },
+    node_witness::{
+      WitnessBootOpts, WitnessRelayMesh, boot_node_witness_with_relay_and_cluster_identity,
     },
   },
 };
@@ -44,6 +49,27 @@ mod cluster_ops;
 mod socket_dir;
 pub(super) use cluster_ops::{TestCluster, spawn_8m, spawn_node};
 pub(super) use socket_dir::unique_dir;
+
+pub(super) async fn boot_witness(
+  cfg: &DaemonCfg,
+  roles: ResolvedRoles,
+  relay: WitnessRelayMesh,
+  stop: &Shutdown,
+) -> Option<ListenerHandle> {
+  boot_node_witness_with_relay_and_cluster_identity(
+    cfg,
+    roles,
+    WitnessBootOpts {
+      node_id: 1,
+      core_idx: 0,
+      relay: Some(relay),
+      cluster_identity: None,
+    },
+    stop,
+  )
+  .await
+  .expect("witness")
+}
 
 pub(super) fn free_tcp_addr() -> SocketAddr {
   let l = TcpListener::bind("127.0.0.1:0").expect("bind tcp");

@@ -452,7 +452,7 @@ impl WitnessRelayMesh {
       (topo_payload, reply_tx)
     })
     .await
-    .unwrap_or(Err(SpiDriverErr::Fenced))
+    .map_or(Err(SpiDriverErr::Fenced), |res| res)
   }
 
   /// Executes a lease operation against core 0's authoritative [`LeaseStateMachine`].
@@ -463,7 +463,7 @@ impl WitnessRelayMesh {
       (op, reply_tx, cancel_rx)
     })
     .await
-    .unwrap_or(LeaseRpcResp::Err(WireLeaseErr::NoQuorum))
+    .map_or(LeaseRpcResp::Err(WireLeaseErr::NoQuorum), |resp| resp)
   }
 }
 

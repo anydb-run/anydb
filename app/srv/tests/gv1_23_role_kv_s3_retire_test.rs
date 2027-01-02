@@ -314,14 +314,83 @@ fn gv1_23_pure_storage_takeover_retires_interrupted_s3_bucket() {
     (stop, mesh, kv.expect("kv store"), handle_li)
   }
 
-  let dir = unique_dir("storage-retire");
-  let peer_base = free_peer_block();
-  let cfg1 = storage_cfg(&dir, peer_base, 1);
-  let roles1 = validate_node_roles(&cfg1, CompiledRoleMask::current(), &[]).expect("roles1");
-  let rt = Runtime::new().expect("storage runtime");
+  async fn drain_all_shards(mesh: &KvNodeMesh, kv: &NodeKvBackend) {
+    for sid in [0_u64, 1_u64] {
+      let mut ep = None;
+      for i in 0..256_u32 {
+        let k = format!("gv1-23-probe-{i}").into_bytes();
+        if let Ok(f) = kv.shard_fence(&k)
+          && f.shard.0 == sid
+        {
+          ep = Some(f.epoch.0);
+          break;
+        }
+      }
+      let (tx, rx) = mpmc::one_async();
+      mesh
+        .shard_ctrl_tx()
+        .send(NodeShardCtrlCmd::Drain {
+          shard_id: sid,
+          expected_owner: 1,
+          expected_epoch: ep.expect("shard epoch"),
+          reply: tx,
+        })
+        .await
+        .expect("send drain");
+      rx.recv().await.expect("recv drain").expect("drain shard");
+    }
+  }
 
-  let (target_tid, staged_bucket_id) = rt.block_on(Box::pin(async {
-    let (stop, mesh, kv, handle_li) = boot_storage_node(&cfg1, roles1).await;
+  async fn stage_interrupted_s3_bucket(
+    plane: &Rc<TenantPlane<NodeKvBackend>>,
+    tid: TenantId,
+  ) -> u64 {
+    let caller = AuthSession {
+      tenant_id: tid,
+      principal_id: PrincipalId::new(1).expect("p1"),
+      engine_id: EngineId::S3,
+      cap_mask: CapMask::ALL,
+      trigger_ctx: TriggerCtx::new(0),
+      is_system: false,
+    };
+    let entered = Rc::new(Cell::new(false));
+    let wake = Rc::new(Notify::new());
+    let hang_hub = EngineHub::new(HangingS3Adapter {
+      entered: Rc::clone(&entered),
+      wake: Rc::clone(&wake),
+    });
+    let plane_task = Rc::clone(plane);
+    let task = spawn_local(Box::pin(async move {
+      let _ = Box::pin(plane_task.provision_resource(
+        &hang_hub,
+        &ResourceArgs {
+          caller: &caller,
+          engine_id: EngineId::S3,
+          namespace: "default",
+          name: "interrupted-bucket",
+          config: b"{}",
+          password: None,
+        },
+      ))
+      .await;
+    }));
+    while !entered.get() {
+      sleep(Duration::from_millis(5)).await;
+    }
+    let pending = Box::pin(plane.pending_retire_resources_of(tid))
+      .await
+      .expect("pending resource");
+    assert_eq!(pending.len(), 1);
+    let bucket_id = pending[0].resource_id;
+    // A dropped join handle only detaches the task, so waking the adapter
+    // would let it publish the resource as ACTIVE instead of leaving it
+    // interrupted. Abort cancels the pending provisioning future.
+    task.abort();
+    bucket_id
+  }
+
+  async fn run_phase1(cfg1: &DaemonCfg, roles1: ResolvedRoles) -> (TenantId, u64) {
+    let (stop, mesh, kv, handle_li) = Box::pin(boot_storage_node(cfg1, roles1)).await;
     let plane = Rc::new(TenantPlane::new(kv.clone()).expect("plane1"));
     Box::pin(plane.bootstrap_root(EngineMask::ALL))
       .await
@@ -348,89 +417,24 @@ fn gv1_23_pure_storage_takeover_retires_interrupted_s3_bucket() {
       }
     }
     let tid = tid.expect("tenant mapped to shard 1");
-
-    let caller = AuthSession {
-      tenant_id: tid,
-      principal_id: PrincipalId::new(1).expect("p1"),
-      engine_id: EngineId::S3,
-      cap_mask: CapMask::ALL,
-      trigger_ctx: TriggerCtx::new(0),
-      is_system: false,
-    };
-    let entered = Rc::new(Cell::new(false));
-    let wake = Rc::new(Notify::new());
-    let hang_hub = EngineHub::new(HangingS3Adapter {
-      entered: Rc::clone(&entered),
-      wake: Rc::clone(&wake),
-    });
-    let plane_task = Rc::clone(&plane);
-    let task = spawn_local(async move {
-      let _ = plane_task
-        .provision_resource(
-          &hang_hub,
-          &ResourceArgs {
-            caller: &caller,
-            engine_id: EngineId::S3,
-            namespace: "default",
-            name: "interrupted-bucket",
-            config: b"{}",
-            password: None,
-          },
-        )
-        .await;
-    });
-    while !entered.get() {
-      sleep(Duration::from_millis(5)).await;
-    }
-    let pending = Box::pin(plane.pending_retire_resources_of(tid))
-      .await
-      .expect("pending resource");
-    assert_eq!(pending.len(), 1);
-    let bucket_id = pending[0].resource_id;
-    // A dropped join handle only detaches the task, so waking the adapter
-    // would let it publish the resource as ACTIVE instead of leaving it
-    // interrupted. Abort cancels the pending provisioning future.
-    task.abort();
-
-    for sid in [0_u64, 1_u64] {
-      let mut ep = None;
-      for i in 0..256_u32 {
-        let k = format!("gv1-23-probe-{i}").into_bytes();
-        if let Ok(f) = kv.shard_fence(&k)
-          && f.shard.0 == sid
-        {
-          ep = Some(f.epoch.0);
-          break;
-        }
-      }
-      let (tx, rx) = mpmc::one_async();
-      mesh
-        .shard_ctrl_tx()
-        .send(NodeShardCtrlCmd::Drain {
-          shard_id: sid,
-          expected_owner: 1,
-          expected_epoch: ep.expect("shard epoch"),
-          reply: tx,
-        })
-        .await
-        .expect("send drain");
-      rx.recv().await.expect("recv drain").expect("drain shard");
-    }
+    let bucket_id = Box::pin(stage_interrupted_s3_bucket(&plane, tid)).await;
+    Box::pin(drain_all_shards(&mesh, &kv)).await;
     drop(plane);
     stop.trigger();
-    await_listener_li(&stop, handle_li)
+    Box::pin(await_listener_li(&stop, handle_li))
       .await
       .expect("stop node1");
     drop((mesh, kv));
     (tid, bucket_id)
-  }));
+  }
 
-  let mut cfg2 = storage_cfg(&dir, free_peer_block(), 1);
-  cfg2.node.init_shard_li = Some(vec![0]);
-  let roles2 = validate_node_roles(&cfg2, CompiledRoleMask::current(), &[]).expect("roles2");
-
-  rt.block_on(Box::pin(async {
-    let (stop, mesh, kv, handle_li) = boot_storage_node(&cfg2, roles2).await;
+  async fn run_phase2(
+    cfg2: &DaemonCfg,
+    roles2: ResolvedRoles,
+    target_tid: TenantId,
+    staged_bucket_id: u64,
+  ) {
+    let (stop, mesh, kv, handle_li) = Box::pin(boot_storage_node(cfg2, roles2)).await;
     let plane = TenantPlane::new(kv.clone()).expect("plane2");
     assert_eq!(mesh.lookup_shard_owner(1).await, None);
     let (tx, rx) = mpmc::one_async();
@@ -463,18 +467,37 @@ fn gv1_23_pure_storage_takeover_retires_interrupted_s3_bucket() {
       "role-kv takeover must retire interrupted S3 bucket even without role-s3 or role-sql"
     );
     assert!(
-      kv.get(&s3_cleanup_bucket_key(staged_bucket_id), None, None)
+      Box::pin(kv.get(&s3_cleanup_bucket_key(staged_bucket_id), None, None))
         .await
         .expect("read cleanup key")
         .is_some()
     );
 
     stop.trigger();
-    await_listener_li(&stop, handle_li)
+    Box::pin(await_listener_li(&stop, handle_li))
       .await
       .expect("stop node2");
     drop((mesh, kv));
-  }));
+  }
+
+  let dir = unique_dir("storage-retire");
+  let peer_base = free_peer_block();
+  let cfg1 = storage_cfg(&dir, peer_base, 1);
+  let roles1 = validate_node_roles(&cfg1, CompiledRoleMask::current(), &[]).expect("roles1");
+  let rt = Runtime::new().expect("storage runtime");
+
+  let (target_tid, staged_bucket_id) = rt.block_on(Box::pin(run_phase1(&cfg1, roles1)));
+
+  let mut cfg2 = storage_cfg(&dir, free_peer_block(), 1);
+  cfg2.node.init_shard_li = Some(vec![0]);
+  let roles2 = validate_node_roles(&cfg2, CompiledRoleMask::current(), &[]).expect("roles2");
+
+  rt.block_on(Box::pin(run_phase2(
+    &cfg2,
+    roles2,
+    target_tid,
+    staged_bucket_id,
+  )));
 
   let _ = fs::remove_dir_all(&dir);
 }

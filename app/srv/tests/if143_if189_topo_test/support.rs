@@ -17,12 +17,19 @@ use anydb_kv_rpc::{
   KvTxnGetResp, KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq,
   KvTxnScanResp, KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq,
 };
+use anydb_net::Shutdown;
 use anydb_spi_type::{
   DeadlineMs, EngineId, Epoch, Locality, NetClass, NodeEndpointSet, PlaneMask, ShardId,
 };
 use anydb_srv::{
   config::{self, DaemonCfg, FileCfg},
   role::{CompiledRoleMask, NodeRole, ResolvedRoles, validate_node_roles},
+  server::{
+    ListenerHandle,
+    node_witness::{
+      WitnessBootOpts, WitnessRelayMesh, boot_node_witness_with_relay_and_cluster_identity,
+    },
+  },
 };
 use clap_args::clap::Command;
 use hio::{PlatDriver, current_net_core};
@@ -242,4 +249,26 @@ pub(super) fn mk_witness_cfg(dir: &Path, peer_base: SocketAddr) -> (DaemonCfg, R
   }
   let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[]).expect("roles");
   (cfg, roles)
+}
+
+pub(super) async fn boot_witness(
+  cfg: &DaemonCfg,
+  roles: ResolvedRoles,
+  stop: &Shutdown,
+  label: &str,
+) -> ListenerHandle {
+  boot_node_witness_with_relay_and_cluster_identity(
+    cfg,
+    roles,
+    WitnessBootOpts {
+      node_id: 1,
+      core_idx: 0,
+      relay: Some(WitnessRelayMesh::new(1)),
+      cluster_identity: None,
+    },
+    stop,
+  )
+  .await
+  .expect(label)
+  .expect(label)
 }

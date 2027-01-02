@@ -597,36 +597,27 @@ fn g12_uds_multi_endpoint_single_addr_compat_and_try_set_peer_endpoints() -> Tes
   let peers_abc = vec![(1, w1), (2, w2), (3, w3)];
   let admin1 = free_tcp_addr()?;
 
-  let n1 = NodeProc::spawn(mk_node_cfg(NodeCfgSpec {
-    id: 1,
-    dir: d1.path(),
-    peer_base: p1,
-    listen_li: vec![p1],
-    peers: peers_abc.clone(),
-    learner: false,
-    admin: Some(admin1),
-    with_kv: true,
-  })?)?;
-  let n2 = NodeProc::spawn(mk_node_cfg(NodeCfgSpec {
-    id: 2,
-    dir: d2.path(),
-    peer_base: p2,
-    listen_li: vec![p2],
-    peers: peers_abc.clone(),
-    learner: false,
-    admin: None,
-    with_kv: false,
-  })?)?;
-  let n3 = NodeProc::spawn(mk_node_cfg(NodeCfgSpec {
-    id: 3,
-    dir: d3.path(),
-    peer_base: p3,
-    listen_li: vec![p3],
-    peers: peers_abc.clone(),
-    learner: false,
-    admin: None,
-    with_kv: false,
-  })?)?;
+  let [n1, n2, n3] = [
+    (1, &d1, p1, Some(admin1)),
+    (2, &d2, p2, None),
+    (3, &d3, p3, None),
+  ]
+  .map(|(id, dir, peer_base, admin)| {
+    NodeProc::spawn(
+      mk_node_cfg(NodeCfgSpec {
+        id,
+        dir: dir.path(),
+        peer_base,
+        listen_li: vec![peer_base],
+        peers: peers_abc.clone(),
+        learner: false,
+        admin,
+        with_kv: id == 1,
+      })
+      .expect("cfg"),
+    )
+    .expect("spawn")
+  });
   let mut n4 = NodeProc::spawn(mk_node_cfg(NodeCfgSpec {
     id: 4,
     dir: d4.path(),
@@ -640,10 +631,9 @@ fn g12_uds_multi_endpoint_single_addr_compat_and_try_set_peer_endpoints() -> Tes
 
   let sock1 = d1.path().join("admin.sock");
   let tok1 = send_uds_init(&sock1)?;
-  let _ = wait_uds_member(&sock1, &[1, 2, 3])?;
-  let _ = wait_uds_member(&d2.path().join("admin.sock"), &[1, 2, 3])?;
-  let _ = wait_uds_member(&d3.path().join("admin.sock"), &[1, 2, 3])?;
-  let _ = wait_uds_member(&d4.path().join("admin.sock"), &[1, 2, 3])?;
+  for d in [&d1, &d2, &d3, &d4] {
+    let _ = wait_uds_member(&d.path().join("admin.sock"), &[1, 2, 3])?;
+  }
 
   // Verify backward-compatible single `addr` HTTP add-candidate + UDS WitnessAddCandidate.
   let compat_http = format!("{{\"node_id\":4,\"addr\":\"{w4}\"}}");
@@ -716,19 +706,15 @@ fn g12_uds_multi_endpoint_single_addr_compat_and_try_set_peer_endpoints() -> Tes
   Runtime::new()?.block_on(Box::pin(async move {
     let stop = Shutdown::new();
     let relay = WitnessRelayMesh::new(1);
-    let handle = boot_node_witness_with_relay_and_cluster_identity(
-      &c_ctrl,
-      roles,
-      WitnessBootOpts {
-        node_id: 1,
-        core_idx: 0,
-        relay: Some(relay.clone()),
-        cluster_identity: None,
-      },
-      &stop,
-    )
-    .await?
-    .ok_or("missing witness handle")?;
+    let opts = WitnessBootOpts {
+      node_id: 1,
+      core_idx: 0,
+      relay: Some(relay.clone()),
+      cluster_identity: None,
+    };
+    let handle = boot_node_witness_with_relay_and_cluster_identity(&c_ctrl, roles, opts, &stop)
+      .await?
+      .ok_or("missing witness handle")?;
 
     macro_rules! ctrl_call {
       ($build:expr) => {{

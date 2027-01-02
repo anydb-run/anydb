@@ -38,6 +38,28 @@ use anydb_srv::{
     },
   },
 };
+
+async fn boot_witness(
+  cfg: &DaemonCfg,
+  roles: ResolvedRoles,
+  relay: WitnessRelayMesh,
+  stop: &Shutdown,
+) -> anydb_srv::server::ListenerHandle {
+  boot_node_witness_with_relay_and_cluster_identity(
+    cfg,
+    roles,
+    WitnessBootOpts {
+      node_id: 1,
+      core_idx: 0,
+      relay: Some(relay),
+      cluster_identity: None,
+    },
+    stop,
+  )
+  .await
+  .expect("boot witness")
+  .expect("handle")
+}
 use clap_args::clap::Command;
 use hio::{Runtime, current_net_core, spawn_local, time::sleep};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint};
@@ -216,20 +238,7 @@ async fn assert_bad_snapshot_fences_node(tag: &str, topo_bytes: Vec<u8>) {
 
   let stop = Shutdown::new();
   let relay = WitnessRelayMesh::new(1);
-  let handle = boot_node_witness_with_relay_and_cluster_identity(
-    &cfg,
-    roles,
-    WitnessBootOpts {
-      node_id: 1,
-      core_idx: 0,
-      relay: Some(relay),
-      cluster_identity: None,
-    },
-    &stop,
-  )
-  .await
-  .expect("boot witness")
-  .expect("handle");
+  let handle = boot_witness(&cfg, roles, relay, &stop).await;
 
   let cli_ep = PlainEndpoint::bind(
     current_net_core(),
@@ -361,20 +370,7 @@ fn df1_41_corrupt_topo_log_wakes_waiters_and_clears_pending_immediately() {
     );
     let stop = Shutdown::new();
     let relay = WitnessRelayMesh::new(1);
-    let handle = boot_node_witness_with_relay_and_cluster_identity(
-      &cfg,
-      roles,
-      WitnessBootOpts {
-        node_id: 1,
-        core_idx: 0,
-        relay: Some(relay),
-        cluster_identity: None,
-      },
-      &stop,
-    )
-    .await
-    .expect("boot witness")
-    .expect("handle");
+    let handle = boot_witness(&cfg, roles, relay, &stop).await;
 
     let cli_ep = PlainEndpoint::bind(
       current_net_core(),
@@ -676,20 +672,7 @@ fn df1_43_svc_topo_icode_default_compat_and_heartbeat_reject() {
     let (cfg, roles) = witness_cfg(&dir, w_base, Vec::new());
     let stop = Shutdown::new();
     let relay = WitnessRelayMesh::new(1);
-    let handle = boot_node_witness_with_relay_and_cluster_identity(
-      &cfg,
-      roles,
-      WitnessBootOpts {
-        node_id: 1,
-        core_idx: 0,
-        relay: Some(relay),
-        cluster_identity: None,
-      },
-      &stop,
-    )
-    .await
-    .expect("boot witness")
-    .expect("handle");
+    let handle = boot_witness(&cfg, roles, relay, &stop).await;
 
     let cli_ep = PlainEndpoint::bind(
       current_net_core(),
