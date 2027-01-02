@@ -4,8 +4,8 @@
 use core::error::Error;
 
 use anydb_kv_format::{
-  FILTER_HEADER_LEN, FilterKeyDomain, FilterPolicy, FormatErr, SstFilter, SstFilterBuilder,
-  SstFilterRef, crc32c,
+  FILTER_HEADER_LEN, FilterKeyDomain, FilterKind, FilterPolicy, FormatErr, SstFilter,
+  SstFilterBuilder, SstFilterRef, build_chunk_filter_kind, crc32c,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -234,15 +234,25 @@ fn full_key_still_prunes_an_interior_gap_using_the_digest() -> TestResult {
 
 #[test]
 fn omit_policy_keeps_small_chunks_empty_without_bloom_overhead() -> TestResult {
+  assert_eq!(
+    build_chunk_filter_kind(FilterPolicy::Omit, &[1, 2])?,
+    FilterKind::Empty
+  );
+  let large_hashes: Vec<u64> = (1_u64..=64).collect();
+  assert_eq!(
+    build_chunk_filter_kind(FilterPolicy::Omit, &large_hashes)?,
+    FilterKind::Empty
+  );
+
   let mut builder = SstFilterBuilder::new(FilterPolicy::Omit)?;
   builder.push_key(b"k1")?;
   builder.push_key(b"k2")?;
   let built = builder.finish()?;
   assert!(built.is_omitted());
-  assert!(built.may_have_key(b"nonexistent"));
+  assert!(built.may_contain(b"nonexistent"));
   let raw = built.encode()?;
   let view = SstFilterRef::decode(&raw)?;
   assert!(view.is_omitted());
-  assert!(view.may_have_key(b"nonexistent"));
+  assert!(view.may_contain(b"nonexistent"));
   Ok(())
 }

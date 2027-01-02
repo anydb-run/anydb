@@ -3,7 +3,9 @@
 use alloc::{vec, vec::Vec};
 use core::mem::size_of;
 
-use crate::simd::{EMPTY_CTRL, match_empty};
+use fearless_simd::{Simd, dispatch};
+
+use crate::simd::{EMPTY_CTRL, match_empty_with, simd_level};
 
 /// Number of control/data slots per SwissTable SIMD group.
 pub(crate) const GROUP_WIDTH: usize = 16;
@@ -42,12 +44,27 @@ pub(crate) fn estimate_bytes<S>(hint: usize, extra_bytes: usize) -> usize {
 }
 
 /// Doubles the group backing array and re-inserts all occupied slots via SIMD probing.
-pub(crate) fn rehash_groups<S: Copy>(
+pub(crate) fn rehash_groups<T: Copy>(
   ctrl_li: &mut Vec<[u8; GROUP_WIDTH]>,
-  slot_li: &mut Vec<S>,
+  slot_li: &mut Vec<T>,
   group_mask: &mut usize,
-  empty_slot: S,
-  slot_hash: impl Fn(&S) -> u64,
+  empty_slot: T,
+  slot_hash: impl Fn(&T) -> u64,
+) -> usize {
+  let level = simd_level();
+  dispatch!(
+    level,
+    simd => rehash_groups_with(simd, ctrl_li, slot_li, group_mask, empty_slot, slot_hash)
+  )
+}
+
+fn rehash_groups_with<S: Simd, T: Copy>(
+  simd: S,
+  ctrl_li: &mut Vec<[u8; GROUP_WIDTH]>,
+  slot_li: &mut Vec<T>,
+  group_mask: &mut usize,
+  empty_slot: T,
+  slot_hash: impl Fn(&T) -> u64,
 ) -> usize {
   let cur_groups = group_mask.saturating_add(1);
   let new_groups = cur_groups.saturating_mul(2).clamp(1, MAX_GROUPS);
@@ -66,7 +83,7 @@ pub(crate) fn rehash_groups<S: Copy>(
       let mut g = (slot_hash(&slot) as usize) & new_mask;
       loop {
         let base = g * GROUP_WIDTH;
-        let empty_mask = match_empty(&new_ctrl[g]);
+        let empty_mask = match_empty_with(simd, &new_ctrl[g]);
         if empty_mask != 0 {
           let lane = empty_mask.trailing_zeros() as usize;
           new_ctrl[g][lane] = ctrl;

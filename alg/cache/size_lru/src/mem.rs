@@ -152,10 +152,10 @@ impl<P: MemProbe> AdaptiveBudget<P> {
   pub fn new(probe: P, cfg: AdaptiveCfg) -> Self {
     let min_b = cfg.min_bytes.max(1);
     let max_b = cfg.max_bytes.max(min_b);
-    let ratio = if cfg.ratio.is_finite() {
-      cfg.ratio.clamp(0.0, 1.0)
-    } else {
+    let ratio = if cfg.ratio.is_nan() {
       0.0
+    } else {
+      cfg.ratio.clamp(0.0, 1.0)
     };
     let cfg = AdaptiveCfg {
       ratio,

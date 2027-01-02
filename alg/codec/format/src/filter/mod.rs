@@ -495,33 +495,45 @@ fn build_chunk_filter(
   scratch: &mut Scratch,
   sorted_hashes: &[u64],
 ) -> FormatResult<FilterInner> {
-  if sorted_hashes.is_empty() || matches!(policy, FilterPolicy::Omit) {
+  if sorted_hashes.is_empty() {
     return Ok(FilterInner::Empty);
-  }
-  let bloom_bits = match policy {
-    FilterPolicy::FastLocalBloom { bits_per_key }
-    | FilterPolicy::Bf8 {
-      fallback_bits_per_key: bits_per_key,
-    } => bits_per_key,
-    FilterPolicy::Omit | FilterPolicy::Ribbon { .. } => DEFAULT_BITS_PER_KEY,
-  };
-  if sorted_hashes.len() < SMALL_FILTER_KEY_LIMIT {
-    return build_bloom(sorted_hashes, bloom_bits, "bloom build failed");
   }
   match policy {
     FilterPolicy::Omit => Ok(FilterInner::Empty),
     FilterPolicy::FastLocalBloom { bits_per_key } => {
       build_bloom(sorted_hashes, bits_per_key, "bloom build failed")
     }
-    FilterPolicy::Bf8 { .. } => Bf8::from_sorted_hashes_with(scratch, sorted_hashes)
-      .map(FilterInner::Bf8)
-      .or_else(|_| build_bloom(sorted_hashes, bloom_bits, "bloom fallback failed")),
+    FilterPolicy::Bf8 {
+      fallback_bits_per_key: bits_per_key,
+    } => {
+      if sorted_hashes.len() < SMALL_FILTER_KEY_LIMIT {
+        build_bloom(sorted_hashes, bits_per_key, "bloom build failed")
+      } else {
+        Bf8::from_sorted_hashes_with(scratch, sorted_hashes)
+          .map(FilterInner::Bf8)
+          .or_else(|_| build_bloom(sorted_hashes, bits_per_key, "bloom fallback failed"))
+      }
+    }
     FilterPolicy::Ribbon { result_bits } => {
-      Ribbon::try_from_hashes_with(scratch, sorted_hashes, result_bits)
-        .map(FilterInner::Ribbon)
-        .or_else(|_| build_bloom(sorted_hashes, bloom_bits, "bloom fallback failed"))
+      if sorted_hashes.len() < SMALL_FILTER_KEY_LIMIT {
+        build_bloom(sorted_hashes, DEFAULT_BITS_PER_KEY, "bloom build failed")
+      } else {
+        Ribbon::try_from_hashes_with(scratch, sorted_hashes, result_bits)
+          .map(FilterInner::Ribbon)
+          .or_else(|_| build_bloom(sorted_hashes, DEFAULT_BITS_PER_KEY, "bloom fallback failed"))
+      }
     }
   }
+}
+
+/// Builds a chunk filter for `policy` and returns its resulting [`FilterKind`].
+#[doc(hidden)]
+pub fn build_chunk_filter_kind(
+  policy: FilterPolicy,
+  sorted_hashes: &[u64],
+) -> FormatResult<FilterKind> {
+  let mut scratch = Scratch::new();
+  Ok(build_chunk_filter(policy, &mut scratch, sorted_hashes)?.kind())
 }
 
 /// Owned static SST filter supporting chunked point lookups and optional range digests.

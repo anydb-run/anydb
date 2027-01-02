@@ -239,9 +239,9 @@ pub(crate) fn dot3_impl<S: Simd, const XOR: bool, const ADD: bool>(
   let [a, b, c] = term.map(|(_, s)| s.as_chunks::<32>().0);
   let (chunk, tail) = dst.as_chunks_mut::<32>();
   for (((out, a), b), c) in chunk.iter_mut().zip(a).zip(b).zip(c) {
-    let v = eval_term::<_, XOR>(simd, lut.map(|l| l[0]), mask, a)
-      ^ eval_term::<_, XOR>(simd, lut.map(|l| l[1]), mask, b)
-      ^ eval_term::<_, XOR>(simd, lut.map(|l| l[2]), mask, c);
+    let v = eval_term(simd, lut.map(|l| l[0]), mask, a)
+      ^ eval_term(simd, lut.map(|l| l[1]), mask, b)
+      ^ eval_term(simd, lut.map(|l| l[2]), mask, c);
     let result = if ADD {
       v ^ u8x32::load_array_ref(simd, out)
     } else {
@@ -270,10 +270,10 @@ pub(crate) fn dot4_impl<S: Simd, const XOR: bool, const ADD: bool>(
   let [a, b, c, d] = term.map(|(_, s)| s.as_chunks::<32>().0);
   let (chunk, tail) = dst.as_chunks_mut::<32>();
   for ((((out, a), b), c), d) in chunk.iter_mut().zip(a).zip(b).zip(c).zip(d) {
-    let v = eval_term::<_, XOR>(simd, lut.map(|l| l[0]), mask, a)
-      ^ eval_term::<_, XOR>(simd, lut.map(|l| l[1]), mask, b)
-      ^ eval_term::<_, XOR>(simd, lut.map(|l| l[2]), mask, c)
-      ^ eval_term::<_, XOR>(simd, lut.map(|l| l[3]), mask, d);
+    let v = eval_term(simd, lut.map(|l| l[0]), mask, a)
+      ^ eval_term(simd, lut.map(|l| l[1]), mask, b)
+      ^ eval_term(simd, lut.map(|l| l[2]), mask, c)
+      ^ eval_term(simd, lut.map(|l| l[3]), mask, d);
     let result = if ADD {
       v ^ u8x32::load_array_ref(simd, out)
     } else {

@@ -178,32 +178,69 @@ fn numeric_int_pow(base: &SqlDecimal, exp: i64) -> Result<SqlDecimal> {
   Ok(acc)
 }
 
+fn is_integral_decimal(exp: &SqlDecimal) -> bool {
+  exp.is_finite() && &exp.round(0) == exp
+}
+
+fn is_odd_integral_decimal(exp: &SqlDecimal) -> bool {
+  let two = SqlDecimal::small(2, 0);
+  is_integral_decimal(exp) && exp.rem_ref(&two).is_some_and(|rem| !rem.is_zero())
+}
+
 fn numeric_pow(base: &SqlDecimal, exp: &SqlDecimal) -> Result<SqlDecimal> {
   let one = SqlDecimal::small(1, 0);
   let zero = SqlDecimal::small(0, 0);
-  if exp.is_zero() || base == &one {
-    return Ok(one);
-  }
-  if base.is_nan() || exp.is_nan() {
+  let neg_one = SqlDecimal::small(-1, 0);
+
+  // Follow PostgreSQL `numeric_power`: NaN^0 = 1 and 1^NaN = 1, all other NaN cases yield NaN.
+  if base.is_nan() {
+    if exp.is_finite() && exp.is_zero() {
+      return Ok(one);
+    }
     return Ok(SqlDecimal::NaN);
   }
+  if exp.is_nan() {
+    if base.is_finite() && base == &one {
+      return Ok(one);
+    }
+    return Ok(SqlDecimal::NaN);
+  }
+
+  // Error checks run before infinity rules: 0^(-y) (including 0^(-Inf)) and
+  // negative_base^(non_integer) (including +/-Inf or non-integral exponents) are errors.
+  if base.is_zero() && exp.is_negative() {
+    return Err(Error::NumericInvalid(
+      "zero raised to a negative power is undefined",
+    ));
+  }
+  let exp_integral = is_integral_decimal(exp);
+  if base.is_negative() && !exp_integral {
+    return Err(Error::NumericInvalid(
+      "cannot raise a negative number to a non-integer power",
+    ));
+  }
+
+  // Special-value rules after error checks.
+  if base == &one || exp.is_zero() {
+    return Ok(one);
+  }
+  if base.is_zero() {
+    return Ok(zero);
+  }
   if exp.is_infinite() {
-    return Ok(match base.abs_val().cmp(&one) {
-      Ordering::Equal => SqlDecimal::NaN,
-      Ordering::Greater => {
-        if exp.is_negative() {
-          zero
-        } else {
-          SqlDecimal::Infinity
-        }
+    let abs_gt_one = if base.is_infinite() {
+      true
+    } else {
+      match base.abs_val().cmp(&one) {
+        Ordering::Greater => true,
+        Ordering::Equal => return Ok(one),
+        Ordering::Less => false,
       }
-      Ordering::Less => {
-        if exp.is_negative() {
-          SqlDecimal::Infinity
-        } else {
-          zero
-        }
-      }
+    };
+    return Ok(if abs_gt_one != exp.is_negative() {
+      SqlDecimal::Infinity
+    } else {
+      zero
     });
   }
   if base.is_infinite() {
@@ -217,28 +254,24 @@ fn numeric_pow(base: &SqlDecimal, exp: &SqlDecimal) -> Result<SqlDecimal> {
     if exp.is_negative() {
       return Ok(zero);
     }
-    return Ok(match exact_int_exponent(exp) {
-      Some(k) if k & 1 != 0 => SqlDecimal::NegInfinity,
-      _ => SqlDecimal::Infinity,
+    return Ok(if is_odd_integral_decimal(exp) {
+      SqlDecimal::NegInfinity
+    } else {
+      SqlDecimal::Infinity
     });
   }
-  if base.is_zero() {
-    if exp.is_negative() {
-      return Err(Error::NumericInvalid(
-        "zero raised to a negative power is undefined",
-      ));
-    }
-    return Ok(zero);
-  }
-  let int_exp = exact_int_exponent(exp);
-  if base.is_negative() && int_exp.is_none() {
-    return Err(Error::NumericInvalid(
-      "cannot raise a negative number to a non-integer power",
-    ));
-  }
-  if let Some(k) = int_exp {
+
+  if let Some(k) = exact_int_exponent(exp) {
     return numeric_int_pow(base, k);
   }
+  if exp_integral && base == &neg_one {
+    return Ok(if is_odd_integral_decimal(exp) {
+      neg_one
+    } else {
+      one
+    });
+  }
+
   let base_f = base
     .to_f64_lossy()
     .ok_or(Error::NumericInvalid("invalid numeric base"))?;

@@ -130,7 +130,7 @@ fn numeric_power_supports_exact_integers_real_exponents_and_errors() -> Result<(
     OwnedDatum::Float8(8.0)
   );
 
-  // Special values and domain errors.
+  // Special values and domain errors (PostgreSQL `numeric_power` parity).
   assert_eq!(
     eval_func(
       FuncId::NumericPower,
@@ -138,20 +138,51 @@ fn numeric_power_supports_exact_integers_real_exponents_and_errors() -> Result<(
     )?,
     OwnedDatum::Numeric(dec("1"))
   );
-  assert!(matches!(
+  assert_eq!(
     eval_func(
       FuncId::NumericPower,
-      &[Datum::Numeric(&d0), Datum::Numeric(&d_neg1)],
-    ),
-    Err(Error::NumericInvalid(_))
-  ));
-  assert!(matches!(
+      &[Datum::Numeric(&dec("1")), Datum::Numeric(&SqlDecimal::NaN)],
+    )?,
+    OwnedDatum::Numeric(dec("1"))
+  );
+  assert_eq!(
     eval_func(
       FuncId::NumericPower,
-      &[Datum::Numeric(&d_neg2), Datum::Numeric(&d_half)],
-    ),
-    Err(Error::NumericInvalid(_))
-  ));
+      &[
+        Datum::Numeric(&SqlDecimal::NegInfinity),
+        Datum::Numeric(&d3),
+      ],
+    )?,
+    OwnedDatum::Numeric(SqlDecimal::NegInfinity)
+  );
+  assert_eq!(
+    eval_func(
+      FuncId::NumericPower,
+      &[
+        Datum::Numeric(&SqlDecimal::NegInfinity),
+        Datum::Numeric(&d_neg2),
+      ],
+    )?,
+    OwnedDatum::Numeric(d0)
+  );
+  for (bad_base, bad_exp) in [
+    (d0.clone(), d_neg1),
+    (d0.clone(), SqlDecimal::NegInfinity),
+    (d_neg2.clone(), d_half.clone()),
+    (d_neg2, SqlDecimal::Infinity),
+    (dec("-0.5"), SqlDecimal::Infinity),
+    (dec("-1"), SqlDecimal::Infinity),
+    (SqlDecimal::NegInfinity, d_half.clone()),
+    (SqlDecimal::NegInfinity, dec("-0.5")),
+  ] {
+    assert!(matches!(
+      eval_func(
+        FuncId::NumericPower,
+        &[Datum::Numeric(&bad_base), Datum::Numeric(&bad_exp)],
+      ),
+      Err(Error::NumericInvalid(_))
+    ));
+  }
   Ok(())
 }
 
