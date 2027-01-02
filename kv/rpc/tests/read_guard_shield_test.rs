@@ -208,11 +208,11 @@ async fn setup_multipath_rig(tag: &str) -> TestResult<TestRig> {
       inner,
     })
   };
-  let mgr1 = make_shard_mgr(&dir.0, 1, obj.clone(), Rc::clone(&now)).await;
-  let mgr2 = make_shard_mgr(&dir.0, 2, obj.clone(), Rc::clone(&now)).await;
+  let mgr1 = Box::pin(make_shard_mgr(&dir.0, 1, obj.clone(), Rc::clone(&now))).await;
+  let mgr2 = Box::pin(make_shard_mgr(&dir.0, 2, obj.clone(), Rc::clone(&now))).await;
   let mut lc2: LeaseCli = ShardLeaseClient::new(Rc::clone(&mgr2), drv(2)?);
-  let grant2 = lc2.acquire(SHARD).await?;
-  install_test_roster(&mgr2, SHARD, grant2.epoch, &[1, 2]).await;
+  let grant2 = Box::pin(lc2.acquire(SHARD)).await?;
+  Box::pin(install_test_roster(&mgr2, SHARD, grant2.epoch, &[1, 2])).await;
 
   let bind = |id| {
     PlainEndpoint::bind(
@@ -253,12 +253,12 @@ async fn setup_multipath_rig(tag: &str) -> TestResult<TestRig> {
   let srv_a = KvRpcServer::new(ep_a, store2.clone());
   let srv_b = KvRpcServer::new(ep_b, store2);
   let srv_tasks = vec![
-    spawn_local(async move {
-      let _ = srv_a.serve().await;
-    }),
-    spawn_local(async move {
-      let _ = srv_b.serve().await;
-    }),
+    spawn_local(Box::pin(async move {
+      let _ = Box::pin(srv_a.serve()).await;
+    })),
+    spawn_local(Box::pin(async move {
+      let _ = Box::pin(srv_b.serve()).await;
+    })),
   ];
 
   let store1 = ShardKvStore::with_clock(Rc::clone(&mgr1), Rc::clone(&clock), Rc::clone(&now));
@@ -269,8 +269,8 @@ async fn setup_multipath_rig(tag: &str) -> TestResult<TestRig> {
     1,
   );
   let cli_ep = bind(21)?;
-  let conn_a = cli_ep.connect(addr_a).await?;
-  let conn_b = cli_ep.connect(addr_b).await?;
+  let conn_a = Box::pin(cli_ep.connect(addr_a)).await?;
+  let conn_b = Box::pin(cli_ep.connect(addr_b)).await?;
   let meta_a = PathMeta::new(addr_a)
     .with_planes(RpcPlaneMask::DATA)
     .with_nic_group(0)
@@ -282,8 +282,11 @@ async fn setup_multipath_rig(tag: &str) -> TestResult<TestRig> {
   let _ = client.add_peer_paths(NodeId(2), [(meta_a, conn_a), (meta_b, conn_b)]);
 
   // Warm RTT telemetry so multipath `LowestRtt` paths satisfy `min_rtt_us <= 25_000`.
-  client.put(b"k".to_vec(), b"v1".to_vec(), now.get()).await?;
-  assert_eq!(client.get(b"k", now.get()).await?, Some(b"v1".to_vec()));
+  Box::pin(client.put(b"k".to_vec(), b"v1".to_vec(), now.get())).await?;
+  assert_eq!(
+    Box::pin(client.get(b"k", now.get())).await?,
+    Some(b"v1".to_vec())
+  );
 
   Ok(TestRig {
     _dir: dir,
@@ -299,40 +302,39 @@ async fn setup_multipath_rig(tag: &str) -> TestResult<TestRig> {
 
 #[hio::test]
 async fn multipath_reader_register_and_leased_get_skip_fast_failover_probe() -> TestResult {
-  let rig = setup_multipath_rig("mp-guard-skip").await?;
+  Box::pin(run_multipath_reader_register_and_leased_get_skip_fast_failover_probe()).await
+}
+
+async fn run_multipath_reader_register_and_leased_get_skip_fast_failover_probe() -> TestResult {
+  let rig = Box::pin(setup_multipath_rig("mp-guard-skip")).await?;
   let snap_ts = rig.clock.now()?;
   rig.now.set(rig.now.get() + 20);
-  rig
-    .client
-    .put(b"k".to_vec(), b"v2".to_vec(), rig.now.get())
-    .await?;
+  Box::pin(rig.client.put(b"k".to_vec(), b"v2".to_vec(), rig.now.get())).await?;
 
   // Exceed the 55..180ms fast-failover probe window while remaining below the 2s call budget.
   rig.obj.gate.delay.set(Duration::from_millis(220));
   let target = rig.client.route_shard(SHARD, rig.now.get())?;
   let budget = CallBudget::from_timeout(Duration::from_secs(2));
-  let lease = rig
-    .client
-    .reader_register_shard_with_budget(
-      target,
-      KvReaderRegReq {
-        wire_ver: KV_WIRE_VERSION,
-        shard_id: SHARD.0,
-        epoch: Some(rig.grant2.epoch.0),
-        reader_id: 101,
-        member: KvCoverageMember {
-          node_id: 1,
-          core_id: 0,
-          keyspace_id: 0,
-        },
-        read_ms: snap_ts.physical_ms,
-        read_log: snap_ts.logical,
-        ttl_ms: READER_TTL_MS,
+  let lease = Box::pin(rig.client.reader_register_shard_with_budget(
+    target,
+    KvReaderRegReq {
+      wire_ver: KV_WIRE_VERSION,
+      shard_id: SHARD.0,
+      epoch: Some(rig.grant2.epoch.0),
+      reader_id: 101,
+      member: KvCoverageMember {
+        node_id: 1,
+        core_id: 0,
+        keyspace_id: 0,
       },
-      budget,
-      rig.now.get(),
-    )
-    .await?;
+      read_ms: snap_ts.physical_ms,
+      read_log: snap_ts.logical,
+      ttl_ms: READER_TTL_MS,
+    },
+    budget,
+    rig.now.get(),
+  ))
+  .await?;
 
   assert_eq!(rig.obj.gate.ceiling_puts.get(), 1);
   assert_eq!(
@@ -342,55 +344,49 @@ async fn multipath_reader_register_and_leased_get_skip_fast_failover_probe() -> 
 
   // Also test `M_TXN_GET_LEASED` and `M_TXN_BATCH_GET_LEASED` when they advance the ceiling.
   let next_ts = HlcTs::new(snap_ts.physical_ms + 25, 0);
-  let lease2 = rig
-    .client
-    .reader_register_shard_with_budget(
-      target,
-      KvReaderRegReq {
-        wire_ver: KV_WIRE_VERSION,
-        shard_id: SHARD.0,
-        epoch: Some(rig.grant2.epoch.0),
-        reader_id: 102,
-        member: KvCoverageMember {
-          node_id: 1,
-          core_id: 0,
-          keyspace_id: 0,
-        },
-        read_ms: next_ts.physical_ms,
-        read_log: next_ts.logical,
-        ttl_ms: READER_TTL_MS,
+  let lease2 = Box::pin(rig.client.reader_register_shard_with_budget(
+    target,
+    KvReaderRegReq {
+      wire_ver: KV_WIRE_VERSION,
+      shard_id: SHARD.0,
+      epoch: Some(rig.grant2.epoch.0),
+      reader_id: 102,
+      member: KvCoverageMember {
+        node_id: 1,
+        core_id: 0,
+        keyspace_id: 0,
       },
-      budget,
-      rig.now.get(),
-    )
-    .await?;
-  let got = rig
-    .client
-    .txn_get_leased_with_budget(
-      target,
-      KvTxnGetLeasedReq {
-        wire_ver: KV_WIRE_VERSION,
-        lease: lease2,
-        key: b"k".to_vec(),
-      },
-      budget,
-    )
-    .await?;
+      read_ms: next_ts.physical_ms,
+      read_log: next_ts.logical,
+      ttl_ms: READER_TTL_MS,
+    },
+    budget,
+    rig.now.get(),
+  ))
+  .await?;
+  let got = Box::pin(rig.client.txn_get_leased_with_budget(
+    target,
+    KvTxnGetLeasedReq {
+      wire_ver: KV_WIRE_VERSION,
+      lease: lease2,
+      key: b"k".to_vec(),
+    },
+    budget,
+  ))
+  .await?;
   assert!(got.found);
   assert_eq!(got.val, b"v2");
 
-  let batch = rig
-    .client
-    .txn_batch_get_leased_with_budget(
-      target,
-      KvTxnBatchGetLeasedReq {
-        wire_ver: KV_WIRE_VERSION,
-        lease,
-        key_li: vec![b"k".to_vec()],
-      },
-      budget,
-    )
-    .await?;
+  let batch = Box::pin(rig.client.txn_batch_get_leased_with_budget(
+    target,
+    KvTxnBatchGetLeasedReq {
+      wire_ver: KV_WIRE_VERSION,
+      lease,
+      key_li: vec![b"k".to_vec()],
+    },
+    budget,
+  ))
+  .await?;
   assert_eq!(batch.item_li.len(), 1);
   assert_eq!(batch.item_li[0].val, b"v1");
   assert_eq!(
@@ -402,13 +398,14 @@ async fn multipath_reader_register_and_leased_get_skip_fast_failover_probe() -> 
 
 #[hio::test]
 async fn rpc_timeout_during_reserve_read_does_not_poison_read_guard() -> TestResult {
-  let rig = setup_multipath_rig("shield-guard").await?;
+  Box::pin(run_rpc_timeout_during_reserve_read_does_not_poison_read_guard()).await
+}
+
+async fn run_rpc_timeout_during_reserve_read_does_not_poison_read_guard() -> TestResult {
+  let rig = Box::pin(setup_multipath_rig("shield-guard")).await?;
   let snap_ts = rig.clock.now()?;
   rig.now.set(rig.now.get() + 20);
-  rig
-    .client
-    .put(b"k".to_vec(), b"v2".to_vec(), rig.now.get())
-    .await?;
+  Box::pin(rig.client.put(b"k".to_vec(), b"v2".to_vec(), rig.now.get())).await?;
 
   rig.obj.gate.pause_next_ceiling.set(true);
   let target = rig.client.route_shard(SHARD, rig.now.get())?;
@@ -420,28 +417,26 @@ async fn rpc_timeout_during_reserve_read_does_not_poison_read_guard() -> TestRes
     obj_wait.release_ceiling();
   });
 
-  let timed_out = rig
-    .client
-    .reader_register_shard_with_budget(
-      target,
-      KvReaderRegReq {
-        wire_ver: KV_WIRE_VERSION,
-        shard_id: SHARD.0,
-        epoch: Some(rig.grant2.epoch.0),
-        reader_id: 201,
-        member: KvCoverageMember {
-          node_id: 1,
-          core_id: 0,
-          keyspace_id: 0,
-        },
-        read_ms: snap_ts.physical_ms,
-        read_log: snap_ts.logical,
-        ttl_ms: READER_TTL_MS,
+  let timed_out = Box::pin(rig.client.reader_register_shard_with_budget(
+    target,
+    KvReaderRegReq {
+      wire_ver: KV_WIRE_VERSION,
+      shard_id: SHARD.0,
+      epoch: Some(rig.grant2.epoch.0),
+      reader_id: 201,
+      member: KvCoverageMember {
+        node_id: 1,
+        core_id: 0,
+        keyspace_id: 0,
       },
-      short_budget,
-      rig.now.get(),
-    )
-    .await;
+      read_ms: snap_ts.physical_ms,
+      read_log: snap_ts.logical,
+      ttl_ms: READER_TTL_MS,
+    },
+    short_budget,
+    rig.now.get(),
+  ))
+  .await;
   assert_eq!(timed_out, Err(KvRpcErr::Timeout));
   releaser.await?;
 
@@ -459,40 +454,36 @@ async fn rpc_timeout_during_reserve_read_does_not_poison_read_guard() -> TestRes
 
   // Subsequent registration and leased read succeed without epoch poisoning.
   let normal_budget = CallBudget::from_timeout(Duration::from_secs(2));
-  let lease = rig
-    .client
-    .reader_register_shard_with_budget(
-      target,
-      KvReaderRegReq {
-        wire_ver: KV_WIRE_VERSION,
-        shard_id: SHARD.0,
-        epoch: Some(rig.grant2.epoch.0),
-        reader_id: 202,
-        member: KvCoverageMember {
-          node_id: 1,
-          core_id: 0,
-          keyspace_id: 0,
-        },
-        read_ms: snap_ts.physical_ms,
-        read_log: snap_ts.logical,
-        ttl_ms: READER_TTL_MS,
+  let lease = Box::pin(rig.client.reader_register_shard_with_budget(
+    target,
+    KvReaderRegReq {
+      wire_ver: KV_WIRE_VERSION,
+      shard_id: SHARD.0,
+      epoch: Some(rig.grant2.epoch.0),
+      reader_id: 202,
+      member: KvCoverageMember {
+        node_id: 1,
+        core_id: 0,
+        keyspace_id: 0,
       },
-      normal_budget,
-      rig.now.get(),
-    )
-    .await?;
-  let got = rig
-    .client
-    .txn_get_leased_with_budget(
-      target,
-      KvTxnGetLeasedReq {
-        wire_ver: KV_WIRE_VERSION,
-        lease,
-        key: b"k".to_vec(),
-      },
-      normal_budget,
-    )
-    .await?;
+      read_ms: snap_ts.physical_ms,
+      read_log: snap_ts.logical,
+      ttl_ms: READER_TTL_MS,
+    },
+    normal_budget,
+    rig.now.get(),
+  ))
+  .await?;
+  let got = Box::pin(rig.client.txn_get_leased_with_budget(
+    target,
+    KvTxnGetLeasedReq {
+      wire_ver: KV_WIRE_VERSION,
+      lease,
+      key: b"k".to_vec(),
+    },
+    normal_budget,
+  ))
+  .await?;
   assert!(got.found);
   assert_eq!(got.val, b"v1");
   Ok(())
