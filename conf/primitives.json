@@ -4164,7 +4164,7 @@
       "src_lines": 6263,
       "is_micro_crate": false,
       "prod_callers_count": 39,
-      "dev_callers_count": 5,
+      "dev_callers_count": 6,
       "forbidden_alternatives": [
         "bytes::Bytes/BytesMut where IoBuf/AlignedBuf/Slice applies"
       ]
@@ -5758,7 +5758,7 @@
       "src_lines": 2109,
       "is_micro_crate": false,
       "prod_callers_count": 22,
-      "dev_callers_count": 5,
+      "dev_callers_count": 6,
       "forbidden_alternatives": []
     },
     "hio/net/tcp": {
@@ -6166,7 +6166,7 @@
       "src_lines": 3059,
       "is_micro_crate": false,
       "prod_callers_count": 9,
-      "dev_callers_count": 2,
+      "dev_callers_count": 3,
       "forbidden_alternatives": []
     },
     "hio/tls/cert_trait": {
