@@ -30,11 +30,9 @@ use hlc_clock::HlcTs;
   feature = "mail_send"
 ))]
 use {
-  anydb_cluster_route::ClusterRouter,
-  anydb_cluster_topo::TopoView,
+  anydb_cluster_route::RouteErr,
   anydb_spi_kv::KvErr,
   anydb_spi_obj::{ListPageReq, ObjStore},
-  anydb_spi_type::NodeId,
 };
 
 #[cfg(any(
@@ -66,7 +64,7 @@ use crate::{
 /// Guards `TenantPlane::is_bootstrap_completed` checks so probing an unowned, unpersisted
 /// shard returns `Ok(None)` instead of acquiring a lease during node startup (`IF146`).
 #[derive(Clone)]
-pub(in crate::server) struct PassiveBootstrapKv {
+pub struct PassiveBootstrapKv {
   inner: NodeKvBackend,
   #[cfg(any(
     feature = "role-obj",
@@ -87,11 +85,13 @@ pub(in crate::server) struct PassiveBootstrapKv {
     feature = "role-compact",
     feature = "mail_send"
   ))]
-  persisted_probe: Rc<Cell<Option<(u64, bool)>>>,
+  persisted_probe: Rc<Cell<Option<u64>>>,
 }
 
 impl PassiveBootstrapKv {
-  pub(in crate::server) fn new(
+  /// Wraps `inner` and an optional object store for passive startup bootstrap probes.
+  #[must_use]
+  pub fn new(
     inner: NodeKvBackend,
     #[cfg(any(
       feature = "role-obj",
@@ -143,34 +143,24 @@ impl PassiveBootstrapKv {
       let Some(ref obj) = self.obj else {
         return Ok(true);
       };
-      let (shard_opt, has_override) = probe_key_shard(&self.inner, key)?;
-      if has_override {
+      let Some(sid) = probe_key_shard(&self.inner, key)? else {
+        return Ok(true);
+      };
+      if self.persisted_probe.get() == Some(sid) {
         return Ok(true);
       }
-      if let Some(sid) = shard_opt {
-        if let Some((cached_sid, has_data)) = self.persisted_probe.get()
-          && cached_sid == sid
-        {
-          return Ok(has_data);
-        }
-        let prefix = format!("shard/{sid}/");
-        let page = obj
-          .list_page(&ListPageReq::prefix(&prefix, 1))
-          .await
-          .map_err(|err| {
-            KvErr::Unavailable(format!("probe bootstrap shard {sid} failed: {err}").into())
-          })?;
-        let has_data = !page.item_li.is_empty();
-        self.persisted_probe.set(Some((sid, has_data)));
-        return Ok(has_data);
-      }
+      let prefix = format!("shard/{sid}/");
       let page = obj
-        .list_page(&ListPageReq::prefix("shard/", 1))
+        .list_page(&ListPageReq::prefix(&prefix, 1))
         .await
         .map_err(|err| {
-          KvErr::Unavailable(format!("probe bootstrap shards failed: {err}").into())
+          KvErr::Unavailable(format!("probe bootstrap shard {sid} failed: {err}").into())
         })?;
-      Ok(!page.item_li.is_empty())
+      if page.item_li.is_empty() {
+        return Ok(false);
+      }
+      self.persisted_probe.set(Some(sid));
+      Ok(true)
     }
     #[cfg(not(any(
       feature = "role-obj",
@@ -314,18 +304,17 @@ impl KvStore for PassiveBootstrapKv {
   feature = "role-compact",
   feature = "mail_send"
 ))]
-fn probe_key_shard(backend: &NodeKvBackend, key: &[u8]) -> KvResult<(Option<u64>, bool)> {
-  let now_ms = backend.inner.now_ms.get();
+fn probe_key_shard(backend: &NodeKvBackend, key: &[u8]) -> KvResult<Option<u64>> {
+  let now_ms = backend.inner.refresh_now()?;
   match backend.inner.client.route_key(key, now_ms) {
-    Ok(target) => Ok((Some(target.shard.0), target.shard_epoch.is_some())),
-    Err(anydb_cluster_route::RouteErr::NotRoutable(_)) => Ok((None, true)),
-    Err(anydb_cluster_route::RouteErr::NoActiveNode) => {
-      let sc = backend.inner.client.shard_count();
-      let shard = ClusterRouter::new(NodeId(1), sc, TopoView::default())
-        .and_then(|router| router.shard_for_key(key))
-        .map_err(map_route_err)?;
-      Ok((Some(shard.0), false))
+    Ok(target) => {
+      if target.shard_epoch.is_some() {
+        Ok(None)
+      } else {
+        Ok(Some(target.shard.0))
+      }
     }
+    Err(RouteErr::NotRoutable(_)) => Ok(None),
     Err(err) => Err(map_route_err(err)),
   }
 }

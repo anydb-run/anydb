@@ -505,54 +505,65 @@ fn ml10_inbound_25_receive_and_loop_depth_exceeded_e2e() {
   let cfg = gateway_daemon_cfg(2, gw_dir.0.clone(), storage.peer_addr);
   let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[]).expect("roles");
   let domain_name = String::from("inbound25.ml10.example");
-  let root_base = storage.root_base.clone();
+  let seed_domain = domain_name.clone();
+  let seed_root_base = storage.root_base.clone();
 
-  let domain_id = Runtime::new()
-    .expect("seed runtime")
-    .block_on(Box::pin(async {
-      let stop = Shutdown::new();
-      let (obj_opt, mut obj_listeners) = boot_node_obj(&cfg, roles, 0, &stop)
-        .await
-        .expect("boot obj");
-      let (kv_opt, mut kv_listeners) = boot_node_kv_with_mesh(
-        &cfg,
-        roles,
-        NodeKvBootOpts {
-          node_id: 2,
-          core_idx: 0,
-          obj: obj_opt.clone(),
-          mesh: None,
-        },
-        &stop,
-      )
-      .await
-      .expect("boot kv");
-      let obj = obj_opt.expect("obj backend");
-      let kv = kv_opt.expect("kv backend");
-      let mail_plane = MailPlane::new(kv.clone(), obj).expect("mail plane");
-      let (_tid, domain_id) = onboard_domain_and_account(
-        kv,
-        &mail_plane,
-        OnboardDomainOpts {
-          tenant_name: Some("ml10_in25_org"),
-          domain_name: &domain_name,
-          local_part: "alice",
-          password: "inbound-pw",
-          root_base: &root_base,
-          with_dkim_dns: false,
-        },
-      )
-      .await
-      .expect("onboard inbound domain");
-      stop.trigger();
-      for handle in kv_listeners.drain(..) {
-        let _ = handle.await;
-      }
-      for handle in obj_listeners.drain(..) {
-        let _ = handle.await;
-      }
-      domain_id
-    }));
+  let domain_id = thread::Builder::new()
+    .name(String::from("ml10_in25_seed"))
+    .stack_size(16 * 1024 * 1024)
+    .spawn(move || {
+      Runtime::new()
+        .expect("seed runtime")
+        .block_on(Box::pin(async {
+          let stop = Shutdown::new();
+          let (obj_opt, mut obj_listeners) = Box::pin(boot_node_obj(&cfg, roles, 0, &stop))
+            .await
+            .expect("boot obj");
+          let (kv_opt, mut kv_listeners) = Box::pin(boot_node_kv_with_mesh(
+            &cfg,
+            roles,
+            NodeKvBootOpts {
+              node_id: 2,
+              core_idx: 0,
+              obj: obj_opt.clone(),
+              mesh: None,
+            },
+            &stop,
+          ))
+          .await
+          .expect("boot kv");
+          let obj = obj_opt.expect("obj backend");
+          let kv = kv_opt.expect("kv backend");
+          let mail_plane = MailPlane::new(kv.clone(), obj).expect("mail plane");
+          let (_tid, domain_id) = Box::pin(onboard_domain_and_account(
+            kv,
+            &mail_plane,
+            OnboardDomainOpts {
+              tenant_name: Some("ml10_in25_org"),
+              domain_name: &seed_domain,
+              local_part: "alice",
+              password: "inbound-pw",
+              root_base: &seed_root_base,
+              with_dkim_dns: false,
+            },
+          ))
+          .await
+          .expect("onboard inbound domain");
+          stop.trigger();
+          for handle in kv_listeners.drain(..) {
+            // reason: wait for gateway kv listener shutdown on test cleanup
+            let _ = handle.await;
+          }
+          for handle in obj_listeners.drain(..) {
+            // reason: wait for gateway obj listener shutdown on test cleanup
+            let _ = handle.await;
+          }
+          domain_id
+        }))
+    })
+    .expect("spawn in25 seed thread")
+    .join()
+    .expect("join in25 seed thread");
 
   // 1. Positive Inbound25 SMTP delivery lands in `anydb.mail_message`.
   let ok_reply = smtp_deliver_raw(

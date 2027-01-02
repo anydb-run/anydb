@@ -294,27 +294,24 @@ pub(super) async fn onboard_domain_and_account<B: KvStore + Clone, O: ObjStore>(
   } = opts;
   let now_ms = now_epoch_ms();
   let tenant_plane = TenantPlane::new(kv.clone()).map_err(err_str)?;
-  let _ = tenant_plane
-    .bootstrap_root(EngineMask::ALL)
+  // reason: root bootstrap result unused; only side effects are needed before tenant creation
+  let _ = Box::pin(tenant_plane.bootstrap_root(EngineMask::ALL))
     .await
     .map_err(err_str)?;
   let tid = if let Some(name) = tenant_name {
-    let meta = tenant_plane
-      .create_tenant(TenantId::ROOT, TenantId::ROOT, name, None)
+    let meta = Box::pin(tenant_plane.create_tenant(TenantId::ROOT, TenantId::ROOT, name, None))
       .await
       .map_err(err_str)?;
     TenantId::new(meta.tenant_id).ok_or_else(|| String::from("non-zero tenant_id"))?
   } else {
     TenantId::ROOT
   };
-  let pool_id = ensure_default_pool(mail_plane, now_ms).await?;
+  let pool_id = Box::pin(ensure_default_pool(mail_plane, now_ms)).await?;
 
-  let (domain, _) = mail_plane
-    .create_domain(tid, domain_name, 1, pool_id, now_ms)
+  let (domain, _) = Box::pin(mail_plane.create_domain(tid, domain_name, 1, pool_id, now_ms))
     .await
     .map_err(err_str)?;
-  mail_plane
-    .verify_domain(tid, domain.domain_id, now_ms)
+  Box::pin(mail_plane.verify_domain(tid, domain.domain_id, now_ms))
     .await
     .map_err(err_str)?;
 
@@ -388,18 +385,17 @@ pub(super) async fn onboard_domain_and_account<B: KvStore + Clone, O: ObjStore>(
     }
   }
 
-  let _acct = mail_plane
-    .create_account(&CreateAccountReq {
-      tenant_id: tid,
-      domain_id: domain.domain_id,
-      local_part,
-      password: password.as_bytes(),
-      principal_id: None,
-      storage_quota_byte: 0,
-      now_ms,
-    })
-    .await
-    .map_err(err_str)?;
+  let _acct = Box::pin(mail_plane.create_account(&CreateAccountReq {
+    tenant_id: tid,
+    domain_id: domain.domain_id,
+    local_part,
+    password: password.as_bytes(),
+    principal_id: None,
+    storage_quota_byte: 0,
+    now_ms,
+  }))
+  .await
+  .map_err(err_str)?;
 
   Ok((tid, domain.domain_id))
 }

@@ -685,7 +685,12 @@ mod kv_imp {
         feature = "role-compact",
         feature = "mail_send"
       )))]
-      let extra = cold_pin(|| module.spawn_li_gated(mctx, drain_gate)).await?;
+      let extra = {
+        #[cfg(not(feature = "worker_workerd"))]
+        // reason: obj store handle is unused when no object-backed service or workerd feature is enabled
+        let _ = obj;
+        cold_pin(|| module.spawn_li_gated(mctx, drain_gate)).await?
+      };
       handle_li.extend(extra);
       Ok(())
     }

@@ -289,6 +289,7 @@ impl<S: KvLocalStore + 'static> RemoteKvStore<S> {
   }
 
   /// Returns the coverage member identity enrolled on this store.
+  #[cfg(feature = "role-kv")]
   #[must_use]
   pub(in crate::server) const fn coverage_member(&self) -> KvCoverageMember {
     self.coverage_member

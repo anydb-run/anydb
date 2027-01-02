@@ -1,8 +1,10 @@
 //! Resumable historical reader lease state shared by remote transactions and adapters.
 
 use core::future::Future;
+#[cfg(feature = "role-kv")]
+use std::cell::RefMut;
 use std::{
-  cell::{Cell, RefCell, RefMut},
+  cell::{Cell, RefCell},
   rc::Rc,
 };
 
@@ -208,6 +210,7 @@ impl ReaderLeaseSlot {
   }
 
   /// Attempts to claim the single-flight token synchronously for an in-process bypass read.
+  #[cfg(feature = "role-kv")]
   pub(in crate::server) fn try_claim_flight(&self) -> bool {
     if self.in_flight.get() {
       return false;
@@ -217,12 +220,14 @@ impl ReaderLeaseSlot {
   }
 
   /// Releases the single-flight token after [`Self::try_claim_flight`] and wakes waiters.
+  #[cfg(feature = "role-kv")]
   pub(in crate::server) fn release_flight(&self) {
     self.in_flight.set(false);
     self.wake.notify_waiter_li();
   }
 
   /// Borrows the underlying `ReaderLeaseSnapshot` mutably while single-flight is held.
+  #[cfg(feature = "role-kv")]
   pub(in crate::server) fn snapshot_borrow_mut(&self) -> RefMut<'_, Option<ReaderLeaseSnapshot>> {
     self.snapshot.borrow_mut()
   }

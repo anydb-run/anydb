@@ -7,14 +7,13 @@ use anydb_runtime_meta::ResolvedPeerMtlsCfg;
 #[cfg(feature = "role-kv")]
 use anydb_spi_type::NetClass as SpiNetClass;
 use anydb_spi_type::NodeEndpointSet;
-use hio::PlatDriver;
-#[cfg(feature = "quic-mtls")]
-use hio::current_net_core;
+use hio::{PlatDriver, current_net_core};
 use hio_exec::timeout;
 #[cfg(feature = "role-kv")]
 use hio_exec::{Deadline, timeout_at};
 #[cfg(not(feature = "quic-mtls"))]
-use hio_quic_plain::{PlainConn, PlainEndpoint};
+use hio_quic_plain::PlainConn;
+use hio_quic_plain::PlainEndpoint;
 #[cfg(all(feature = "role-kv", feature = "quic-mtls"))]
 use hio_rpc::ConnRpcClient;
 #[cfg(not(feature = "quic-mtls"))]
@@ -37,6 +36,7 @@ use crate::server::peer_mtls::{DEFAULT_PEER_ALPN, PeerClientEndpoint, PeerTransp
 use crate::{
   config::ensure_plain_peer_mtls_disabled,
   error::{Error, Result},
+  server::node::{ephemeral_bind_for, plain_cfg},
 };
 
 #[cfg(feature = "quic-mtls")]
@@ -215,7 +215,7 @@ impl SeedConnCache {
       }
       let mut out = Vec::with_capacity(metas.len());
       for meta in metas {
-        let ep = super::cached_ep_for(core_idx, meta.addr, &mut self.v4_ep, &mut self.v6_ep)?;
+        let ep = cached_ep_for(core_idx, meta.addr, &mut self.v4_ep, &mut self.v6_ep)?;
         out.push((meta, SeedTargetDialer::Plain(ep)));
       }
       Ok(out)
@@ -242,8 +242,37 @@ impl SeedConnCache {
           "NetClass::Public peer link requires the `quic-mtls` feature and peer mTLS credentials",
         )));
       }
-      let ep = super::cached_ep_for(core_idx, addr, &mut self.v4_ep, &mut self.v6_ep)?;
+      let ep = cached_ep_for(core_idx, addr, &mut self.v4_ep, &mut self.v6_ep)?;
       Ok(SeedTargetDialer::Plain(ep))
     }
   }
+}
+
+pub fn bind_client_ep_for(
+  core_idx: usize,
+  target: SocketAddr,
+) -> Result<Rc<PlainEndpoint<PlatDriver>>> {
+  PlainEndpoint::bind(
+    current_net_core(),
+    ephemeral_bind_for(target),
+    plain_cfg(core_idx).with_accept_enabled(false),
+  )
+  .map(Rc::new)
+  .map_err(|err| Error::Server(format!("kv client bind failed: {err}")))
+}
+
+#[cfg(not(feature = "quic-mtls"))]
+pub(super) fn cached_ep_for(
+  core_idx: usize,
+  addr: SocketAddr,
+  v4_ep: &mut Option<Rc<PlainEndpoint<PlatDriver>>>,
+  v6_ep: &mut Option<Rc<PlainEndpoint<PlatDriver>>>,
+) -> Result<Rc<PlainEndpoint<PlatDriver>>> {
+  let slot = if addr.is_ipv6() { v6_ep } else { v4_ep };
+  if let Some(ep) = slot {
+    return Ok(Rc::clone(ep));
+  }
+  let ep = bind_client_ep_for(core_idx, addr)?;
+  *slot = Some(Rc::clone(&ep));
+  Ok(ep)
 }

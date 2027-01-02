@@ -39,6 +39,7 @@ pub(in crate::server) enum KvClientHandle<S: KvLocalStore + 'static> {
 }
 
 impl<S: KvLocalStore + 'static> KvClientHandle<S> {
+  #[cfg(feature = "role-kv")]
   pub(in crate::server) fn local_store(&self) -> &S {
     match self {
       Self::Plain(c) => c.local_store(),
@@ -47,6 +48,7 @@ impl<S: KvLocalStore + 'static> KvClientHandle<S> {
     }
   }
 
+  #[cfg(feature = "role-kv")]
   pub(in crate::server) fn record_local_hit(&self) {
     match self {
       Self::Plain(c) => c.record_local_hit(),
@@ -55,6 +57,7 @@ impl<S: KvLocalStore + 'static> KvClientHandle<S> {
     }
   }
 
+  #[cfg(feature = "role-kv")]
   pub(in crate::server) fn invalidate_shard_route(&self, shard: ShardId) {
     match self {
       Self::Plain(c) => c.invalidate_shard_route(shard),
@@ -230,6 +233,7 @@ pub(in crate::server) enum KvCoordHandle<S: KvLocalStore + 'static> {
 }
 
 impl<S: KvLocalStore + 'static> KvCoordHandle<S> {
+  #[cfg(feature = "role-kv")]
   pub(in crate::server) fn alloc_reader_id(&self) -> u64 {
     match self {
       Self::Plain(c) => c.alloc_reader_id(),

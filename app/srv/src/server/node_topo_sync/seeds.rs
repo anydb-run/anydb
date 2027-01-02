@@ -19,15 +19,17 @@ use anydb_cluster_topo::{to_wire_endpoint_li, to_wire_locality};
 use anydb_net::Shutdown;
 use anydb_runtime_meta::ResolvedPeerMtlsCfg;
 use anydb_spi_type::{NodeEndpointSet, NodeId};
+pub use dial::bind_client_ep_for;
 #[cfg(feature = "role-kv")]
 use dial::dial_seed_unary_client;
 pub(in crate::server) use dial::ensure_plain_peer_mtls_addrs;
 pub(super) use dial::{SeedRpcConn, SeedTargetDialer, dial_seed_target};
-use hio::{PlatDriver, current_net_core};
+use hio::PlatDriver;
 use hio_ctrl::{ExpBackoff, KeyedCooldown};
 #[cfg(feature = "role-kv")]
 use hio_exec::{Deadline, timeout_at, try_spawn_local_in};
 use hio_exec::{sleep, timeout, try_now_ns};
+#[cfg(not(feature = "quic-mtls"))]
 use hio_quic_plain::PlainEndpoint;
 #[cfg(feature = "role-kv")]
 use hio_rpc::CallOpts;
@@ -54,10 +56,7 @@ use crate::server::peer_mtls::PeerClientEndpoint;
 use crate::server::{node::now_ms, sched::BACKGROUND_GROUP};
 use crate::{
   error::{Error, Result},
-  server::{
-    node::{ephemeral_bind_for, plain_cfg},
-    node_topo::{M_TOPO_SNAPSHOT, TopoSyncPayload, WireSnapReq, WireSyncResp},
-  },
+  server::node_topo::{M_TOPO_SNAPSHOT, TopoSyncPayload, WireSnapReq, WireSyncResp},
 };
 
 pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_millis(1_500);
@@ -159,6 +158,9 @@ impl TopoSeedPollSource for SeedConnCache {
     target: &SeedTarget,
     call: SeedTargetCall<'_>,
   ) -> CoreResult<WireSyncResp, SeedRpcCallErr> {
+    if let Some(eps) = call.endpoints {
+      self.endpoints = Some(eps.clone());
+    }
     let conn_timeout = if call.req.wait_ms == 0 && call.wait_dur <= Duration::from_millis(250) {
       PROBE_CONNECT_TIMEOUT.min(call.wait_dur)
     } else {
@@ -177,35 +179,6 @@ impl TopoSeedPollSource for SeedConnCache {
       )
       .await
   }
-}
-
-pub fn bind_client_ep_for(
-  core_idx: usize,
-  target: SocketAddr,
-) -> Result<Rc<PlainEndpoint<PlatDriver>>> {
-  PlainEndpoint::bind(
-    current_net_core(),
-    ephemeral_bind_for(target),
-    plain_cfg(core_idx).with_accept_enabled(false),
-  )
-  .map(Rc::new)
-  .map_err(|err| Error::Server(format!("kv client bind failed: {err}")))
-}
-
-#[cfg(not(feature = "quic-mtls"))]
-pub(super) fn cached_ep_for(
-  core_idx: usize,
-  addr: SocketAddr,
-  v4_ep: &mut Option<Rc<PlainEndpoint<PlatDriver>>>,
-  v6_ep: &mut Option<Rc<PlainEndpoint<PlatDriver>>>,
-) -> Result<Rc<PlainEndpoint<PlatDriver>>> {
-  let slot = if addr.is_ipv6() { v6_ep } else { v4_ep };
-  if let Some(ep) = slot {
-    return Ok(Rc::clone(ep));
-  }
-  let ep = bind_client_ep_for(core_idx, addr)?;
-  *slot = Some(Rc::clone(&ep));
-  Ok(ep)
 }
 
 /// Fetches `(shard_count, TopoSnapshot)` from any responsive peer in `seed_addr_li`.
@@ -693,10 +666,10 @@ pub(in crate::server) async fn announce_drain_to_seeds(
     for outcome in mem::take(&mut *results.borrow_mut()) {
       match outcome {
         Ok((sc, snap)) => {
-          let replace = best
+          if best
             .as_ref()
-            .is_none_or(|(_, prev)| snap.ver.0 > prev.ver.0);
-          if replace {
+            .is_none_or(|(_, prev)| snap.ver.0 > prev.ver.0)
+          {
             best = Some((sc, snap));
           }
         }
@@ -738,18 +711,17 @@ pub(in super::super) async fn sync_shard_redirect_to_seeds_cached(
   grant: (u64, u64, u64),
   target_owner: u64,
 ) -> Result<(u32, TopoSnapshot)> {
-  let req = WireRedirectGrantReq {
-    shard_id: grant.0,
-    owner: grant.1,
-    epoch: grant.2,
-    target_owner,
-  };
   let rt = Duration::from_secs(if seed_addr_li.len() > 1 { 3 } else { 5 });
   send_topo_mutation_to_seeds(
     cache,
     seed_addr_li,
     core_idx,
-    &req,
+    &WireRedirectGrantReq {
+      shard_id: grant.0,
+      owner: grant.1,
+      epoch: grant.2,
+      target_owner,
+    },
     (M_TOPO_REDIRECT_GRANT, "shard redirect", CONNECT_TIMEOUT, rt),
   )
   .await
@@ -764,24 +736,27 @@ pub(in super::super) async fn sync_shard_grant_to_seeds_cached(
   grant: (u64, u64, u64),
   remove: bool,
 ) -> Result<(u32, TopoSnapshot)> {
-  let req = WireShardOpReq {
-    shard_id: grant.0,
-    owner: grant.1,
-    epoch: grant.2,
-    remove,
-  };
   let rt = Duration::from_secs(if seed_addr_li.len() > 1 { 3 } else { 5 });
-  let method = if remove {
-    M_TOPO_REMOVE_GRANT_AT_EPOCH
-  } else {
-    M_TOPO_SHARD_OP
-  };
   send_topo_mutation_to_seeds(
     cache,
     seed_addr_li,
     core_idx,
-    &req,
-    (method, "shard op", CONNECT_TIMEOUT, rt),
+    &WireShardOpReq {
+      shard_id: grant.0,
+      owner: grant.1,
+      epoch: grant.2,
+      remove,
+    },
+    (
+      if remove {
+        M_TOPO_REMOVE_GRANT_AT_EPOCH
+      } else {
+        M_TOPO_SHARD_OP
+      },
+      "shard op",
+      CONNECT_TIMEOUT,
+      rt,
+    ),
   )
   .await
 }

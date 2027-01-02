@@ -36,6 +36,8 @@ use anydb_runtime_meta::infer_net_class;
 use anydb_s3_gateway::{S3Gateway, S3GatewayCfg};
 #[cfg(feature = "role-cron")]
 use anydb_spi_kv::KvStore;
+#[cfg(any(feature = "quic-mtls", feature = "role-obj"))]
+use anydb_spi_type::offset_peer_addr;
 #[cfg(feature = "role-s3")]
 use anydb_tenant::TenantPlane;
 #[cfg(feature = "role-s3")]
@@ -72,7 +74,7 @@ use hio_quic_plain::{DEFAULT_MAX_UDP, DcidRoute, PlainCfg};
   feature = "mail_send"
 ))]
 use {
-  anydb_spi_type::{NetClass, NodeEndpointSet, offset_peer_addr},
+  anydb_spi_type::{NetClass, NodeEndpointSet},
   hio_rpc::NetClass as RpcNetClass,
 };
 

@@ -446,19 +446,27 @@ fn m_shard_drain_redirects_default_hash_owner_to_live_peer_and_client_recovers()
     let kv = NodeKvBackend::remote(RemoteKvStore::new(Rc::clone(&client))?);
 
     // Ensure shard `sid` is held by node 1 and write initial value.
+    // Allow up to 10s (matching `wait_owner`) for cold on-demand acquire and topo sync.
     let mut e1 = None;
-    for _ in 0..80 {
-      let _ = kv.get(&key, None, None).await;
-      if let Ok(f) = kv.shard_fence(&key)
-        && f.owner == NodeId(1)
-        && f.epoch.0 > 0
-      {
-        e1 = Some(f.epoch.0);
-        break;
+    let mut last_get_err = None;
+    let mut last_fence_err = None;
+    for _ in 0..200 {
+      if let Err(err) = kv.get(&key, None, None).await {
+        last_get_err = Some(err);
+      }
+      match kv.shard_fence(&key) {
+        Ok(f) if f.owner == NodeId(1) && f.epoch.0 > 0 => {
+          e1 = Some(f.epoch.0);
+          break;
+        }
+        Ok(f) => last_fence_err = Some(format!("unexpected fence: {f:?}")),
+        Err(err) => last_fence_err = Some(err.to_string()),
       }
       sleep(Duration::from_millis(50)).await;
     }
-    let e1 = e1.ok_or("shard did not converge to node 1")?;
+    let e1 = e1.ok_or_else(|| {
+      format!("shard did not converge to node 1: get={last_get_err:?}, fence={last_fence_err:?}")
+    })?;
     let f1 = [kv.shard_fence(&key)?];
     kv.write_batch(
       &f1,

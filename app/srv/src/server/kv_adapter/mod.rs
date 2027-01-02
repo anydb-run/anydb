@@ -19,6 +19,7 @@ mod cdc;
 mod local;
 mod txn;
 
+pub use bootstrap_probe::PassiveBootstrapKv;
 pub(in crate::server) use bootstrap_probe::run_passive_bootstrap_wait;
 pub use local::NodeLocalKv;
 pub use txn::NodeKvTxn;
