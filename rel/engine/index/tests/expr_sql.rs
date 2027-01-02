@@ -313,3 +313,22 @@ fn compile_expr_rejects_trailing_bytes_inside_valid_crc_frame() -> Result<(), Bo
   ));
   Ok(())
 }
+
+#[test]
+fn deparse_expr_rejects_repeated_large_bytea_coalesce_amplification()
+-> Result<(), Box<dyn error::Error>> {
+  let blob = vec![0xAB_u8; 512 * 1024];
+  let node_li = [ExprNode::Param(0), ExprNode::Coalesce(0..8)];
+  let arg_li = [ExprId(0); 8];
+  let raw = anydb_index::encode_expr_with_params(
+    &node_li,
+    &arg_li,
+    ExprId(1),
+    &[OwnedDatum::Bytea(blob.into())],
+  )?;
+  let plan = compile_expr(&raw, Vec::new())?;
+  let err = deparse_expr(&plan, col_name)
+    .expect_err("repeated large Bytea references within step budget must hit byte budget");
+  assert!(matches!(err, Error::InvalidSpec(_)));
+  Ok(())
+}

@@ -46,6 +46,18 @@ pub fn remap_expr_slots(
 
 /// Maximum AST node expansions permitted when deparsing shared DAG plans to SQL.
 const MAX_DEPARSE_STEPS: usize = 65_536;
+/// Maximum SQL text output length permitted when deparsing an expression plan (4 MiB).
+const MAX_DEPARSE_BYTES: usize = 4 * 1024 * 1024;
+
+#[inline]
+fn ensure_deparse_budget(cur_len: usize, extra_bytes: usize) -> Result<()> {
+  if cur_len > MAX_DEPARSE_BYTES || cur_len.saturating_add(extra_bytes) > MAX_DEPARSE_BYTES {
+    return Err(Error::InvalidSpec(
+      "expression exceeds SQL render byte budget",
+    ));
+  }
+  Ok(())
+}
 
 struct DeparseCtx<'a, F> {
   plan: &'a ExprPlan,
@@ -80,6 +92,7 @@ where
       "expression exceeds SQL render step budget",
     ));
   }
+  ensure_deparse_budget(ctx.out.len(), 0)?;
   let node = ctx
     .plan
     .node_li()
@@ -105,8 +118,8 @@ where
     ExprNode::Uint128(v) => push_fmt(&v.get(), &mut ctx.out),
     ExprNode::Float4(v) => write_float4(*v, &mut ctx.out),
     ExprNode::Float8(v) => write_float8(*v, &mut ctx.out),
-    ExprNode::Text(text) => write_sql_str(text, &mut ctx.out),
-    ExprNode::Bytea(raw) => write_bytea(raw, &mut ctx.out),
+    ExprNode::Text(text) => write_sql_str(text, &mut ctx.out)?,
+    ExprNode::Bytea(raw) => write_bytea(raw, &mut ctx.out)?,
     ExprNode::Uuid(bytes) => write_uuid(bytes, &mut ctx.out),
     ExprNode::Column(slot) => write_column_ref(ctx.plan, *slot, ctx.col_name, &mut ctx.out)?,
     ExprNode::Param(slot) => write_param_slot(ctx.plan, *slot, &mut ctx.out)?,
@@ -158,6 +171,7 @@ where
       write_func_call(ctx, *id, arg_li.start, arg_li.end)?;
     }
   }
+  ensure_deparse_budget(ctx.out.len(), 0)?;
   Ok(())
 }
 
@@ -211,14 +225,18 @@ where
 
 fn write_param_slot(plan: &ExprPlan, slot: u32, out: &mut String) -> Result<()> {
   match plan.param_li().get(slot as usize) {
-    Some(OwnedDatum::Text(text)) => write_sql_str(text.as_str(), out),
-    Some(OwnedDatum::Bytea(raw)) => write_bytea(raw, out),
+    Some(OwnedDatum::Text(text)) => write_sql_str(text.as_str(), out)?,
+    Some(OwnedDatum::Bytea(raw)) => write_bytea(raw, out)?,
     Some(OwnedDatum::MacAddr(bytes)) => write_mac_sql(bytes, "macaddr", out),
     Some(OwnedDatum::MacAddr8(bytes)) => write_mac_sql(bytes, "macaddr8", out),
     Some(OwnedDatum::Hash16(hash)) => write_hash(hash.as_slice(), "hash16", out),
     Some(OwnedDatum::Hash32(hash)) => write_hash(hash.as_slice(), "hash32", out),
     Some(OwnedDatum::Bit(bit)) => {
       let view = bit.as_view();
+      let bit_bytes = usize::try_from(view.bit_len())
+        .map_err(|_| Error::InvalidSpec("expression exceeds SQL render byte budget"))?
+        .saturating_add(3);
+      ensure_deparse_budget(out.len(), bit_bytes)?;
       out.push_str("B'");
       for idx in 0..view.bit_len() {
         out.push(if view.bit_at(idx) == Some(true) {
@@ -482,22 +500,30 @@ fn write_float8(v: f64, out: &mut String) {
   }
 }
 
-fn write_sql_str(text: &str, out: &mut String) {
+fn write_sql_str(text: &str, out: &mut String) -> Result<()> {
+  ensure_deparse_budget(out.len(), text.len().saturating_add(2))?;
   out.push('\'');
   for ch in text.chars() {
     if ch == '\'' {
+      ensure_deparse_budget(out.len(), 2)?;
       out.push_str("''");
     } else {
+      ensure_deparse_budget(out.len(), ch.len_utf8())?;
       out.push(ch);
     }
   }
+  ensure_deparse_budget(out.len(), 1)?;
   out.push('\'');
+  Ok(())
 }
 
-fn write_bytea(raw: &[u8], out: &mut String) {
+fn write_bytea(raw: &[u8], out: &mut String) -> Result<()> {
+  let encoded_len = raw.len().saturating_mul(2).saturating_add(10);
+  ensure_deparse_budget(out.len(), encoded_len)?;
   out.push_str("'\\x");
   pg_bytea::append_hex(raw, out);
   out.push_str("'::bytea");
+  Ok(())
 }
 
 fn write_mac_sql(bytes: &[u8], ty_name: &str, out: &mut String) {
