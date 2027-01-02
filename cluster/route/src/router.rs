@@ -1,16 +1,24 @@
 //! Local routing lookup and override precedence.
 
-use core::fmt::{self, Display, Formatter};
+use core::{
+  cell::OnceCell,
+  fmt::{self, Display, Formatter},
+};
 use std::error::Error as StdError;
 
 use anydb_cluster_topo::{
-  ApplyOutcome, OverrideReason, OwnerOverride, TopoDelta, TopoSnapshot, TopoView,
+  ApplyOutcome, OverrideReason, OwnerOverride, TopoDelta, TopoSnapshot, TopoView, VirtualBucketMap,
 };
 use anydb_spi_cluster::NodeRoleMask;
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer, colocation_shard_slice};
-use memento_hash::{NodeRing, bucket_in};
+use memento_hash::{NodeRing, ShardId as RingShardId, bucket_in};
 
-use crate::error::{RouteErr, RouteResult};
+use crate::{
+  error::{RouteErr, RouteResult},
+  placement::{
+    BucketTable, FaultDomainPlacer, MAX_BUCKET_TABLE_LEN, PlacementPolicy, PlacementReport,
+  },
+};
 
 /// Outcome error for typed retry loops separating routing [`RouteErr`] from caller errors `E`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,17 +83,36 @@ pub struct RouteTarget {
   pub source: RouteSource,
 }
 
-/// Any-node local router combining [`TopoView`]'s incremental MementoHash ring with overrides.
+/// Any-node local router combining [`TopoView`], O(1) precomputed [`BucketTable`], and overrides.
 #[derive(Debug, Clone)]
 pub struct ClusterRouter {
   self_node: NodeId,
   shard_count: u32,
   pub(crate) topo: TopoView,
+  placement: PlacementPolicy,
+  bucket_map: Option<VirtualBucketMap>,
+  bucket_table: OnceCell<BucketTable>,
+  prev_bucket_table: Option<BucketTable>,
 }
 
 impl ClusterRouter {
   /// Constructs a router for `self_node` over `shard_count` virtual shards.
   pub fn new(self_node: NodeId, shard_count: u32, topo: TopoView) -> RouteResult<Self> {
+    Self::with_placement(
+      self_node,
+      shard_count,
+      topo,
+      PlacementPolicy::DefaultMemento,
+    )
+  }
+
+  /// Constructs a router with an explicit [`PlacementPolicy`] (`DefaultMemento` or `FaultDomainWeighted`).
+  pub fn with_placement(
+    self_node: NodeId,
+    shard_count: u32,
+    topo: TopoView,
+    placement: PlacementPolicy,
+  ) -> RouteResult<Self> {
     if shard_count == 0 {
       return Err(RouteErr::InvalidShardCount);
     }
@@ -93,7 +120,85 @@ impl ClusterRouter {
       self_node,
       shard_count,
       topo,
+      placement,
+      bucket_map: None,
+      bucket_table: OnceCell::new(),
+      prev_bucket_table: None,
     })
+  }
+
+  /// Constructs a router driven by an ADSF v2 [`VirtualBucketMap`] and [`PlacementPolicy`].
+  pub fn with_adsf_v2(
+    self_node: NodeId,
+    bucket_map: VirtualBucketMap,
+    topo: TopoView,
+    placement: PlacementPolicy,
+  ) -> RouteResult<Self> {
+    let shard_count = bucket_map.shard_count();
+    if shard_count == 0 {
+      return Err(RouteErr::InvalidShardCount);
+    }
+    Ok(Self {
+      self_node,
+      shard_count,
+      topo,
+      placement,
+      bucket_map: Some(bucket_map),
+      bucket_table: OnceCell::new(),
+      prev_bucket_table: None,
+    })
+  }
+
+  #[inline]
+  pub(crate) fn invalidate_bucket_table(&mut self) {
+    if let Some(prev) = self.bucket_table.take()
+      && !prev.is_empty()
+    {
+      self.prev_bucket_table = Some(prev);
+    }
+  }
+
+  fn build_bucket_table(&self) -> BucketTable {
+    let table_len = (self.shard_count as usize).min(MAX_BUCKET_TABLE_LEN);
+    match &self.placement {
+      PlacementPolicy::DefaultMemento => match self.topo.ring() {
+        Some(ring) => BucketTable::from_ring(ring, table_len),
+        None => BucketTable::empty(),
+      },
+      PlacementPolicy::FaultDomainWeighted(cfg) => {
+        FaultDomainPlacer::build(&self.topo, table_len, cfg, self.prev_bucket_table.as_ref())
+      }
+    }
+  }
+
+  /// Borrows the O(1) precomputed [`BucketTable`] for default shard ownership lookups.
+  #[inline]
+  pub fn bucket_table(&self) -> &BucketTable {
+    self.bucket_table.get_or_init(|| self.build_bucket_table())
+  }
+
+  /// Borrows the optional ADSF v2 two-level [`VirtualBucketMap`], if configured.
+  #[inline]
+  pub const fn bucket_map(&self) -> Option<&VirtualBucketMap> {
+    self.bucket_map.as_ref()
+  }
+
+  /// Splits `from_shard` 1-to-2 onto `new_shard` in the ADSF v2 [`VirtualBucketMap`] and
+  /// invalidates the cached [`BucketTable`], returning the number of migrated virtual buckets.
+  pub fn split_shard(&mut self, from_shard: ShardId, new_shard: ShardId) -> RouteResult<usize> {
+    let Some(map) = self.bucket_map.as_mut() else {
+      return Err(RouteErr::InvalidShardCount);
+    };
+    let moved = map.split_shard(from_shard, new_shard)?;
+    self.shard_count = map.shard_count();
+    self.invalidate_bucket_table();
+    Ok(moved)
+  }
+
+  /// Computes a [`PlacementReport`] summarizing bucket distribution and churn vs prior table.
+  pub fn placement_report(&self) -> PlacementReport {
+    let table = self.bucket_table();
+    FaultDomainPlacer::report(&self.topo, table, self.prev_bucket_table.as_ref())
   }
 
   /// Returns the local node identifier.
@@ -114,9 +219,10 @@ impl ClusterRouter {
     &self.topo
   }
 
-  /// Mutably borrows the underlying topology view.
+  /// Mutably borrows the underlying topology view and invalidates the cached `bucket_table`.
   #[inline]
   pub fn topo_mut(&mut self) -> &mut TopoView {
+    self.invalidate_bucket_table();
     &mut self.topo
   }
 
@@ -134,6 +240,11 @@ impl ClusterRouter {
   /// Computes the virtual shard id for `key`.
   #[inline]
   pub fn shard_for_key(&self, key: &[u8]) -> RouteResult<ShardId> {
+    if let Some(map) = self.bucket_map.as_ref() {
+      return map
+        .shard_for_key(key)
+        .map_err(|_| RouteErr::InvalidColocationKey);
+    }
     let route_key = colocation_shard_slice(key).map_err(|_| RouteErr::InvalidColocationKey)?;
     let bucket = bucket_in(route_key, self.shard_count)?;
     Ok(ShardId(u64::from(bucket)))
@@ -147,10 +258,30 @@ impl ClusterRouter {
       .is_some_and(|m| m.is_role_routable(NodeRoleMask::DATA))
   }
 
-  /// Resolves the owner for `shard` using precedence: hint -> shard override -> MementoHash.
+  #[inline]
+  fn default_owner_for_shard(&self, shard: ShardId) -> RouteResult<NodeId> {
+    let table = self.bucket_table();
+    if let Some(owner) = table.owner_of(shard) {
+      return Ok(owner);
+    }
+    if table.is_empty() {
+      return Err(RouteErr::NoActiveNode);
+    }
+    match &self.placement {
+      PlacementPolicy::DefaultMemento => {
+        let ring = self.topo.ring().ok_or(RouteErr::NoActiveNode)?;
+        Ok(NodeId(ring.route_shard(RingShardId(shard.0)).0))
+      }
+      PlacementPolicy::FaultDomainWeighted(cfg) => {
+        FaultDomainPlacer::route_overflow(&self.topo, shard, cfg).ok_or(RouteErr::NoActiveNode)
+      }
+    }
+  }
+
+  /// Resolves the owner for `shard` using precedence: hint -> shard override -> `bucket_table`.
   ///
   /// Authoritative overrides pointing to non-active or unready nodes return [`RouteErr::NotRoutable`]
-  /// without falling back to the default hash ring.
+  /// without falling back to the default table.
   pub fn route_shard(&self, shard: ShardId, now_ms: DeadlineMs) -> RouteResult<RouteTarget> {
     let route_ver = self.topo.ver();
     if let Some((hint_owner, hint_epoch)) = self.topo.match_shard_hint(shard, now_ms)
@@ -180,8 +311,7 @@ impl ClusterRouter {
       });
     }
 
-    let ring = self.topo.ring().ok_or(RouteErr::NoActiveNode)?;
-    let owner = NodeId(ring.route_shard(memento_hash::ShardId(shard.0)).0);
+    let owner = self.default_owner_for_shard(shard)?;
     if !self.is_routable(owner) {
       return Err(RouteErr::NotRoutable(owner));
     }
@@ -195,10 +325,10 @@ impl ClusterRouter {
     })
   }
 
-  /// Resolves the owner for `key` using precedence: prefix override -> shard override -> MementoHash.
+  /// Resolves the owner for `key` using precedence: prefix override -> shard override -> `bucket_table`.
   ///
   /// Authoritative overrides pointing to non-active or unready nodes return [`RouteErr::NotRoutable`]
-  /// without falling back to the default hash ring.
+  /// without falling back to the default table.
   pub fn route(&self, key: &[u8], now_ms: DeadlineMs) -> RouteResult<RouteTarget> {
     if let Some((target_shard, owner, epoch)) = self.topo.match_prefix_override(key, now_ms) {
       if !self.is_routable(owner) {
@@ -219,12 +349,20 @@ impl ClusterRouter {
 
   /// Applies a topology delta strictly in contiguous commit order, buffering gaps.
   pub fn apply_ordered(&mut self, delta: TopoDelta) -> RouteResult<ApplyOutcome> {
-    Ok(self.topo.apply_ordered(delta)?)
+    let out = self.topo.apply_ordered(delta)?;
+    if matches!(out, ApplyOutcome::Applied(ref li) if !li.is_empty()) {
+      self.invalidate_bucket_table();
+    }
+    Ok(out)
   }
 
   /// Atomically validates and installs a full [`TopoSnapshot`].
   pub fn install_snapshot(&mut self, snap: &TopoSnapshot) -> RouteResult<bool> {
-    Ok(self.topo.install_snapshot(snap)?)
+    let installed = self.topo.install_snapshot(snap)?;
+    if installed {
+      self.invalidate_bucket_table();
+    }
+    Ok(installed)
   }
 
   /// Advances `tombstone_gc_ver` up to `up_to.min(ver)` and prunes covered tombstones.

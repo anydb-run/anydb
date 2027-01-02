@@ -14,7 +14,8 @@ use std::{
 
 use hio_fs::{AtomicSyncMode, write_atomic_with};
 use hio_trait::{FsDriver, IntoPathView, OpenOpt, SyncMode};
-use quepaxa_io::{ConsensusErr, PersistRecord};
+use ihash::{HashMap, HashMapExt};
+use quepaxa_io::{ConsensusErr, PersistRecord, ValueKey};
 
 pub use self::snap::{FsSnapReader, FsSnapStore, SnapPayloadReader, SnapPayloadStore};
 pub(crate) use self::stream::write_all_at;
@@ -27,7 +28,10 @@ use self::{
   stream::read_stream_aligned,
 };
 use crate::{
-  codec::{FrameSpec, WalIdentity, encode_wal_frame},
+  codec::{
+    DataDigest, FrameSpec, MAX_WAL_DEDUP_KEYS, WalIdentity, WalWriteDedup, encode_wal_frame,
+    encode_wal_frame_with_dedup,
+  },
   error::{DriverErr, DriverResult},
   spool::{
     FsSnapSpoolStore, SNAP_TMP_DIR, SnapSpoolStore, cleanup_snap_tmp_dir, finish_spool_cleanup,
@@ -117,6 +121,7 @@ pub struct HioFsDurableLog<D: FsDriver> {
   wal_len: u64,
   wal_next_seq: u64,
   wal_parent_crc: u32,
+  wal_dedup: HashMap<ValueKey, DataDigest>,
   identity: WalIdentity,
   require_anchor: bool,
   epoch: u64,
@@ -204,6 +209,7 @@ impl<D: FsDriver> HioFsDurableLog<D> {
       wal_len: 0,
       wal_next_seq: 0,
       wal_parent_crc: 0,
+      wal_dedup: HashMap::new(),
       identity: WalIdentity::default(),
       require_anchor: false,
       epoch: 0,
@@ -244,6 +250,7 @@ impl<D: FsDriver> HioFsDurableLog<D> {
       wal_len: 0,
       wal_next_seq: 0,
       wal_parent_crc: 0,
+      wal_dedup: HashMap::new(),
       identity,
       require_anchor: true,
       epoch: 0,
@@ -322,6 +329,7 @@ impl<D: FsDriver> HioFsDurableLog<D> {
     self.wal_len = 0;
     self.wal_next_seq = 0;
     self.wal_parent_crc = 0;
+    self.wal_dedup.clear();
     self.epoch = next_epoch;
     fence.disarm();
     Ok(())
@@ -429,6 +437,7 @@ impl<D: FsDriver + 'static> DurableLog for HioFsDurableLog<D> {
       self.wal_len = 0;
       self.wal_next_seq = 0;
       self.wal_parent_crc = 0;
+      self.wal_dedup.clear();
     } else {
       if wal_out.valid_len < stat.size {
         self
@@ -445,6 +454,7 @@ impl<D: FsDriver + 'static> DurableLog for HioFsDurableLog<D> {
       self.wal_len = wal_out.valid_len;
       self.wal_next_seq = wal_out.next_seq;
       self.wal_parent_crc = wal_out.tail_crc;
+      self.wal_dedup = wal_out.dedup_digests;
     }
     self.loaded = true;
     Ok(records)
@@ -460,7 +470,8 @@ impl<D: FsDriver + 'static> DurableLog for HioFsDurableLog<D> {
       ));
     }
     verify_records_snapshots(records)?;
-    let (frame, hdr_crc) = encode_wal_frame(
+    let mut dedup = WalWriteDedup::new(&self.wal_dedup);
+    let (frame, hdr_crc) = encode_wal_frame_with_dedup(
       FrameSpec {
         epoch: self.epoch,
         frame_seq: self.wal_next_seq,
@@ -469,7 +480,9 @@ impl<D: FsDriver + 'static> DurableLog for HioFsDurableLog<D> {
         is_checkpoint: false,
       },
       records,
+      &mut dedup,
     )?;
+    let staged_dedup = dedup.into_staged();
     let frame_len = frame.len() as u64;
     let wal_off = self.wal_len;
     let Some(wal_file) = self.wal_file.as_ref() else {
@@ -485,6 +498,11 @@ impl<D: FsDriver + 'static> DurableLog for HioFsDurableLog<D> {
     self.wal_len = wal_off.saturating_add(frame_len);
     self.wal_next_seq = self.wal_next_seq.saturating_add(1);
     self.wal_parent_crc = hdr_crc;
+    for (key, digest) in staged_dedup {
+      if self.wal_dedup.len() < MAX_WAL_DEDUP_KEYS {
+        self.wal_dedup.insert(key, digest);
+      }
+    }
     fence.disarm();
     Ok(())
   }

@@ -1,5 +1,9 @@
 //! Zero-copy borrowed wire views and `icode` record representations for consensus WAL frames.
 
+use std::rc::Rc;
+
+use crc32c_simd::crc32c;
+use ihash::{HashMap, HashMapExt, hash64};
 use memento_hash::NodeId;
 use quepaxa_io::{
   PersistRecord, Proposal, Register, Slot, Snapshot, SnapshotMeta, ValueKey, VoterConfig,
@@ -7,6 +11,102 @@ use quepaxa_io::{
 };
 
 use crate::error::{DriverErr, DriverResult};
+
+/// Upper bound on tracked `DataId` (`ValueKey`) entries per WAL stream for payload deduplication.
+pub(crate) const MAX_WAL_DEDUP_KEYS: usize = 4096;
+
+/// Compact integrity fingerprint for a non-empty WAL payload keyed by `DataId` (`ValueKey`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DataDigest {
+  len: usize,
+  hash64: u64,
+  crc32c: u32,
+}
+
+impl DataDigest {
+  #[inline]
+  pub(crate) fn of(bytes: &[u8]) -> Self {
+    Self {
+      len: bytes.len(),
+      hash64: hash64(bytes),
+      crc32c: crc32c(bytes),
+    }
+  }
+}
+
+/// Write-side `DataId` deduplication tracker scoping within-batch and cross-frame WAL payloads.
+pub(crate) struct WalWriteDedup<'a> {
+  persisted: &'a HashMap<ValueKey, DataDigest>,
+  batch: HashMap<ValueKey, DataDigest>,
+  staged: Vec<(ValueKey, DataDigest)>,
+}
+
+impl<'a> WalWriteDedup<'a> {
+  pub(crate) fn new(persisted: &'a HashMap<ValueKey, DataDigest>) -> Self {
+    Self {
+      persisted,
+      batch: HashMap::new(),
+      staged: Vec::new(),
+    }
+  }
+
+  /// Returns `true` when non-empty `payload` for `key` already exists in the WAL stream.
+  pub(crate) fn try_dedup(&mut self, key: ValueKey, payload: &[u8]) -> bool {
+    if payload.is_empty() {
+      return false;
+    }
+    let digest = DataDigest::of(payload);
+    if self.persisted.get(&key) == Some(&digest) || self.batch.get(&key) == Some(&digest) {
+      return true;
+    }
+    if self.persisted.len().saturating_add(self.batch.len()) < MAX_WAL_DEDUP_KEYS
+      && self.batch.insert(key, digest).is_none()
+    {
+      self.staged.push((key, digest));
+    }
+    false
+  }
+
+  pub(crate) fn into_staged(self) -> Vec<(ValueKey, DataDigest)> {
+    self.staged
+  }
+}
+
+/// Read-side `DataId` payload cache restoring externalized WAL payloads in log order.
+#[derive(Default)]
+pub(crate) struct WalReadDedup {
+  payloads: HashMap<ValueKey, Rc<[u8]>>,
+  digests: HashMap<ValueKey, DataDigest>,
+}
+
+impl WalReadDedup {
+  pub(crate) fn record_inline(&mut self, key: ValueKey, bytes: &[u8]) {
+    if bytes.is_empty() {
+      return;
+    }
+    self.payloads.entry(key).or_insert_with(|| Rc::from(bytes));
+    if self.digests.len() < MAX_WAL_DEDUP_KEYS {
+      self
+        .digests
+        .entry(key)
+        .or_insert_with(|| DataDigest::of(bytes));
+    }
+  }
+
+  pub(crate) fn resolve(&self, key: ValueKey) -> DriverResult<Vec<u8>> {
+    self
+      .payloads
+      .get(&key)
+      .map(|bytes| bytes.to_vec())
+      .ok_or_else(|| {
+        DriverErr::CorruptRecord("missing externalized DataId payload in wal stream".into())
+      })
+  }
+
+  pub(crate) fn into_digests(self) -> HashMap<ValueKey, DataDigest> {
+    self.digests
+  }
+}
 
 /// Wire representation of a globally unique consensus value identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
@@ -33,15 +133,33 @@ pub struct WireProposal {
 }
 
 #[derive(icode::Encode)]
-pub(super) struct WireProposalRef<'a> {
-  priority: u64,
-  key: WireValueKey,
-  payload: &'a [u8],
+pub(super) enum WireWalPayloadRef<'a> {
+  Inline(&'a [u8]),
+  ByDataId,
 }
 
-impl<'a> From<&'a Proposal> for WireProposalRef<'a> {
+#[derive(Default, icode::Decode)]
+pub(super) enum WireWalPayload {
+  #[default]
+  ByDataId,
+  Inline(Vec<u8>),
+}
+
+#[derive(icode::Encode)]
+pub(super) struct WireWalProposalRef<'a> {
+  priority: u64,
+  key: WireValueKey,
+  payload: WireWalPayloadRef<'a>,
+}
+
+impl<'a> WireWalProposalRef<'a> {
   #[inline]
-  fn from(p: &'a Proposal) -> Self {
+  fn from_proposal(p: &'a Proposal, dedup: &mut WalWriteDedup<'_>) -> Self {
+    let payload = if dedup.try_dedup(p.key, p.payload.as_slice()) {
+      WireWalPayloadRef::ByDataId
+    } else {
+      WireWalPayloadRef::Inline(p.payload.as_slice())
+    };
     Self {
       priority: p.priority,
       key: WireValueKey {
@@ -49,15 +167,22 @@ impl<'a> From<&'a Proposal> for WireProposalRef<'a> {
         incarnation: p.key.incarnation,
         seq: p.key.seq,
       },
-      payload: p.payload.as_slice(),
+      payload,
     }
   }
+}
+
+#[derive(Default, icode::Decode)]
+pub(super) struct WireWalProposal {
+  priority: u64,
+  key: WireValueKey,
+  payload: WireWalPayload,
 }
 
 #[derive(icode::Encode)]
 pub(super) enum WireRegSlotRef<'a> {
   None,
-  Value(WireProposalRef<'a>),
+  Value(WireWalProposalRef<'a>),
   SameAsFirst,
   SameAsAgg,
 }
@@ -66,7 +191,7 @@ pub(super) enum WireRegSlotRef<'a> {
 pub(super) enum WireRegSlot {
   #[default]
   None,
-  Value(WireProposal),
+  Value(WireWalProposal),
   SameAsFirst,
   SameAsAgg,
 }
@@ -74,16 +199,15 @@ pub(super) enum WireRegSlot {
 #[derive(icode::Encode)]
 pub(super) struct WireRegisterRef<'a> {
   step: u32,
-  first: Option<WireProposalRef<'a>>,
+  first: Option<WireWalProposalRef<'a>>,
   agg: WireRegSlotRef<'a>,
   prev_agg: WireRegSlotRef<'a>,
 }
 
 #[derive(Default, icode::Decode)]
-#[icode(default)]
 pub(super) struct WireRegister {
   step: u32,
-  first: Option<WireProposal>,
+  first: Option<WireWalProposal>,
   agg: WireRegSlot,
   prev_agg: WireRegSlot,
 }
@@ -189,7 +313,7 @@ pub(super) enum WireRecordRef<'a> {
   },
   Decided {
     slot: u64,
-    proposal: WireProposalRef<'a>,
+    proposal: WireWalProposalRef<'a>,
   },
   CommitFrontier {
     next_commit_slot: u64,
@@ -221,7 +345,7 @@ pub(super) enum WireRecord {
   },
   Decided {
     slot: u64,
-    proposal: WireProposal,
+    proposal: WireWalProposal,
   },
   CommitFrontier {
     next_commit_slot: u64,
@@ -268,12 +392,36 @@ pub(crate) fn from_wire_proposal(w: WireProposal) -> Proposal {
   }
 }
 
-fn borrow_register(reg: &Register) -> WireRegisterRef<'_> {
+fn from_wire_wal_proposal(w: WireWalProposal, dedup: &mut WalReadDedup) -> DriverResult<Proposal> {
+  let key = ValueKey {
+    origin: NodeId(w.key.origin),
+    incarnation: w.key.incarnation,
+    seq: w.key.seq,
+  };
+  let payload = match w.payload {
+    WireWalPayload::Inline(bytes) => {
+      dedup.record_inline(key, &bytes);
+      bytes
+    }
+    WireWalPayload::ByDataId => dedup.resolve(key)?,
+  };
+  Ok(Proposal {
+    priority: w.priority,
+    key,
+    payload,
+  })
+}
+
+fn borrow_register<'a>(reg: &'a Register, dedup: &mut WalWriteDedup<'_>) -> WireRegisterRef<'a> {
+  let first = reg
+    .first
+    .as_ref()
+    .map(|p| WireWalProposalRef::from_proposal(p, dedup));
   let agg = if reg.agg_matches_first() {
     WireRegSlotRef::SameAsFirst
   } else {
     match reg.agg.as_ref() {
-      Some(p) => WireRegSlotRef::Value(WireProposalRef::from(p)),
+      Some(p) => WireRegSlotRef::Value(WireWalProposalRef::from_proposal(p, dedup)),
       None => WireRegSlotRef::None,
     }
   };
@@ -283,19 +431,22 @@ fn borrow_register(reg: &Register) -> WireRegisterRef<'_> {
     WireRegSlotRef::SameAsAgg
   } else {
     match reg.prev_agg.as_ref() {
-      Some(p) => WireRegSlotRef::Value(WireProposalRef::from(p)),
+      Some(p) => WireRegSlotRef::Value(WireWalProposalRef::from_proposal(p, dedup)),
       None => WireRegSlotRef::None,
     }
   };
   WireRegisterRef {
     step: reg.step,
-    first: reg.first.as_ref().map(WireProposalRef::from),
+    first,
     agg,
     prev_agg,
   }
 }
 
-pub(super) fn borrow_record(rec: &PersistRecord) -> WireRecordRef<'_> {
+pub(super) fn borrow_record<'a>(
+  rec: &'a PersistRecord,
+  dedup: &mut WalWriteDedup<'_>,
+) -> WireRecordRef<'a> {
   match rec {
     PersistRecord::Register {
       slot,
@@ -304,11 +455,11 @@ pub(super) fn borrow_record(rec: &PersistRecord) -> WireRecordRef<'_> {
     } => WireRecordRef::Register {
       slot: slot.0,
       cfg_epoch: *cfg_epoch,
-      register: borrow_register(register),
+      register: borrow_register(register, dedup),
     },
     PersistRecord::Decided { slot, proposal } => WireRecordRef::Decided {
       slot: slot.0,
-      proposal: WireProposalRef::from(proposal),
+      proposal: WireWalProposalRef::from_proposal(proposal, dedup),
     },
     PersistRecord::CommitFrontier { next_commit_slot } => WireRecordRef::CommitFrontier {
       next_commit_slot: *next_commit_slot,
@@ -361,11 +512,14 @@ pub(super) fn borrow_record(rec: &PersistRecord) -> WireRecordRef<'_> {
   }
 }
 
-fn from_wire_register(w: WireRegister) -> DriverResult<Register> {
-  let first = w.first.map(from_wire_proposal);
+fn from_wire_register(w: WireRegister, dedup: &mut WalReadDedup) -> DriverResult<Register> {
+  let first = w
+    .first
+    .map(|p| from_wire_wal_proposal(p, dedup))
+    .transpose()?;
   let agg = match w.agg {
     WireRegSlot::None => None,
-    WireRegSlot::Value(p) => Some(from_wire_proposal(p)),
+    WireRegSlot::Value(p) => Some(from_wire_wal_proposal(p, dedup)?),
     WireRegSlot::SameAsFirst => Some(
       first
         .clone()
@@ -379,7 +533,7 @@ fn from_wire_register(w: WireRegister) -> DriverResult<Register> {
   };
   let prev_agg = match w.prev_agg {
     WireRegSlot::None => None,
-    WireRegSlot::Value(p) => Some(from_wire_proposal(p)),
+    WireRegSlot::Value(p) => Some(from_wire_wal_proposal(p, dedup)?),
     WireRegSlot::SameAsFirst => Some(
       first
         .clone()
@@ -399,7 +553,10 @@ fn from_wire_register(w: WireRegister) -> DriverResult<Register> {
   })
 }
 
-pub(super) fn from_wire_record(w: WireRecord) -> DriverResult<PersistRecord> {
+pub(super) fn from_wire_record(
+  w: WireRecord,
+  dedup: &mut WalReadDedup,
+) -> DriverResult<PersistRecord> {
   match w {
     WireRecord::Register {
       slot,
@@ -408,11 +565,11 @@ pub(super) fn from_wire_record(w: WireRecord) -> DriverResult<PersistRecord> {
     } => Ok(PersistRecord::Register {
       slot: Slot(slot),
       cfg_epoch,
-      register: from_wire_register(register)?,
+      register: from_wire_register(register, dedup)?,
     }),
     WireRecord::Decided { slot, proposal } => Ok(PersistRecord::Decided {
       slot: Slot(slot),
-      proposal: from_wire_proposal(proposal),
+      proposal: from_wire_wal_proposal(proposal, dedup)?,
     }),
     WireRecord::CommitFrontier { next_commit_slot } => {
       Ok(PersistRecord::CommitFrontier { next_commit_slot })

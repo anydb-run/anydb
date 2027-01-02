@@ -2,13 +2,15 @@
 
 use hio_buf::AlignedBuf;
 use hio_trait::FsDriver;
-use quepaxa_io::PersistRecord;
+use ihash::HashMap;
+use quepaxa_io::{PersistRecord, ValueKey};
 
 use super::{STREAM_READ_WINDOW_BYTE, map_io};
 use crate::{
   codec::{
-    FRAME_MAGIC, FrameExpect, FrameStep, WAL_FRAME_HEADER_LEN, WalHeaderInfo, WalIdentity,
-    is_same_wal_later_frame, is_torn_frame_tail, probe_frame_header, try_decode_wal_frame,
+    DataDigest, FRAME_MAGIC, FrameExpect, FrameStep, WAL_FRAME_HEADER_LEN, WalHeaderInfo,
+    WalIdentity, WalReadDedup, is_same_wal_later_frame, is_torn_frame_tail, probe_frame_header,
+    try_decode_wal_frame,
   },
   error::{DriverErr, DriverResult},
 };
@@ -20,6 +22,7 @@ pub(super) struct StreamLoadOut {
   pub(super) next_seq: u64,
   pub(super) tail_crc: u32,
   pub(super) all_obsolete: bool,
+  pub(super) dedup_digests: HashMap<ValueKey, DataDigest>,
 }
 
 fn scan_window(
@@ -124,6 +127,7 @@ pub(super) async fn read_stream_aligned<D: FsDriver>(
   let mut saw_kept_frame = false;
   let mut out = Vec::new();
   let mut eof = false;
+  let mut dedup = WalReadDedup::default();
 
   'outer: loop {
     if !eof {
@@ -146,7 +150,7 @@ pub(super) async fn read_stream_aligned<D: FsDriver>(
         parent_crc: tail_crc,
         is_checkpoint,
       };
-      let step = match try_decode_wal_frame(&buf[pos..], expect) {
+      let step = match try_decode_wal_frame(&buf[pos..], expect, &mut dedup) {
         Ok(step) => step,
         Err(err) => {
           if is_checkpoint {
@@ -278,6 +282,7 @@ pub(super) async fn read_stream_aligned<D: FsDriver>(
     next_seq,
     tail_crc,
     all_obsolete: !is_checkpoint && frame_cnt > 0 && !saw_kept_frame,
+    dedup_digests: dedup.into_digests(),
   })
 }
 

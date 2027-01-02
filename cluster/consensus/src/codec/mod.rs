@@ -3,21 +3,28 @@
 mod wire;
 
 use core::mem::size_of;
+use std::cell::RefCell;
 
 use crc32c_simd::crc32c;
 use hio_fs::{is_eof_header_sector_tear, is_eof_sector_tear};
-use quepaxa_io::PersistRecord;
+use ihash::{HashMap, HashMapExt};
+use quepaxa_io::{PersistRecord, ValueKey};
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
   little_endian::{U16, U32, U64},
 };
 
+pub(crate) use self::wire::{
+  DataDigest, MAX_WAL_DEDUP_KEYS, WalReadDedup, WalWriteDedup, WireVoterConfig, from_wire_proposal,
+  from_wire_voter_cfg, to_wire_proposal, to_wire_voter_cfg,
+};
 pub use self::wire::{WireProposal, WireValueKey};
 use self::wire::{WireRecord, WireRecordRef, borrow_record, from_wire_record};
-pub(crate) use self::wire::{
-  WireVoterConfig, from_wire_proposal, from_wire_voter_cfg, to_wire_proposal, to_wire_voter_cfg,
-};
 use crate::error::{DriverErr, DriverResult};
+
+thread_local! {
+  static WAL_CODEC_BUF: RefCell<icode::Buffer> = RefCell::new(icode::Buffer::new());
+}
 
 /// Magic prefix identifying a witness durable log frame.
 pub(crate) const FRAME_MAGIC: [u8; 4] = *b"QPXW";
@@ -132,43 +139,88 @@ const _: () = {
   assert!(size_of::<WalFrameHeader>() == WAL_FRAME_HEADER_LEN);
 };
 
+fn encode_wire_slice(
+  slice: &[WireRecordRef<'_>],
+  finish: impl FnOnce(&[u8]) -> DriverResult<(Vec<u8>, u32)>,
+) -> DriverResult<(Vec<u8>, u32)> {
+  WAL_CODEC_BUF.with(|cell| {
+    if let Ok(mut buf) = cell.try_borrow_mut() {
+      let payload = buf.encode(slice);
+      finish(payload)
+    } else {
+      let mut local_buf = icode::Buffer::new();
+      let payload = local_buf.encode(slice);
+      finish(payload)
+    }
+  })
+}
+
+pub(crate) fn encode_wal_frame_with_dedup(
+  spec: FrameSpec,
+  records: &[PersistRecord],
+  dedup: &mut WalWriteDedup<'_>,
+) -> DriverResult<(Vec<u8>, u32)> {
+  reject_half_zero_identity(spec.identity)?;
+  let finish = |payload: &[u8]| -> DriverResult<(Vec<u8>, u32)> {
+    if payload.len() > MAX_FRAME_BYTE {
+      return Err(DriverErr::Codec(
+        "witness frame exceeds 64 MiB limit".into(),
+      ));
+    }
+    let payload_len = payload.len() as u32;
+    let payload_crc = crc32c(payload);
+    let mut hdr = WalFrameHeader {
+      magic: FRAME_MAGIC,
+      ver: FRAME_VER,
+      flags: u8::from(spec.is_checkpoint),
+      hdr_len: U16::new(WAL_FRAME_HEADER_LEN as u16),
+      payload_len: U32::new(payload_len),
+      payload_crc: U32::new(payload_crc),
+      epoch: U64::new(spec.epoch),
+      frame_seq: U64::new(spec.frame_seq),
+      cluster_id: U64::new(spec.identity.cluster_id),
+      replica_id: U64::new(spec.identity.replica_id),
+      parent_crc: U32::new(spec.parent_crc),
+      reserved: [0_u8; 8],
+      hdr_crc: U32::ZERO,
+    };
+    let hdr_crc = crc32c(&hdr.as_bytes()[..60]);
+    hdr.hdr_crc = U32::new(hdr_crc);
+
+    let mut out = Vec::with_capacity(WAL_FRAME_HEADER_LEN + payload.len());
+    out.extend_from_slice(hdr.as_bytes());
+    out.extend_from_slice(payload);
+    Ok((out, hdr_crc))
+  };
+
+  match records {
+    [] => encode_wire_slice(&[], finish),
+    [r0] => {
+      let arr = [borrow_record(r0, dedup)];
+      encode_wire_slice(&arr, finish)
+    }
+    [r0, r1] => {
+      let arr = [borrow_record(r0, dedup), borrow_record(r1, dedup)];
+      encode_wire_slice(&arr, finish)
+    }
+    _ => {
+      let mut wire = Vec::with_capacity(records.len());
+      for rec in records {
+        wire.push(borrow_record(rec, dedup));
+      }
+      encode_wire_slice(&wire, finish)
+    }
+  }
+}
+
 /// Encodes a batch of [`PersistRecord`] entries with a chained 64-byte [`WalFrameHeader`], returning `(bytes, hdr_crc)`.
 pub fn encode_wal_frame(
   spec: FrameSpec,
   records: &[PersistRecord],
 ) -> DriverResult<(Vec<u8>, u32)> {
-  reject_half_zero_identity(spec.identity)?;
-  let wire: Vec<WireRecordRef<'_>> = records.iter().map(borrow_record).collect();
-  let payload = icode::encode(&wire);
-  if payload.len() > MAX_FRAME_BYTE {
-    return Err(DriverErr::Codec(
-      "witness frame exceeds 64 MiB limit".into(),
-    ));
-  }
-  let payload_len = payload.len() as u32;
-  let payload_crc = crc32c(&payload);
-  let mut hdr = WalFrameHeader {
-    magic: FRAME_MAGIC,
-    ver: FRAME_VER,
-    flags: u8::from(spec.is_checkpoint),
-    hdr_len: U16::new(WAL_FRAME_HEADER_LEN as u16),
-    payload_len: U32::new(payload_len),
-    payload_crc: U32::new(payload_crc),
-    epoch: U64::new(spec.epoch),
-    frame_seq: U64::new(spec.frame_seq),
-    cluster_id: U64::new(spec.identity.cluster_id),
-    replica_id: U64::new(spec.identity.replica_id),
-    parent_crc: U32::new(spec.parent_crc),
-    reserved: [0_u8; 8],
-    hdr_crc: U32::ZERO,
-  };
-  let hdr_crc = crc32c(&hdr.as_bytes()[..60]);
-  hdr.hdr_crc = U32::new(hdr_crc);
-
-  let mut out = Vec::with_capacity(WAL_FRAME_HEADER_LEN + payload.len());
-  out.extend_from_slice(hdr.as_bytes());
-  out.extend_from_slice(&payload);
-  Ok((out, hdr_crc))
+  let empty: HashMap<ValueKey, DataDigest> = HashMap::new();
+  let mut dedup = WalWriteDedup::new(&empty);
+  encode_wal_frame_with_dedup(spec, records, &mut dedup)
 }
 
 pub(crate) enum FrameStep {
@@ -461,7 +513,11 @@ pub fn inspect_frame_identity(bytes: &[u8]) -> DriverResult<Option<WalIdentity>>
   }))
 }
 
-pub(crate) fn try_decode_wal_frame(bytes: &[u8], expect: FrameExpect) -> DriverResult<FrameStep> {
+pub(crate) fn try_decode_wal_frame(
+  bytes: &[u8],
+  expect: FrameExpect,
+  dedup: &mut WalReadDedup,
+) -> DriverResult<FrameStep> {
   reject_half_zero_identity(expect.identity)?;
   if bytes.len() < WAL_FRAME_HEADER_LEN {
     if bytes.iter().all(|&b| b == 0) {
@@ -506,7 +562,7 @@ pub(crate) fn try_decode_wal_frame(bytes: &[u8], expect: FrameExpect) -> DriverR
     icode::decode(payload).map_err(|e| DriverErr::Codec(e.to_string().into()))?;
   let mut records = Vec::with_capacity(wire.len());
   for item in wire {
-    records.push(from_wire_record(item)?);
+    records.push(from_wire_record(item, dedup)?);
   }
   Ok(FrameStep::Ok {
     epoch: hdr.epoch.get(),
@@ -564,6 +620,7 @@ fn decode_wal_slice_with(
   let mut last_epoch = 0_u64;
   let mut frame_cnt = 0_u64;
   let mut saw_zero_tail = false;
+  let mut dedup = WalReadDedup::default();
   while off < bytes.len() {
     let expect = FrameExpect {
       identity: expected_id,
@@ -571,7 +628,7 @@ fn decode_wal_slice_with(
       parent_crc: tail_crc,
       is_checkpoint,
     };
-    let step = match try_decode_wal_frame(&bytes[off..], expect) {
+    let step = match try_decode_wal_frame(&bytes[off..], expect, &mut dedup) {
       Ok(step) => step,
       Err(err) => {
         if !is_checkpoint

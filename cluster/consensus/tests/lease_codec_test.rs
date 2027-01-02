@@ -111,8 +111,13 @@ fn sf20_fixed_width_codec_zero_alloc_and_strict_bounds() {
   );
   let snap = try_encode_snapshot(&map).unwrap();
   assert_eq!(&snap[..4], b"LSS1");
-  assert_eq!(&snap[4..8], &3_u32.to_le_bytes());
-  assert_eq!(snap.len(), 8 + 3 * 49);
+  assert_eq!(snap[4], 3);
+  // Compact variable-length LSS1 eliminates all zero-padding (3 entries << old 8 + 3*49 = 155 B).
+  assert!(
+    snap.len() < 32,
+    "expected compact LSS1 < 32 B, got {} B",
+    snap.len()
+  );
   assert_eq!(decode_snapshot(&snap).unwrap(), map);
 
   let mut snap_tail = snap.clone();
@@ -123,32 +128,52 @@ fn sf20_fixed_width_codec_zero_alloc_and_strict_bounds() {
   ));
 
   let mut snap_bad_cnt = snap.clone();
-  snap_bad_cnt[4..8].copy_from_slice(&99_u32.to_le_bytes());
+  snap_bad_cnt[4] = 99;
   assert!(matches!(
     decode_snapshot(&snap_bad_cnt),
     Err(DriverErr::Internal(msg)) if msg.contains("length")
   ));
 
+  // Entry 0 is shard=3: varint(3), varint(2), tag=STATE_PENDING(1), varint(owner=7), varint(epoch=2).
+  assert_eq!(&snap[5..10], &[3, 2, 1, 7, 2]);
   let mut snap_bad_pending = snap.clone();
-  snap_bad_pending[8 + 41] = 1;
+  snap_bad_pending[9] = 9;
   assert!(matches!(
     decode_snapshot(&snap_bad_pending),
     Err(DriverErr::Internal(msg)) if msg.contains("inconsistent pending epoch")
   ));
 
-  let mut snap_bad_slack = snap.clone();
-  snap_bad_slack[8 + 2 * 49 + 41] = 1;
-  assert!(matches!(
-    decode_snapshot(&snap_bad_slack),
-    Err(DriverErr::Internal(msg)) if msg.contains("empty payload")
-  ));
-
+  // Entry 1 is shard=7: varint(7), varint(5), tag=STATE_SERVICEABLE(2), owner=9, epoch=5, seq=3, ttl=1500.
+  assert_eq!(snap[12], 2);
   let mut snap_bad_tag = snap;
-  snap_bad_tag[8 + 16] = 3;
+  snap_bad_tag[12] = 3;
   assert!(matches!(
     decode_snapshot(&snap_bad_tag),
     Err(DriverErr::Internal(msg)) if msg.contains("invalid state tag")
   ));
+
+  // Non-canonical varint count (`[0x80, 0x00]`) must be rejected.
+  assert!(matches!(
+    decode_snapshot(b"LSS1\x80\x00"),
+    Err(DriverErr::Internal(msg)) if msg.contains("length")
+  ));
+
+  // Large u64::MAX boundary values round-trip cleanly.
+  let mut max_map = HashMap::new();
+  max_map.insert(
+    u64::MAX,
+    ShardAuthEntry {
+      fenced_epoch: u64::MAX,
+      state: ShardLeaseState::Serviceable {
+        owner: u64::MAX - 1,
+        epoch: u64::MAX,
+        seq: u64::MAX - 2,
+        ttl_ms: u64::MAX - 3,
+      },
+    },
+  );
+  let max_raw = try_encode_snapshot(&max_map).unwrap();
+  assert_eq!(decode_snapshot(&max_raw).unwrap(), max_map);
 }
 
 #[test]
