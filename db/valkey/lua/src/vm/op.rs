@@ -77,49 +77,32 @@ pub(super) fn step<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Res
       let value = reg(thread, src)?;
       set_reg(thread, dst, value)?;
     }
-    Instr::Add(dst, lhs, rhs) => {
+    Instr::Add(dst, lhs, rhs)
+    | Instr::Sub(dst, lhs, rhs)
+    | Instr::Mul(dst, lhs, rhs)
+    | Instr::Div(dst, lhs, rhs)
+    | Instr::Mod(dst, lhs, rhs)
+    | Instr::Pow(dst, lhs, rhs) => {
+      let op = match instr {
+        Instr::Add(..) => ArithOp::Add,
+        Instr::Sub(..) => ArithOp::Sub,
+        Instr::Mul(..) => ArithOp::Mul,
+        Instr::Div(..) => ArithOp::Div,
+        Instr::Mod(..) => ArithOp::Mod,
+        _ => ArithOp::Pow,
+      };
       let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
-      let value = arith(thread, ctx, ArithOp::Add, left, right)?;
+      let value = arith(thread, ctx, op, left, right)?;
       set_reg(thread, dst, value)?;
     }
-    Instr::Sub(dst, lhs, rhs) => {
+    Instr::Eq(dst, lhs, rhs) | Instr::Lt(dst, lhs, rhs) | Instr::Le(dst, lhs, rhs) => {
+      let op = match instr {
+        Instr::Eq(..) => CmpOp::Eq,
+        Instr::Lt(..) => CmpOp::Lt,
+        _ => CmpOp::Le,
+      };
       let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
-      let value = arith(thread, ctx, ArithOp::Sub, left, right)?;
-      set_reg(thread, dst, value)?;
-    }
-    Instr::Mul(dst, lhs, rhs) => {
-      let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
-      let value = arith(thread, ctx, ArithOp::Mul, left, right)?;
-      set_reg(thread, dst, value)?;
-    }
-    Instr::Div(dst, lhs, rhs) => {
-      let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
-      let value = arith(thread, ctx, ArithOp::Div, left, right)?;
-      set_reg(thread, dst, value)?;
-    }
-    Instr::Mod(dst, lhs, rhs) => {
-      let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
-      let value = arith(thread, ctx, ArithOp::Mod, left, right)?;
-      set_reg(thread, dst, value)?;
-    }
-    Instr::Pow(dst, lhs, rhs) => {
-      let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
-      let value = arith(thread, ctx, ArithOp::Pow, left, right)?;
-      set_reg(thread, dst, value)?;
-    }
-    Instr::Eq(dst, lhs, rhs) => {
-      let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
-      let value = compare(thread, ctx, CmpOp::Eq, left, right)?;
-      set_reg(thread, dst, Value::Bool(value))?;
-    }
-    Instr::Lt(dst, lhs, rhs) => {
-      let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
-      let value = compare(thread, ctx, CmpOp::Lt, left, right)?;
-      set_reg(thread, dst, Value::Bool(value))?;
-    }
-    Instr::Le(dst, lhs, rhs) => {
-      let (left, right) = (reg(thread, lhs)?, reg(thread, rhs)?);
-      let value = compare(thread, ctx, CmpOp::Le, left, right)?;
+      let value = compare(thread, ctx, op, left, right)?;
       set_reg(thread, dst, Value::Bool(value))?;
     }
     Instr::Not(dst, src) => {
@@ -197,12 +180,7 @@ pub(super) fn step<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Res
       if table.borrow().is_readonly() {
         return Err(Error::Runtime("attempt to modify a read-only table"));
       }
-      let total = if is_multi(cnt) {
-        multi_fixed(cnt) + thread.multi_cnt
-      } else {
-        cnt
-      }
-      .min(MAX_STACK as u32);
+      let total = checked_multi_len(start, cnt, thread.multi_cnt)?;
       let mut item_li = Vec::with_capacity(total as usize);
       for idx in 0..total {
         item_li.push(reg(thread, start + idx)?);
@@ -224,12 +202,7 @@ pub(super) fn step<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Res
       if table.borrow().is_readonly() {
         return Err(Error::Runtime("attempt to modify a read-only table"));
       }
-      let total = if is_multi(cnt) {
-        multi_fixed(cnt) + thread.multi_cnt
-      } else {
-        cnt
-      }
-      .min(MAX_STACK as u32);
+      let total = checked_multi_len(start, cnt, thread.multi_cnt)?;
       let mut item_li = Vec::with_capacity(total as usize);
       for idx in 0..total {
         item_li.push(reg(thread, start + idx)?);
@@ -283,16 +256,28 @@ pub(super) fn step<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Res
       }
     }
     Instr::Vararg(dst, cnt) => {
-      let var_arg_li = frame(thread)?.var_arg_li.clone();
+      let current = frame_mut(thread)?;
       let total = if is_multi(cnt) {
-        thread.multi_cnt = var_arg_li.len() as u32;
-        var_arg_li.len()
+        u32::try_from(current.var_arg_li.len()).map_err(|_| Error::StackOverflow)?
       } else {
-        cnt as usize
+        cnt
       };
+      if dst
+        .checked_add(total)
+        .is_none_or(|end| end as usize > MAX_STACK)
+      {
+        return Err(Error::StackOverflow);
+      }
       for idx in 0..total {
-        let value = var_arg_li.get(idx).cloned().unwrap_or_default();
-        frame_mut(thread)?.set_reg_grow(dst + idx as u32, value)?;
+        let value = current
+          .var_arg_li
+          .get(idx as usize)
+          .cloned()
+          .unwrap_or_default();
+        current.set_reg_grow(dst + idx, value)?;
+      }
+      if is_multi(cnt) {
+        thread.multi_cnt = total;
       }
     }
     Instr::Pick(dst, start, idx) => {
@@ -308,50 +293,27 @@ pub(super) fn step<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Res
       return finish_return(thread, vec![value]);
     }
     Instr::ReturnRange(start, cnt) => {
-      let total = if is_multi(cnt) {
-        multi_fixed(cnt) + thread.multi_cnt
-      } else {
-        cnt
-      }
-      .min(MAX_STACK as u32);
+      let total = checked_multi_len(start, cnt, thread.multi_cnt)?;
       let mut value_li = Vec::with_capacity(total as usize);
       for idx in 0..total {
         value_li.push(reg(thread, start + idx)?);
       }
       return finish_return(thread, value_li);
     }
-    Instr::Jump(target) => {
-      let target = check_jump(proto.code.len(), target)?;
-      frame_mut(thread)?.pc = target;
-      if target <= old_pc {
-        ctx.back_edge()?;
-      }
-    }
+    Instr::Jump(target) => jump_to(thread, ctx, proto.code.len(), target, old_pc)?,
     Instr::JumpIfFalse(cond, target) => {
       if !reg(thread, cond)?.truthy() {
-        let target = check_jump(proto.code.len(), target)?;
-        frame_mut(thread)?.pc = target;
-        if target <= old_pc {
-          ctx.back_edge()?;
-        }
+        jump_to(thread, ctx, proto.code.len(), target, old_pc)?;
       }
     }
     Instr::JumpIfTrue(cond, target) => {
       if reg(thread, cond)?.truthy() {
-        let target = check_jump(proto.code.len(), target)?;
-        frame_mut(thread)?.pc = target;
-        if target <= old_pc {
-          ctx.back_edge()?;
-        }
+        jump_to(thread, ctx, proto.code.len(), target, old_pc)?;
       }
     }
     Instr::JumpIfNil(cond, target) => {
       if matches!(reg(thread, cond)?, Value::Nil) {
-        let target = check_jump(proto.code.len(), target)?;
-        frame_mut(thread)?.pc = target;
-        if target <= old_pc {
-          ctx.back_edge()?;
-        }
+        jump_to(thread, ctx, proto.code.len(), target, old_pc)?;
       }
     }
     Instr::Close(from) => frame_mut(thread)?.close(from),
@@ -359,12 +321,22 @@ pub(super) fn step<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Res
   Ok(ExecState::Running)
 }
 
-fn check_jump(code_len: usize, target: u32) -> Result<usize> {
+fn jump_to<H: LuaHost>(
+  thread: &mut Thread,
+  ctx: &mut Ctx<'_, H>,
+  code_len: usize,
+  target: u32,
+  old_pc: usize,
+) -> Result<()> {
   let target = target as usize;
   if target >= code_len {
     return Err(Error::Runtime("bytecode jump target is out of range"));
   }
-  Ok(target)
+  frame_mut(thread)?.pc = target;
+  if target <= old_pc {
+    ctx.back_edge()?;
+  }
+  Ok(())
 }
 
 pub(super) fn write_result(
@@ -379,7 +351,14 @@ pub(super) fn write_result(
     return Ok(());
   }
   if is_multi(cnt) {
-    *multi_cnt = value_li.len() as u32;
+    let count = u32::try_from(value_li.len()).map_err(|_| Error::StackOverflow)?;
+    if dst
+      .checked_add(count)
+      .is_none_or(|end| end as usize > MAX_STACK)
+    {
+      return Err(Error::StackOverflow);
+    }
+    *multi_cnt = count;
     if value_li.is_empty() {
       target.set_reg_grow(dst, Value::Nil)?;
     }
@@ -427,12 +406,38 @@ fn finish_return(thread: &mut Thread, mut value_li: Vec<Value>) -> Result<ExecSt
   Ok(ExecState::Running)
 }
 
-fn arg_count(thread: &Thread, argc: u32) -> u32 {
-  if is_multi(argc) {
-    multi_fixed(argc) + thread.multi_cnt
+#[inline]
+fn checked_multi_len(base: u32, cnt: u32, multi_cnt: u32) -> Result<u32> {
+  let total = if is_multi(cnt) {
+    multi_fixed(cnt)
+      .checked_add(multi_cnt)
+      .ok_or(Error::StackOverflow)?
   } else {
-    argc
+    cnt
+  };
+  if base
+    .checked_add(total)
+    .is_none_or(|end| end as usize > MAX_STACK)
+  {
+    return Err(Error::StackOverflow);
   }
+  Ok(total)
+}
+
+fn build_host_call(native: Native, arg_li: &[Value], dst: u32, retc: u32) -> Result<HostCall> {
+  let cmd = arg_li.first().cloned().unwrap_or_default();
+  let Some(mut cmd) = cmd.to_bytes() else {
+    return Err(Error::Runtime("redis command name must be a string"));
+  };
+  cmd.make_ascii_uppercase();
+  let host_arg_li = arg_li.iter().skip(1).map(value_public).collect();
+  Ok(HostCall {
+    cmd,
+    arg_li: host_arg_li,
+    is_pcall: native == Native::RedisPCall,
+    dst,
+    retc,
+  })
 }
 
 fn do_call<H: LuaHost>(
@@ -448,7 +453,7 @@ fn do_call<H: LuaHost>(
     retc,
   } = spec;
   let func = reg(thread, func_reg)?;
-  let total = arg_count(thread, argc).min(MAX_STACK as u32);
+  let total = checked_multi_len(base, argc, thread.multi_cnt)?;
   let mut arg_li = Vec::with_capacity(total as usize);
   for idx in 0..total {
     arg_li.push(reg(thread, base + idx)?);
@@ -475,19 +480,7 @@ fn do_call<H: LuaHost>(
     return begin_protect(thread, ctx, native, arg_li, dst, retc);
   }
   if let Value::Native(native @ (Native::RedisCall | Native::RedisPCall)) = func {
-    let cmd = arg_li.first().cloned().unwrap_or_default();
-    let Some(mut cmd) = cmd.to_bytes() else {
-      return Err(Error::Runtime("redis command name must be a string"));
-    };
-    cmd.make_ascii_uppercase();
-    let host_arg_li = arg_li.iter().skip(1).map(value_public).collect();
-    thread.pending = Some(HostCall {
-      cmd,
-      arg_li: host_arg_li,
-      is_pcall: native == Native::RedisPCall,
-      dst,
-      retc,
-    });
+    thread.pending = Some(build_host_call(native, &arg_li, dst, retc)?);
     return Ok(CallFlow::HostCall);
   }
   match func.clone() {
@@ -577,15 +570,28 @@ fn protect_call<H: LuaHost>(
     mut guard_li,
   } = spec;
   let is_pcall = native == Native::PCall;
-  let mut target = arg_li.first().cloned().unwrap_or_default();
+  let ret = RetTarget::Register { dst, cnt: retc };
+  let min_args = if is_pcall { 1 } else { 2 };
+  if arg_li.len() < min_args {
+    let err = Error::Runtime(match (is_pcall, arg_li.is_empty()) {
+      (true, _) => "bad argument #1 to 'pcall' (value expected)",
+      (false, true) => "bad argument #1 to 'xpcall' (value expected)",
+      (false, false) => "bad argument #2 to 'xpcall' (value expected)",
+    });
+    return if guard_li.is_empty() {
+      Err(err)
+    } else {
+      protect_error(thread, ctx, guard_li, err, ret)
+    };
+  }
+  let mut target = arg_li[0].clone();
   let start = if is_pcall { 1 } else { 2 };
-  let mut args = arg_li.get(start..).unwrap_or_default().to_vec();
+  let mut args = arg_li[start..].to_vec();
   guard_li.push(if is_pcall {
     Protect::PCall
   } else {
-    Protect::Xpcall(arg_li.get(1).cloned().unwrap_or_default())
+    Protect::Xpcall(arg_li[1].clone())
   });
-  let ret = RetTarget::Register { dst, cnt: retc };
   for _ in 0..MAX_META_DEPTH {
     match target {
       Value::Func(closure) => {
@@ -620,27 +626,14 @@ fn protect_call<H: LuaHost>(
       }
       Value::Native(item) => {
         if matches!(item, Native::RedisCall | Native::RedisPCall) {
-          let cmd = args.first().cloned().unwrap_or_default();
-          let Some(mut cmd) = cmd.to_bytes() else {
-            return protect_error(
-              thread,
-              ctx,
-              guard_li,
-              Error::Runtime("redis command name must be a string"),
-              ret,
-            );
-          };
-          cmd.make_ascii_uppercase();
-          let host_arg_li = args.iter().skip(1).map(value_public).collect();
-          thread.pending = Some(HostCall {
-            cmd,
-            arg_li: host_arg_li,
-            is_pcall: item == Native::RedisPCall,
-            dst,
-            retc,
-          });
-          thread.pending_protect_li = guard_li;
-          return Ok(CallFlow::HostCall);
+          match build_host_call(item, &args, dst, retc) {
+            Ok(call) => {
+              thread.pending = Some(call);
+              thread.pending_protect_li = guard_li;
+              return Ok(CallFlow::HostCall);
+            }
+            Err(err) => return protect_error(thread, ctx, guard_li, err, ret),
+          }
         }
         return match invoke_native(thread, ctx, item, &args) {
           Ok(mut value_li) => {

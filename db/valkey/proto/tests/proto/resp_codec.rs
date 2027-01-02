@@ -1,4 +1,7 @@
-use anydb_valkey_proto::{Error, RespDecoder, RespFrame, RespVersion, encode_vec};
+use anydb_valkey_proto::{
+  Error, RespDecoder, RespFrame, RespVersion, encode_vec, put_double, put_reply_frame_limited,
+};
+use hio_buf::LocalBufMut;
 
 #[test]
 fn decodes_resp2_command_array() {
@@ -76,4 +79,40 @@ fn hello_version_round_trips() {
   assert_eq!(RespVersion::from_hello_ver(2), Some(RespVersion::Resp2));
   assert_eq!(RespVersion::from_hello_ver(3), Some(RespVersion::Resp3));
   assert_eq!(RespVersion::from_hello_ver(4), None);
+}
+
+#[test]
+fn put_reply_frame_limited_rolls_back_and_resp2_double_formats() {
+  let mut buf = LocalBufMut::new();
+  put_double(&mut buf, RespVersion::Resp2, 3.5).unwrap();
+  put_double(&mut buf, RespVersion::Resp2, 0.0).unwrap();
+  put_double(&mut buf, RespVersion::Resp2, f64::INFINITY).unwrap();
+  put_double(&mut buf, RespVersion::Resp2, f64::NEG_INFINITY).unwrap();
+  put_double(&mut buf, RespVersion::Resp2, f64::NAN).unwrap();
+  assert_eq!(
+    buf.as_slice(),
+    b"$3\r\n3.5\r\n$1\r\n0\r\n$3\r\ninf\r\n$4\r\n-inf\r\n$3\r\nnan\r\n"
+  );
+
+  let prefix = b"+KEEP\r\n";
+  let mut limited = LocalBufMut::new();
+  limited.put_slice(prefix);
+  let frame = RespFrame::Array(Some(vec![
+    RespFrame::Bulk(Some(b"hello")),
+    RespFrame::Double(2.5),
+  ]));
+  assert_eq!(
+    put_reply_frame_limited(&mut limited, &frame, RespVersion::Resp2, 16),
+    Ok(false)
+  );
+  assert_eq!(limited.as_slice(), prefix);
+
+  assert_eq!(
+    put_reply_frame_limited(&mut limited, &frame, RespVersion::Resp2, 24),
+    Ok(true)
+  );
+  assert_eq!(
+    &limited.as_slice()[prefix.len()..],
+    b"*2\r\n$5\r\nhello\r\n$3\r\n2.5\r\n"
+  );
 }

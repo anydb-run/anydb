@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use anydb_base::{DatabaseId, OrgId, UserId, now_ms};
-use anydb_ddl::{VALKEY_SPACE_IDENTITY, VALKEY_SPACE_ROTATION, ValkeyDbHead};
+use anydb_ddl::{VALKEY_SPACE_IDENTITY, ValkeyDbHead};
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::{
   ApiTokenVerifyReq, CapMask, TenantPlaneSpi, VALKEY_READ, VALKEY_SCRIPT, VALKEY_WRITE,
@@ -25,22 +25,10 @@ use crate::{
   },
   pubsub::PubSubScope,
   replica::{Checkpoint, ReaderBoard, ReaderPin},
+  session_exec::session_head,
   tracking::{KeyScope, ResourceScope},
   tx::TxState,
 };
-
-pub(super) fn session_head(session: &Session) -> ValkeyDbHead {
-  ValkeyDbHead::new(
-    session.org,
-    session.generation,
-    if session.access.replica {
-      VALKEY_SPACE_ROTATION
-    } else {
-      VALKEY_SPACE_IDENTITY
-    },
-    session.db,
-  )
-}
 
 pub(super) fn pubsub_scope(session: &Session) -> PubSubScope {
   PubSubScope::new(session.org.get(), session.resource.get())
@@ -133,10 +121,12 @@ fn build_login<P, K>(
     .map_err(|_| b"ERR max number of tracking clients reached".as_slice())?;
   Ok(Login {
     session,
-    token,
-    checked: Instant::now(),
-    source,
-    pin: None,
+    auth: super::wire_client::LoginAuth {
+      token,
+      checked: Instant::now(),
+      source,
+      pin: None,
+    },
     cursors: ScanCursors::new(),
     tx: TxState::new(),
     sub,

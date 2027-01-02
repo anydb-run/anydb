@@ -230,11 +230,6 @@ impl<'a, K: KvStore> Receiver<'a, K> {
     Self::open_inner(store, org, 0, "", None).await
   }
 
-  /// Opens a receiver that reports active staging generations to `tracker`.
-  pub async fn open_tracked(store: &'a K, org: OrgId, tracker: GenerationTracker) -> Result<Self> {
-    Self::open_inner(store, org, 0, "", Some(tracker)).await
-  }
-
   /// Use a stable endpoint identity without credentials. A change forces FULLRESYNC.
   pub async fn open_for(store: &'a K, org: OrgId, resource: u64, source: &str) -> Result<Self> {
     Self::open_inner(store, org, resource, source, None).await
@@ -249,12 +244,6 @@ impl<'a, K: KvStore> Receiver<'a, K> {
     tracker: GenerationTracker,
   ) -> Result<Self> {
     Self::open_inner(store, org, resource, source, Some(tracker)).await
-  }
-
-  /// Attaches a tracker before receiving any snapshot generation.
-  pub fn with_tracker(mut self, tracker: GenerationTracker) -> Self {
-    self.tracker = Some(tracker);
-    self
   }
 
   /// Binds the receiver to a single-writer lease for every reserve and commit.
@@ -577,6 +566,9 @@ impl<'a, K: KvStore> Receiver<'a, K> {
           self.next = Some(pos);
         }
         Action::Snapshot(_) if self.snapshot && !self.multi => self.pending.push(action),
+        Action::Function(_) if self.snapshot && !self.multi => {
+          return Err(Error::Link("replicated functions are not supported"));
+        }
         Action::Streaming if self.snapshot && !self.multi => {
           self.snapshot = false;
           publish = true;
@@ -658,11 +650,15 @@ impl<K: KvStore> ReplicaApply for Receiver<'_, K> {
     if result.is_err() {
       // A failed receiver can never publish its staged generation again.
       self.staging_lease = None;
-      if let Some(generation) = self.staged {
-        let _ = cold_pin(|| {
+      if let Some(generation) = self.staged
+        && let Err(err) = cold_pin(|| {
           clear_staging_if_owned(self.store, self.org, self.resource, generation, self.lease)
         })
-        .await;
+        .await
+      {
+        log::warn!(
+          "Valkey replica failed to clear staging marker for generation {generation}: {err}"
+        );
       }
     } else if let Ok(Some(ack)) = &result {
       self.acked = Some(*ack);

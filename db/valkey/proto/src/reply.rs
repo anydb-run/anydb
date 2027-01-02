@@ -6,12 +6,13 @@
 //! shared replies created in `server.c` byte for byte.
 
 use hio_buf::LocalBufMut;
+use zmij::Buffer as ZmijBuffer;
 
 use crate::{
   error::{Error, Result},
   frame::{
-    CRLF, MAX_DEPTH, RespFrame, RespMap, RespVersion, put_double_text, put_i64, put_len,
-    reject_crlf, validate_verbatim,
+    CRLF, MAX_DEPTH, RespFrame, RespMap, RespVersion, format_double_text, put_double_text, put_i64,
+    put_len, reject_crlf, validate_verbatim,
   },
 };
 
@@ -234,9 +235,8 @@ pub fn put_double(out: &mut LocalBufMut, version: RespVersion, value: f64) -> Re
       Ok(())
     }
     RespVersion::Resp2 => {
-      let mut raw = LocalBufMut::new();
-      put_double_text(value, &mut raw);
-      put_bulk(out, Some(raw.as_slice()))
+      let mut buf = ZmijBuffer::new();
+      put_bulk(out, Some(format_double_text(value, &mut buf)))
     }
   }
 }
@@ -410,12 +410,75 @@ pub fn put_reply_frame(
   frame: &RespFrame<'_>,
   version: RespVersion,
 ) -> Result<()> {
-  let start = out.len();
-  if let Err(err) = put_reply_frame_depth(out, frame, version, 0) {
-    out.truncate(start);
-    return Err(err);
-  }
+  let _ = put_reply_frame_limited(out, frame, version, usize::MAX)?;
   Ok(())
+}
+
+/// Writes one reply frame in a single pass while enforcing `max_bytes`.
+///
+/// Returns `Ok(true)` when the complete frame fit within `max_bytes`, or
+/// `Ok(false)` after truncating `out` back to its entry length when encoding
+/// would exceed `max_bytes`. Protocol errors also roll back `out`.
+pub fn put_reply_frame_limited(
+  out: &mut LocalBufMut,
+  frame: &RespFrame<'_>,
+  version: RespVersion,
+  max_bytes: usize,
+) -> Result<bool> {
+  let bound = WriteBound {
+    start: out.len(),
+    max_bytes,
+  };
+  match put_reply_frame_depth(out, frame, version, 0, bound) {
+    Ok(()) => Ok(true),
+    Err(LimitStop::Oversize) => {
+      out.truncate(bound.start);
+      Ok(false)
+    }
+    Err(LimitStop::Proto(err)) => {
+      out.truncate(bound.start);
+      Err(err)
+    }
+  }
+}
+
+#[derive(Clone, Copy)]
+struct WriteBound {
+  start: usize,
+  max_bytes: usize,
+}
+
+impl WriteBound {
+  #[inline]
+  fn check_written(self, out: &LocalBufMut) -> core::result::Result<(), LimitStop> {
+    if out.len().saturating_sub(self.start) > self.max_bytes {
+      Err(LimitStop::Oversize)
+    } else {
+      Ok(())
+    }
+  }
+
+  #[inline]
+  fn check_add(self, out: &LocalBufMut, add: usize) -> core::result::Result<(), LimitStop> {
+    if add > self.max_bytes
+      || out.len().saturating_sub(self.start).saturating_add(add) > self.max_bytes
+    {
+      Err(LimitStop::Oversize)
+    } else {
+      Ok(())
+    }
+  }
+}
+
+enum LimitStop {
+  Oversize,
+  Proto(Error),
+}
+
+impl From<Error> for LimitStop {
+  fn from(err: Error) -> Self {
+    Self::Proto(err)
+  }
 }
 
 fn put_reply_frame_depth(
@@ -423,45 +486,104 @@ fn put_reply_frame_depth(
   frame: &RespFrame<'_>,
   version: RespVersion,
   depth: usize,
-) -> Result<()> {
+  bound: WriteBound,
+) -> core::result::Result<(), LimitStop> {
   if depth > MAX_DEPTH {
-    return Err(Error::Depth);
+    return Err(LimitStop::Proto(Error::Depth));
   }
   match frame {
-    RespFrame::Simple(raw) => put_simple(out, raw),
-    RespFrame::Error(raw) => put_error(out, raw),
-    RespFrame::Integer(val) => put_integer(out, *val),
-    RespFrame::Bulk(raw) => put_bulk(out, *raw),
-    RespFrame::Null => put_null(out, version),
-    RespFrame::Bool(val) => put_bool(out, version, *val),
-    RespFrame::Double(val) => put_double(out, version, *val),
-    RespFrame::BigNumber(raw) => put_bignum(out, version, raw),
-    RespFrame::Verbatim(raw) => put_verbatim(out, version, raw),
-    RespFrame::BlobError(raw) => put_blob_error(out, version, raw),
-    RespFrame::Array(None) => put_array_len(out, None),
-    RespFrame::Array(Some(item_li)) => put_frame_seq(out, item_li, version, depth),
-    RespFrame::Set(None) => put_set_len(out, version, None),
+    RespFrame::Simple(raw) => {
+      bound.check_add(out, raw.len().saturating_add(3))?;
+      put_simple(out, raw)?;
+    }
+    RespFrame::Error(raw) => {
+      bound.check_add(out, raw.len().saturating_add(3))?;
+      put_error(out, raw)?;
+    }
+    RespFrame::Integer(val) => {
+      put_integer(out, *val)?;
+      bound.check_written(out)?;
+    }
+    RespFrame::Bulk(raw) => {
+      if let Some(body) = raw {
+        bound.check_add(out, body.len().saturating_add(6))?;
+      } else {
+        bound.check_add(out, 5)?;
+      }
+      put_bulk(out, *raw)?;
+      bound.check_written(out)?;
+    }
+    RespFrame::Null => {
+      put_null(out, version)?;
+      bound.check_written(out)?;
+    }
+    RespFrame::Bool(val) => {
+      put_bool(out, version, *val)?;
+      bound.check_written(out)?;
+    }
+    RespFrame::Double(val) => {
+      put_double(out, version, *val)?;
+      bound.check_written(out)?;
+    }
+    RespFrame::BigNumber(raw) => {
+      bound.check_add(out, raw.len().saturating_add(3))?;
+      put_bignum(out, version, raw)?;
+      bound.check_written(out)?;
+    }
+    RespFrame::Verbatim(raw) => {
+      let body_len = if version == RespVersion::Resp3 {
+        raw.len()
+      } else {
+        raw.len().saturating_sub(4)
+      };
+      bound.check_add(out, body_len.saturating_add(6))?;
+      put_verbatim(out, version, raw)?;
+      bound.check_written(out)?;
+    }
+    RespFrame::BlobError(raw) => {
+      bound.check_add(out, raw.len().saturating_add(3))?;
+      put_blob_error(out, version, raw)?;
+      bound.check_written(out)?;
+    }
+    RespFrame::Array(None) => {
+      put_array_len(out, None)?;
+      bound.check_written(out)?;
+    }
+    RespFrame::Array(Some(item_li)) => {
+      put_frame_seq(out, item_li, version, depth, bound)?;
+    }
+    RespFrame::Set(None) => {
+      put_set_len(out, version, None)?;
+      bound.check_written(out)?;
+    }
     RespFrame::Set(Some(item_li)) => {
       put_set_len(out, version, Some(item_li.len()))?;
-      put_frame_item_li(out, item_li, version, depth)
+      bound.check_written(out)?;
+      put_frame_item_li(out, item_li, version, depth, bound)?;
     }
-    RespFrame::Map(None) => put_map_len(out, version, None),
+    RespFrame::Map(None) => {
+      put_map_len(out, version, None)?;
+      bound.check_written(out)?;
+    }
     RespFrame::Map(Some(pair_li)) => {
       put_map_len(out, version, Some(pair_li.len()))?;
-      put_frame_pair_li(out, pair_li, version, depth)
+      bound.check_written(out)?;
+      put_frame_pair_li(out, pair_li, version, depth, bound)?;
     }
     RespFrame::Push(item_li) => {
       put_push_len(out, version, item_li.len())?;
-      put_frame_item_li(out, item_li, version, depth)
+      bound.check_written(out)?;
+      put_frame_item_li(out, item_li, version, depth, bound)?;
     }
     RespFrame::Attribute(pair_li) => {
       put_attribute_len(out, version, pair_li.len())?;
+      bound.check_written(out)?;
       if version == RespVersion::Resp3 {
-        put_frame_pair_li(out, pair_li, version, depth)?;
+        put_frame_pair_li(out, pair_li, version, depth, bound)?;
       }
-      Ok(())
     }
   }
+  Ok(())
 }
 
 fn put_frame_seq(
@@ -469,9 +591,11 @@ fn put_frame_seq(
   item_li: &[RespFrame<'_>],
   version: RespVersion,
   depth: usize,
-) -> Result<()> {
+  bound: WriteBound,
+) -> core::result::Result<(), LimitStop> {
   put_array_len(out, Some(item_li.len()))?;
-  put_frame_item_li(out, item_li, version, depth)
+  bound.check_written(out)?;
+  put_frame_item_li(out, item_li, version, depth, bound)
 }
 
 fn put_frame_item_li(
@@ -479,9 +603,10 @@ fn put_frame_item_li(
   item_li: &[RespFrame<'_>],
   version: RespVersion,
   depth: usize,
-) -> Result<()> {
+  bound: WriteBound,
+) -> core::result::Result<(), LimitStop> {
   for item in item_li {
-    put_reply_frame_depth(out, item, version, depth + 1)?;
+    put_reply_frame_depth(out, item, version, depth + 1, bound)?;
   }
   Ok(())
 }
@@ -491,10 +616,11 @@ fn put_frame_pair_li(
   pair_li: &RespMap<'_>,
   version: RespVersion,
   depth: usize,
-) -> Result<()> {
+  bound: WriteBound,
+) -> core::result::Result<(), LimitStop> {
   for (key, value) in pair_li {
-    put_reply_frame_depth(out, key, version, depth + 1)?;
-    put_reply_frame_depth(out, value, version, depth + 1)?;
+    put_reply_frame_depth(out, key, version, depth + 1, bound)?;
+    put_reply_frame_depth(out, value, version, depth + 1, bound)?;
   }
   Ok(())
 }

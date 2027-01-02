@@ -265,7 +265,7 @@ static WIRE_TABLE: [WireEntry; WIRE_LEN] = build_wire_table();
 static WIRE_BUCKETS: [(u16, u16); 26] = build_buckets(&WIRE_TABLE);
 
 #[inline]
-fn cmp_upper_ci(table_name: &[u8], query: &[u8]) -> Ordering {
+pub(super) fn cmp_upper_ci(table_name: &[u8], query: &[u8]) -> Ordering {
   let min_len = table_name.len().min(query.len());
   for idx in 0..min_len {
     let ord = table_name[idx].cmp(&query[idx].to_ascii_uppercase());

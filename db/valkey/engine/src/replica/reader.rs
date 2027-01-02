@@ -13,6 +13,7 @@ use anydb_valkey_repl::{Error, Result};
 use hio_sync::Notify;
 
 use super::{control_key, storage};
+use crate::storage::after_key;
 
 const READER_TAG: u8 = b'r';
 const READER_OWNER_LEN: usize = 16;
@@ -47,10 +48,24 @@ pub const fn reader_owner(node: u64, core: u32) -> u64 {
   (node & 0xffff_ffff) << 32 | core as u64
 }
 
-/// Control key of the aggregated reader lease of one resource and owner.
-pub fn reader_key(org: OrgId, resource: u64, owner: u64) -> Vec<u8> {
+/// Prefix of every reader lease belonging to `(org, resource)`.
+fn reader_prefix(org: OrgId, resource: u64) -> Vec<u8> {
   let mut key = control_key(org, READER_TAG);
   key.extend_from_slice(&resource.to_be_bytes());
+  key
+}
+
+/// Exclusive upper bound of `(org, resource)` reader lease keys.
+fn reader_prefix_end(org: OrgId, resource: u64) -> Vec<u8> {
+  resource.checked_add(1).map_or_else(
+    || control_key(org, READER_TAG + 1),
+    |next| reader_prefix(org, next),
+  )
+}
+
+/// Control key of the aggregated reader lease of one resource and owner.
+pub fn reader_key(org: OrgId, resource: u64, owner: u64) -> Vec<u8> {
+  let mut key = reader_prefix(org, resource);
   key.extend_from_slice(&owner.to_be_bytes());
   key
 }
@@ -162,11 +177,14 @@ pub async fn list_reader_leases<K: KvStore>(store: &K, org: OrgId) -> Result<Vec
   result
 }
 
-async fn scan_reader_leases<T: KvTxn>(txn: &T, org: OrgId) -> Result<Vec<ReaderLeaseInfo>> {
-  let begin = control_key(org, READER_TAG);
-  let end = control_key(org, READER_TAG + 1);
-  let mut cursor = begin.clone();
-  let mut out = Vec::new();
+async fn visit_reader_leases_range<T: KvTxn>(
+  txn: &T,
+  org: OrgId,
+  begin: Vec<u8>,
+  end: Vec<u8>,
+  mut visit: impl FnMut(ReaderLeaseInfo) -> bool,
+) -> Result<()> {
+  let mut cursor = begin;
   loop {
     let range = KeyRange::forward(cursor.clone(), end.clone(), READER_SCAN_PAGE);
     let pair_li = txn.scan(&range, None).await.map_err(storage)?;
@@ -178,11 +196,13 @@ async fn scan_reader_leases<T: KvTxn>(txn: &T, org: OrgId) -> Result<Vec<ReaderL
     for pair in pair_li {
       let (resource, owner) = decode_identity(org, &pair.key).ok_or(Error::Corrupt)?;
       let lease = decode(&pair.val)?;
-      out.push(ReaderLeaseInfo {
+      if !visit(ReaderLeaseInfo {
         resource,
         owner,
         lease,
-      });
+      }) {
+        return Ok(());
+      }
     }
     if !full {
       break;
@@ -192,14 +212,39 @@ async fn scan_reader_leases<T: KvTxn>(txn: &T, org: OrgId) -> Result<Vec<ReaderL
       break;
     }
   }
+  Ok(())
+}
+
+async fn scan_reader_leases<T: KvTxn>(txn: &T, org: OrgId) -> Result<Vec<ReaderLeaseInfo>> {
+  let mut out = Vec::new();
+  visit_reader_leases_range(
+    txn,
+    org,
+    control_key(org, READER_TAG),
+    control_key(org, READER_TAG + 1),
+    |info| {
+      out.push(info);
+      true
+    },
+  )
+  .await?;
   Ok(out)
 }
 
-fn after_key(key: &[u8]) -> Vec<u8> {
-  let mut out = Vec::with_capacity(key.len() + 1);
-  out.extend_from_slice(key);
-  out.push(0);
-  out
+async fn scan_resource_reader_leases<T: KvTxn>(
+  txn: &T,
+  org: OrgId,
+  resource: u64,
+  visit: impl FnMut(ReaderLeaseInfo) -> bool,
+) -> Result<()> {
+  visit_reader_leases_range(
+    txn,
+    org,
+    reader_prefix(org, resource),
+    reader_prefix_end(org, resource),
+    visit,
+  )
+  .await
 }
 
 /// Whether a live reader lease of one resource pins `generation` at `now_ms`.
@@ -210,12 +255,17 @@ pub(super) async fn reader_pins_in_txn<T: KvTxn>(
   generation: u64,
   now_ms: u64,
 ) -> Result<bool> {
-  let info_li = scan_reader_leases(txn, org).await?;
-  Ok(info_li.into_iter().any(|info| {
-    info.resource == resource
-      && info.lease.expire_ms > now_ms
-      && info.lease.generation_li.contains(&generation)
-  }))
+  let mut pinned = false;
+  scan_resource_reader_leases(txn, org, resource, |info| {
+    if info.lease.expire_ms > now_ms && info.lease.generation_li.contains(&generation) {
+      pinned = true;
+      false
+    } else {
+      true
+    }
+  })
+  .await?;
+  Ok(pinned)
 }
 
 struct BoardEntry {

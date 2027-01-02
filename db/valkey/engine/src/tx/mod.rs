@@ -48,10 +48,8 @@ use crate::{
   tracking::TrackingHandle,
 };
 
-/// Default maximum number of commands queued inside one `MULTI` block.
-pub const DEFAULT_MAX_QUEUE_CMDS: usize = 4096;
-/// Default maximum accounted bytes queued inside one `MULTI` block (16 MiB).
-pub const DEFAULT_MAX_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_MAX_QUEUE_CMDS: usize = 4096;
+const DEFAULT_MAX_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Valkey error when `MULTI` is issued while already inside a transaction.
 pub const MULTI_NESTED_ERR: Failure = Failure::Command("ERR MULTI calls can not be nested");
@@ -147,13 +145,6 @@ impl TxState {
     self.in_multi
   }
 
-  /// Number of commands currently queued.
-  #[inline]
-  #[must_use]
-  pub fn queued_len(&self) -> usize {
-    self.queue.len()
-  }
-
   /// Accounted memory bytes held by queued commands.
   #[inline]
   #[must_use]
@@ -166,20 +157,6 @@ impl TxState {
   #[must_use]
   pub const fn is_dirty(&self) -> bool {
     self.queue.is_dirty()
-  }
-
-  /// Number of distinct keys currently watched.
-  #[inline]
-  #[must_use]
-  pub fn watched_len(&self) -> usize {
-    self.watches.len()
-  }
-
-  /// Accounted memory bytes held by watched keys.
-  #[inline]
-  #[must_use]
-  pub const fn watched_bytes(&self) -> usize {
-    self.watches.bytes()
   }
 
   /// Clears the `MULTI` flag, queued commands, dirty bit, and all watches,
@@ -202,7 +179,7 @@ impl TxState {
 /// `Batch` (including session-local `scripts` state) and are rejected at queue
 /// time to preserve single-transaction atomicity.
 #[must_use]
-pub const fn is_queueable_cmd(id: CmdId) -> bool {
+const fn is_queueable_cmd(id: CmdId) -> bool {
   !matches!(
     id,
     CmdId::FunctionDelete

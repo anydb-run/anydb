@@ -10,7 +10,7 @@
 
 use core::result::Result as CoreResult;
 
-use anydb_valkey_proto::{Error as ProtoError, RespDecoder, RespFrame};
+use anydb_valkey_proto::{Error as ProtoError, RespDecoder};
 use itoa::Buffer;
 use zerocopy::{FromBytes, byteorder::little_endian::U32 as LeU32Wire};
 
@@ -102,6 +102,8 @@ pub enum RdbItem {
   },
   /// One inline replication command carried by RDB 81.
   Update(Vec<Vec<u8>>),
+  /// Serialized function library payload carried by `RDB_OPCODE_FUNCTION2`.
+  Function(Vec<u8>),
   /// End of the stream, with the validated CRC-64 when it was written.
   Eof {
     /// Computed checksum, or `None` when the writer disabled it.
@@ -116,6 +118,8 @@ pub enum RdbEntry {
   Entry(SnapshotEntry),
   /// One inline replication command of RDB 81.
   Update(Vec<Vec<u8>>),
+  /// One serialized function library carried by `RDB_OPCODE_FUNCTION2`.
+  Function(Vec<u8>),
 }
 
 /// Outcome of one parsing attempt.
@@ -200,13 +204,22 @@ impl RdbParser {
     self.buf.len() - self.pos
   }
 
-  /// Appends one received chunk.
-  pub fn feed(&mut self, chunk: &[u8]) {
+  /// Appends one received chunk while enforcing the configured buffer bound.
+  ///
+  /// # Errors
+  ///
+  /// Rejects chunks that would grow unconsumed buffered bytes past
+  /// `RdbLimit::buffer_bytes`.
+  pub fn feed(&mut self, chunk: &[u8]) -> Result<()> {
     if self.pos > 0 {
       self.buf.drain(..self.pos);
       self.pos = 0;
     }
+    if self.available().saturating_add(chunk.len()) > self.limit.buffer_bytes {
+      return Err(Error::Corrupt);
+    }
     self.buf.extend_from_slice(chunk);
+    Ok(())
   }
 
   /// Returns the next complete item, or `None` when more input is required.
@@ -284,13 +297,6 @@ impl RdbParser {
           self.commit(1 + next);
           continue;
         }
-        RDB_OPCODE_FUNCTION2 => {
-          let Decoded::Done(_, next) = read_string(raw, 0, &self.limit)? else {
-            return self.stall();
-          };
-          self.commit(1 + next);
-          continue;
-        }
         RDB_OPCODE_UPDATE => {
           // Inline replication commands are only defined from version 81 on.
           if self.version.is_none_or(|version| version.number() < 81) {
@@ -314,6 +320,10 @@ impl RdbParser {
         RDB_OPCODE_RESIZEDB => resize_item(raw),
         RDB_OPCODE_EXPIRETIME_MS => expire_item(raw, true),
         RDB_OPCODE_EXPIRETIME => expire_item(raw, false),
+        RDB_OPCODE_FUNCTION2 => match read_string(raw, 0, &self.limit)? {
+          Decoded::Done(code, next) => Ok(Decoded::Done(RdbItem::Function(code), next)),
+          Decoded::Incomplete => Ok(Decoded::Incomplete),
+        },
         value_type => entry_item(raw, value_type, version, &self.limit),
       }?;
       let Decoded::Done(item, next) = item else {
@@ -385,9 +395,9 @@ impl RdbDecoder {
     }
   }
 
-  /// Appends one received chunk.
-  pub fn feed(&mut self, chunk: &[u8]) {
-    self.parser.feed(chunk);
+  /// Appends one received chunk while enforcing `RdbLimit::buffer_bytes`.
+  pub fn feed(&mut self, chunk: &[u8]) -> Result<()> {
+    self.parser.feed(chunk)
   }
 
   /// Dialect declared by the magic header, once decoded.
@@ -466,6 +476,7 @@ impl RdbDecoder {
         // An inline command never interrupts the key that follows it, so the
         // pending expiry stays armed across the update.
         RdbItem::Update(arg_li) => return Ok(Some(RdbEntry::Update(arg_li))),
+        RdbItem::Function(code) => return Ok(Some(RdbEntry::Function(code))),
         RdbItem::Eof { checksum } => {
           // An expiry opcode must be followed by the key it belongs to, so a
           // dangling one right before `EOF` marks a truncated snapshot.
@@ -503,13 +514,15 @@ impl RdbDecoder {
 /// Forwards every decoder rejection.
 pub fn decode_snapshot(raw: &[u8]) -> Result<Vec<SnapshotEntry>> {
   let mut decoder = RdbDecoder::new();
-  decoder.feed(raw);
   let mut entry_li = Vec::new();
-  while let Some(entry) = decoder.next_entry()? {
-    // Inline update commands are stream writes, not snapshot content; callers
-    // that replicate them drive `RdbDecoder::next_entry` directly.
-    if let RdbEntry::Entry(entry) = entry {
-      entry_li.push(entry);
+  for chunk in raw.chunks(DEFAULT_RDB_BUFFER_BYTES.max(1)) {
+    decoder.feed(chunk)?;
+    while let Some(entry) = decoder.next_entry()? {
+      // Inline updates and function payloads are not key snapshot entries;
+      // callers that replicate them drive `RdbDecoder::next_entry` directly.
+      if let RdbEntry::Entry(entry) = entry {
+        entry_li.push(entry);
+      }
     }
   }
   decoder.finish()?;
@@ -713,20 +726,7 @@ fn parse_resp_command(raw: &[u8], limit: &RdbLimit) -> Attempt<Vec<Vec<u8>>> {
   if used == 0 || used > limit.buffer_bytes {
     return Err(Error::Corrupt);
   }
-  let RespFrame::Array(Some(item_li)) = frame else {
-    return Err(Error::Corrupt);
-  };
-  if item_li.is_empty() {
-    return Err(Error::Corrupt);
-  }
-  let mut arg_li = Vec::with_capacity(item_li.len());
-  for item in item_li {
-    match item {
-      RespFrame::Bulk(Some(raw)) | RespFrame::Simple(raw) => arg_li.push(raw.to_vec()),
-      _ => return Err(Error::Corrupt),
-    }
-  }
-  Ok(Decoded::Done(arg_li, used))
+  Ok(Decoded::Done(crate::inbound::command_arg_li(&frame)?, used))
 }
 
 /// Decodes one millisecond or legacy second expiry.

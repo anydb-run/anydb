@@ -1,6 +1,7 @@
 //! Connection-layer command routing (`CLIENT`, Pub/Sub, `QUIT`/`RESET`/`ECHO`),
 //! credential refresh lifecycle, and asynchronous push draining.
 
+use core::time::Duration;
 use std::time::Instant;
 
 use anydb_spi_kv::KvStore;
@@ -12,23 +13,162 @@ use hio_buf::LocalBufMut;
 
 use super::{
   ConnCtx, Login, Policy,
-  wire_auth::{pin_generation, session_head, verify},
+  wire_auth::{pin_generation, verify},
   wire_conn::{ConnAction, ReplyGate, exec_conn_cmd},
   wire_usage::MeteredUsage,
 };
 use crate::{
-  ReplySink, blocking,
+  ReplySink, Session, blocking,
   cmd::{
     CmdId, ConnClass, ResolveErr, WireRoute,
     client::{ClientInfoCtx, ClientMeta, dispatch as client_dispatch},
     server::record_command,
   },
-  pubsub::{self, PubSubCmd, PubSubReply},
-  tracking::{self, KeyScope, TrackingCmd},
+  pubsub::{self, PubSubCmd, PubSubReply, SubHandle},
+  replica::ReaderPin,
+  session_exec::{RefreshOutcome, WaitRefresh, session_head},
+  tracking::{self, KeyScope, TrackingCmd, TrackingHandle},
 };
 
 const MAX_PUSH_DRAIN: usize = 64;
 const ERR_SYNTAX: &[u8] = b"ERR syntax error";
+
+pub(super) struct LoginAuth {
+  pub(super) token: String,
+  pub(super) checked: Instant,
+  pub(super) source: Option<String>,
+  pub(super) pin: Option<ReaderPin>,
+}
+
+enum RefreshAction {
+  Keep { reset_tx: bool },
+  Revoked,
+  Close,
+}
+
+impl<P: TenantPlaneSpi, K: KvStore> WireRefresh<'_, P, K> {
+  async fn refresh_step(&mut self, session: &mut Session, force_verify: bool) -> RefreshAction {
+    let mut reset_tx = false;
+    if force_verify || self.auth.checked.elapsed() >= self.ctx.refresh {
+      let refreshed = match ResourceId::new(session.resource.get()) {
+        Some(id) => {
+          verify(
+            self.ctx.plane.as_ref(),
+            &self.ctx.kv,
+            id,
+            &self.auth.token,
+            self.policy.secure,
+          )
+          .await
+        }
+        None => None,
+      };
+      let Some((mut next, source)) = refreshed else {
+        return RefreshAction::Revoked;
+      };
+      let gen_changed = next.generation != session.generation;
+      let replica_changed = next.access.replica != session.access.replica;
+      reset_tx = gen_changed || replica_changed;
+      next.version = session.version;
+      next.scripts = session.scripts.clone();
+      self.sub.update_prefix(&next.access.prefix);
+      self.tracking.update_access(&next.access);
+      *session = next;
+      self
+        .tracking
+        .update_scope(KeyScope::from_head(session_head(session)));
+      self.auth.source = source;
+      if self.auth.source.is_none() {
+        self.auth.pin = None;
+      }
+      self.auth.checked = Instant::now();
+    }
+    if self.auth.source.is_some() {
+      let matched = self.auth.pin.as_ref().is_some_and(|pin| {
+        pin.org() == session.org.get()
+          && pin.resource() == session.resource.get()
+          && pin.generation() == session.generation
+      });
+      if !matched {
+        let prev_gen = session.generation;
+        self.auth.pin = None;
+        self.auth.pin = pin_generation(
+          &self.ctx.board,
+          &self.ctx.kv,
+          session,
+          self.auth.source.as_deref(),
+        )
+        .await;
+        if self.auth.pin.is_none() {
+          return RefreshAction::Revoked;
+        }
+        if session.generation != prev_gen {
+          reset_tx = true;
+        }
+        self
+          .tracking
+          .update_scope(KeyScope::from_head(session_head(session)));
+      }
+    }
+    if self.auth.source.is_some()
+      && !self
+        .auth
+        .pin
+        .as_ref()
+        .is_some_and(|pin| self.ctx.board.pin_live(pin))
+    {
+      return RefreshAction::Close;
+    }
+    RefreshAction::Keep { reset_tx }
+  }
+}
+
+pub(super) struct WireRefresh<'a, P, K> {
+  pub(super) ctx: &'a ConnCtx<P, K>,
+  pub(super) auth: &'a mut LoginAuth,
+  pub(super) sub: &'a SubHandle,
+  pub(super) tracking: &'a TrackingHandle,
+  pub(super) policy: Policy,
+  pub(super) revoked: bool,
+  pub(super) closed: bool,
+  pub(super) reset_tx: bool,
+}
+
+impl<P: TenantPlaneSpi, K: KvStore> WaitRefresh for WireRefresh<'_, P, K> {
+  fn next_deadline(&self) -> Option<Instant> {
+    let step = if self.ctx.refresh.is_zero() {
+      Duration::from_millis(10)
+    } else {
+      self.ctx.refresh
+    };
+    Some(
+      self
+        .auth
+        .checked
+        .checked_add(step)
+        .unwrap_or_else(Instant::now),
+    )
+  }
+
+  async fn refresh(&mut self, session: &mut Session) -> RefreshOutcome {
+    match self.refresh_step(session, true).await {
+      RefreshAction::Keep { reset_tx } => {
+        if reset_tx {
+          self.reset_tx = true;
+        }
+        RefreshOutcome::Active
+      }
+      RefreshAction::Revoked => {
+        self.revoked = true;
+        RefreshOutcome::Revoked
+      }
+      RefreshAction::Close => {
+        self.closed = true;
+        RefreshOutcome::Close
+      }
+    }
+  }
+}
 
 /// Refreshes an expired login token and pins/renews replica reader leases.
 ///
@@ -40,90 +180,42 @@ pub(super) async fn maintain_login<P: TenantPlaneSpi, K: KvStore>(
   usage: &mut MeteredUsage<'_>,
   policy: Policy,
 ) -> bool {
-  if let Some(current) = login.as_ref()
-    && current.checked.elapsed() >= ctx.refresh
-  {
+  let Some(current) = login.as_mut() else {
+    return true;
+  };
+  let due = current.auth.checked.elapsed() >= ctx.refresh;
+  if !due && current.auth.source.is_none() {
+    return true;
+  }
+  if due {
     usage.settle();
-    let refreshed = match ResourceId::new(current.session.resource.get()) {
-      Some(id) => {
-        verify(
-          ctx.plane.as_ref(),
-          &ctx.kv,
-          id,
-          &current.token,
-          policy.secure,
-        )
-        .await
+  }
+  let mut refresh = WireRefresh {
+    ctx,
+    auth: &mut current.auth,
+    sub: &current.sub,
+    tracking: &current.tracking,
+    policy,
+    revoked: false,
+    closed: false,
+    reset_tx: false,
+  };
+  match refresh.refresh_step(&mut current.session, false).await {
+    RefreshAction::Keep { reset_tx } => {
+      if reset_tx {
+        current.tx.reset();
       }
-      None => None,
-    };
-    if let Some((mut next, source)) = refreshed {
-      if let Some(current) = login.as_mut() {
-        let gen_changed = next.generation != current.session.generation;
-        let replica_changed = next.access.replica != current.session.access.replica;
-        next.version = current.session.version;
-        next.scripts = current.session.scripts.clone();
-        current.sub.update_prefix(&next.access.prefix);
-        current.tracking.update_access(&next.access);
-        if gen_changed || replica_changed {
-          current.tx.reset();
-        }
-        current.session = next;
-        current
-          .tracking
-          .update_scope(KeyScope::from_head(session_head(&current.session)));
-        current.source = source;
-        if current.source.is_none() {
-          current.pin = None;
-        }
-        current.checked = Instant::now();
-      }
-    } else {
+      true
+    }
+    RefreshAction::Revoked => {
       *login = None;
+      true
     }
-  }
-  if let Some(current) = login.as_mut()
-    && current.source.is_some()
-  {
-    let matched = current.pin.as_ref().is_some_and(|pin| {
-      pin.org() == current.session.org.get()
-        && pin.resource() == current.session.resource.get()
-        && pin.generation() == current.session.generation
-    });
-    if !matched {
+    RefreshAction::Close => {
       usage.settle();
-      let prev_gen = current.session.generation;
-      current.pin = None;
-      current.pin = pin_generation(
-        &ctx.board,
-        &ctx.kv,
-        &mut current.session,
-        current.source.as_deref(),
-      )
-      .await;
-      if current.pin.is_none() {
-        *login = None;
-      } else {
-        if current.session.generation != prev_gen {
-          current.tx.reset();
-        }
-        current
-          .tracking
-          .update_scope(KeyScope::from_head(session_head(&current.session)));
-      }
+      false
     }
   }
-  if let Some(current) = login.as_ref()
-    && current.source.is_some()
-    && !current
-      .pin
-      .as_ref()
-      .is_some_and(|pin| ctx.board.pin_live(pin))
-  {
-    usage.settle();
-    return false;
-  }
-  true
 }
 
 /// Checks slow-subscriber eviction and drains pending Pub/Sub and tracking push

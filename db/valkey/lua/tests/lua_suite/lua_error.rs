@@ -1,4 +1,4 @@
-use anydb_valkey_lua::LuaValue;
+use anydb_valkey_lua::{Error, LuaValue};
 use hio_sync::AbortSource;
 
 use crate::support::{block_on, eval, new_vm, text};
@@ -120,4 +120,41 @@ fn pcall_preserves_non_string_error_values() {
     "local ok, e = xpcall(function() error({code = 9}) end, function(v) return type(v) .. v.code end) return tostring(ok) .. ':' .. e",
   );
   assert_eq!(out, Box::from(b"false:table9".as_slice()));
+}
+
+#[test]
+fn pcall_and_xpcall_reject_missing_arguments() {
+  let source = AbortSource::new();
+  let abort = source.token();
+  let mut vm = new_vm();
+
+  assert_eq!(
+    block_on(vm.eval(b"return pcall()", &abort)),
+    Err(Error::Runtime(
+      "bad argument #1 to 'pcall' (value expected)"
+    ))
+  );
+  assert_eq!(
+    block_on(vm.eval(b"return xpcall()", &abort)),
+    Err(Error::Runtime(
+      "bad argument #1 to 'xpcall' (value expected)"
+    ))
+  );
+  assert_eq!(
+    block_on(vm.eval(b"return xpcall(function() end)", &abort)),
+    Err(Error::Runtime(
+      "bad argument #2 to 'xpcall' (value expected)"
+    ))
+  );
+
+  let nested = text("local ok, err = pcall(pcall) return tostring(ok) .. ':' .. err");
+  assert_eq!(
+    nested,
+    Box::from(b"false:bad argument #1 to 'pcall' (value expected)".as_slice())
+  );
+  let nil_target = text("local ok, err = pcall(nil) return tostring(ok) .. ':' .. err");
+  assert_eq!(
+    nil_target,
+    Box::from(b"false:attempt to call a nil value".as_slice())
+  );
 }

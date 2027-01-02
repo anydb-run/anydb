@@ -329,7 +329,7 @@ impl Key {
 
   /// Projects a key to the host-visible model.
   #[must_use]
-  pub fn to_lua_key(&self) -> Option<LuaKey> {
+  fn to_lua_key(&self) -> Option<LuaKey> {
     match self {
       Self::Bool(item) => Some(LuaKey::Bool(*item)),
       Self::Number(bits) => Some(LuaKey::number(f64::from_bits(*bits))),

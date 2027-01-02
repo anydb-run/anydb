@@ -8,6 +8,8 @@ use anydb_valkey_proto::{
 };
 use hio_buf::LocalBufMut;
 
+use crate::reply_len::{bulk_len, header_len};
+
 const KIND_INVALIDATE: &[u8] = b"invalidate";
 
 /// Owned invalidation push frame delivered to a tracking client or its redirect target.
@@ -31,25 +33,6 @@ pub struct TrackingInfo {
   pub broken_redirect: bool,
   pub redirect_id: i64,
   pub prefixes: Vec<Vec<u8>>,
-}
-
-fn digits_len(mut value: u64) -> usize {
-  let mut digits = 1;
-  while value >= 10 {
-    value /= 10;
-    digits += 1;
-  }
-  digits
-}
-
-fn header_len(count: usize) -> usize {
-  1_usize
-    .saturating_add(digits_len(count as u64))
-    .saturating_add(2)
-}
-
-fn bulk_len(body: usize) -> usize {
-  header_len(body).saturating_add(body).saturating_add(2)
 }
 
 fn null_array_len(version: RespVersion) -> usize {

@@ -139,10 +139,3 @@ pub(super) fn decode_position_generation(raw: &[u8]) -> Result<u64> {
   }
   Ok(generation)
 }
-
-pub(super) fn after_key(key: &[u8]) -> Vec<u8> {
-  let mut out = Vec::with_capacity(key.len() + 1);
-  out.extend_from_slice(key);
-  out.push(0);
-  out
-}

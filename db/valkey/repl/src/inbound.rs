@@ -174,6 +174,8 @@ pub enum ReplicaAction {
   Ack,
   /// One decoded snapshot key.
   Snapshot(SnapshotEntry),
+  /// One serialized function library carried by `RDB_OPCODE_FUNCTION2`.
+  Function(Vec<u8>),
   /// One incremental write command.
   Write(ReplicaWrite),
   /// The primary accepted a full resync at this position.
@@ -523,7 +525,7 @@ impl ReplicaClient {
     chunk: &[u8],
     action_li: &mut Vec<ReplicaAction>,
   ) -> Result<()> {
-    decoder.feed(chunk);
+    decoder.feed(chunk)?;
     while let Some(entry) = decoder.next_entry()? {
       match entry {
         RdbEntry::Entry(entry) => action_li.push(ReplicaAction::Snapshot(entry)),
@@ -532,6 +534,7 @@ impl ReplicaClient {
           arg_li,
           offset: None,
         })),
+        RdbEntry::Function(code) => action_li.push(ReplicaAction::Function(code)),
       }
     }
     Ok(())
@@ -662,14 +665,8 @@ pub(crate) fn validate_cfg(cfg: &ReplicaCfg) -> Result<()> {
   {
     return Err(Error::ReplId);
   }
-  if cfg.ack_interval_bytes == 0 {
-    return Err(Error::Link("replica acknowledgement interval is zero"));
-  }
-  if cfg.ack_interval.is_zero() {
-    return Err(Error::Link("replica acknowledgement timer is zero"));
-  }
-  if cfg.progress_timeout.is_zero() {
-    return Err(Error::Link("replica progress timeout is zero"));
+  if cfg.ack_interval_bytes == 0 || cfg.ack_interval.is_zero() || cfg.progress_timeout.is_zero() {
+    return Err(Error::Link("replica timer or interval is zero"));
   }
   Ok(())
 }
@@ -696,21 +693,21 @@ pub(crate) fn ack_command(offset: u64) -> Result<Vec<u8>> {
 fn is_getack(arg_li: &[Vec<u8>]) -> bool {
   arg_li
     .first()
-    .is_some_and(|name| name.eq_ignore_ascii_case(CMD_REPLCONF))
+    .is_some_and(|n| n.eq_ignore_ascii_case(CMD_REPLCONF))
     && arg_li
       .get(1)
-      .is_some_and(|option| option.eq_ignore_ascii_case(TOKEN_GETACK))
+      .is_some_and(|o| o.eq_ignore_ascii_case(TOKEN_GETACK))
 }
 
 /// Whether one propagated command is a link control that is never applied.
 fn is_control_command(arg_li: &[Vec<u8>]) -> bool {
-  arg_li.first().is_some_and(|name| {
-    name.eq_ignore_ascii_case(CMD_PING) || name.eq_ignore_ascii_case(CMD_REPLCONF)
-  })
+  arg_li
+    .first()
+    .is_some_and(|n| n.eq_ignore_ascii_case(CMD_PING) || n.eq_ignore_ascii_case(CMD_REPLCONF))
 }
 
 /// Splits one propagated command frame into owned arguments.
-fn command_arg_li(frame: &RespFrame<'_>) -> Result<Vec<Vec<u8>>> {
+pub(crate) fn command_arg_li(frame: &RespFrame<'_>) -> Result<Vec<Vec<u8>>> {
   let RespFrame::Array(Some(item_li)) = frame else {
     return Err(Error::Corrupt);
   };

@@ -256,7 +256,7 @@ fn verbatim_to_lua(raw: &[u8], version: RespVersion) -> LuaValue {
 
 /// Builds the `{ ok = text }` status table.
 #[must_use]
-pub fn status_table(raw: &[u8]) -> LuaValue {
+fn status_table(raw: &[u8]) -> LuaValue {
   let mut table = LuaTable::new();
   table.set_key(LuaKey::text(b"ok"), LuaValue::bytes(raw));
   LuaValue::Table(Box::new(table))

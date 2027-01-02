@@ -264,7 +264,7 @@ impl ScriptStore {
 
   /// Looks up one cached chunk, seeds `KEYS`/`ARGV` and returns the prepared
   /// prototype without borrowing the cache across the await point.
-  pub fn prepare_evalsha<H: LuaHost>(
+  fn prepare_evalsha<H: LuaHost>(
     &self,
     vm: &mut LuaVm<H>,
     digest: &[u8],

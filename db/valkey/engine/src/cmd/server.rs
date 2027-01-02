@@ -24,7 +24,10 @@ use itoa::Buffer;
 use rustix::time::{ClockId, clock_gettime};
 
 use super::CmdId;
-use crate::{Failure, Result, Session, storage::split};
+use crate::{
+  Failure, Result, Session,
+  storage::{after_key, split},
+};
 
 const VALKEY_VERSION: &[u8] = b"9.2.2";
 const REDIS_VERSION: &[u8] = b"9.2.2";
@@ -398,13 +401,6 @@ fn push_cpu_field(out: &mut Vec<u8>, name: &[u8], secs: u64, usecs: u32) {
   }
   out.extend_from_slice(&frac);
   out.extend_from_slice(b"\r\n");
-}
-
-fn after_key(key: &[u8]) -> Vec<u8> {
-  let mut out = Vec::with_capacity(key.len() + 1);
-  out.extend_from_slice(key);
-  out.push(0);
-  out
 }
 
 async fn scan_keyspace<K: KvStore>(

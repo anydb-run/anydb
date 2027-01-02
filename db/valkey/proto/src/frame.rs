@@ -50,16 +50,6 @@ pub enum RespVersion {
 }
 
 impl RespVersion {
-  /// Numeric `HELLO` protocol version.
-  #[inline]
-  #[must_use]
-  pub const fn hello_ver(self) -> u32 {
-    match self {
-      Self::Resp2 => 2,
-      Self::Resp3 => 3,
-    }
-  }
-
   /// Resolves a `HELLO` protocol version, rejecting anything outside `2..=3`.
   #[inline]
   #[must_use]
@@ -361,24 +351,28 @@ pub(crate) fn put_i64(raw: i64, out: &mut LocalBufMut) {
   out.put_slice(&buf[idx..]);
 }
 
-/// Writes the textual form shared by RESP2 bulk doubles and RESP3 doubles.
-pub(crate) fn put_double_text(raw: f64, out: &mut LocalBufMut) {
+/// Formats a double into `buf` using the shared RESP2/RESP3 textual form.
+pub(crate) fn format_double_text<'a>(raw: f64, buf: &'a mut ZmijBuffer) -> &'a [u8] {
   if raw.is_nan() {
-    out.put_slice(b"nan");
+    b"nan"
   } else if raw.is_infinite() {
     if raw.is_sign_negative() {
-      out.put_slice(b"-inf");
+      b"-inf"
     } else {
-      out.put_slice(b"inf");
+      b"inf"
     }
   } else if raw == 0.0 {
-    out.put_slice(b"0");
+    b"0"
   } else {
-    let mut buf = ZmijBuffer::new();
     let text = buf.format_finite(raw);
-    let trimmed = text.strip_suffix(".0").unwrap_or(text);
-    out.put_slice(trimmed.as_bytes());
+    text.strip_suffix(".0").unwrap_or(text).as_bytes()
   }
+}
+
+/// Writes the textual form shared by RESP2 bulk doubles and RESP3 doubles.
+pub(crate) fn put_double_text(raw: f64, out: &mut LocalBufMut) {
+  let mut buf = ZmijBuffer::new();
+  out.put_slice(format_double_text(raw, &mut buf));
 }
 
 /// Streaming decoder over one receive buffer.

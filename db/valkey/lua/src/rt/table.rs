@@ -9,7 +9,7 @@ use super::{Key, TableRef, Value};
 use crate::{Error, Result};
 
 /// Key and value of one iteration step.
-pub type NextEntry = (Key, Value);
+pub(super) type NextEntry = (Key, Value);
 
 /// One Lua table.
 ///

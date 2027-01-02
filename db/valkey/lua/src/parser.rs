@@ -15,7 +15,7 @@ use crate::{
 };
 
 /// Maximum expression and statement nesting admitted by the parser.
-pub const MAX_PARSE_DEPTH: u32 = 200;
+const MAX_PARSE_DEPTH: u32 = 200;
 
 const UNARY_PRIORITY: u8 = 8;
 

@@ -16,8 +16,9 @@ use super::{
   WaitTicket, WaiterHub, WaiterLimits, parse::TIMEOUT_RANGE, parse_blocking, parse_client_unblock,
 };
 use crate::{
-  Access, Failure, Result,
+  Access, Failure, Result, Session,
   cmd::CmdId,
+  session_exec::{RefreshOutcome, WaitRefresh, session_head},
   storage::{Batch, TAG_ZSET, key, list_move::ListMoveCmd, zset_ops::ZsetOpCmd},
 };
 
@@ -199,39 +200,60 @@ async fn attempt_txn<K: KvStore>(
   }
 }
 
-/// Awaits either a hub notification, session abort, or optional deadline.
-///
-/// Returns `true` when the wait should retry, `false` when the deadline expired.
+enum WaitStep {
+  Notified,
+  TimedOut,
+  Refresh,
+}
+
+/// Awaits either a hub notification, session abort, refresh deadline, or command deadline.
 async fn wait_signal(
   ticket: &WaitTicket,
   abort: &AbortToken,
   deadline: Option<Instant>,
-) -> Result<bool> {
-  let Some(end) = deadline else {
+  refresh: Option<Instant>,
+) -> Result<WaitStep> {
+  if abort.check().is_err() {
+    return Err(Failure::Command(CLIENT_ABORTED_ERR));
+  }
+  let now = Instant::now();
+  if deadline.is_some_and(|end| end <= now) {
+    return Ok(WaitStep::TimedOut);
+  }
+  if refresh.is_some_and(|at| at <= now) {
+    return Ok(WaitStep::Refresh);
+  }
+  let (step_end, is_refresh) = match (deadline, refresh) {
+    (Some(d), Some(r)) if r < d => (Some(r), true),
+    (Some(d), _) => (Some(d), false),
+    (None, Some(r)) => (Some(r), true),
+    (None, None) => (None, false),
+  };
+  let Some(end) = step_end else {
     return match select(ticket.notified(), abort.aborted()).await {
-      Either::Left(()) => Ok(true),
+      Either::Left(()) => Ok(WaitStep::Notified),
       Either::Right(()) => Err(Failure::Command(CLIENT_ABORTED_ERR)),
     };
   };
-  let remaining = end.saturating_duration_since(Instant::now());
-  if remaining.is_zero() {
-    return Ok(false);
-  }
+  let remaining = end.saturating_duration_since(now);
   let woken_or_abort = select(ticket.notified(), abort.aborted());
   match select(woken_or_abort, sleep(remaining)).await {
-    Either::Left(Either::Left(())) => Ok(true),
+    Either::Left(Either::Left(())) => Ok(WaitStep::Notified),
     Either::Left(Either::Right(())) => Err(Failure::Command(CLIENT_ABORTED_ERR)),
-    Either::Right(()) => Ok(false),
+    Either::Right(()) => Ok(if is_refresh {
+      WaitStep::Refresh
+    } else {
+      WaitStep::TimedOut
+    }),
   }
 }
 
 /// Shared execution context for one blocking command invocation.
-pub struct BlockCall<'a> {
-  pub hub: &'a WaiterHub,
-  pub access: &'a Access,
-  pub head: ValkeyDbHead,
-  pub client_id: u64,
-  pub abort: &'a AbortToken,
+pub(crate) struct BlockCall<'a> {
+  pub(crate) hub: &'a WaiterHub,
+  pub(crate) cmd: BlockingCmd,
+  pub(crate) client_id: u64,
+  pub(crate) abort: &'a AbortToken,
 }
 
 /// Executes any of the eight blocking list or sorted-set commands without
@@ -240,48 +262,86 @@ pub struct BlockCall<'a> {
 /// Register-before-recheck ensures writes committed in the registration gap are
 /// never missed, and `ticket` drops through the single unregister path on every
 /// exit path (hit, timeout, unblock, error, abort, or disconnect).
-pub async fn run_blocking<K: KvStore>(
+pub(crate) async fn run_blocking<K: KvStore>(
   store: &K,
   call: &BlockCall<'_>,
-  cmd: BlockingCmd,
+  session: &mut Session,
   args: &[CmdArg<'_>],
+  refresher: &mut impl WaitRefresh,
 ) -> Result<Reply> {
-  let parsed = parse_blocking(cmd, args)?;
+  let parsed = parse_blocking(call.cmd, args)?;
   for raw_key in parsed.auth_keys() {
-    call.access.check(raw_key, true)?;
+    session.access.check(raw_key, true)?;
   }
-  let ctx = TryCtx {
-    access: call.access,
-    parsed: &parsed,
-    args,
-  };
-  let scope = BlockScope::from_head(call.head);
+  let mut head = session_head(session);
   let target = parsed.target();
   // Fast path: resolve immediately with zero waiter registration when data is ready.
-  if let Some((reply, pushed_dst)) = attempt_txn(store, call.head, &ctx).await? {
-    if let Some(dst) = pushed_dst {
-      call.hub.notify_key(&scope, target, &dst, 1);
+  {
+    let ctx = TryCtx {
+      access: &session.access,
+      parsed: &parsed,
+      args,
+    };
+    if let Some((reply, pushed_dst)) = attempt_txn(store, head, &ctx).await? {
+      if let Some(dst) = pushed_dst {
+        call
+          .hub
+          .notify_key(&BlockScope::from_head(head), target, &dst, 1);
+      }
+      return Ok(reply);
     }
-    return Ok(reply);
   }
   let deadline = match parsed.timeout() {
     BlockTimeout::Infinite => None,
     BlockTimeout::After(dur) => Some(Instant::now().checked_add(dur).ok_or(TIMEOUT_RANGE)?),
   };
   let wait_keys = parsed.wait_keys();
-  let ticket = call
+  let mut scope = BlockScope::from_head(head);
+  let mut ticket = call
     .hub
     .register(&scope, call.client_id, target, &wait_keys)
     .map_err(map_hub_err)?;
+  let mut needs_refresh = false;
   loop {
     if call.abort.check().is_err() {
       return Err(Failure::Command(CLIENT_ABORTED_ERR));
+    }
+    if needs_refresh
+      || refresher
+        .next_deadline()
+        .is_some_and(|at| Instant::now() >= at)
+    {
+      needs_refresh = false;
+      drop(ticket);
+      match refresher.refresh(session).await {
+        RefreshOutcome::Active => {
+          head = session_head(session);
+          scope = BlockScope::from_head(head);
+          for raw_key in parsed.auth_keys() {
+            session.access.check(raw_key, true)?;
+          }
+          ticket = call
+            .hub
+            .register(&scope, call.client_id, target, &wait_keys)
+            .map_err(map_hub_err)?;
+        }
+        RefreshOutcome::Revoked => return Err(Failure::Command("NOAUTH Authentication required.")),
+        RefreshOutcome::Close => return Err(Failure::Command(CLIENT_ABORTED_ERR)),
+      }
     }
     if let Some(mode) = ticket.prepare_recheck() {
       ticket.mark_completed();
       return unblock_outcome(&parsed, mode);
     }
-    if let Some((reply, pushed_dst)) = attempt_txn(store, call.head, &ctx).await? {
+    let attempt = {
+      let ctx = TryCtx {
+        access: &session.access,
+        parsed: &parsed,
+        args,
+      };
+      attempt_txn(store, head, &ctx).await?
+    };
+    if let Some((reply, pushed_dst)) = attempt {
       ticket.mark_completed();
       drop(ticket);
       if let Some(dst) = pushed_dst {
@@ -297,12 +357,18 @@ pub async fn run_blocking<K: KvStore>(
     if ticket.is_signaled() {
       continue;
     }
-    if !wait_signal(&ticket, call.abort, deadline).await? {
-      if let Some(mode) = ticket.unblock_mode() {
-        ticket.mark_completed();
-        return unblock_outcome(&parsed, mode);
+    match wait_signal(&ticket, call.abort, deadline, refresher.next_deadline()).await? {
+      WaitStep::Notified => continue,
+      WaitStep::TimedOut => {
+        if let Some(mode) = ticket.unblock_mode() {
+          ticket.mark_completed();
+          return unblock_outcome(&parsed, mode);
+        }
+        return Ok(timeout_reply(&parsed));
       }
-      return Ok(timeout_reply(&parsed));
+      WaitStep::Refresh => {
+        needs_refresh = true;
+      }
     }
   }
 }
@@ -330,7 +396,7 @@ fn notify_any_target(hub: &WaiterHub, scope: &BlockScope, key: &[u8]) {
 /// Notifies waiting clients after a mutating command commits.
 ///
 /// Must be called strictly after `batch.finish(true).await?` succeeds.
-pub fn notify_for_write(
+fn notify_for_write(
   hub: &WaiterHub,
   head: ValkeyDbHead,
   id: CmdId,
@@ -456,11 +522,11 @@ thread_local! {
 }
 
 /// Returns the worker-local blocking waiter hub shared across sessions on this core.
-pub fn waiter_hub() -> WaiterHub {
+pub(crate) fn waiter_hub() -> WaiterHub {
   WAITER_HUB.with(Clone::clone)
 }
 
 /// Notifies waiting clients on the current worker hub after a write commits.
-pub fn notify_commit(head: ValkeyDbHead, id: CmdId, args: &[CmdArg<'_>], reply: &Reply) {
+pub(crate) fn notify_commit(head: ValkeyDbHead, id: CmdId, args: &[CmdArg<'_>], reply: &Reply) {
   WAITER_HUB.with(|hub| notify_for_write(hub, head, id, args, reply));
 }

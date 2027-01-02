@@ -565,42 +565,6 @@ impl WaiterHub {
       signal.notify.notify_one();
     }
   }
-
-  /// Returns the number of live registered waiters across all scopes.
-  #[must_use]
-  pub fn active_waiters(&self) -> usize {
-    self.inner.state.borrow().waiters.len()
-  }
-
-  /// Returns the number of distinct watched keys currently queued.
-  #[must_use]
-  pub fn active_keys(&self) -> usize {
-    self.inner.state.borrow().queues.len()
-  }
-
-  /// Returns the number of live per-key waiter link nodes.
-  #[must_use]
-  pub fn active_links(&self) -> usize {
-    self.inner.state.borrow().links.len()
-  }
-
-  /// Returns the number of scopes with residual waiter state.
-  #[must_use]
-  pub fn active_scopes(&self) -> usize {
-    self.inner.state.borrow().scopes.len()
-  }
-
-  /// Returns the number of live waiters inside `scope`.
-  #[must_use]
-  pub fn scope_waiter_count(&self, scope: &BlockScope) -> usize {
-    self
-      .inner
-      .state
-      .borrow()
-      .scopes
-      .get(scope)
-      .map_or(0, |s| s.waiters)
-  }
 }
 
 /// Owned registration handle that always unregisters on drop.

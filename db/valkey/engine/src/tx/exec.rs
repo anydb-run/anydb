@@ -4,10 +4,10 @@
 use core::mem;
 
 use anydb_base::now_ms;
-use anydb_ddl::{VALKEY_SPACE_IDENTITY, VALKEY_SPACE_ROTATION, ValkeyDbHead};
+use anydb_ddl::ValkeyDbHead;
 use anydb_spi_kv::{KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy};
 use anydb_valkey_lua::{self as lua, ScriptReply as Reply, clean_line};
-use anydb_valkey_proto::{CmdArg, put_reply_frame};
+use anydb_valkey_proto::CmdArg;
 use hio_sync::AbortToken;
 use ihash::{HashMap, HashMapExt};
 
@@ -35,16 +35,7 @@ pub struct ExecCtx<'a, 'b> {
 
 /// Builds the `ValkeyDbHead` for `session`.
 pub(super) fn session_head(session: &Session) -> ValkeyDbHead {
-  ValkeyDbHead::new(
-    session.org,
-    session.generation,
-    if session.access.replica {
-      VALKEY_SPACE_ROTATION
-    } else {
-      VALKEY_SPACE_IDENTITY
-    },
-    session.db,
-  )
+  session_exec::session_head(session)
 }
 
 /// Executes `EXEC` against one atomic MVCC `Batch`.
@@ -76,20 +67,25 @@ pub async fn run_exec<K: KvStore>(
   let outcome = execute_in_batch(session, &taken, &conds, &mut batch, ctx).await;
   match outcome {
     Ok(reply) => {
-      let frame = reply.as_frame(session.version);
-      if let Err(err) = ctx.sink.check_frame(&frame, session.version) {
-        drop(frame);
+      let before = ctx.sink.out.len();
+      if let Err(err) = ctx
+        .sink
+        .put_frame(&reply.as_frame(session.version), session.version)
+      {
+        ctx.sink.out.truncate(before);
         batch.finish(false).await?;
         return Err(err);
       }
       if batch.fences.is_empty() {
-        batch.txn.rollback().await?;
+        if let Err(err) = batch.txn.rollback().await {
+          ctx.sink.out.truncate(before);
+          return Err(err.into());
+        }
         if let Some(handle) = ctx.tracking
           && matches!(reply, Reply::Array(_))
         {
           session_exec::record_tx_reads(handle, head, &taken);
         }
-        put_reply_frame(ctx.sink.out, &frame, session.version)?;
         return Ok(());
       }
       match batch.txn.commit(&batch.fences, None).await {
@@ -97,17 +93,19 @@ pub async fn run_exec<K: KvStore>(
           if let Reply::Array(ref replies) = reply {
             session_exec::post_commit_tx(head, &taken, replies, ctx.tracking);
           }
-          put_reply_frame(ctx.sink.out, &frame, session.version)?;
           Ok(())
         }
         Err(KvErr::KeyLocked | KvErr::Conflict | KvErr::VersionMismatch) => {
-          drop(frame);
+          ctx.sink.out.truncate(before);
           let null = Reply::NullArray;
           ctx
             .sink
             .put_frame(&null.as_frame(session.version), session.version)
         }
-        Err(_) => Err(Failure::Storage),
+        Err(_) => {
+          ctx.sink.out.truncate(before);
+          Err(Failure::Storage)
+        }
       }
     }
     Err(err) => {

@@ -70,7 +70,7 @@ impl ClientCapa {
   ///
   /// Unknown capabilities return `None` and are ignored, matching Valkey 8.0+ / 9.2.2.
   #[must_use]
-  pub fn from_token(raw: &[u8]) -> Option<Self> {
+  fn from_token(raw: &[u8]) -> Option<Self> {
     if raw.eq_ignore_ascii_case(b"redirect") {
       Some(Self::REDIRECT)
     } else {
@@ -148,7 +148,7 @@ pub enum ClientCmd {
 impl ClientCmd {
   /// Matches a `CLIENT` subcommand token ASCII case-insensitively.
   #[must_use]
-  pub fn from_sub(sub: &[u8]) -> Option<Self> {
+  fn from_sub(sub: &[u8]) -> Option<Self> {
     if sub.eq_ignore_ascii_case(b"CAPA") {
       Some(Self::Capa)
     } else if sub.eq_ignore_ascii_case(b"GETNAME") {
@@ -259,28 +259,28 @@ impl ClientMeta {
   }
 
   /// Validates and updates the connection name; leaves the prior value intact on error.
-  pub fn set_name(&mut self, raw: &[u8]) -> CoreResult<(), ClientErr> {
+  fn set_name(&mut self, raw: &[u8]) -> CoreResult<(), ClientErr> {
     let validated = validate_name(raw)?;
     self.name = validated.map(|bytes| bytes.to_vec());
     Ok(())
   }
 
   /// Validates and updates `lib-name`; leaves the prior value intact on error.
-  pub fn set_lib_name(&mut self, raw: &[u8]) -> CoreResult<(), ClientErr> {
+  fn set_lib_name(&mut self, raw: &[u8]) -> CoreResult<(), ClientErr> {
     let validated = validate_lib_field(raw, ClientErr::InvalidLibName)?;
     self.lib_name = validated.map(|bytes| bytes.to_vec());
     Ok(())
   }
 
   /// Validates and updates `lib-ver`; leaves the prior value intact on error.
-  pub fn set_lib_ver(&mut self, raw: &[u8]) -> CoreResult<(), ClientErr> {
+  fn set_lib_ver(&mut self, raw: &[u8]) -> CoreResult<(), ClientErr> {
     let validated = validate_lib_field(raw, ClientErr::InvalidLibVer)?;
     self.lib_ver = validated.map(|bytes| bytes.to_vec());
     Ok(())
   }
 
   /// Records a capability token if recognized; ignores unknown tokens.
-  pub fn apply_capa(&mut self, raw: &[u8]) {
+  fn apply_capa(&mut self, raw: &[u8]) {
     if let Some(flag) = ClientCapa::from_token(raw) {
       self.capa = self.capa.union(flag);
     }
@@ -288,7 +288,7 @@ impl ClientMeta {
 
   /// Formats the single-line `CLIENT INFO` reply using only allowlisted fields.
   #[must_use]
-  pub fn format_info(&self, ctx: ClientInfoCtx) -> Vec<u8> {
+  fn format_info(&self, ctx: ClientInfoCtx) -> Vec<u8> {
     let mut out = Vec::with_capacity(96);
     let mut num = Buffer::new();
     push_field(&mut out, b"id", num.format(self.id).as_bytes(), false);
@@ -397,7 +397,7 @@ pub fn prepare_hello_name(setname: Option<&[u8]>) -> CoreResult<PreparedHelloNam
 }
 
 /// Parsed `CLIENT` subcommand paired with its remaining argument slice.
-pub type ParsedClientCmd<'a, 'b> = (ClientCmd, &'a [CmdArg<'b>]);
+type ParsedClientCmd<'a, 'b> = (ClientCmd, &'a [CmdArg<'b>]);
 
 /// Parses a `CLIENT` command's argument list (excluding the `CLIENT` token).
 pub fn parse_client_cmd<'a, 'b>(

@@ -9,6 +9,8 @@ use anydb_valkey_proto::{
 use hio_buf::LocalBufMut;
 use proto::Error;
 
+use crate::reply_len::{bulk_len, digits_len, header_len};
+
 const KIND_SUBSCRIBE: &[u8] = b"subscribe";
 const KIND_UNSUBSCRIBE: &[u8] = b"unsubscribe";
 const KIND_PSUBSCRIBE: &[u8] = b"psubscribe";
@@ -58,25 +60,6 @@ pub enum PubSubFrame {
     channel: Rc<[u8]>,
     payload: Rc<[u8]>,
   },
-}
-
-fn digits_len(mut value: u64) -> usize {
-  let mut digits = 1;
-  while value >= 10 {
-    value /= 10;
-    digits += 1;
-  }
-  digits
-}
-
-fn header_len(count: usize) -> usize {
-  1_usize
-    .saturating_add(digits_len(count as u64))
-    .saturating_add(2)
-}
-
-fn bulk_len(body: usize) -> usize {
-  header_len(body).saturating_add(body).saturating_add(2)
 }
 
 fn null_len(version: RespVersion) -> usize {

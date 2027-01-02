@@ -543,12 +543,6 @@ impl TrackingHandle {
     self.queue.borrow().len()
   }
 
-  /// Returns the queued wire byte budget currently occupied.
-  #[must_use]
-  pub fn pending_bytes(&self) -> usize {
-    self.queue.borrow().bytes()
-  }
-
   /// Returns `true` when the queue has already coalesced to a full invalidation.
   #[must_use]
   pub fn is_all_invalidated(&self) -> bool {

@@ -11,7 +11,7 @@ use crate::{
   Access, METERING_ENABLED, Meter, PipelineOutcome, ReplySink, Result, ScanCursors, Session,
   cmd::{ResolveErr, WireRoute, resolve_wire},
   resolve_db_head,
-  session_exec::ExecIo,
+  session_exec::{ExecIo, NoRefresh},
   tx::{TxLimits, TxState},
 };
 
@@ -136,7 +136,7 @@ impl Session {
         key_scratch: &mut key_scratch,
       };
       if !self
-        .execute_into_with(store, &cmd, pre_resolved, &mut io)
+        .execute_into_with(store, &cmd, pre_resolved, &mut io, &mut NoRefresh)
         .await?
       {
         if read_bytes != 0 && METERING_ENABLED {

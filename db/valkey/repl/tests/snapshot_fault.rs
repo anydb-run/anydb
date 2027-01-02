@@ -223,7 +223,7 @@ impl FaultApply {
           checkpoint.pos.offset = offset;
           publish = true;
         }
-        ReplicaAction::Ack | ReplicaAction::Send(_) => {}
+        ReplicaAction::Ack | ReplicaAction::Send(_) | ReplicaAction::Function(_) => {}
       }
     }
     self.visible = visible;
@@ -298,6 +298,7 @@ fn length_and_eof_snapshots_decode_db_and_absolute_expiry() -> TestResult {
           ReplicaAction::Send(_)
           | ReplicaAction::Ack
           | ReplicaAction::Write(_)
+          | ReplicaAction::Function(_)
           | ReplicaAction::Continue(_) => {}
         }
       }

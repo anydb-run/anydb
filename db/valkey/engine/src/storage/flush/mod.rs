@@ -100,7 +100,7 @@ pub struct FlushTaskTarget {
 
 /// Summary of one bounded retired-database reclaim invocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FlushReclaimOutcome {
+pub(crate) struct FlushReclaimOutcome {
   /// Logical database targeted by this invocation.
   pub db: u64,
   /// Retired physical generation targeted by this invocation.
@@ -117,7 +117,7 @@ pub struct FlushReclaimOutcome {
 
 /// Summary of an atomic single-database `FLUSHDB` generation publication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FlushPublishOutcome {
+pub(crate) struct FlushPublishOutcome {
   /// Logical database rotated by this publish.
   pub db: u64,
   /// Previous physical generation queued for reclamation.
@@ -651,7 +651,7 @@ pub async fn exec_flush_db<K: KvStore>(
 ///
 /// In `SYNC` mode, the empty generation is published before reclamation runs;
 /// if canceled or blocked, the new generation and reclaim task stay durable.
-pub async fn exec_flush_db_with_cfg<K: KvStore>(
+async fn exec_flush_db_with_cfg<K: KvStore>(
   store: &K,
   session: &Session,
   args: &[CmdArg<'_>],

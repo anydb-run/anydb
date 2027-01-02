@@ -322,7 +322,7 @@ impl ReplicaApply for TxApply {
             state.repl_id = pos.repl_id;
             state.checkpoint = pos;
           }
-          ReplicaAction::Snapshot(_) => {}
+          ReplicaAction::Snapshot(_) | ReplicaAction::Function(_) => {}
           ReplicaAction::Send(_) | ReplicaAction::Ack => {}
           ReplicaAction::Write(write) => {
             let Some(name) = write.arg_li.first().cloned() else {
@@ -413,7 +413,7 @@ impl ReplicaApply for PolicyApply {
           ReplicaAction::Continue(Some(repl_id)) => state.repl_id = repl_id,
           ReplicaAction::Continue(None) | ReplicaAction::Streaming => {}
           ReplicaAction::FullResync(pos) => state.repl_id = pos.repl_id,
-          ReplicaAction::Snapshot(_) => {}
+          ReplicaAction::Snapshot(_) | ReplicaAction::Function(_) => {}
           ReplicaAction::Send(_) | ReplicaAction::Ack => {}
           ReplicaAction::Write(write) => {
             let Some(name) = write.arg_li.first().cloned() else {

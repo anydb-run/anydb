@@ -25,19 +25,19 @@ use crate::storage::{
 };
 
 /// Domain tag for the physical-database expiry index (`b'X'`).
-pub const VALKEY_EXPIRE_INDEX_TAG: u8 = b'X';
+pub(super) const VALKEY_EXPIRE_INDEX_TAG: u8 = b'X';
 
 /// Exclusive end tag immediately following [`VALKEY_EXPIRE_INDEX_TAG`] (`b'Y'`).
-pub const VALKEY_EXPIRE_INDEX_END_TAG: u8 = b'Y';
+pub(super) const VALKEY_EXPIRE_INDEX_END_TAG: u8 = b'Y';
 
 /// Segment width in milliseconds for bucketed expiry ordering (1 second).
 pub const EXPIRE_BUCKET_MS: u64 = 1_000;
 
 /// Encoded width of `[db_head, b'X']`.
-pub const EXPIRE_INDEX_PREFIX_LEN: usize = VALKEY_DB_HEAD_LEN + 1;
+pub(super) const EXPIRE_INDEX_PREFIX_LEN: usize = VALKEY_DB_HEAD_LEN + 1;
 
 /// Encoded width of `[db_head, b'X', bucket_be8, expire_at_ms_be8]`.
-pub const EXPIRE_INDEX_ENTRY_HEAD_LEN: usize = EXPIRE_INDEX_PREFIX_LEN + 16;
+pub(super) const EXPIRE_INDEX_ENTRY_HEAD_LEN: usize = EXPIRE_INDEX_PREFIX_LEN + 16;
 
 /// Minimum width of a metadata key suffix (`fnv1a64` 8-byte prefix).
 const MIN_META_SUFFIX_LEN: usize = 8;
@@ -100,7 +100,7 @@ impl IndexTarget {
 
 /// Borrowed components decoded from one expiry index key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DecodedIndexKey<'a> {
+pub(super) struct DecodedIndexKey<'a> {
   /// Segment identifier `expire_at_ms / EXPIRE_BUCKET_MS`.
   pub bucket: u64,
   /// Absolute Unix deadline in milliseconds (`1..=i64::MAX`).
@@ -111,7 +111,7 @@ pub struct DecodedIndexKey<'a> {
 
 /// Whether `tag` identifies an instance-backed collection type.
 #[inline]
-pub const fn is_collection_tag(tag: u8) -> bool {
+pub(super) const fn is_collection_tag(tag: u8) -> bool {
   matches!(
     tag,
     TAG_HASH | TAG_LIST | TAG_SET | TAG_ZSET | TAG_PATHHASH | TAG_STREAM

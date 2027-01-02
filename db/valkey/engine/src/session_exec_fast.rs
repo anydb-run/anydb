@@ -14,6 +14,7 @@ use itoa::Buffer;
 use crate::{
   Failure, ReplySink, Result, Session,
   cmd::CmdId,
+  reply_len::digits_len,
   session_exec::{ExecIo, resolve_now},
   storage::{
     HASH_SUBKEY_TAG, INSTANCE_ID_LEN, INTEGER, SYNTAX, TAG_HASH, TAG_STRING, WRONGTYPE,
@@ -52,16 +53,6 @@ struct HashSubkey<'a> {
   tag: u8,
   instance: u128,
   field: &'a [u8],
-}
-
-#[inline]
-fn digits_len(mut value: u64) -> usize {
-  let mut digits = 1;
-  while value >= 10 {
-    value /= 10;
-    digits += 1;
-  }
-  digits
 }
 
 #[inline]
@@ -154,22 +145,35 @@ fn shrink_scratch(scratch: &mut Vec<u8>) {
   }
 }
 
+fn prepare_meta_key(
+  head: ValkeyDbHead,
+  raw: &[u8],
+  stack: &mut [u8; KEY_STACK_CAP],
+  scratch: &mut Vec<u8>,
+) -> Result<Option<usize>> {
+  let total_len = META_KEY_HEADER_LEN
+    .checked_add(raw.len())
+    .ok_or(Failure::Storage)?;
+  if total_len <= KEY_STACK_CAP {
+    let slot = stack.get_mut(..total_len).ok_or(Failure::Storage)?;
+    write_meta_key(slot, head, raw).ok_or(Failure::Storage)?;
+    return Ok(Some(total_len));
+  }
+  write_meta_vec(scratch, head, raw, total_len);
+  Ok(None)
+}
+
 async fn load_meta_value<K: KvStore>(
   store: &K,
   head: ValkeyDbHead,
   raw: &[u8],
   scratch: &mut Vec<u8>,
 ) -> Result<Option<Vec<u8>>> {
-  let total_len = META_KEY_HEADER_LEN
-    .checked_add(raw.len())
-    .ok_or(Failure::Storage)?;
-  if total_len <= KEY_STACK_CAP {
-    let mut stack = [0_u8; KEY_STACK_CAP];
-    let slot = stack.get_mut(..total_len).ok_or(Failure::Storage)?;
-    write_meta_key(slot, head, raw).ok_or(Failure::Storage)?;
+  let mut stack = [0_u8; KEY_STACK_CAP];
+  if let Some(len) = prepare_meta_key(head, raw, &mut stack, scratch)? {
+    let slot = stack.get(..len).ok_or(Failure::Storage)?;
     return Ok(store.get(slot, None, None).await?);
   }
-  write_meta_vec(scratch, head, raw, total_len);
   let value = store.get(scratch.as_slice(), None, None).await?;
   shrink_scratch(scratch);
   Ok(value)
@@ -181,16 +185,11 @@ async fn load_meta_versioned<K: KvStore>(
   raw: &[u8],
   scratch: &mut Vec<u8>,
 ) -> Result<Option<VersionedVal>> {
-  let total_len = META_KEY_HEADER_LEN
-    .checked_add(raw.len())
-    .ok_or(Failure::Storage)?;
-  if total_len <= KEY_STACK_CAP {
-    let mut stack = [0_u8; KEY_STACK_CAP];
-    let slot = stack.get_mut(..total_len).ok_or(Failure::Storage)?;
-    write_meta_key(slot, head, raw).ok_or(Failure::Storage)?;
+  let mut stack = [0_u8; KEY_STACK_CAP];
+  if let Some(len) = prepare_meta_key(head, raw, &mut stack, scratch)? {
+    let slot = stack.get(..len).ok_or(Failure::Storage)?;
     return Ok(store.get_versioned(slot, None, None).await?);
   }
-  write_meta_vec(scratch, head, raw, total_len);
   let value = store.get_versioned(scratch.as_slice(), None, None).await?;
   shrink_scratch(scratch);
   Ok(value)

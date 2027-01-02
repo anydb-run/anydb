@@ -229,8 +229,8 @@ fn authenticated_echo_and_quit_record_exact_usage() -> TestResult {
         write_bytes(&mut stream, quit_req).await?;
         read_until_eof(&mut stream, quit_reply).await?;
 
-        let input = (echo_req.len() + quit_req.len()) as u64;
-        let output = (echo_reply.len() + quit_reply.len()) as u64;
+        let input = (auth_req.len() + echo_req.len() + quit_req.len()) as u64;
+        let output = (b"+OK\r\n".len() + echo_reply.len() + quit_reply.len()) as u64;
         Ok::<_, Box<dyn Error>>((input, output))
       }
       .await;
@@ -293,8 +293,8 @@ fn conn_reply_suppression_reset_and_unauth_usage() -> TestResult {
         write_bytes(&mut stream, b"QUIT\r\n").await?;
         read_until_eof(&mut stream, b"+OK\r\n").await?;
 
-        let input = (suppressed_batch.len() + reset_req.len()) as u64;
-        let output = (b"+OK\r\n".len() + reset_reply.len()) as u64;
+        let input = (auth_req.len() + suppressed_batch.len() + reset_req.len()) as u64;
+        let output = (b"+OK\r\n".len() + b"+OK\r\n".len() + reset_reply.len()) as u64;
         Ok::<_, Box<dyn Error>>((input, output))
       }
       .await;

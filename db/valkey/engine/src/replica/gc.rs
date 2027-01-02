@@ -10,7 +10,7 @@ use anydb_valkey_repl::{Error, Result};
 use super::{
   control_key,
   gc_codec::{
-    GenerationInfo, GenerationState, ReclaimBlock, ReclaimProgress, after_key, decode_lifecycle,
+    GenerationInfo, GenerationState, ReclaimBlock, ReclaimProgress, decode_lifecycle,
     decode_position_generation, decode_progress, encode_lifecycle, encode_progress, lifecycle_key,
     progress_key,
   },
@@ -20,6 +20,7 @@ use super::{
   reader::reader_pins_in_txn,
   staging_key, storage,
 };
+use crate::storage::after_key;
 
 /// Bounded work budget of one reclaim invocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

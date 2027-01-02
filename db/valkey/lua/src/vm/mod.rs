@@ -41,7 +41,7 @@ use crate::{
 const YIELD_EVERY: u32 = 512;
 
 /// Remaining instruction quota shared by nested calls and coroutines.
-pub struct Quota {
+pub(super) struct Quota {
   left: u32,
   tick: u32,
 }

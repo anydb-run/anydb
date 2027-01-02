@@ -526,7 +526,7 @@ pub(crate) fn function_failure(err: lua::Error) -> Failure {
   }
 }
 
-pub(crate) fn require_function_write(access: &Access) -> Result<()> {
+pub(crate) fn require_script_write(access: &Access) -> Result<()> {
   if !access.write {
     return Err(Failure::Command("NOPERM write access denied"));
   }
@@ -617,7 +617,6 @@ pub(crate) async fn manage_function<K: KvStore>(
     .map_err(|_| lua::Error::Base(BaseError::Canceled))?;
   match id {
     CmdId::FunctionLoad => {
-      require_function_write(&session.access)?;
       let (replace, src) = match params {
         [src] => (false, src.as_bytes()),
         [opt, src] if opt.as_bytes().eq_ignore_ascii_case(b"REPLACE") => (true, src.as_bytes()),
@@ -655,7 +654,6 @@ pub(crate) async fn manage_function<K: KvStore>(
       Ok(Reply::Bulk(name))
     }
     CmdId::FunctionDelete => {
-      require_function_write(&session.access)?;
       let [name] = params else { return Err(SYNTAX) };
       let name = name.as_bytes().to_vec();
       meter::cpu_time(
@@ -666,7 +664,6 @@ pub(crate) async fn manage_function<K: KvStore>(
       Ok(Reply::status(b"OK"))
     }
     CmdId::FunctionFlush => {
-      require_function_write(&session.access)?;
       let mode_ok = match params {
         [] => true,
         [mode] => {

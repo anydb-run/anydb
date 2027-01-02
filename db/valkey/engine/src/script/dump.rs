@@ -19,7 +19,7 @@ use ihash::{HashSet, HashSetExt};
 
 use crate::{
   Failure, Result, Session, meter,
-  script::{LibraryHost, function_failure, require_function_write, with_shared_lua_env},
+  script::{LibraryHost, function_failure, with_shared_lua_env},
   storage::{Batch, SYNTAX},
 };
 
@@ -502,7 +502,6 @@ pub(crate) async fn function_restore<K: KvStore>(
   abort: &AbortToken,
   cpu: &mut u64,
 ) -> Result<Reply> {
-  require_function_write(&session.access)?;
   let (payload, mode) = parse_restore_mode(params)?;
   let timeout = TimeoutBudget::new(Some(Instant::now() + Duration::from_secs(5)), None, None);
   meter::cpu_time(

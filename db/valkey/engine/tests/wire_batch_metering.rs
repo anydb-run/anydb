@@ -203,8 +203,8 @@ fn pipelined_full_packets_meter_exact_bytes_at_each_depth() -> TestResult {
       if auth_reply.as_slice() != b"+OK\r\n" {
         return Err("authentication reply mismatch".into());
       }
-      let mut input = 0_usize;
-      let mut output = 0_usize;
+      let mut input = auth_req.len();
+      let mut output = auth_reply.len();
       for depth in [1_usize, 16, 128] {
         let batch = b"PING\r\n".repeat(depth);
         let expected = b"+PONG\r\n".repeat(depth);
@@ -290,8 +290,18 @@ fn reauth_protocol_switch_and_refresh_failure_settle_exact_usage() -> TestResult
       );
       sleep(refresh * 3).await;
       expect_exact(&mut stream, b"GET p:x\r\n", NOAUTH).await?;
-      let input = (set.len() + gets.len() + set2.len()) as u64;
-      let output = (b"+OK\r\n".len() + b"$1\r\n1\r\n$1\r\n1\r\n".len() + b"+OK\r\n".len()) as u64;
+      let input = (auth_req.len()
+        + set.len()
+        + b"HELLO 3\r\n".len()
+        + gets.len()
+        + reauth.len()
+        + set2.len()) as u64;
+      let output = (b"+OK\r\n".len()
+        + b"+OK\r\n".len()
+        + HELLO3.len()
+        + b"$1\r\n1\r\n$1\r\n1\r\n".len()
+        + b"+OK\r\n".len()
+        + b"+OK\r\n".len()) as u64;
       stop.abort();
       Ok::<_, Box<dyn Error>>((input, output))
     };

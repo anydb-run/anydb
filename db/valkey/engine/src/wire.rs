@@ -1,24 +1,21 @@
 //! RESP framing, authentication and worker-local usage handoff.
 use core::{future::Future, result::Result as CoreResult, time::Duration};
-use std::{rc::Rc, time::Instant};
+use std::rc::Rc;
 
-use anydb_base::{RawUsageDelta, now_ms};
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_valkey_proto::{
-  CmdArg, CmdArgLi, RequestCursor, RequestDecoder, RespVersion, put_error, put_noauth,
+  CmdArg, CmdArgLi, RequestCursor, RequestDecoder, RespVersion, put_noauth,
 };
 use hio::{
   Either,
-  buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
+  buf::{AsyncReadRent, AsyncWriteRent},
   net::{AcceptBackoff, retry_accept_with},
   select,
   tcp::{TcpListener, TcpStream},
-  time::sleep,
-  r#trait::ReclaimHook,
   try_spawn_local,
 };
-use hio_buf::{BufPool, LocalBufMut, PooledBuf, SizeClass};
+use hio_buf::{LocalBufMut, SizeClass};
 use hio_sync::{AbortToken, Semaphore};
 
 use crate::{
@@ -32,7 +29,7 @@ use crate::{
   },
   decode, fits_output_limit,
   pubsub::{PubSubHub, SubHandle},
-  replica::{ReaderBoard, ReaderPin},
+  replica::ReaderBoard,
   tracking::{TrackingHandle, TrackingHub},
   tx::{TxLimits, TxState},
 };
@@ -48,9 +45,9 @@ mod wire_usage;
 
 use self::{
   wire_auth::{AuthTarget, control},
-  wire_client::{ConnRoute, RouteOutcome, drain_pushes, maintain_login},
+  wire_client::{ConnRoute, LoginAuth, RouteOutcome, WireRefresh, drain_pushes, maintain_login},
   wire_conn::{ConnAction, ReplyGate},
-  wire_usage::MeteredUsage,
+  wire_usage::{MeteredUsage, READ_POOL, flush_out, read_chunk, reject_oversize, shrink_vec_buf},
 };
 
 enum WireStep {
@@ -62,40 +59,9 @@ const MAX_PENDING: usize = 16 * 1024 * 1024;
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 1024;
 const MAX_PIPELINE_BATCH: usize = 128;
-const MAX_RETAINED_BUF_CAP: usize = 64 * 1024;
 const REFRESH: Duration = Duration::from_secs(15);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const OVERSIZE_ERR: &[u8] = b"ERR response exceeds output limit";
-
-thread_local! {
-  static READ_POOL: BufPool = BufPool::new();
-}
-
-#[inline]
-fn shrink_vec_buf(buf: &mut Vec<u8>) {
-  if buf.capacity() > MAX_RETAINED_BUF_CAP && buf.len() <= MAX_RETAINED_BUF_CAP {
-    if buf.is_empty() {
-      *buf = Vec::new();
-    } else {
-      buf.shrink_to(MAX_RETAINED_BUF_CAP);
-    }
-  }
-}
-
-#[inline]
-fn shrink_out_buf(out: &mut LocalBufMut) {
-  if out.is_empty() && out.cap() > MAX_RETAINED_BUF_CAP {
-    *out = LocalBufMut::new();
-  }
-}
-
-pub(super) fn trim_read_pool(now_ns: u64) {
-  READ_POOL.with(|pool| pool.on_reclaim(now_ns));
-}
-
-pub(super) fn has_read_pool_reclaim() -> bool {
-  READ_POOL.with(ReclaimHook::has_reclaim)
-}
 
 /// Effective transport policy of one connection.
 #[derive(Clone, Copy)]
@@ -108,12 +74,7 @@ struct Policy {
 
 struct Login {
   session: Session,
-  token: String,
-  checked: Instant,
-  /// Durable replica endpoint identity, absent for non-replicated keyspaces.
-  source: Option<String>,
-  /// Reader lease pin protecting the generation this session reads.
-  pin: Option<ReaderPin>,
+  auth: LoginAuth,
   /// Opaque `SCAN` cursors bound to this authenticated connection.
   cursors: ScanCursors,
   /// Session-scoped transaction queue and optimistic watches.
@@ -233,58 +194,6 @@ struct ServeSetup<P, K, A> {
   accept: A,
   plain: TcpListener,
   tls: Option<TcpListener>,
-}
-
-async fn read_chunk<S: AsyncReadRent>(
-  stream: &mut S,
-  mut buf: PooledBuf,
-  timeout: Duration,
-) -> Option<(usize, PooledBuf)> {
-  buf.clear();
-  let (read, buf) = match select(stream.read(buf), sleep(timeout)).await {
-    Either::Left(pair) => pair,
-    Either::Right(()) => return None,
-  };
-  Some((read.ok()?, buf))
-}
-
-async fn flush_out<S: AsyncWriteRent>(
-  stream: &mut S,
-  out: LocalBufMut,
-  timeout: Duration,
-) -> Option<LocalBufMut> {
-  let (written, mut out) = match select(stream.write_all(out), sleep(timeout)).await {
-    Either::Left(pair) => pair,
-    Either::Right(()) => return None,
-  };
-  written.ok()?;
-  out.clear();
-  shrink_out_buf(&mut out);
-  Some(out)
-}
-
-async fn reject_oversize<S: AsyncWriteRent>(
-  stream: &mut S,
-  out: LocalBufMut,
-  keep: usize,
-  meter: &Meter,
-  session: Option<&Session>,
-  timeout: Duration,
-) -> Option<()> {
-  let mut err = LocalBufMut::new();
-  if let Some(prefix) = out.get(..keep) {
-    err.put_slice(prefix);
-  }
-  drop(out);
-  let before = err.len();
-  put_error(&mut err, OVERSIZE_ERR).ok()?;
-  let error_len = err.len().saturating_sub(before);
-  if let Some(session) = session {
-    let delta = RawUsageDelta::default().with_io_byte(0, error_len as u64);
-    meter.record(session.org, session.resource, session.user, now_ms(), delta);
-  }
-  flush_out(stream, err, timeout).await?;
-  None
 }
 
 async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWriteRent>(
@@ -477,6 +386,16 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
             };
             let before = out.len();
             let may_yield = pre_resolved.as_ref().is_ok_and(|r| r.desc.may_yield());
+            let mut refresher = WireRefresh {
+              ctx,
+              auth: &mut current.auth,
+              sub: &current.sub,
+              tracking: &current.tracking,
+              policy,
+              revoked: false,
+              closed: false,
+              reset_tx: false,
+            };
             let outcome = {
               usage.prepare(&current.session);
               usage.add_bytes(read_len, 0);
@@ -498,17 +417,29 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
               };
               current
                 .session
-                .execute_into_with(&ctx.kv, &cmd, pre_resolved, &mut io)
+                .execute_into_with(&ctx.kv, &cmd, pre_resolved, &mut io, &mut refresher)
                 .await
             };
             if may_yield {
               needs_maintain = true;
               batch_now = None;
             }
+            if refresher.closed {
+              usage.settle();
+              return None;
+            }
+            if refresher.reset_tx {
+              current.tx.reset();
+            }
+            let revoked = refresher.revoked;
             match outcome {
               Ok(true) => {
                 let emitted = gate.finish_output(&mut out, before);
                 usage.add_bytes(0, emitted as u64);
+                if revoked {
+                  login = None;
+                  client.reset_for_reauth();
+                }
                 continue;
               }
               Ok(false) => {
@@ -547,11 +478,16 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
         {
           return None;
         }
+        let emitted = gate.finish_output(&mut out, before);
+        if let Some(current) = login.as_ref() {
+          usage.prepare(&current.session);
+          usage.add_bytes(read_len, emitted as u64);
+        }
         // Re-check login state so newly authenticated replica sessions pin
         // their generation lease before subsequent pipelined commands run.
         needs_maintain = true;
         batch_now = None;
-        if !fits_output_limit(out.len().saturating_sub(before), ctx.max_output) {
+        if !fits_output_limit(emitted, ctx.max_output) {
           let session = login.as_ref().map(|current| &current.session);
           return reject_oversize(
             &mut stream,

@@ -1,6 +1,8 @@
 use std::rc::Rc;
 
-use anydb_valkey_lua::{Error, Instr, LuaKey, LuaProto, LuaTable, LuaValue, LuaVm, ScriptReply};
+use anydb_valkey_lua::{
+  Error, Instr, LuaKey, LuaProto, LuaTable, LuaValue, LuaVm, MAX_STACK, MULTI, ScriptReply,
+};
 use anydb_valkey_proto::RespVersion;
 use hio_sync::AbortSource;
 
@@ -39,6 +41,74 @@ fn out_of_range_jump_targets_are_rejected() {
     block_on(vm.execute(&proto, &abort)),
     Err(Error::Runtime("bytecode jump target is out of range"))
   ));
+}
+
+#[test]
+fn multi_overflow_past_max_stack_returns_stack_overflow() {
+  let source = AbortSource::new();
+  let abort = source.token();
+  let vararg_proto = Rc::new(LuaProto {
+    code: vec![
+      Instr::Vararg(1, MULTI | 1),
+      Instr::ReturnRange(MAX_STACK as u32 - 2, MULTI | 1),
+    ],
+    const_li: Vec::new(),
+    child_li: Vec::new(),
+    up_desc_li: Vec::new(),
+    param_cnt: 0,
+    is_vararg: true,
+    max_stack: MAX_STACK,
+  });
+  let caller = Rc::new(LuaProto {
+    code: vec![
+      Instr::Closure(0, 0),
+      Instr::LoadInt(1, 1),
+      Instr::LoadInt(2, 2),
+      Instr::LoadInt(3, 3),
+      Instr::LoadInt(4, 4),
+      Instr::Call(0, 0, 1, 4, 1),
+      Instr::Return(0),
+    ],
+    const_li: Vec::new(),
+    child_li: vec![vararg_proto],
+    up_desc_li: Vec::new(),
+    param_cnt: 0,
+    is_vararg: false,
+    max_stack: 8,
+  });
+  let mut vm = new_vm();
+  assert_eq!(
+    block_on(vm.execute(&caller, &abort)),
+    Err(Error::StackOverflow)
+  );
+  let vararg_overflow = Rc::new(LuaProto {
+    code: vec![Instr::Vararg(MAX_STACK as u32 - 1, MULTI), Instr::Return(0)],
+    const_li: Vec::new(),
+    child_li: Vec::new(),
+    up_desc_li: Vec::new(),
+    param_cnt: 0,
+    is_vararg: true,
+    max_stack: MAX_STACK,
+  });
+  let caller2 = Rc::new(LuaProto {
+    code: vec![
+      Instr::Closure(0, 0),
+      Instr::LoadInt(1, 1),
+      Instr::LoadInt(2, 2),
+      Instr::Call(0, 0, 1, 2, 1),
+      Instr::Return(0),
+    ],
+    const_li: Vec::new(),
+    child_li: vec![vararg_overflow],
+    up_desc_li: Vec::new(),
+    param_cnt: 0,
+    is_vararg: false,
+    max_stack: 4,
+  });
+  assert_eq!(
+    block_on(vm.execute(&caller2, &abort)),
+    Err(Error::StackOverflow)
+  );
 }
 
 #[test]

@@ -114,7 +114,7 @@ fn v11_round_trips_every_container_type() {
   let raw = encode_snapshot(&entry_li, RdbVersion::V11, 6, 1).unwrap();
   let mut decoder = RdbDecoder::new();
   for chunk in raw.chunks(3) {
-    decoder.feed(chunk);
+    decoder.feed(chunk).unwrap();
     while let Some(entry) = decoder.next_entry().unwrap() {
       let RdbEntry::Entry(entry) = entry else {
         panic!("a plain snapshot has no inline update");
@@ -148,7 +148,7 @@ fn chunked_decode_matches_the_one_shot_decode() {
   let mut decoder = RdbDecoder::new();
   let mut decoded = Vec::new();
   for byte in &raw {
-    decoder.feed(from_ref(byte));
+    decoder.feed(from_ref(byte)).unwrap();
     if let Some(RdbEntry::Entry(entry)) = decoder.next_entry().unwrap() {
       decoded.push(entry);
     }
@@ -243,7 +243,7 @@ fn disabled_checksum_is_accepted() {
   let end = raw.len();
   raw[end - 8..].fill(0);
   let mut decoder = RdbDecoder::new();
-  decoder.feed(&raw);
+  decoder.feed(&raw).unwrap();
   decoder.finish().unwrap();
   assert_eq!(decoder.checksum(), None);
 }
@@ -287,7 +287,7 @@ fn oversized_string_and_element_count_are_rejected() {
     string_bytes: 4,
     ..RdbLimit::default()
   });
-  decoder.feed(&raw);
+  decoder.feed(&raw).unwrap();
   assert!(matches!(decoder.next_entry(), Err(Error::Corrupt)));
 
   let mut body = vec![2_u8, 1, b's', 0x81];
@@ -393,7 +393,7 @@ fn valkey_80_and_81_round_trip_field_deadlines() {
     let raw = encode_snapshot(&entry_li, version, 1, 0).unwrap();
     assert_eq!(&raw[..9], magic);
     let mut decoder = RdbDecoder::new();
-    decoder.feed(&raw);
+    decoder.feed(&raw).unwrap();
     let Some(RdbEntry::Entry(entry)) = decoder.next_entry().unwrap() else {
       panic!("expected one snapshot entry");
     };
@@ -633,7 +633,7 @@ fn quicklist_node_totals_are_bounded_across_nodes() {
     element_cnt: 2,
     ..RdbLimit::default()
   });
-  decoder.feed(&framed_valkey(&body));
+  decoder.feed(&framed_valkey(&body)).unwrap();
   assert!(matches!(decoder.next_entry(), Err(Error::Corrupt)));
 }
 
@@ -650,7 +650,7 @@ fn decoder_surfaces_rdb_81_inline_updates() {
   raw.extend_from_slice(&checksum.to_le_bytes());
 
   let mut decoder = RdbDecoder::new();
-  decoder.feed(&raw);
+  decoder.feed(&raw).unwrap();
   assert_eq!(
     decoder.next_entry().unwrap(),
     Some(RdbEntry::Update(vec![b"DEL".to_vec(), b"k".to_vec()]))
@@ -660,6 +660,33 @@ fn decoder_surfaces_rdb_81_inline_updates() {
     Some(RdbEntry::Entry(entry)) if entry.key == b"k"
   ));
   decoder.finish().unwrap();
+}
+
+#[test]
+fn decoder_surfaces_function2_and_feed_enforces_buffer_limit() {
+  let mut body = vec![RDB_OPCODE_FUNCTION2];
+  body.extend_from_slice(&rdb_string(b"#!lua name=mylib\n"));
+  body.push(RDB_TYPE_STRING);
+  body.extend_from_slice(&rdb_string(b"k"));
+  body.extend_from_slice(&rdb_string(b"v"));
+  let mut decoder = RdbDecoder::new();
+  decoder.feed(&framed_valkey(&body)).unwrap();
+  assert_eq!(
+    decoder.next_entry().unwrap(),
+    Some(RdbEntry::Function(b"#!lua name=mylib\n".to_vec()))
+  );
+  assert!(matches!(
+    decoder.next_entry().unwrap(),
+    Some(RdbEntry::Entry(entry)) if entry.key == b"k"
+  ));
+  decoder.finish().unwrap();
+
+  let mut bounded = RdbDecoder::with_limit(RdbLimit {
+    buffer_bytes: 8,
+    ..RdbLimit::default()
+  });
+  assert_eq!(bounded.feed(b"VALKEY081"), Err(Error::Corrupt));
+  assert_eq!(bounded.buffered_byte(), 0);
 }
 
 #[test]

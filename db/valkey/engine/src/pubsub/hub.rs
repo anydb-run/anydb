@@ -290,18 +290,6 @@ impl PubSubHub {
     out
   }
 
-  /// Returns live counts for one scope.
-  #[must_use]
-  pub fn scope_stats(&self, scope: &PubSubScope) -> PubSubStats {
-    self
-      .inner
-      .state
-      .borrow()
-      .scopes
-      .get(scope)
-      .map_or_else(PubSubStats::default, ScopeTable::stats)
-  }
-
   fn drop_subscriber(&self, sub_id: u64) {
     let _ = self
       .inner

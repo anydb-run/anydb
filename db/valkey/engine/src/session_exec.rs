@@ -3,7 +3,8 @@
 #[path = "session_exec_fast.rs"]
 mod fast;
 
-use core::result::Result as CoreResult;
+use core::{future::Future, result::Result as CoreResult};
+use std::time::Instant;
 
 use anydb_base::{RawUsageDelta, now_ms};
 use anydb_ddl::{VALKEY_SPACE_IDENTITY, VALKEY_SPACE_ROTATION, ValkeyDbHead};
@@ -24,7 +25,7 @@ use crate::{
     resolve_wire, server::record_command,
   },
   meter, script,
-  storage::{self, Batch, blocking, key},
+  storage::{self, Batch, blocking, notify_post_commit},
   tracking::{CommitInvalidator, KeyScope, TrackingHandle},
   tx,
 };
@@ -45,6 +46,50 @@ pub(crate) fn decode<'a>(
 #[inline]
 pub(super) fn resolve_now(batch_now: &mut Option<u64>) -> u64 {
   *batch_now.get_or_insert_with(now_ms)
+}
+
+/// Builds the physical `ValkeyDbHead` for `session`.
+pub(crate) fn session_head(session: &Session) -> ValkeyDbHead {
+  ValkeyDbHead::new(
+    session.org,
+    session.generation,
+    if session.access.replica {
+      VALKEY_SPACE_ROTATION
+    } else {
+      VALKEY_SPACE_IDENTITY
+    },
+    session.db,
+  )
+}
+
+/// Outcome of refreshing live session credentials during a blocking wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RefreshOutcome {
+  /// Session remains authenticated (possibly with updated access or generation).
+  Active,
+  /// Credentials were revoked; terminate the wait with `-NOAUTH`.
+  Revoked,
+  /// Connection must close immediately (e.g. replica reader lease lost).
+  Close,
+}
+
+/// Hook invoked by blocking commands when a wait spans a credential refresh period.
+pub(crate) trait WaitRefresh {
+  fn next_deadline(&self) -> Option<Instant>;
+  fn refresh(&mut self, session: &mut Session) -> impl Future<Output = RefreshOutcome>;
+}
+
+/// No-op refresher used by non-wire batch execution paths.
+pub(crate) struct NoRefresh;
+
+impl WaitRefresh for NoRefresh {
+  fn next_deadline(&self) -> Option<Instant> {
+    None
+  }
+
+  async fn refresh(&mut self, _session: &mut Session) -> RefreshOutcome {
+    RefreshOutcome::Active
+  }
 }
 
 /// Per-command execution I/O and connection-scoped state passed outside `Session`.
@@ -244,12 +289,7 @@ pub(crate) fn post_commit_tx(
     }
     borrowed.clear();
     borrowed.extend(args.iter().map(|a| CmdArg::Borrowed(a.as_slice())));
-    if desc.id == CmdId::Xadd
-      && let Some(first) = borrowed.first()
-    {
-      storage::stream_read::stream_wakeup().notify_key(&key(head, first.as_bytes()));
-    }
-    blocking::notify_commit(head, desc.id, &borrowed, reply);
+    notify_post_commit(head, desc.id, &borrowed, reply);
     if let Some(ref mut inv) = invalidator {
       record_write_tracking(inv, desc, &borrowed);
     }
@@ -268,10 +308,11 @@ impl Session {
     cmd: &CmdArgLi<'_>,
     pre_resolved: CoreResult<ResolvedCmd, ResolveErr>,
     io: &mut ExecIo<'_, '_>,
+    refresher: &mut impl WaitRefresh,
   ) -> proto::Result<bool> {
     record_command();
     let before = io.sink.out.len();
-    let failure = match self.execute(store, cmd, pre_resolved, io).await {
+    let failure = match self.execute(store, cmd, pre_resolved, io, refresher).await {
       Ok(()) => None,
       Err(err) => {
         io.sink.out.truncate(before);
@@ -342,7 +383,7 @@ impl Session {
             key_scratch: &mut key_scratch,
           };
           if !self
-            .execute_into_with(store, &cmd, pre_resolved, &mut io)
+            .execute_into_with(store, &cmd, pre_resolved, &mut io, &mut NoRefresh)
             .await?
           {
             return Ok(PipelineOutcome::Oversize);
@@ -443,6 +484,7 @@ impl Session {
     cmd: &CmdArgLi<'_>,
     pre_resolved: CoreResult<ResolvedCmd, ResolveErr>,
     io: &mut ExecIo<'_, '_>,
+    refresher: &mut impl WaitRefresh,
   ) -> Result<()> {
     let is_tx_cmd = matches!(
       &pre_resolved,
@@ -469,16 +511,7 @@ impl Session {
     let args = cmd.rest();
     let resolved = pre_resolved?;
     let id = resolved.desc.id;
-    let head = ValkeyDbHead::new(
-      self.org,
-      self.generation,
-      if self.access.replica {
-        VALKEY_SPACE_ROTATION
-      } else {
-        VALKEY_SPACE_IDENTITY
-      },
-      self.db,
-    );
+    let head = session_head(self);
     if let Some(handle) = io.tracking {
       record_read_tracking(handle, head, resolved.desc, args);
     }
@@ -551,20 +584,12 @@ impl Session {
         let wakeup = storage::stream_read::stream_wakeup();
         let sr_ctx = storage::stream_read::StreamReadExec {
           store,
-          head,
           wakeup: &wakeup,
           cmd: sr_cmd,
-          version: self.version,
           in_script: false,
         };
-        let access_fn = |targets: &[storage::stream_read::StreamTarget<'_>], is_group: bool| {
-          for target in targets {
-            self.access.check(target.key, is_group)?;
-          }
-          Ok(())
-        };
         let res = hio::cold_pin(|| {
-          storage::stream_read::exec_stream_read_blocking(&sr_ctx, access_fn, args, abort)
+          storage::stream_read::exec_stream_read_blocking(&sr_ctx, self, args, abort, refresher)
         })
         .await;
         *batch_now = None;
@@ -620,6 +645,9 @@ impl Session {
         if !self.access.script {
           return Err(Failure::Command("NOPERM script access denied"));
         }
+        if resolved.desc.flags.is_write() {
+          script::require_script_write(&self.access)?;
+        }
         let res = hio::cold_pin(|| script::manage(self, id, &args[1..], abort, cpu)).await;
         *batch_now = None;
         res?
@@ -635,6 +663,9 @@ impl Session {
       | CmdId::FunctionStats => {
         if !self.access.script {
           return Err(Failure::Command("NOPERM script access denied"));
+        }
+        if resolved.desc.flags.is_write() {
+          script::require_script_write(&self.access)?;
         }
         let res =
           hio::cold_pin(|| script::manage_function(self, store, id, &args[1..], abort, cpu)).await;
@@ -667,12 +698,12 @@ impl Session {
         };
         let call = blocking::BlockCall {
           hub: &hub,
-          access: &self.access,
-          head,
+          cmd: bcmd,
           client_id,
           abort,
         };
-        let res = hio::cold_pin(|| blocking::run_blocking(store, &call, bcmd, args)).await;
+        let res =
+          hio::cold_pin(|| blocking::run_blocking(store, &call, self, args, refresher)).await;
         *batch_now = None;
         let reply = res?;
         if !matches!(reply, Reply::Null | Reply::NullBulk | Reply::NullArray)
@@ -705,8 +736,8 @@ impl Session {
           record_write_tracking(&mut inv, resolved.desc, args);
           inv.commit();
         }
-        blocking::notify_commit(head, id, args, &reply);
-        reply
+        notify_post_commit(head, id, args, &reply);
+        return Ok(());
       }
       _ => {
         let now = resolve_now(batch_now);
@@ -714,18 +745,13 @@ impl Session {
         let result =
           hio::cold_pin(|| batch.run_cmd(&self.access, resolved.desc, args, abort)).await;
         let reply = finish_batch(batch, result, sink, self.version).await?;
-        if id == CmdId::Xadd
-          && let Some(first) = args.first()
-        {
-          storage::stream_read::stream_wakeup().notify_key(&key(head, first.as_bytes()));
-        }
         if let Some(handle) = tracking {
           let mut inv = handle.begin_commit();
           record_write_tracking(&mut inv, resolved.desc, args);
           inv.commit();
         }
-        blocking::notify_commit(head, id, args, &reply);
-        reply
+        notify_post_commit(head, id, args, &reply);
+        return Ok(());
       }
     };
     sink.put_frame(&reply.as_frame(self.version), self.version)?;
@@ -736,15 +762,20 @@ impl Session {
 async fn finish_batch<K: KvStore>(
   batch: Batch<'_, K>,
   result: Result<Reply>,
-  sink: &ReplySink<'_>,
+  sink: &mut ReplySink<'_>,
   version: RespVersion,
 ) -> Result<Reply> {
+  let before = sink.out.len();
   if let Ok(reply) = &result
-    && let Err(err) = sink.check_frame(&reply.as_frame(version), version)
+    && let Err(err) = sink.put_frame(&reply.as_frame(version), version)
   {
+    sink.out.truncate(before);
     batch.finish(false).await?;
     return Err(err);
   }
-  batch.finish(result.is_ok()).await?;
+  if let Err(err) = batch.finish(result.is_ok()).await {
+    sink.out.truncate(before);
+    return Err(err);
+  }
   result
 }

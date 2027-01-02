@@ -7,10 +7,11 @@
 use core::{cell::RefCell, time::Duration};
 use std::{rc::Rc, time::Instant};
 
+use anydb_ddl::ValkeyDbHead;
 use anydb_valkey_lua::ScriptReply as Reply;
 use hio::{Either, select, time::sleep};
 use hio_sync::{AbortToken, Notify};
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 /// Outcome of a blocking stream read command.
 #[derive(Debug, PartialEq)]
@@ -26,6 +27,8 @@ pub(crate) enum StreamWaitOutcome {
 pub(super) enum WakeResult {
   /// A producer committed to at least one watched stream key.
   Notified,
+  /// Credential refresh interval elapsed while waiting.
+  Refresh,
   /// Wait deadline elapsed before any wakeup arrived.
   TimedOut,
   /// Caller abort token fired while waiting.
@@ -106,6 +109,31 @@ impl StreamWakeup {
       notify.notify_one();
     }
   }
+
+  /// Wakes every waiter registered on any key inside `head`'s scope.
+  ///
+  /// Callers must invoke this strictly after the mutating KV transaction commits.
+  pub(crate) fn notify_scope(&self, head: ValkeyDbHead) {
+    let prefix = head.encode();
+    let targets: Vec<Rc<Notify>> = {
+      let state = self.inner.borrow();
+      let mut seen = HashSet::new();
+      let mut out = Vec::new();
+      for (key, slot) in &state.waiters {
+        if key.starts_with(&prefix) {
+          for entry in slot {
+            if seen.insert(entry.id) {
+              out.push(Rc::clone(&entry.notify));
+            }
+          }
+        }
+      }
+      out
+    };
+    for notify in targets {
+      notify.notify_one();
+    }
+  }
 }
 
 /// Scoped registration for one blocking read attempt; unregisters on drop.
@@ -117,22 +145,40 @@ pub(super) struct WaitTicket {
 }
 
 impl WaitTicket {
-  /// Waits until notified, `deadline` elapses, or `abort` triggers.
-  pub(super) async fn wait(&self, deadline: Option<Instant>, abort: &AbortToken) -> WakeResult {
+  /// Waits until notified, `refresh` elapses, `deadline` elapses, or `abort` triggers.
+  pub(super) async fn wait_step(
+    &self,
+    deadline: Option<Instant>,
+    refresh: Option<Instant>,
+    abort: &AbortToken,
+  ) -> WakeResult {
     if abort.is_aborted() {
       return WakeResult::Aborted;
     }
-    let Some(end) = deadline else {
+    let now = Instant::now();
+    if deadline.is_some_and(|end| end <= now) {
+      return WakeResult::TimedOut;
+    }
+    if refresh.is_some_and(|at| at <= now) {
+      return WakeResult::Refresh;
+    }
+    let (step_end, is_refresh) = match (deadline, refresh) {
+      (Some(d), Some(r)) if r < d => (Some(r), true),
+      (Some(d), _) => (Some(d), false),
+      (None, Some(r)) => (Some(r), true),
+      (None, None) => (None, false),
+    };
+    let Some(end) = step_end else {
       return match select(self.notify.notified(), abort.aborted()).await {
         Either::Left(()) => WakeResult::Notified,
         Either::Right(()) => WakeResult::Aborted,
       };
     };
-    let remaining = end.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-      return WakeResult::TimedOut;
+    let remaining = end.saturating_duration_since(now);
+    match wait_with_timeout(&self.notify, remaining, abort).await {
+      WakeResult::TimedOut if is_refresh => WakeResult::Refresh,
+      other => other,
     }
-    wait_with_timeout(&self.notify, remaining, abort).await
   }
 }
 

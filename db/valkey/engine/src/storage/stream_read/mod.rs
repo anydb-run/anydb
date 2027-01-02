@@ -37,7 +37,10 @@ use wakeup::WakeResult;
 pub(crate) use wakeup::{StreamWaitOutcome, StreamWakeup};
 
 use super::{Batch, Failure, Result, WRONGTYPE, instance_subkey_prefix, key, prefix_end, split};
-use crate::Access;
+use crate::{
+  Access, Session,
+  session_exec::{RefreshOutcome, WaitRefresh, session_head},
+};
 
 const SCAN_PAGE_SIZE: usize = 256;
 const NOGROUP: Failure =
@@ -64,10 +67,8 @@ pub(crate) fn stream_wakeup() -> StreamWakeup {
 /// Shared execution context for blocking `XREAD` / `XREADGROUP`.
 pub(crate) struct StreamReadExec<'a, K: KvStore> {
   pub(crate) store: &'a K,
-  pub(crate) head: ValkeyDbHead,
   pub(crate) wakeup: &'a StreamWakeup,
   pub(crate) cmd: StreamReadCmd,
-  pub(crate) version: RespVersion,
   pub(crate) in_script: bool,
 }
 
@@ -106,18 +107,53 @@ fn unique_physical_keys(head: ValkeyDbHead, targets: &[StreamTarget<'_>]) -> Vec
   out
 }
 
+fn check_stream_access(
+  access: &Access,
+  targets: &[StreamTarget<'_>],
+  is_group: bool,
+) -> Result<()> {
+  for target in targets {
+    access.check(target.key, is_group)?;
+  }
+  Ok(())
+}
+
+async fn refresh_stream_session(
+  session: &mut Session,
+  head: &mut ValkeyDbHead,
+  unique_keys: &mut Vec<Vec<u8>>,
+  streams: &[StreamTarget<'_>],
+  refresher: &mut impl WaitRefresh,
+) -> Result<bool> {
+  match refresher.refresh(session).await {
+    RefreshOutcome::Active => {
+      let next_head = session_head(session);
+      if next_head != *head {
+        *head = next_head;
+        *unique_keys = unique_physical_keys(*head, streams);
+      }
+      Ok(true)
+    }
+    RefreshOutcome::Revoked => Err(Failure::Command("NOAUTH Authentication required.")),
+    RefreshOutcome::Close => Ok(false),
+  }
+}
+
 /// Executes `XREAD` or `XREADGROUP` with commit-wakeup blocking support.
 ///
-/// No transaction is ever held across a sleep. On wakeup, `access_fn` is invoked again
-/// so revoked tokens or permission changes fail promptly before re-opening a snapshot.
+/// No transaction is ever held across a sleep. On wakeup or credential refresh,
+/// session access is re-checked so revoked tokens or permission changes fail
+/// promptly before re-opening a snapshot.
 pub(crate) async fn exec_stream_read_blocking<K: KvStore>(
   ctx: &StreamReadExec<'_, K>,
-  access_fn: impl Fn(&[StreamTarget<'_>], bool) -> Result<()>,
+  session: &mut Session,
   args: &[CmdArg<'_>],
   abort: &AbortToken,
+  refresher: &mut impl WaitRefresh,
 ) -> Result<StreamWaitOutcome> {
   let parsed = parse_stream_read(ctx.cmd, args)?;
-  access_fn(&parsed.streams, parsed.is_group)?;
+  check_stream_access(&session.access, &parsed.streams, parsed.is_group)?;
+  let mut head = session_head(session);
   let deadline = match parsed.block_ms {
     Some(0) | None => None,
     Some(ms) => Some(
@@ -126,19 +162,34 @@ pub(crate) async fn exec_stream_read_blocking<K: KvStore>(
         .ok_or(TIMEOUT_RANGE)?,
     ),
   };
-  let unique_keys = unique_physical_keys(ctx.head, &parsed.streams);
-  let resolved = resolve_initial_starts(ctx, &parsed).await?;
+  let mut unique_keys = unique_physical_keys(head, &parsed.streams);
+  let resolved = resolve_initial_starts(ctx, head, &parsed).await?;
   let can_block = !ctx.in_script && parsed.block_ms.is_some() && parsed.has_block_target();
 
   loop {
+    if can_block
+      && refresher
+        .next_deadline()
+        .is_some_and(|at| Instant::now() >= at)
+      && !refresh_stream_session(
+        session,
+        &mut head,
+        &mut unique_keys,
+        &parsed.streams,
+        refresher,
+      )
+      .await?
+    {
+      return Ok(StreamWaitOutcome::Aborted);
+    }
     let ticket = can_block.then(|| ctx.wakeup.register(&unique_keys));
     if abort.is_aborted() {
       return Ok(StreamWaitOutcome::Aborted);
     }
-    access_fn(&parsed.streams, parsed.is_group)?;
-    let mut batch = Batch::begin(ctx.store, ctx.head, now_ms()).await?;
+    check_stream_access(&session.access, &parsed.streams, parsed.is_group)?;
+    let mut batch = Batch::begin(ctx.store, head, now_ms()).await?;
     let outcome = batch
-      .stream_read_with_parsed(&parsed, &resolved, ctx.version)
+      .stream_read_with_parsed(&parsed, &resolved, session.version)
       .await;
     match outcome {
       Ok(Some(reply)) => {
@@ -154,8 +205,25 @@ pub(crate) async fn exec_stream_read_blocking<K: KvStore>(
         let Some(ticket) = ticket else {
           return Ok(StreamWaitOutcome::Reply(Reply::NullArray));
         };
-        match ticket.wait(deadline, abort).await {
+        match ticket
+          .wait_step(deadline, refresher.next_deadline(), abort)
+          .await
+        {
           WakeResult::Notified => continue,
+          WakeResult::Refresh => {
+            drop(ticket);
+            if !refresh_stream_session(
+              session,
+              &mut head,
+              &mut unique_keys,
+              &parsed.streams,
+              refresher,
+            )
+            .await?
+            {
+              return Ok(StreamWaitOutcome::Aborted);
+            }
+          }
           WakeResult::TimedOut => return Ok(StreamWaitOutcome::Reply(Reply::NullArray)),
           WakeResult::Aborted => return Ok(StreamWaitOutcome::Aborted),
         }
@@ -170,6 +238,7 @@ pub(crate) async fn exec_stream_read_blocking<K: KvStore>(
 
 async fn resolve_initial_starts<K: KvStore>(
   ctx: &StreamReadExec<'_, K>,
+  head: ValkeyDbHead,
   parsed: &StreamReadArgs<'_>,
 ) -> Result<Vec<ResolvedStart>> {
   let needs_snapshot = parsed
@@ -190,7 +259,7 @@ async fn resolve_initial_starts<K: KvStore>(
         .collect(),
     );
   }
-  let batch = Batch::begin(ctx.store, ctx.head, now_ms()).await?;
+  let batch = Batch::begin(ctx.store, head, now_ms()).await?;
   let mut out = Vec::with_capacity(parsed.streams.len());
   let res = async {
     for target in &parsed.streams {
@@ -199,7 +268,7 @@ async fn resolve_initial_starts<K: KvStore>(
         StreamIdSpec::Max => ResolvedStart::Max,
         StreamIdSpec::Undelivered => ResolvedStart::Undelivered,
         StreamIdSpec::Latest => {
-          let k = key(ctx.head, target.key);
+          let k = key(head, target.key);
           let last = batch
             .load_stream_head_sr(&k)
             .await?

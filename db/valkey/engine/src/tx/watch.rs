@@ -130,23 +130,6 @@ impl WatchSet {
     out.extend(self.entries.values().map(|e| e.phys_key.clone()));
   }
 
-  /// Checks whether every watched key is unchanged at `exec_ts` and `now`.
-  ///
-  /// Returns `Ok(true)` when all watched keys remain valid, `Ok(false)` on any
-  /// concurrent modification, creation, delete+recreate, expiry, or scope change,
-  /// and `Err(Failure::Storage)` on KV read/decode failures.
-  pub async fn verify_unchanged<K: KvStore>(
-    &self,
-    store: &K,
-    head: ValkeyDbHead,
-    exec_ts: HlcTs,
-    now: u64,
-  ) -> Result<bool> {
-    self
-      .verify_unchanged_at(store, head, Some(exec_ts), now)
-      .await
-  }
-
   /// Checks whether every watched key is unchanged at `read_ts` (`None` = latest) and `now`.
   pub(super) async fn verify_unchanged_at<K: KvStore>(
     &self,

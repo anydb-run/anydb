@@ -169,7 +169,7 @@ impl RdbVersion {
   /// Stream object type of this dialect.
   #[inline]
   #[must_use]
-  pub const fn stream_type(self) -> u8 {
+  const fn stream_type(self) -> u8 {
     match self {
       Self::V10 => RDB_TYPE_STREAM_LISTPACKS_2,
       Self::V11 | Self::V80 | Self::V81 => RDB_TYPE_STREAM_LISTPACKS_3,
@@ -182,7 +182,7 @@ impl RdbVersion {
   /// dialects may emit it.
   #[inline]
   #[must_use]
-  pub const fn supports_field_ttl(self) -> bool {
+  const fn supports_field_ttl(self) -> bool {
     matches!(self, Self::V80 | Self::V81)
   }
 
@@ -200,7 +200,7 @@ impl RdbVersion {
   /// a subscriber always sees one consistent AUX field.
   #[inline]
   #[must_use]
-  pub const fn valkey_ver(self) -> &'static [u8] {
+  const fn valkey_ver(self) -> &'static [u8] {
     match self {
       Self::V81 => b"9.2.0",
       Self::V10 | Self::V11 | Self::V80 => b"9.0.0",
@@ -286,13 +286,13 @@ impl RdbWriter {
   }
 
   /// Selects the database of the following keys.
-  pub fn select_db(&mut self, db_id: u64) {
+  fn select_db(&mut self, db_id: u64) {
     self.emit(&[RDB_OPCODE_SELECTDB]);
     self.encoded_len(db_id);
   }
 
   /// Writes the key and expiry counts of the selected database.
-  pub fn resize_db(&mut self, db_size: u64, expires_size: u64) {
+  fn resize_db(&mut self, db_size: u64, expires_size: u64) {
     self.emit(&[RDB_OPCODE_RESIZEDB]);
     self.encoded_len(db_size);
     self.encoded_len(expires_size);

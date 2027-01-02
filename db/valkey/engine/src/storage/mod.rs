@@ -20,7 +20,7 @@ use stream::TAG_STREAM;
 
 use crate::{
   Access, Failure, Result,
-  cmd::{CmdDesc, KeyExtract},
+  cmd::{CmdDesc, CmdId, KeyExtract},
 };
 
 mod bit;
@@ -79,6 +79,62 @@ pub(crate) const OK: &[u8] = b"OK";
 
 pub(crate) fn key(head: ValkeyDbHead, raw: &[u8]) -> Vec<u8> {
   valkey_meta_key(head, fnv1a64(raw).to_be_bytes(), raw)
+}
+
+pub(crate) fn after_key(key: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(key.len() + 1);
+  out.extend_from_slice(key);
+  out.push(0);
+  out
+}
+
+/// Fires post-commit blocking and stream wakeups strictly after a transaction commits.
+pub(crate) fn notify_post_commit(
+  head: ValkeyDbHead,
+  id: CmdId,
+  args: &[CmdArg<'_>],
+  reply: &Reply,
+) {
+  blocking::notify_commit(head, id, args, reply);
+  let wakeup = stream_read::stream_wakeup();
+  match id {
+    CmdId::Xadd => {
+      if let Some(first) = args.first()
+        && !matches!(
+          reply,
+          Reply::Null | Reply::NullBulk | Reply::NullArray | Reply::Error(_)
+        )
+      {
+        wakeup.notify_key(&key(head, first.as_bytes()));
+      }
+    }
+    CmdId::Rename => {
+      if let (Some(src), Some(dst)) = (args.first(), args.get(1))
+        && src.as_bytes() != dst.as_bytes()
+        && matches!(reply, Reply::Simple(status) if status == b"OK")
+      {
+        wakeup.notify_key(&key(head, dst.as_bytes()));
+      }
+    }
+    CmdId::RenameNx | CmdId::Copy => {
+      if let Some(dst) = args.get(1)
+        && matches!(reply, Reply::Integer(1))
+      {
+        wakeup.notify_key(&key(head, dst.as_bytes()));
+      }
+    }
+    CmdId::Restore => {
+      if let Some(dst) = args.first()
+        && matches!(reply, Reply::Simple(status) if status == b"OK")
+      {
+        wakeup.notify_key(&key(head, dst.as_bytes()));
+      }
+    }
+    CmdId::Eval | CmdId::EvalSha | CmdId::Fcall => {
+      wakeup.notify_scope(head);
+    }
+    _ => {}
+  }
 }
 pub(super) fn pack_tag(tag: u8, value: &[u8], expiry: u64) -> Vec<u8> {
   let mut out = Vec::with_capacity(9 + value.len());
