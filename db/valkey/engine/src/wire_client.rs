@@ -302,7 +302,7 @@ pub(super) fn reset_login(
     cur.tx.on_disconnect();
     drop(cur.sub);
     drop(cur.tracking);
-    drop(cur.pin);
+    drop(cur.auth.pin);
   }
   client.reset_for_reauth();
 }

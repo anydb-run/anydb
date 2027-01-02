@@ -352,7 +352,7 @@ pub(crate) fn put_i64(raw: i64, out: &mut LocalBufMut) {
 }
 
 /// Formats a double into `buf` using the shared RESP2/RESP3 textual form.
-pub(crate) fn format_double_text<'a>(raw: f64, buf: &'a mut ZmijBuffer) -> &'a [u8] {
+pub(crate) fn format_double_text(raw: f64, buf: &mut ZmijBuffer) -> &[u8] {
   if raw.is_nan() {
     b"nan"
   } else if raw.is_infinite() {

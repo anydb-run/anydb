@@ -5,6 +5,8 @@
 //! [`crate::encode`] path that rejects such a frame. Error bodies match the
 //! shared replies created in `server.c` byte for byte.
 
+use core::result::Result as CoreResult;
+
 use hio_buf::LocalBufMut;
 use zmij::Buffer as ZmijBuffer;
 
@@ -450,7 +452,7 @@ struct WriteBound {
 
 impl WriteBound {
   #[inline]
-  fn check_written(self, out: &LocalBufMut) -> core::result::Result<(), LimitStop> {
+  fn check_written(self, out: &LocalBufMut) -> CoreResult<(), LimitStop> {
     if out.len().saturating_sub(self.start) > self.max_bytes {
       Err(LimitStop::Oversize)
     } else {
@@ -459,7 +461,7 @@ impl WriteBound {
   }
 
   #[inline]
-  fn check_add(self, out: &LocalBufMut, add: usize) -> core::result::Result<(), LimitStop> {
+  fn check_add(self, out: &LocalBufMut, add: usize) -> CoreResult<(), LimitStop> {
     if add > self.max_bytes
       || out.len().saturating_sub(self.start).saturating_add(add) > self.max_bytes
     {
@@ -487,7 +489,7 @@ fn put_reply_frame_depth(
   version: RespVersion,
   depth: usize,
   bound: WriteBound,
-) -> core::result::Result<(), LimitStop> {
+) -> CoreResult<(), LimitStop> {
   if depth > MAX_DEPTH {
     return Err(LimitStop::Proto(Error::Depth));
   }
@@ -592,7 +594,7 @@ fn put_frame_seq(
   version: RespVersion,
   depth: usize,
   bound: WriteBound,
-) -> core::result::Result<(), LimitStop> {
+) -> CoreResult<(), LimitStop> {
   put_array_len(out, Some(item_li.len()))?;
   bound.check_written(out)?;
   put_frame_item_li(out, item_li, version, depth, bound)
@@ -604,7 +606,7 @@ fn put_frame_item_li(
   version: RespVersion,
   depth: usize,
   bound: WriteBound,
-) -> core::result::Result<(), LimitStop> {
+) -> CoreResult<(), LimitStop> {
   for item in item_li {
     put_reply_frame_depth(out, item, version, depth + 1, bound)?;
   }
@@ -617,7 +619,7 @@ fn put_frame_pair_li(
   version: RespVersion,
   depth: usize,
   bound: WriteBound,
-) -> core::result::Result<(), LimitStop> {
+) -> CoreResult<(), LimitStop> {
   for (key, value) in pair_li {
     put_reply_frame_depth(out, key, version, depth + 1, bound)?;
     put_reply_frame_depth(out, value, version, depth + 1, bound)?;
