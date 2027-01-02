@@ -542,7 +542,7 @@ fn ml10_inbound_25_receive_and_loop_depth_exceeded_e2e() {
               tenant_name: Some("ml10_in25_org"),
               domain_name: &seed_domain,
               local_part: "alice",
-              password: "inbound-pw",
+              password: "placeholder-pw",
               root_base: &seed_root_base,
               with_dkim_dns: false,
             },
