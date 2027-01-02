@@ -410,5 +410,28 @@ async fn gv7_36_compaction_floor_uses_fence_and_rejects_u64_overflow() -> TestRe
     &[Some(FenceReq::new("shard:360", Epoch(5)))]
   );
   eng.close().await?;
+
+  // 3. Corrupt/truncated next_sst_id byte width fails closed with FormatErr.
+  let bad_obj = MemObjStore::new();
+  let bad_key = ObjKey::parse("compactions/361/next_sst_id")?;
+  let _ = bad_obj
+    .put(
+      &bad_key,
+      &[1, 2, 3, 4],
+      PutCond::default().with_codec(ObjCodecKind::Raw),
+    )
+    .await?;
+  let bad_err = LsmEngine::<_, PlatDriver, _>::open_with_cache(
+    LsmCfg::new(361, Epoch(1)),
+    bad_obj,
+    MockHybridCache::new(MockCacheCfg::default()),
+  )
+  .await
+  .err()
+  .ok_or("corrupt next_sst_id width must fail closed")?;
+  assert!(
+    matches!(bad_err, LsmErr::Format(_)),
+    "expected FormatErr on corrupt next_sst_id width, got {bad_err:?}"
+  );
   Ok(())
 }

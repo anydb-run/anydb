@@ -647,3 +647,24 @@ pub fn decode_sealed_wal_strict_with_limits(
   }
   Ok(recovery.record_li)
 }
+
+/// Returns `true` when the successor sealed WAL segment starts at or before `wm`, guaranteeing
+/// all records in `[first_seq, next_first_seq)` strictly precede `wm` without reading the segment.
+#[inline]
+#[must_use]
+pub const fn wal_segment_precedes_by_next(next_first_seq: Option<u64>, wm: u64) -> bool {
+  match next_first_seq {
+    Some(next) => next <= wm,
+    None => false,
+  }
+}
+
+/// Strictly decodes a non-empty sealed WAL segment and returns its highest record sequence number.
+///
+/// Rejects empty payloads, truncated tails (`FormatErr::Truncated`), and any corrupt frame header,
+/// checksum, or operation bounds.
+pub fn sealed_wal_last_seq(raw: &[u8]) -> FormatResult<u64> {
+  let record_li = decode_sealed_wal_strict(raw)?;
+  let last = record_li.last().ok_or(FormatErr::Truncated)?;
+  Ok(last.seq)
+}

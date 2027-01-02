@@ -92,6 +92,23 @@ impl KeyGateMgr {
       .await
   }
 
+  /// Acquires an exclusive serialization gate for a single `(shard_id, key)` without vec alloc.
+  pub async fn acquire_key_gate(&self, shard_id: u64, key: &[u8]) -> GatePermit {
+    self.inner.acquire_key_gate(shard_id, key).await
+  }
+
+  /// Acquires exclusive serialization gates from borrowed slices in sorted key order.
+  pub async fn acquire_key_gate_slices(
+    &self,
+    shard_id: u64,
+    sorted_key_li: &[&[u8]],
+  ) -> Vec<GatePermit> {
+    self
+      .inner
+      .acquire_key_gate_slices(shard_id, sorted_key_li)
+      .await
+  }
+
   /// Acquires exclusive serialization gates in sorted key order.
   pub async fn acquire_key_gate_li(
     &self,
@@ -611,18 +628,16 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C
     read_ts: HlcTs,
   ) -> KvResult<Option<(HlcTs, Option<Vec<u8>>)>> {
     let shard = &self.shared.shard_li[shard_idx];
-    let start = MvccKeyBuf::user_prefix(key);
+    let mut start = MvccKeyBuf::user_prefix(key);
     let end = MvccKeyBuf::user_end(key);
-    let seek_ts = MvccKeyBuf::mvcc_key(key, read_ts);
     let mut cursor_buf: Option<Vec<u8>> = None;
-    let mut use_seek = false;
+    let mut seek_built = false;
     loop {
       let cur = match cursor_buf.as_deref() {
         Some(raw) => raw,
-        None if use_seek => seek_ts.as_slice(),
         None => start.as_slice(),
       };
-      let rows = cold_stack(shard.scan(cur, end.as_slice(), false, 2))
+      let rows = cold_stack(shard.scan_latest_by_prefix(key, cur, end.as_slice(), 2))
         .await
         .map_err(map_lsm_err)?;
       let row_cnt = rows.len();
@@ -632,7 +647,7 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C
       let mut last_raw = Vec::new();
       let mut resolve_retry = false;
       let mut seek_retry = false;
-      for (raw_k, raw_v) in rows {
+      for (raw_k, mut raw_v) in rows {
         last_raw = raw_k;
         if is_meta_key(&last_raw) {
           if decode_intent_key_slice(&last_raw) == Some(key) {
@@ -658,22 +673,38 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C
           continue;
         }
         if ver_ts <= read_ts {
-          let val = decode_mvcc_val(&raw_v)
-            .ok_or_else(|| KvErr::Internal(Box::from("corrupt mvcc val")))?
-            .map(<[u8]>::to_vec);
+          let val_len = match decode_mvcc_val(&raw_v) {
+            Some(Some(val)) => Some(val.len()),
+            Some(None) => None,
+            None => return Err(KvErr::Internal(Box::from("corrupt mvcc val"))),
+          };
+          let val = val_len.map(|len| {
+            raw_v.truncate(len);
+            raw_v
+          });
           return Ok(Some((ver_ts, val)));
         }
         // Snapshot `read_ts` precedes newer committed versions; seek directly to `read_ts`.
-        if shard.key_domain().cmp_keys(cur, seek_ts.as_slice()).is_lt() {
-          cursor_buf = None;
-          use_seek = true;
-          seek_retry = true;
-          break;
+        if !seek_built {
+          start.set_mvcc_ts(read_ts);
+          seek_built = true;
+          let should_seek = match cursor_buf.as_deref() {
+            Some(buf) => shard.key_domain().cmp_keys(buf, start.as_slice()).is_lt(),
+            None => true,
+          };
+          if should_seek {
+            cursor_buf = None;
+            seek_retry = true;
+            break;
+          }
         }
       }
       if resolve_retry {
         cursor_buf = None;
-        use_seek = false;
+        if seek_built {
+          start = MvccKeyBuf::user_prefix(key);
+          seek_built = false;
+        }
         continue;
       }
       if seek_retry {

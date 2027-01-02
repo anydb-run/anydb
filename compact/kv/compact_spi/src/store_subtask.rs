@@ -48,6 +48,12 @@ pub struct PlanJobOpts {
   pub now_ms: u64,
 }
 
+#[inline]
+fn checked_next_sst_id(id: u64) -> CompactResult<u64> {
+  id.checked_add(1)
+    .ok_or_else(|| CompactErr::Internal("next_sst_id u64 overflow".into()))
+}
+
 impl<B: ObjStore> CompactionsStore<B> {
   /// Returns the dedicated CAS object key storing the monotonic output SST ID counter.
   pub fn next_sst_id_key(&self) -> CompactResult<ObjKey> {
@@ -80,16 +86,14 @@ impl<B: ObjStore> CompactionsStore<B> {
             }
             Err(ObjErr::NotFound) => {
               let (_, rec) = this.load_record_with_obj_ver().await?;
-              let seed = rec
-                .next_sst_id
-                .max(max_sst_id_in_state(&rec.state).saturating_add(1))
-                .max(1);
+              let state_next = checked_next_sst_id(max_sst_id_in_state(&rec.state))?;
+              let seed = rec.next_sst_id.max(state_next).max(1);
               (seed, PutMatch::IfAbsent)
             }
             Err(err) => return Err(map_obj_err(err)),
           };
           let alloc_id = cur_next.max(min_floor_id).max(1);
-          let next_val = alloc_id.saturating_add(1);
+          let next_val = checked_next_sst_id(alloc_id)?;
           let cond = PutCond::fence(this.fence_scope(), this.epoch())
             .with_match(match_cond)
             .with_codec(CodecKind::Raw);
@@ -117,9 +121,10 @@ impl<B: ObjStore> CompactionsStore<B> {
     let (_, initial_rec) = self.load_record_with_obj_ver().await?;
     let mut initial_state = initial_rec.state;
     let _ = find_owned_running(&mut initial_state, job_id, worker_id, expected_epoch)?;
+    let state_next = checked_next_sst_id(max_sst_id_in_state(&initial_state))?;
     let floor = initial_rec
       .next_sst_id
-      .max(max_sst_id_in_state(&initial_state).saturating_add(1))
+      .max(state_next)
       .max(min_floor_id)
       .max(1);
     let alloc_id = self.alloc_output_sst_id(floor).await?;
@@ -140,7 +145,7 @@ impl<B: ObjStore> CompactionsStore<B> {
         async move {
           let (obj_ver, mut rec) = this.load_record_with_obj_ver().await?;
           let ver = rec.state.version;
-          rec.next_sst_id = rec.next_sst_id.max(alloc_id.saturating_add(1));
+          rec.next_sst_id = rec.next_sst_id.max(checked_next_sst_id(alloc_id)?);
           {
             let job = find_owned_running(&mut rec.state, job_id, worker_id, expected_epoch)?;
             if !job.output_sst_li.contains(&sid) {

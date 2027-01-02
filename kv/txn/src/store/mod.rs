@@ -1,5 +1,6 @@
 //! `KvStore` implementation with single-shard fast path and cross-shard 2PC.
 
+mod batch_get;
 mod cdc;
 mod intent;
 mod lock_mgr;
@@ -22,7 +23,7 @@ use anydb_spi_kv::{
 };
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, colocation_shard_slice};
-use hio_exec::{cold_stack, join_all};
+use hio_exec::cold_stack;
 use hio_trait::FsExtDriver;
 use hlc_clock::{HlcClock, HlcTs, WallClock};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -38,7 +39,6 @@ pub use scan::{ScanProjection, ScanWindow, scan_shard_mvcc_page, scan_shard_mvcc
 pub use txn::LsmKvTxn;
 use util::{check_deadline, deadline_to_ns};
 
-const BATCH_CONCURRENCY: usize = 32;
 const PENDING_CONFIRM_DRAIN_THRESHOLD: usize = 64;
 const PENDING_CONFIRM_AUTO_BATCH: usize = 32;
 const PENDING_CONFIRM_FAIL_BACKOFF: u8 = 8;
@@ -640,17 +640,16 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> KvStore for Lsm
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     check_deadline(deadline)?;
-    let snapshot = self.pin_read(read_ts)?;
-    let mut out = Vec::with_capacity(key_li.len());
-    for chunk in key_li.chunks(BATCH_CONCURRENCY) {
-      let fut_li: Vec<_> = chunk
-        .iter()
-        .map(|key| self.get_at(key, snapshot.ts))
-        .collect();
-      for res in join_all(fut_li).await {
-        out.push(res?);
-      }
+    if key_li.is_empty() {
+      return Ok(Vec::new());
     }
+    let snapshot = self.pin_read(read_ts)?;
+    if let &[key] = key_li {
+      return Ok(vec![cold_stack(self.get_at(key, snapshot.ts)).await?]);
+    }
+    let mut out = vec![None; key_li.len()];
+    let indexed: Vec<(usize, &[u8])> = key_li.iter().copied().enumerate().collect();
+    cold_stack(self.batch_get_indexed_at(&indexed, snapshot.ts, &mut out)).await?;
     Ok(out)
   }
 

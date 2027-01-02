@@ -1,5 +1,7 @@
 //! Single-key and batched pre-read helpers for co-located 2PC intents and latest MVCC data.
 
+use std::vec::IntoIter;
+
 use anydb_kv_lsm::{LsmEngine, PrefixScanReq};
 use anydb_spi_kv::{KvErr, KvResult};
 use anydb_spi_obj::ObjStore;
@@ -13,7 +15,7 @@ use crate::{
     MvccKeyBuf, decode_intent_key_slice, decode_mvcc_key_slice, decode_mvcc_val, encode_user_end,
     encode_user_prefix, is_meta_key, next_raw_key,
   },
-  participant::{IntentRecord, map_lsm_err, read_txn_raw},
+  participant::{IntentRecord, PrepareItem, map_lsm_err, read_txn_raw},
   participant_codec::decode_intent_record_with_flag,
   store::check_mvcc_domain,
 };
@@ -37,7 +39,7 @@ fn process_intent_and_latest_rows(
     return Ok(PageScanStep::Done((intent_opt.take(), None)));
   }
   let mut last_raw = Vec::new();
-  for (raw_k, raw_v) in rows {
+  for (raw_k, mut raw_v) in rows {
     last_raw = raw_k;
     if is_meta_key(&last_raw) {
       if decode_intent_key_slice(&last_raw) == Some(key) {
@@ -48,9 +50,15 @@ fn process_intent_and_latest_rows(
     if let Some((uk, ts)) = decode_mvcc_key_slice(&last_raw)
       && uk == key
     {
-      let val = decode_mvcc_val(&raw_v)
-        .ok_or_else(|| KvErr::Internal(Box::from("corrupt mvcc val")))?
-        .map(<[u8]>::to_vec);
+      let val_len = match decode_mvcc_val(&raw_v) {
+        Some(Some(val)) => Some(val.len()),
+        Some(None) => None,
+        None => return Err(KvErr::Internal(Box::from("corrupt mvcc val"))),
+      };
+      let val = val_len.map(|len| {
+        raw_v.truncate(len);
+        raw_v
+      });
       return Ok(PageScanStep::Done((intent_opt.take(), Some((ts, val)))));
     }
   }
@@ -73,7 +81,7 @@ async fn read_intent_and_latest_from<O: ObjStore, D: FsExtDriver>(
       Some(raw) => raw,
       None => initial_start,
     };
-    let rows = cold_stack(engine.scan(cur, end, false, 2))
+    let rows = cold_stack(engine.scan_latest_by_prefix(key, cur, end, 2))
       .await
       .map_err(map_lsm_err)?;
     let last_raw = match process_intent_and_latest_rows(key, rows, &mut intent_opt)? {
@@ -142,6 +150,45 @@ pub(crate) async fn decode_intent_and_latest_rows<O: ObjStore, D: FsExtDriver>(
         return Ok((intent_opt, None));
       }
       read_intent_and_latest_from(engine, key, Some(next), &[], end.as_slice(), intent_opt).await
+    }
+  }
+}
+
+pub(crate) enum PreReadIter {
+  Single,
+  Batch(IntoIter<RawScanRows>),
+}
+
+impl PreReadIter {
+  pub(crate) async fn load<O: ObjStore, D: FsExtDriver>(
+    engine: &LsmEngine<O, D>,
+    item_li: &[PrepareItem],
+  ) -> KvResult<Self> {
+    if item_li.len() > 1 {
+      let keys: Vec<&[u8]> = item_li.iter().map(|item| item.key.as_slice()).collect();
+      Ok(Self::Batch(
+        batch_scan_intent_and_latest_raw(engine, &keys)
+          .await?
+          .into_iter(),
+      ))
+    } else {
+      Ok(Self::Single)
+    }
+  }
+
+  pub(crate) async fn next_for<O: ObjStore, D: FsExtDriver>(
+    &mut self,
+    engine: &LsmEngine<O, D>,
+    key: &[u8],
+  ) -> KvResult<IntentAndLatest> {
+    match self {
+      Self::Single => read_intent_and_latest(engine, key).await,
+      Self::Batch(iter) => {
+        let rows = iter
+          .next()
+          .ok_or_else(|| KvErr::Internal(Box::from("batch scan count mismatch")))?;
+        decode_intent_and_latest_rows(engine, key, rows).await
+      }
     }
   }
 }

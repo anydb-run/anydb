@@ -24,7 +24,7 @@ enum GateKey {
   },
   Key {
     shard_id: u64,
-    key: Vec<u8>,
+    key: Rc<[u8]>,
   },
 }
 
@@ -107,6 +107,29 @@ impl WriteGates {
       .await
   }
 
+  /// Acquires an exclusive `(shard_id, key)` serialization gate without allocating a permit vec.
+  pub async fn acquire_key_gate(&self, shard_id: u64, key: &[u8]) -> GatePermit {
+    self
+      .acquire(GateKey::Key {
+        shard_id,
+        key: Rc::from(key),
+      })
+      .await
+  }
+
+  /// Acquires exclusive `(shard_id, key)` serialization gates from borrowed slices in sorted order.
+  pub async fn acquire_key_gate_slices(
+    &self,
+    shard_id: u64,
+    sorted_key_li: &[&[u8]],
+  ) -> Vec<GatePermit> {
+    let mut guard_li = Vec::with_capacity(sorted_key_li.len().saturating_add(1));
+    for &key in sorted_key_li {
+      guard_li.push(self.acquire_key_gate(shard_id, key).await);
+    }
+    guard_li
+  }
+
   /// Acquires exclusive `(shard_id, key)` serialization gates in sorted key order.
   pub async fn acquire_key_gate_li(
     &self,
@@ -115,14 +138,7 @@ impl WriteGates {
   ) -> Vec<GatePermit> {
     let mut guard_li = Vec::with_capacity(sorted_key_li.len().saturating_add(1));
     for key in sorted_key_li {
-      guard_li.push(
-        self
-          .acquire(GateKey::Key {
-            shard_id,
-            key: key.clone(),
-          })
-          .await,
-      );
+      guard_li.push(self.acquire_key_gate(shard_id, key).await);
     }
     guard_li
   }

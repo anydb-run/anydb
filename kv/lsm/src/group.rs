@@ -175,14 +175,33 @@ impl ReadSpan<'_> {
         .is_some_and(|k| end.is_empty() || k.as_slice() < end),
     }
   }
+
+  fn intersects_single(self, single: &[u8]) -> bool {
+    match self {
+      Self::Point(key) => single == key,
+      Self::Range(start, end) => single >= start && (end.is_empty() || single < end),
+    }
+  }
 }
 
-type SharedKeys = Rc<Vec<Vec<u8>>>;
+enum TrackedKeys {
+  Single(Box<[u8]>),
+  Many(Rc<Vec<Vec<u8>>>),
+}
+
+impl TrackedKeys {
+  fn intersects(&self, span: ReadSpan<'_>) -> bool {
+    match self {
+      Self::Single(key) => span.intersects_single(key),
+      Self::Many(keys) => span.intersects(keys),
+    }
+  }
+}
 
 #[derive(Default)]
 pub(crate) struct CommitTsMap {
   // A transaction timestamp is not a unique registration identifier.
-  active: BTreeMap<(CommitTs, u64), Option<SharedKeys>>,
+  active: BTreeMap<(CommitTs, u64), Option<TrackedKeys>>,
   next_id: u64,
   uncertain: Option<CommitTs>,
   // Set when an unregistered sync write (without CommitTsGuard) may have reached storage
@@ -211,7 +230,7 @@ impl CommitTsMap {
       || self
         .active
         .range(..=(ts, u64::MAX))
-        .any(|(_, keys)| keys.as_ref().is_none_or(|keys| span.intersects(keys)))
+        .any(|(_, keys)| keys.as_ref().is_none_or(|keys| keys.intersects(span)))
   }
 
   pub(crate) fn blocks_keys(&self, ts: CommitTs, key_li: &[Vec<u8>]) -> bool {
@@ -224,7 +243,7 @@ impl CommitTsMap {
     self.active.range(..=(ts, u64::MAX)).any(|(_, keys)| {
       keys
         .as_ref()
-        .is_none_or(|keys| key_li.iter().any(|k| ReadSpan::Point(k).intersects(keys)))
+        .is_none_or(|keys| key_li.iter().any(|k| keys.intersects(ReadSpan::Point(k))))
     })
   }
 
@@ -426,6 +445,15 @@ impl CommitTsGuard {
     }
   }
 
+  /// Bind a single-key write set without allocating an outer `Vec<Vec<u8>>`.
+  pub fn track_single_key(&mut self, key: &[u8]) {
+    if let Some(slot) = self.map.borrow_mut().active.get_mut(&(self.ts, self.id))
+      && slot.is_none()
+    {
+      *slot = Some(TrackedKeys::Single(Box::from(key)));
+    }
+  }
+
   /// Bind the complete single-phase write set before waiting on any key.
   /// Unknown, empty or unordered sets retain the shard-wide fence.
   pub fn track_keys(&mut self, keys: Vec<Vec<u8>>) -> Rc<Vec<Vec<u8>>> {
@@ -435,7 +463,7 @@ impl CommitTsGuard {
       && let Some(slot) = self.map.borrow_mut().active.get_mut(&(self.ts, self.id))
       && slot.is_none()
     {
-      *slot = Some(Rc::clone(&keys));
+      *slot = Some(TrackedKeys::Many(Rc::clone(&keys)));
     }
     keys
   }

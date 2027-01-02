@@ -1,6 +1,5 @@
 //! Key-gated pessimistic lock, prepare, and single-commit execution helpers for [`ShardKvStore`].
 
-use core::slice;
 use std::rc::Rc;
 
 use anydb_kv_txn::{
@@ -279,8 +278,7 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
     for key in sorted_keys {
       let mut waiter_guard = None;
       loop {
-        let key_slice = slice::from_ref(&key);
-        let key_guard = self.key_gates.acquire_key_gate_li(shard.0, key_slice).await;
+        let key_guard = self.key_gates.acquire_key_gate(shard.0, &key).await;
         let engine = self.engine_for(shard, epoch)?;
         if let IntentReadAction::Resolve(intent) =
           check_intent_for_read(&engine, &key, HlcTs::new(u64::MAX, u32::MAX))

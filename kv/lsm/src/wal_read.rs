@@ -5,6 +5,7 @@ use std::{collections::BTreeSet, rc::Rc};
 
 use anydb_kv_format::{
   FormatErr, ShardBackupSpanMeta, WalRecord, decode_sealed_wal_strict, join_bounded,
+  sealed_wal_last_seq, wal_segment_precedes_by_next,
 };
 use anydb_spi_cache::BlockCache;
 use anydb_spi_obj::{
@@ -411,8 +412,7 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
             .map(|&(s, _)| s)
             .or(carry_first)
             .or(next_after_wm);
-          let fully_below_wm = if next_first.is_some_and(|n| n <= wm) {
-            // Adjacent segment invariant: all records in [first_seq, next_first) precede wm.
+          let fully_below_wm = if wal_segment_precedes_by_next(next_first, wm) {
             true
           } else {
             self
@@ -465,9 +465,7 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
       }
       Err(e) => return Err(map_obj_err(e)),
     };
-    let record_li = decode_sealed_wal_strict(&obj_data.data)?;
-    validate_wal_seq_range(first_seq, &record_li)?;
-    let last_seq = record_li.last().map_or(first_seq, |r| r.seq);
+    let last_seq = sealed_wal_last_seq(&obj_data.data)?;
     Ok(Some(last_seq))
   }
 

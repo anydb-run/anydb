@@ -17,10 +17,7 @@ use crate::{
     TxnTrackRecord, decode_intent_record_with_flag, decode_txn_record, encode_intent_from_write_op,
     encode_txn_record, encode_txn_track,
   },
-  participant_read::{
-    LatestMvccEntry, batch_scan_intent_and_latest_raw, decode_intent_and_latest_rows,
-    read_intent_and_latest,
-  },
+  participant_read::{LatestMvccEntry, PreReadIter},
   store::{KeyGateMgr, check_mvcc_domain},
 };
 
@@ -495,24 +492,9 @@ where
 
   let mut wal_op_li = Vec::with_capacity(req.item_li.len() + 2);
   let expire_ms = observed_ts.physical_ms.saturating_add(req.lock_ttl_ms);
-  let use_batch = req.item_li.len() > 1;
-  let mut batch_rows = if use_batch {
-    let keys: Vec<&[u8]> = req.item_li.iter().map(|item| item.key.as_slice()).collect();
-    batch_scan_intent_and_latest_raw(engine, &keys)
-      .await?
-      .into_iter()
-  } else {
-    Vec::new().into_iter()
-  };
+  let mut pre_read = PreReadIter::load(engine, &req.item_li).await?;
   for item in &req.item_li {
-    let (intent_opt, latest) = if use_batch {
-      let rows = batch_rows
-        .next()
-        .ok_or_else(|| KvErr::Internal(Box::from("batch scan count mismatch")))?;
-      decode_intent_and_latest_rows(engine, &item.key, rows).await?
-    } else {
-      read_intent_and_latest(engine, &item.key).await?
-    };
+    let (intent_opt, latest) = pre_read.next_for(engine, &item.key).await?;
     if let Some((intent, _)) = intent_opt
       && (intent.txn_id != req.txn_id || intent.start_ts != req.start_ts)
     {

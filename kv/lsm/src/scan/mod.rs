@@ -3,6 +3,7 @@
 mod batch;
 mod coalesce;
 mod sst;
+mod sst_meta;
 
 use core::{cell::OnceCell, cmp::Ordering, future::Future, mem, pin::pin};
 use std::rc::Rc;
@@ -15,8 +16,8 @@ use batch::batch_scan_latest_by_prefix_inner;
 use ihash::hash64;
 use loser_tree::LoserTree;
 use ordkey::prefix_end;
-pub(crate) use sst::sst_overlaps;
 use sst::{PrefetchWindow, SstStream, StreamQuery, pop_or_step_stream};
+pub(crate) use sst_meta::sst_overlaps;
 
 use crate::{
   engine::LsmEngine,
@@ -423,6 +424,15 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
 
     if mem_entries.is_empty() && mem_next_cursor.is_none() && candidates.is_empty() {
       return Ok((Vec::new(), 0));
+    }
+    if candidates.is_empty() && mem_next_cursor.is_none() {
+      let peak = mem_entries.len();
+      let rows = mem_entries
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|val| (k, val)))
+        .take(opts.limit)
+        .collect();
+      return Ok((rows, peak));
     }
 
     let mut sst_streams: Vec<SstStream<'_, O, D, C>> = Vec::with_capacity(candidates.len());

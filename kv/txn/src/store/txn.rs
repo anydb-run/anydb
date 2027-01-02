@@ -629,28 +629,12 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> KvTxn for LsmKv
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     check_deadline(deadline)?;
-    let mut out = vec![None; key_li.len()];
-    let mut miss_li: Vec<(usize, &[u8])> = Vec::new();
-    for (idx, key) in key_li.iter().enumerate() {
-      if let Some(staged) = self.buf.get(*key) {
-        out[idx] = match &staged.op {
-          WriteOp::Put(val) => Some(val.clone()),
-          WriteOp::Delete => None,
-        };
-      } else {
-        miss_li.push((idx, *key));
-      }
-    }
-    for chunk in miss_li.chunks(super::BATCH_CONCURRENCY) {
-      let fut_li: Vec<_> = chunk
-        .iter()
-        .map(|(_, key)| self.store.get_at(key, self.snapshot.ts))
-        .collect();
-      for ((idx, _), res) in chunk.iter().zip(join_all(fut_li).await) {
-        out[*idx] = res?;
-      }
-    }
-    Ok(out)
+    cold_stack(
+      self
+        .store
+        .txn_batch_get_with_overlay(&self.buf, key_li, self.snapshot.ts),
+    )
+    .await
   }
 
   async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {

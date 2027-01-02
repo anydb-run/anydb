@@ -2,7 +2,8 @@
 
 use anydb_kv_compact_spi::{CompactionsStore, map_obj_err};
 use anydb_kv_format::{
-  LoadedManifestState, decode_wal_stream, join_bounded, parse_wal_seq, wal_prefix,
+  LoadedManifestState, join_bounded, parse_wal_seq, sealed_wal_last_seq, wal_prefix,
+  wal_segment_precedes_by_next,
 };
 use anydb_spi_compact::{CompactErr, CompactResult};
 use anydb_spi_obj::{DeleteCond, ListPageReq, ObjErr, ObjKey, ObjStore};
@@ -85,8 +86,8 @@ pub(crate) async fn sweep_wal_segments_with_state<O: ObjStore>(
       continue;
     }
 
-    if let Some((last_seq, last_key, last_version)) = pending.take()
-      && segment_below_wm(obj, last_seq, &last_key, effective_wm, next_after_wm).await?
+    if let Some((_last_seq, last_key, last_version)) = pending.take()
+      && segment_below_wm(obj, &last_key, effective_wm, next_after_wm).await?
     {
       delete_key_li.push((last_key, last_version));
     }
@@ -101,16 +102,14 @@ pub(crate) async fn sweep_wal_segments_with_state<O: ObjStore>(
 
 async fn segment_below_wm<O: ObjStore>(
   obj: &O,
-  first_seq: u64,
   key: &ObjKey,
   effective_wm: u64,
   next_first_seq: Option<u64>,
 ) -> CompactResult<bool> {
-  if next_first_seq.is_some_and(|next_seq| next_seq <= effective_wm) {
-    // Adjacent segment invariant: all records in [first_seq, next_seq) precede effective_wm.
+  if wal_segment_precedes_by_next(next_first_seq, effective_wm) {
     return Ok(true);
   }
-  boundary_last_seq_below_wm(obj, first_seq, key, effective_wm).await
+  boundary_last_seq_below_wm(obj, key, effective_wm).await
 }
 
 async fn flush_delete_batch<O: ObjStore>(
@@ -143,7 +142,6 @@ async fn flush_delete_batch<O: ObjStore>(
 
 async fn boundary_last_seq_below_wm<O: ObjStore>(
   obj: &O,
-  first_seq: u64,
   key: &ObjKey,
   effective_wm: u64,
 ) -> CompactResult<bool> {
@@ -152,10 +150,6 @@ async fn boundary_last_seq_below_wm<O: ObjStore>(
     Err(ObjErr::NotFound) => return Ok(false),
     Err(err) => return Err(map_obj_err(err)),
   };
-  let recovered = decode_wal_stream(&obj_data.data).map_err(|_| CompactErr::CorruptFormat)?;
-  if recovered.truncated_tail || recovered.record_li.is_empty() {
-    return Err(CompactErr::CorruptFormat);
-  }
-  let last_seq = recovered.record_li.last().map_or(first_seq, |rec| rec.seq);
+  let last_seq = sealed_wal_last_seq(&obj_data.data).map_err(|_| CompactErr::CorruptFormat)?;
   Ok(last_seq < effective_wm)
 }

@@ -12,9 +12,7 @@ use crate::{
   participant::{
     PrepareItem, PrepareReq, check_write_cond, map_hlc_err, map_lsm_err, validate_wal_entry_bounds,
   },
-  participant_read::{
-    batch_scan_intent_and_latest_raw, decode_intent_and_latest_rows, read_intent_and_latest,
-  },
+  participant_read::PreReadIter,
   store::{KeyGateMgr, check_mvcc_domain},
 };
 
@@ -110,33 +108,24 @@ impl PrepareReq {
     if item_li.is_empty() {
       return Ok(CommitRes { commit_ts });
     }
-    item_li.sort_by(|a, b| a.key.cmp(&b.key));
-    if item_li.windows(2).any(|p| p[0].key == p[1].key) {
-      return Err(KvErr::Conflict);
-    }
-    let key_li: Vec<Vec<u8>> = item_li.iter().map(|i| i.key.clone()).collect();
-    let key_li = commit_guard.track_keys(key_li);
-    let key_guard_li = gate.acquire_key_gate_li(engine.shard_id(), &key_li).await;
+    let key_guard_li = if item_li.len() == 1 {
+      let key = &item_li[0].key;
+      commit_guard.track_single_key(key);
+      vec![gate.acquire_key_gate(engine.shard_id(), key).await]
+    } else {
+      item_li.sort_by(|a, b| a.key.cmp(&b.key));
+      if item_li.windows(2).any(|p| p[0].key == p[1].key) {
+        return Err(KvErr::Conflict);
+      }
+      let key_li: Vec<Vec<u8>> = item_li.iter().map(|i| i.key.clone()).collect();
+      let key_li = commit_guard.track_keys(key_li);
+      gate.acquire_key_gate_li(engine.shard_id(), &key_li).await
+    };
     pre_write_check(&item_li)?;
 
-    let use_batch = item_li.len() > 1;
-    let mut batch_rows = if use_batch {
-      let keys: Vec<&[u8]> = item_li.iter().map(|item| item.key.as_slice()).collect();
-      batch_scan_intent_and_latest_raw(engine, &keys)
-        .await?
-        .into_iter()
-    } else {
-      Vec::new().into_iter()
-    };
+    let mut pre_read = PreReadIter::load(engine, &item_li).await?;
     for item in &item_li {
-      let (intent_opt, latest) = if use_batch {
-        let rows = batch_rows
-          .next()
-          .ok_or_else(|| KvErr::Internal(Box::from("batch scan count mismatch")))?;
-        decode_intent_and_latest_rows(engine, &item.key, rows).await?
-      } else {
-        read_intent_and_latest(engine, &item.key).await?
-      };
+      let (intent_opt, latest) = pre_read.next_for(engine, &item.key).await?;
       if intent_opt.is_some() {
         return Err(KvErr::KeyLocked);
       }
