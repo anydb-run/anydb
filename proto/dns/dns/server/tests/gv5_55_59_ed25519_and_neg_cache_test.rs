@@ -22,7 +22,7 @@ use anydb_spi_kv::{
   KvStore, KvTxn, LockMode, LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond,
   WriteItem,
 };
-use anydb_spi_rel::{RelRow, RelStaticTable, ShardKey, StaticTable, TableSchema};
+use anydb_spi_rel::{RelRow, RelStaticTable, RelTable, RelTxn, ShardKey, StaticTable, TableSchema};
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{
   DatabaseId, DeadlineMs, EngineId, Epoch, HlcTs, SchemaId, TenantId, cname_slug,

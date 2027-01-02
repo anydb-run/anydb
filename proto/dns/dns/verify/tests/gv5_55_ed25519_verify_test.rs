@@ -9,7 +9,7 @@ use anydb_dns_verify::{
   dkim_public_txt_from_secret, verify_domain,
 };
 use anydb_mock_kv::spi::MemKvStore;
-use anydb_spi_rel::{RelStaticTable, RelTxn};
+use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
 use anydb_spi_type::{DatabaseId, SchemaId, TenantId};
 use anydb_store::KvRelEngine;
 use byte_hex::encode_hex;
