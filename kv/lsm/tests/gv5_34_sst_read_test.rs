@@ -23,7 +23,7 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 #[derive(Clone)]
 struct CountingCache {
-  inner: MockHybridCache,
+  inner: Rc<MockHybridCache>,
   get_kinds: Rc<RefCell<Vec<BlockKind>>>,
   get_or_load_kinds: Rc<RefCell<Vec<BlockKind>>>,
   fail_invalidate: Rc<Cell<bool>>,
@@ -33,7 +33,7 @@ struct CountingCache {
 impl CountingCache {
   fn new() -> Self {
     Self {
-      inner: MockHybridCache::new(MockCacheCfg::default()),
+      inner: Rc::new(MockHybridCache::new(MockCacheCfg::default())),
       get_kinds: Rc::new(RefCell::new(Vec::new())),
       get_or_load_kinds: Rc::new(RefCell::new(Vec::new())),
       fail_invalidate: Rc::new(Cell::new(false)),

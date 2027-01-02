@@ -167,7 +167,7 @@ impl KvLocalStore for SpyStore {
     }
     let item_li = (0..req.key_li.len())
       .map(|i| KvTxnBatchGetItem {
-        idx: i as u32,
+        idx: u32::try_from(i).unwrap_or(u32::MAX),
         found: false,
         val: Vec::new(),
         ver_ms: 0,
@@ -189,10 +189,7 @@ fn bind_ep(id: u8) -> Result<PlainEndpoint<PlatDriver>, Box<dyn Error>> {
   )?)
 }
 
-fn build_topo(
-  owners: &[(u64, NodeId, Epoch)],
-  down_node: Option<NodeId>,
-) -> Result<TopoView, Box<dyn Error>> {
+fn build_topo(owners: &[(u64, NodeId, Epoch)]) -> Result<TopoView, Box<dyn Error>> {
   let mut topo = TopoView::default();
   for id in [NodeId(1), NodeId(2), NodeId(3)] {
     topo.join_member(
@@ -202,9 +199,7 @@ fn build_topo(
       NodeRoleMask::DATA,
       DeadlineMs(id.0),
     )?;
-    if down_node != Some(id) {
-      topo.activate_member(id, 1, NodeRoleMask::DATA, DeadlineMs(id.0 + 10))?;
-    }
+    topo.activate_member(id, 1, NodeRoleMask::DATA, DeadlineMs(id.0 + 10))?;
   }
   for &(sid, owner, epoch) in owners {
     let ver = topo.ver();
@@ -303,22 +298,13 @@ async fn gv5_32_stale_subshard_does_not_fallback_to_stale_route_when_unroutable(
     let _ = srv2.serve().await;
   });
 
-  let topo = build_topo(
-    &[
-      (0, NodeId(1), Epoch(1)),
-      (1, NodeId(2), Epoch(1)),
-      (2, NodeId(2), Epoch(1)),
-    ],
-    None,
-  )?;
-  let down_topo = build_topo(
-    &[
-      (0, NodeId(1), Epoch(1)),
-      (1, NodeId(2), Epoch(1)),
-      (2, NodeId(2), Epoch(1)),
-    ],
-    Some(NodeId(2)),
-  )?;
+  let topo = build_topo(&[
+    (0, NodeId(1), Epoch(1)),
+    (1, NodeId(2), Epoch(1)),
+    (2, NodeId(2), Epoch(1)),
+  ])?;
+  let mut down_topo = topo.clone();
+  let _ = down_topo.mark_down(NodeId(2), 1, DeadlineMs(100))?;
   let router = ClusterRouter::new(NodeId(1), 3, topo)?;
   let client = Rc::new(KvRpcClient::new(router, store1, Duration::from_secs(2), 2));
   client.add_peer(
@@ -329,7 +315,7 @@ async fn gv5_32_stale_subshard_does_not_fallback_to_stale_route_when_unroutable(
   let cli_hook = Rc::clone(&client);
   let snap = down_topo.snapshot();
   *store2.on_stale.borrow_mut() = Some(Box::new(move || {
-    let _ = cli_hook.install_snapshot(&snap);
+    assert!(cli_hook.install_snapshot(&snap).unwrap());
   }));
 
   let coord = ClusterTxnCoord::new(Rc::clone(&client), clock, Rc::clone(&now));
@@ -391,14 +377,11 @@ async fn gv5_32_terminal_multi_batch_err_propagates_without_per_shard_fallback()
     let _ = RpcServer::new(ep2).serve(srv_handler).await;
   });
 
-  let topo = build_topo(
-    &[
-      (0, NodeId(1), Epoch(1)),
-      (1, NodeId(2), Epoch(1)),
-      (2, NodeId(2), Epoch(1)),
-    ],
-    None,
-  )?;
+  let topo = build_topo(&[
+    (0, NodeId(1), Epoch(1)),
+    (1, NodeId(2), Epoch(1)),
+    (2, NodeId(2), Epoch(1)),
+  ])?;
   let router = ClusterRouter::new(NodeId(1), 3, topo)?;
   let client = Rc::new(KvRpcClient::new(
     router,
