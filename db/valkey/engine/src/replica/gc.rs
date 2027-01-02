@@ -530,7 +530,7 @@ async fn scan_lifecycle<T: KvTxn>(txn: &T, org: OrgId) -> Result<Vec<u64>> {
       if matches!(generation, 0 | u64::MAX) {
         return Err(Error::Corrupt);
       }
-      let _ = decode_lifecycle(val)?;
+      decode_lifecycle(val)?;
       out.push(generation);
       last_key = Some(raw_key);
     }

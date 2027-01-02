@@ -683,7 +683,13 @@ fn parse_canonical_i32(raw: &[u8]) -> Option<i32> {
   if matches!(raw, [b'+', ..] | [b'0', _, ..] | [b'-', b'0', ..]) {
     return None;
   }
-  from_utf8(raw).ok()?.parse::<i32>().ok()
+  if let Ok(text) = from_utf8(raw)
+    && let Ok(val) = text.parse::<i32>()
+  {
+    Some(val)
+  } else {
+    None
+  }
 }
 
 fn encode_len_into(len: u64, dst: &mut [u8; 9]) -> usize {

@@ -509,7 +509,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
     ] {
       let src_tag = instance_subkey_prefix(src_k, tag, old_inst);
       let dst_tag = instance_subkey_prefix(&dst_k, tag, new_inst);
-      let _ = self
+      self
         .copy_subkey_domain(&src_tag, &dst_tag, SubkeyCheck::None)
         .await?;
     }

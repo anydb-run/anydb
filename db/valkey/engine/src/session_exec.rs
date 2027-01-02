@@ -2,6 +2,8 @@
 
 #[path = "session_exec_fast.rs"]
 mod fast;
+#[path = "session_exec_track.rs"]
+mod track;
 
 use core::{future::Future, result::Result as CoreResult};
 use std::time::Instant;
@@ -16,13 +18,15 @@ use anydb_valkey_proto::{
 };
 use hio_buf::LocalBufMut;
 use hio_sync::AbortToken;
+pub(crate) use track::{
+  post_commit_tx, record_read_tracking, record_tx_reads, record_write_tracking,
+};
 
 use crate::{
   Failure, METERING_ENABLED, Meter, OUTPUT_WATERMARK, PipelineOutcome, ReplySink, Result,
   ScanCursors, Session,
   cmd::{
-    CmdDesc, CmdId, ConnClass, EntryFlags, KeyExtract, ResolveErr, ResolvedCmd, WireRoute, info,
-    resolve_wire,
+    CmdId, ConnClass, ResolveErr, ResolvedCmd, WireRoute, info, resolve_wire,
     server::{self, record_command},
   },
   meter, script,
@@ -32,7 +36,7 @@ use crate::{
     notify_post_commit,
     stream_read::{self, StreamReadCmd, StreamReadExec, StreamWaitOutcome},
   },
-  tracking::{CommitInvalidator, KeyScope, TrackingHandle},
+  tracking::{KeyScope, TrackingHandle},
   tx,
 };
 
@@ -134,184 +138,6 @@ pub struct PipelineState<'a> {
   pub tx: &'a mut tx::TxState,
   pub limits: &'a tx::TxLimits,
   pub abort: &'a AbortToken,
-}
-
-fn for_each_extracted_key<'a>(
-  keys: KeyExtract,
-  args: &'a [CmdArg<'_>],
-  mut f: impl FnMut(&'a [u8]),
-) {
-  match keys {
-    KeyExtract::First => {
-      if let Some(first) = args.first() {
-        f(first.as_bytes());
-      }
-    }
-    KeyExtract::All { step } => {
-      for arg in args.iter().step_by(step.max(1) as usize) {
-        f(arg.as_bytes());
-      }
-    }
-    KeyExtract::NumKeys {
-      count_idx,
-      first_key,
-    } => {
-      if let Some(cnt_arg) = args.get(count_idx as usize)
-        && let Ok(cnt) = storage::number::<usize>(cnt_arg.as_bytes())
-      {
-        let start = first_key as usize;
-        let end = start.saturating_add(cnt).min(args.len());
-        for arg in &args[start..end] {
-          f(arg.as_bytes());
-        }
-      }
-    }
-    KeyExtract::None => {}
-  }
-}
-
-/// Records logical keys read by `desc` when tracking is active, or clears the
-/// one-shot `CLIENT CACHING` flag for non-read commands.
-pub(crate) fn record_read_tracking(
-  tracking: &TrackingHandle,
-  head: ValkeyDbHead,
-  desc: &CmdDesc,
-  args: &[CmdArg<'_>],
-) {
-  if !desc.flags.contains(EntryFlags::READ) || desc.flags.is_write() {
-    tracking.consume_caching_flag();
-    return;
-  }
-  if !tracking.begin_read_cmd() {
-    return;
-  }
-  match desc.keys {
-    KeyExtract::None => {}
-    KeyExtract::First => {
-      if let Some(first) = args.first() {
-        tracking.record_read_keys(&KeyScope::from_head(head), &[first.as_bytes()]);
-      }
-    }
-    KeyExtract::All { .. } | KeyExtract::NumKeys { .. } => {
-      let mut keys = Vec::new();
-      for_each_extracted_key(desc.keys, args, |k| keys.push(k));
-      if !keys.is_empty() {
-        tracking.record_read_keys(&KeyScope::from_head(head), &keys);
-      }
-    }
-  }
-}
-
-/// Records mutated logical keys of one committed command into `inv`.
-pub(crate) fn record_write_tracking(
-  inv: &mut CommitInvalidator,
-  desc: &CmdDesc,
-  args: &[CmdArg<'_>],
-) {
-  if !inv.is_active() || !desc.flags.is_write() {
-    return;
-  }
-  match desc.id {
-    CmdId::FlushDb | CmdId::Eval | CmdId::EvalSha | CmdId::Fcall => {
-      inv.record_flush_scope();
-    }
-    CmdId::Copy
-    | CmdId::Rename
-    | CmdId::RenameNx
-    | CmdId::Lmove
-    | CmdId::Rpoplpush
-    | CmdId::Blmove
-    | CmdId::Brpoplpush => {
-      if desc.id != CmdId::Copy
-        && let Some(src) = args.first()
-      {
-        inv.record_key(src.as_bytes());
-      }
-      if let Some(dst) = args.get(1) {
-        inv.record_key(dst.as_bytes());
-      }
-    }
-    CmdId::MsetNx => {
-      for arg in args.iter().step_by(2) {
-        inv.record_key(arg.as_bytes());
-      }
-    }
-    CmdId::Sort => {
-      if let Some(dst) = blocking::find_sort_store_dest(args) {
-        inv.record_key(dst);
-      }
-    }
-    CmdId::SinterStore
-    | CmdId::SunionStore
-    | CmdId::SdiffStore
-    | CmdId::ZinterStore
-    | CmdId::ZunionStore
-    | CmdId::ZdiffStore
-    | CmdId::ZrangeStore
-    | CmdId::GeoSearchStore => {
-      if let Some(dst) = args.first() {
-        inv.record_key(dst.as_bytes());
-      }
-    }
-    _ => match desc.keys {
-      KeyExtract::None => inv.record_flush_scope(),
-      KeyExtract::First => {
-        if let Some(first) = args.first() {
-          inv.record_key(first.as_bytes());
-        }
-      }
-      KeyExtract::All { .. } | KeyExtract::NumKeys { .. } => {
-        for_each_extracted_key(desc.keys, args, |k| inv.record_key(k));
-      }
-    },
-  }
-}
-
-/// Records read keys and consumes one-shot `CLIENT CACHING` flags for all
-/// queued commands of a committed or verified read-only `EXEC`.
-pub(crate) fn record_tx_reads(handle: &TrackingHandle, head: ValkeyDbHead, taken: &tx::TxState) {
-  let mut borrowed = Vec::new();
-  for item in taken.queue.iter() {
-    let tx::QueuedItem::Cmd { desc, args } = item else {
-      handle.consume_caching_flag();
-      continue;
-    };
-    borrowed.clear();
-    borrowed.extend(args.iter().map(|a| CmdArg::Borrowed(a.as_slice())));
-    record_read_tracking(handle, head, desc, &borrowed);
-  }
-}
-
-/// Fires post-commit blocking wakeups, stream wakeups, and cache invalidations
-/// strictly after `EXEC` commits successfully.
-pub(crate) fn post_commit_tx(
-  head: ValkeyDbHead,
-  taken: &tx::TxState,
-  replies: &[Reply],
-  tracking: Option<&TrackingHandle>,
-) {
-  if let Some(handle) = tracking {
-    record_tx_reads(handle, head, taken);
-  }
-  let mut invalidator = tracking.map(TrackingHandle::begin_commit);
-  let mut borrowed = Vec::new();
-  for (item, reply) in taken.queue.iter().zip(replies.iter()) {
-    let tx::QueuedItem::Cmd { desc, args } = item else {
-      continue;
-    };
-    if matches!(reply, Reply::Error(_)) {
-      continue;
-    }
-    borrowed.clear();
-    borrowed.extend(args.iter().map(|a| CmdArg::Borrowed(a.as_slice())));
-    notify_post_commit(head, desc.id, &borrowed, reply);
-    if let Some(ref mut inv) = invalidator {
-      record_write_tracking(inv, desc, &borrowed);
-    }
-  }
-  if let Some(inv) = invalidator {
-    inv.commit();
-  }
 }
 
 impl Session {
