@@ -370,7 +370,7 @@ async fn df1_19_compact_blob_key_preserves_strict_lexicographic_order() {
 }
 
 #[test]
-fn gv11_36_blob_key_ord_roundtrip_and_strict_rejections() -> TestResult {
+fn gv11_36_blob_key_ord_roundtrip_and_strict_rejections() -> TestResult<()> {
   use anydb_obj_wal_rep::{
     WriteVer,
     wire::{blob_key_str, parse_blob_key},
