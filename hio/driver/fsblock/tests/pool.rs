@@ -6,7 +6,7 @@ use std::{
   env,
   fs::{self, File},
   future::Future,
-  io::ErrorKind,
+  io::{Error, ErrorKind},
   path::Path,
   pin::{Pin, pin},
   process, ptr,
@@ -481,7 +481,7 @@ impl RemoteWake for FlakyWake {
   fn wake(&self) -> IoResult<()> {
     let n = self.attempts.fetch_add(1, Ordering::SeqCst);
     if n < self.fail_first {
-      return Err(std::io::Error::new(ErrorKind::WouldBlock, "inject wake full").into());
+      return Err(Error::new(ErrorKind::WouldBlock, "inject wake full").into());
     }
     self.succeeded.fetch_add(1, Ordering::Release);
     Ok(())

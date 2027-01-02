@@ -3,7 +3,7 @@ use std::{
   path::PathBuf,
   pin::pin,
   rc::Rc,
-  task::{Context, Poll, Waker},
+  task::{Context, Waker},
 };
 
 use hio_fs::{

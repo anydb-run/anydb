@@ -97,9 +97,10 @@ fn request_decompress_offload_error_maps_to_service_unavailable_503() {
   let large_coded = encode_zstd(&noisy);
   assert!(large_coded.len() >= 16 * 1024);
 
-  // 2. Small compressed payload (< 16 KiB, > 1 KiB probe chunk) expanding >= 64 KiB
-  // before reaching EOF so probe switches into off-core offload.
-  let mut high_exp = vec![0_u8; 96 * 1024];
+  // 2. Small compressed payload (< 16 KiB, > 1 KiB probe chunk) with > 128 KiB
+  // single-block RLE prefix so first 1 KiB chunk flushes >= 64 KiB before EOF
+  // and switches into off-core offload.
+  let mut high_exp = vec![0_u8; 256 * 1024];
   high_exp.extend_from_slice(&noisy[..3 * 1024]);
   let probe_coded = encode_zstd(&high_exp);
   assert!(probe_coded.len() > 1024 && probe_coded.len() < 16 * 1024);

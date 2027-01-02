@@ -2,7 +2,7 @@
 pub(super) use super::ctx_wall::{set_wall_clock_us_inner, wall_clock_us_inner};
 use super::{sched::fresh_now_ns, spawn::spawn_task_in, *};
 #[cfg(feature = "std")]
-use crate::clock::sync_off_exec_on_exit;
+use crate::clock::{project_instant, sync_off_exec_on_exit};
 
 /// Per-context mutable runtime state, allocated once on the heap.
 ///
@@ -173,11 +173,7 @@ impl CoreInner {
     if let Some((anchor_inst, anchor_ns)) = self.clock_anchor.get() {
       self
         .cached_now_instant
-        .set(Some(crate::clock::project_instant(
-          anchor_inst,
-          anchor_ns,
-          next,
-        )));
+        .set(Some(project_instant(anchor_inst, anchor_ns, next)));
     }
   }
 }
@@ -383,7 +379,7 @@ impl CoreContext {
     let cur_ns = inner.cached_now_ns.get();
     inner
       .cached_now_instant
-      .set(Some(crate::clock::project_instant(instant, now_ns, cur_ns)));
+      .set(Some(project_instant(instant, now_ns, cur_ns)));
   }
 
   /// Absolute nanosecond deadline of the next node the wheel will fire.

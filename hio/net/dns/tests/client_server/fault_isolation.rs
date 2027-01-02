@@ -417,7 +417,14 @@ impl TcpDriver for FaultDnsDriver {
     sock: &'a Self::Sock,
     buf: B,
   ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
-    self.inner.tcp_send_vec(&sock.inner, buf)
+    let injected = sock.send_err.take();
+    async move {
+      if let Some(err) = injected {
+        self.fault_done.notify_one();
+        return (Err(err), buf);
+      }
+      self.inner.tcp_send_vec(&sock.inner, buf).await
+    }
   }
 
   fn tcp_shutdown<'a>(

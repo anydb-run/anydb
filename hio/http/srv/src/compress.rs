@@ -693,7 +693,10 @@ pub(crate) fn vary_accept_encoding(header_li: &mut HeaderLi) {
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod test_support {
+  use hio_compress::DecodeLimit;
+
   use super::*;
+  use crate::compress_req::decode_one_async;
 
   /// Exposes `COMPRESS_OFFLOAD_MIN_LEN` for integration tests.
   pub const OFFLOAD_MIN_LEN: usize = COMPRESS_OFFLOAD_MIN_LEN;
@@ -730,10 +733,10 @@ pub mod test_support {
     cfg: CompressCfg,
     max_body_len: usize,
   ) -> Result<LocalBuf, u16> {
-    let limit = hio_compress::DecodeLimit::new()
+    let limit = DecodeLimit::new()
       .with_max_output_byte(max_body_len)
       .with_max_layer_cnt(2);
-    crate::compress_req::decode_one_async(raw, encoding, cfg, limit)
+    decode_one_async(raw, encoding, cfg, limit)
       .await
       .map_err(|err| err.status().as_u16())
   }
