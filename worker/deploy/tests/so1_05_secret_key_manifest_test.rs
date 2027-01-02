@@ -10,8 +10,8 @@ use anydb_spi_type::TenantId;
 use anydb_spi_worker::{BundleLoader, FnPath};
 use anydb_worker_deploy::{
   BucketBundleBinding, BundleBinding, BundleChunk, BundleEnvVar, BundleManifest, ChunkEncoding,
-  ChunkKind, DEFAULT_COMPAT_DATE, EmailBundleBinding, MANIFEST_MAGIC_VER, WorkerDeployer,
-  chunk_crc32, is_valid_secret_key,
+  ChunkKind, DEFAULT_COMPAT_DATE, DeployErr, EmailBundleBinding, MANIFEST_MAGIC_VER,
+  WorkerDeployer, chunk_crc32, is_valid_secret_key,
 };
 use icode::Encode;
 
@@ -58,7 +58,8 @@ fn base_manifest(entry_js: &[u8]) -> BundleManifest {
 }
 
 #[hio::test]
-async fn secret_key_li_evolves_compatibly_affects_etag_and_never_embeds_values() -> TestResult {
+async fn secret_key_li_rejects_truncated_frame_affects_etag_and_never_embeds_values() -> TestResult
+{
   #[derive(Encode)]
   struct ManifestWithoutSecrets(
     u64,
@@ -94,9 +95,10 @@ async fn secret_key_li_evolves_compatibly_affects_etag_and_never_embeds_values()
   );
   let mut frame = Vec::from(MANIFEST_MAGIC_VER);
   frame.extend_from_slice(&icode::encode(&legacy));
-  let decoded = BundleManifest::decode_frame(&frame)?;
-  assert_eq!(decoded.etag, base_etag);
-  assert!(decoded.secret_key_li.is_empty());
+  assert!(matches!(
+    BundleManifest::decode_frame(&frame),
+    Err(DeployErr::Codec(_))
+  ));
 
   manifest.secret_key_li = vec![String::from("CF_TOKEN"), String::from("ALIYUN_SECRET")];
   let etag_a = manifest.compute_etag();

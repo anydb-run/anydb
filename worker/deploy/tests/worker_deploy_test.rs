@@ -515,7 +515,7 @@ async fn recover_paginates_past_1024_pending_jobs_and_cleans_all() {
 }
 
 #[hio::test]
-async fn env_var_li_load_validation_rotation_and_legacy_decode() {
+async fn env_var_li_load_validation_rotation_and_reject_truncated_frame() {
   #[derive(Encode)]
   struct LegacyManifest(
     u64,
@@ -552,9 +552,10 @@ async fn env_var_li_load_validation_rotation_and_legacy_decode() {
   );
   let mut frame = Vec::from(MANIFEST_MAGIC_VER);
   frame.extend_from_slice(&icode::encode(&legacy));
-  let dec = BundleManifest::decode_frame(&frame).unwrap();
-  assert_eq!(dec.etag, legacy_etag);
-  assert!(dec.env_var_li.is_empty());
+  assert!(matches!(
+    BundleManifest::decode_frame(&frame),
+    Err(DeployErr::Codec(_))
+  ));
 
   m.env_var_li = vec![ev("ALERT", "https://a")];
   assert_ne!(m.compute_etag(), legacy_etag);

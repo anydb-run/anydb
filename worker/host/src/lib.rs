@@ -7,6 +7,7 @@ mod egress;
 mod email;
 mod email_mime;
 mod fetch;
+mod obj_cache;
 mod rt;
 mod secret;
 mod socket;

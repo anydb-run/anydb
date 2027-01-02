@@ -11,7 +11,7 @@ use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{KeyspaceId, RowScratch, TableId, TenantId};
 use anydb_spi_worker::{WorkerBundle, WorkerErr, WorkerResult};
 use chunk_aead::{SecretHeader, SecretScope, Zeroizing, open_secret_with, seal_secret};
-use ihash::{HashMap, HashMapExt, hash64};
+use ihash::{HashMap, HashMapExt};
 
 const SECRET_SCAN_PAGE_LIMIT: usize = 256;
 const SECRET_CDC_BATCH_LIMIT: usize = 256;
@@ -25,14 +25,21 @@ type TenantSecretBatch = (Vec<TenantSecretEntry>, bool);
 /// Authoritative table identifier protecting `worker_secret` AAD scopes.
 pub const WORKER_SECRET_TABLE_ID: TableId = WorkerSecretRow::TABLE;
 
-/// Returns the collision-free scope suffix `{worker_name}\0{secret_key}` bound into AEAD AAD.
-#[must_use]
-pub fn worker_secret_scope_key(worker_name: &str, secret_key: &str) -> String {
-  let mut out = String::with_capacity(worker_name.len().saturating_add(secret_key.len() + 1));
-  out.push_str(worker_name);
-  out.push('\0');
-  out.push_str(secret_key);
-  out
+/// Returns the injective length-prefixed scope bytes `u32_le(worker_name.len()) || worker_name || u32_le(secret_key.len()) || secret_key` bound into AEAD AAD.
+pub fn worker_secret_scope_key(worker_name: &str, secret_key: &str) -> WorkerResult<Vec<u8>> {
+  let worker_len = u32::try_from(worker_name.len())
+    .map_err(|_| WorkerErr::InvalidState(Box::from("worker_name exceeds u32 length")))?;
+  let key_len = u32::try_from(secret_key.len())
+    .map_err(|_| WorkerErr::InvalidState(Box::from("secret_key exceeds u32 length")))?;
+  let total = 8_usize
+    .saturating_add(worker_name.len())
+    .saturating_add(secret_key.len());
+  let mut out = Vec::with_capacity(total);
+  out.extend_from_slice(&worker_len.to_le_bytes());
+  out.extend_from_slice(worker_name.as_bytes());
+  out.extend_from_slice(&key_len.to_le_bytes());
+  out.extend_from_slice(secret_key.as_bytes());
+  Ok(out)
 }
 
 /// Versioned platform master keyring for sealing and opening `worker_secret` ciphertexts.
@@ -129,8 +136,8 @@ pub fn seal_worker_secret(
   let (key_ver, master_key) = keyring.active().ok_or_else(|| {
     WorkerErr::InvalidState(Box::from("worker secret master keyring not configured"))
   })?;
-  let scope_key = worker_secret_scope_key(worker_name, secret_key);
-  let scope = SecretScope::with_str(tenant_id, WORKER_SECRET_TABLE_ID.get(), &scope_key);
+  let scope_key = worker_secret_scope_key(worker_name, secret_key)?;
+  let scope = SecretScope::new(tenant_id, WORKER_SECRET_TABLE_ID.get(), &scope_key);
   let ct = seal_secret(master_key, key_ver, scope, plain)
     .map_err(|_| WorkerErr::InvalidState(Box::from("worker secret seal failed")))?;
   Ok((key_ver, ct))
@@ -160,8 +167,8 @@ pub fn open_worker_secret(
       "worker secret key_ver mismatch",
     )));
   }
-  let scope_key = worker_secret_scope_key(&row.worker_name, &row.secret_key);
-  let scope = SecretScope::with_str(row.tenant_id, WORKER_SECRET_TABLE_ID.get(), &scope_key);
+  let scope_key = worker_secret_scope_key(&row.worker_name, &row.secret_key)?;
+  let scope = SecretScope::new(row.tenant_id, WORKER_SECRET_TABLE_ID.get(), &scope_key);
   let plain = open_secret_with(scope, &row.ciphertext, |ver| keyring.get(ver))
     .map_err(|_| WorkerErr::InvalidState(Box::from("worker secret decrypt failed")))?;
   if plain.contains(&0) {
@@ -174,10 +181,26 @@ pub fn open_worker_secret(
   Ok(Zeroizing::new(String::from(text)))
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct CipherStamp {
+  key_ver: u32,
+  updated_ms: u64,
+  ciphertext: Box<[u8]>,
+}
+
+impl CipherStamp {
+  fn from_row(row: &WorkerSecretRow) -> Self {
+    Self {
+      key_ver: row.key_ver,
+      updated_ms: row.updated_ms,
+      ciphertext: row.ciphertext.as_slice().into(),
+    }
+  }
+}
+
 struct WorkerSecretMap {
   values: HashMap<Box<str>, Zeroizing<String>>,
-  ciphers: HashMap<Box<str>, u64>,
-  digest: u64,
+  ciphers: HashMap<Box<str>, CipherStamp>,
   stale: bool,
 }
 
@@ -186,36 +209,9 @@ impl WorkerSecretMap {
     Self {
       values: HashMap::new(),
       ciphers: HashMap::new(),
-      digest: 0,
       stale: false,
     }
   }
-
-  fn recompute_digest(&mut self) {
-    let mut pairs: Vec<(&str, u64)> = self
-      .ciphers
-      .iter()
-      .map(|(k, &fp)| (k.as_ref(), fp))
-      .collect();
-    pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
-    let mut buf = Vec::with_capacity(pairs.len().saturating_mul(24));
-    buf.extend_from_slice(&(pairs.len() as u64).to_le_bytes());
-    for (k, fp) in pairs {
-      buf.extend_from_slice(&(k.len() as u64).to_le_bytes());
-      buf.extend_from_slice(k.as_bytes());
-      buf.extend_from_slice(&fp.to_le_bytes());
-    }
-    self.digest = hash64(&buf);
-  }
-}
-
-fn cipher_fingerprint(row: &WorkerSecretRow) -> u64 {
-  let mut buf = Vec::with_capacity(16 + row.ciphertext.len());
-  buf.extend_from_slice(&row.key_ver.to_le_bytes());
-  buf.extend_from_slice(&row.updated_ms.to_le_bytes());
-  buf.extend_from_slice(&(row.ciphertext.len() as u32).to_le_bytes());
-  buf.extend_from_slice(&row.ciphertext);
-  hash64(&buf)
 }
 
 fn decode_worker_secret_row(kv_key: &[u8], raw: &[u8]) -> WorkerResult<WorkerSecretRow> {
@@ -247,7 +243,7 @@ enum CdcSecretDelta {
     tenant_id: TenantId,
     worker_name: Box<str>,
     secret_key: Box<str>,
-    cipher_fp: u64,
+    cipher: CipherStamp,
     plain: Zeroizing<String>,
   },
   Delete {
@@ -314,10 +310,9 @@ pub async fn fetch_worker_secrets<B: KvStore>(
   for row in &rows {
     let plain = open_worker_secret(keyring, row)?;
     let sk: Box<str> = Box::from(row.secret_key.as_str());
-    map.ciphers.insert(sk.clone(), cipher_fingerprint(row));
+    map.ciphers.insert(sk.clone(), CipherStamp::from_row(row));
     map.values.insert(sk, plain);
   }
-  map.recompute_digest();
   Ok(WorkerSecretSnapshot(map))
 }
 
@@ -352,15 +347,33 @@ pub async fn fetch_secret_cdc_batch<C: CdcSource>(
             worker_name: Box::from(key.worker_name.as_str()),
             err_msg: "missing worker_secret cdc value",
           });
-          break;
+          continue;
         };
-        let row = decode_worker_secret_row(&ev.key, raw_val)?;
+        let Ok(row) = decode_worker_secret_row(&ev.key, raw_val) else {
+          deltas.push(CdcSecretDelta::BadPut {
+            tenant_id: key.tenant_id,
+            worker_name: Box::from(key.worker_name.as_str()),
+            err_msg: "corrupt worker_secret row",
+          });
+          continue;
+        };
+        if row.tenant_id != key.tenant_id
+          || row.worker_name != key.worker_name
+          || row.secret_key != key.secret_key
+        {
+          deltas.push(CdcSecretDelta::BadPut {
+            tenant_id: key.tenant_id,
+            worker_name: Box::from(key.worker_name.as_str()),
+            err_msg: "worker_secret key metadata mismatch",
+          });
+          continue;
+        }
         match open_worker_secret(keyring, &row) {
           Ok(plain) => deltas.push(CdcSecretDelta::Put {
             tenant_id: tid,
             worker_name: Box::from(key.worker_name.as_str()),
             secret_key: Box::from(key.secret_key.as_str()),
-            cipher_fp: cipher_fingerprint(&row),
+            cipher: CipherStamp::from_row(&row),
             plain,
           }),
           Err(_) => {
@@ -369,7 +382,7 @@ pub async fn fetch_secret_cdc_batch<C: CdcSource>(
               worker_name: Box::from(key.worker_name.as_str()),
               err_msg: "worker secret decrypt failed",
             });
-            break;
+            continue;
           }
         }
       }
@@ -391,6 +404,7 @@ pub async fn fetch_secret_cdc_batch<C: CdcSource>(
 #[derive(Default)]
 pub struct WorkerSecretCache {
   entries: HashMap<(u64, Box<str>), WorkerSecretMap>,
+  quarantined: HashMap<(u64, Box<str>), &'static str>,
   cdc_cursor: CdcCursor,
 }
 
@@ -398,6 +412,7 @@ impl fmt::Debug for WorkerSecretCache {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("WorkerSecretCache")
       .field("worker_cnt", &self.entries.len())
+      .field("quarantined_cnt", &self.quarantined.len())
       .field("cdc_cursor", &self.cdc_cursor)
       .finish()
   }
@@ -409,29 +424,37 @@ impl WorkerSecretCache {
   pub fn new() -> Self {
     Self {
       entries: HashMap::new(),
+      quarantined: HashMap::new(),
       cdc_cursor: CdcCursor::ZERO,
     }
   }
 
-  /// Returns `true` when `(tenant_id, worker_name)` is freshly loaded and not marked stale.
+  /// Returns `true` when `(tenant_id, worker_name)` is freshly loaded and not marked stale or quarantined.
   #[must_use]
   pub fn is_loaded(&self, tenant_id: TenantId, worker_name: &str) -> bool {
-    self
-      .entries
-      .get(&(tenant_id.get(), Box::from(worker_name)))
-      .is_some_and(|entry| !entry.stale)
+    let key = (tenant_id.get(), Box::from(worker_name));
+    !self.quarantined.contains_key(&key) && self.entries.get(&key).is_some_and(|entry| !entry.stale)
   }
 
-  /// Marks all cached workers stale so the next invocation or refresh revalidates KV digests.
+  /// Returns `true` when `(tenant_id, worker_name)` was quarantined by a corrupt or undecryptable CDC secret row.
+  #[must_use]
+  pub fn is_quarantined(&self, tenant_id: TenantId, worker_name: &str) -> bool {
+    self
+      .quarantined
+      .contains_key(&(tenant_id.get(), Box::from(worker_name)))
+  }
+
+  /// Marks all cached workers stale so the next invocation or refresh revalidates KV ciphertexts.
   pub fn mark_all_stale(&mut self) {
     for entry in self.entries.values_mut() {
       entry.stale = true;
     }
   }
 
-  /// Clears and wipes every cached plaintext secret from memory.
+  /// Clears and wipes every cached plaintext secret and quarantine record from memory.
   pub fn clear(&mut self) {
     self.entries.clear();
+    self.quarantined.clear();
   }
 
   /// Returns the current CDC resume cursor.
@@ -451,7 +474,7 @@ impl WorkerSecretCache {
   }
 
   /// Synchronously installs a freshly fetched [`WorkerSecretSnapshot`], wiping any replaced
-  /// secrets and returning `true` when the encrypted digest changed.
+  /// secrets and returning `true` when the encrypted state changed.
   pub fn apply_snapshot(
     &mut self,
     tenant_id: TenantId,
@@ -459,17 +482,18 @@ impl WorkerSecretCache {
     snap: WorkerSecretSnapshot,
   ) -> bool {
     let cache_key = (tenant_id.get(), Box::from(worker_name));
+    let was_quarantined = self.quarantined.remove(&cache_key).is_some();
     if let Some(prev) = self.entries.get_mut(&cache_key)
-      && prev.digest == snap.0.digest
+      && prev.ciphers == snap.0.ciphers
     {
       prev.stale = false;
-      return false;
+      return was_quarantined;
     }
     let has_secrets = !snap.0.values.is_empty();
     let prev = self.entries.insert(cache_key, snap.0);
     match prev {
-      Some(old) => !old.values.is_empty() || has_secrets,
-      None => has_secrets,
+      Some(old) => was_quarantined || !old.values.is_empty() || has_secrets,
+      None => was_quarantined || has_secrets,
     }
   }
 
@@ -490,6 +514,10 @@ impl WorkerSecretCache {
 
   /// Applies one decoded [`WorkerSecretCdcBatch`] synchronously, advancing the CDC cursor and
   /// returning `(changed_workers, has_more)`.
+  ///
+  /// Single-row poison failures (`BadPut`) quarantine only the affected `(tenant_id, worker_name)`,
+  /// wipe its cached plaintext, include it in `changed_workers` for isolate eviction, and advance
+  /// the CDC cursor so other tenants are never head-of-line blocked.
   pub fn apply_cdc_batch(
     &mut self,
     batch: WorkerSecretCdcBatch,
@@ -502,21 +530,26 @@ impl WorkerSecretCache {
           worker_name,
           err_msg,
         } => {
-          self.entries.remove(&(tenant_id, worker_name));
-          return Err(WorkerErr::InvalidState(Box::from(err_msg)));
+          let cache_key = (tenant_id, worker_name.clone());
+          self.entries.remove(&cache_key);
+          self.quarantined.insert(cache_key, err_msg);
+          if let Some(tid) = TenantId::new(tenant_id) {
+            push_unique_worker(&mut changed, tid, &worker_name);
+          }
         }
         CdcSecretDelta::Put {
           tenant_id,
           worker_name,
           secret_key,
-          cipher_fp,
+          cipher,
           plain,
         } => {
           let cache_key = (tenant_id.get(), worker_name.clone());
-          if let Some(entry) = self.entries.get_mut(&cache_key) {
+          if !self.quarantined.contains_key(&cache_key)
+            && let Some(entry) = self.entries.get_mut(&cache_key)
+          {
             entry.values.insert(secret_key.clone(), plain);
-            entry.ciphers.insert(secret_key, cipher_fp);
-            entry.recompute_digest();
+            entry.ciphers.insert(secret_key, cipher);
             entry.stale = false;
           }
           push_unique_worker(&mut changed, tenant_id, &worker_name);
@@ -530,7 +563,6 @@ impl WorkerSecretCache {
           if let Some(entry) = self.entries.get_mut(&cache_key) {
             entry.values.remove(secret_key.as_ref());
             entry.ciphers.remove(secret_key.as_ref());
-            entry.recompute_digest();
             entry.stale = false;
           }
           push_unique_worker(&mut changed, tenant_id, &worker_name);
@@ -570,6 +602,9 @@ impl WorkerSecretCache {
       bundle.path.tenant_id.get(),
       Box::from(bundle.path.module.as_ref()),
     );
+    if let Some(&err_msg) = self.quarantined.get(&key) {
+      return Err(WorkerErr::InvalidState(Box::from(err_msg)));
+    }
     let Some(entry) = self.entries.get(&key) else {
       return Ok(());
     };

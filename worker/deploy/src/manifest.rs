@@ -141,7 +141,6 @@ pub fn is_text_chunk(kind: impl Into<ChunkKind>) -> bool {
 
 /// One ESM, Wasm, text, data, or JSON chunk belonging to a deployed bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct BundleChunk {
   /// Relative path inside the bundle (e.g. `index.js`, `chunks/cert-abc.js`).
   pub path: String,
@@ -157,7 +156,6 @@ pub struct BundleChunk {
 
 /// In-process D1-style database binding declared by a worker bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct BundleBinding {
   /// Environment variable name (e.g. `OPS`).
   pub binding: String,
@@ -169,7 +167,6 @@ pub struct BundleBinding {
 
 /// In-process Cloudflare R2-style object storage binding declared by a worker bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct BucketBundleBinding {
   /// Environment variable name (e.g. `ASSETS` or `CERTS`).
   pub binding: String,
@@ -181,7 +178,6 @@ pub struct BucketBundleBinding {
 
 /// Environment variable entry declared by a worker bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct BundleEnvVar {
   /// Environment variable name (e.g. `CERT_CONFIG`).
   pub key: String,
@@ -191,7 +187,6 @@ pub struct BundleEnvVar {
 
 /// In-process outbound email binding declared by a worker bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct EmailBundleBinding {
   /// Environment variable name (e.g. `EMAIL` or `SEND_EMAIL`).
   pub binding: String,
@@ -203,7 +198,6 @@ pub struct EmailBundleBinding {
 
 /// In-process Valkey binding declared by a worker bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct ValkeyBundleBinding {
   /// Environment variable name (e.g. `VALKEY` or `CACHE`).
   pub binding: String,
@@ -236,7 +230,6 @@ pub fn is_valid_secret_key(raw: &str) -> bool {
 
 /// Immutable bundle manifest persisted as a versioned binary frame in object storage.
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct BundleManifest {
   /// Owning tenant identifier.
   pub tenant_id: u64,
@@ -258,18 +251,14 @@ pub struct BundleManifest {
   pub compat_flag_li: Vec<String>,
   /// Deterministic 256-bit SHA-256 content-addressed digest over tenant, chunks, and metadata.
   pub etag: [u8; 32],
-  /// Environment variables injected into `env.<KEY>` (appended last for `icode` compatibility).
-  #[icode(default)]
+  /// Environment variables injected into `env.<KEY>`.
   pub env_var_li: Vec<BundleEnvVar>,
-  /// Email bindings injected into `env.<EMAIL>` (appended last for `icode` compatibility).
-  #[icode(default)]
+  /// Email bindings injected into `env.<EMAIL>`.
   pub email_li: Vec<EmailBundleBinding>,
   /// Secret variable key names resolved from encrypted `worker_secret` rows at runtime
   /// (key names only; values and ciphertexts are never persisted in manifests).
-  #[icode(default)]
   pub secret_key_li: Vec<String>,
-  /// In-process Valkey bindings injected into `env.<VALKEY>` (appended last for `icode` compatibility).
-  #[icode(default)]
+  /// In-process Valkey bindings injected into `env.<VALKEY>`.
   pub valkey_binding_li: Vec<ValkeyBundleBinding>,
 }
 
@@ -279,9 +268,13 @@ impl BundleManifest {
     encode_frame(MANIFEST_MAGIC_VER, self)
   }
 
-  /// Decodes a framed binary manifest, rejecting missing or mismatched magic/version headers.
+  /// Decodes a framed binary manifest, rejecting missing headers, truncated payloads, and zero ETags.
   pub fn decode_frame(raw: &[u8]) -> DeployResult<Self> {
-    decode_frame(MANIFEST_MAGIC_VER, "manifest", raw)
+    let manifest: Self = decode_frame(MANIFEST_MAGIC_VER, "manifest", raw)?;
+    if manifest.etag == [0_u8; 32] {
+      return Err(DeployErr::InvalidManifest(Box::from("empty manifest etag")));
+    }
+    Ok(manifest)
   }
 
   /// Encodes `self.etag` as a canonical 43-character URL-safe Base64 path token.
@@ -486,51 +479,43 @@ impl BundleManifest {
       hash_len_bytes(&mut h, cr.as_bytes());
     }
 
-    if !self.env_var_li.is_empty() {
-      let mut envs: Vec<&BundleEnvVar> = self.env_var_li.iter().collect();
-      envs.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| a.value.cmp(&b.value)));
-      hash_len(&mut h, envs.len());
-      for ev in envs {
-        hash_len_bytes(&mut h, ev.key.as_bytes());
-        hash_len_bytes(&mut h, ev.value.as_bytes());
-      }
+    let mut envs: Vec<&BundleEnvVar> = self.env_var_li.iter().collect();
+    envs.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| a.value.cmp(&b.value)));
+    hash_len(&mut h, envs.len());
+    for ev in envs {
+      hash_len_bytes(&mut h, ev.key.as_bytes());
+      hash_len_bytes(&mut h, ev.value.as_bytes());
     }
 
-    if !self.email_li.is_empty() {
-      let mut emails: Vec<&EmailBundleBinding> = self.email_li.iter().collect();
-      emails.sort_by(|a, b| a.binding.cmp(&b.binding));
-      hash_len(&mut h, emails.len());
-      for em in emails {
-        hash_len_bytes(&mut h, em.binding.as_bytes());
-        let mut domains: Vec<&str> = em.allow_domain_li.iter().map(String::as_str).collect();
-        domains.sort_unstable();
-        hash_len(&mut h, domains.len());
-        for dom in domains {
-          hash_len_bytes(&mut h, dom.as_bytes());
-        }
-        h.update(&em.max_send_per_call.to_le_bytes());
+    let mut emails: Vec<&EmailBundleBinding> = self.email_li.iter().collect();
+    emails.sort_by(|a, b| a.binding.cmp(&b.binding));
+    hash_len(&mut h, emails.len());
+    for em in emails {
+      hash_len_bytes(&mut h, em.binding.as_bytes());
+      let mut domains: Vec<&str> = em.allow_domain_li.iter().map(String::as_str).collect();
+      domains.sort_unstable();
+      hash_len(&mut h, domains.len());
+      for dom in domains {
+        hash_len_bytes(&mut h, dom.as_bytes());
       }
+      h.update(&em.max_send_per_call.to_le_bytes());
     }
 
-    if !self.secret_key_li.is_empty() {
-      let mut secrets: Vec<&str> = self.secret_key_li.iter().map(String::as_str).collect();
-      secrets.sort_unstable();
-      hash_len(&mut h, secrets.len());
-      for key in secrets {
-        hash_len_bytes(&mut h, key.as_bytes());
-      }
+    let mut secrets: Vec<&str> = self.secret_key_li.iter().map(String::as_str).collect();
+    secrets.sort_unstable();
+    hash_len(&mut h, secrets.len());
+    for key in secrets {
+      hash_len_bytes(&mut h, key.as_bytes());
     }
 
-    if !self.valkey_binding_li.is_empty() {
-      let mut vks: Vec<&ValkeyBundleBinding> = self.valkey_binding_li.iter().collect();
-      vks.sort_by(|a, b| a.binding.cmp(&b.binding));
-      hash_len(&mut h, vks.len());
-      for vk in vks {
-        hash_len_bytes(&mut h, vk.binding.as_bytes());
-        h.update(&vk.db.to_le_bytes());
-        hash_len_bytes(&mut h, vk.prefix.as_bytes());
-        h.update(&[u8::from(vk.read_only), u8::from(vk.allow_script)]);
-      }
+    let mut vks: Vec<&ValkeyBundleBinding> = self.valkey_binding_li.iter().collect();
+    vks.sort_by(|a, b| a.binding.cmp(&b.binding));
+    hash_len(&mut h, vks.len());
+    for vk in vks {
+      hash_len_bytes(&mut h, vk.binding.as_bytes());
+      h.update(&vk.db.to_le_bytes());
+      hash_len_bytes(&mut h, vk.prefix.as_bytes());
+      h.update(&[u8::from(vk.read_only), u8::from(vk.allow_script)]);
     }
 
     h.finalize()

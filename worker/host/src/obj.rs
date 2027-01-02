@@ -1,6 +1,12 @@
 //! R2 sidecar encoding, bounded metadata cache, and optional streaming backend helpers.
 
-use std::{cell::RefCell, collections::VecDeque, future::Future, pin::Pin, rc::Rc};
+use std::{
+  cell::RefCell,
+  future::{Future, poll_fn},
+  pin::{Pin, pin},
+  rc::Rc,
+  task::{Context, Poll},
+};
 
 use anydb_spi_obj::{
   DeleteCond, ListCursor, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjMeta, ObjStore,
@@ -10,28 +16,12 @@ use anydb_spi_worker::{
   ObjHttpMeta, ObjListOpt, ObjOnlyIf, ObjPutExOpt, ObjRichMeta, WorkerErr, WorkerResult,
   decode_magic_frame, encode_magic_frame, validate_rel_key,
 };
-use hio_exec::{RECLAIM_INTERVAL_NS, try_cached_now_ns, try_now_ns};
-use hio_trait::ReclaimHook;
-use ihash::{HashMap, HashSet, HashSetExt};
+use ihash::{HashSet, HashSetExt};
 
 /// Internal key prefix storing R2 HTTP/custom metadata sidecars.
 pub(crate) const R2_META_PREFIX: &str = "~r2meta/";
 /// Fixed magic and format version header prefixing every persisted R2 sidecar value.
 const R2_META_MAGIC_VER: [u8; 4] = *b"R2M\x01";
-/// Maximum entries kept in the per-adapter metadata/sidecar presence cache.
-pub(crate) const META_CACHE_CAP: usize = 8192;
-/// Maximum heap bytes retained by a single adapter metadata cache (4 MiB).
-pub(crate) const META_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
-/// Single sidecar entries larger than this threshold bypass the cache (64 KiB).
-pub(crate) const META_CACHE_ENTRY_MAX_BYTES: usize = 64 * 1024;
-/// Entries retained when soft-trimming an idle metadata cache.
-const META_CACHE_IDLE_KEEP: usize = 256;
-/// Byte budget retained when soft-trimming an idle metadata cache.
-const META_CACHE_IDLE_MAX_BYTES: usize = 256 * 1024;
-/// Idle duration before soft-trimming excess metadata cache entries (15s).
-const META_CACHE_SOFT_IDLE_NS: u64 = 15 * RECLAIM_INTERVAL_NS;
-/// Idle duration after which the metadata cache drains completely to release RSS (60s).
-const META_CACHE_DRAIN_NS: u64 = 60 * RECLAIM_INTERVAL_NS;
 
 /// Key/value custom metadata pair stored alongside an object.
 pub type ObjMetaPair = (Box<str>, Box<str>);
@@ -150,7 +140,6 @@ struct WireR2MetaRef<'a> {
 }
 
 #[derive(icode::Decode)]
-#[icode(default)]
 pub(crate) struct WireR2Meta {
   pub(crate) content_type: Option<Box<str>>,
   pub(crate) custom_meta: ObjMetaPairList,
@@ -305,212 +294,32 @@ impl ResolvedSidecar {
   }
 }
 
-#[inline]
-fn current_now_ns() -> u64 {
-  try_cached_now_ns()
-    .or_else(|| try_now_ns().ok())
-    .unwrap_or(0)
-}
-
-struct MetaCacheEntry {
-  entry_gen: u64,
-  bytes: usize,
-  sidecar: Rc<ResolvedSidecar>,
-}
-
-#[derive(Default)]
-pub(crate) struct MetaCache {
-  map: HashMap<Rc<str>, MetaCacheEntry>,
-  order: VecDeque<(Rc<str>, u64)>,
-  next_gen: u64,
-  total_bytes: usize,
-  last_used_ns: u64,
-}
-
-impl MetaCache {
-  #[inline]
-  pub(crate) fn is_empty(&self) -> bool {
-    self.map.is_empty()
-  }
-
-  #[inline]
-  pub(crate) fn stats(&self) -> (usize, usize) {
-    (self.map.len(), self.total_bytes)
-  }
-
-  pub(crate) fn get_rc(&mut self, full_key: &str, version: u64) -> Option<Rc<ResolvedSidecar>> {
-    let sidecar = self
-      .map
-      .get(full_key)
-      .filter(|entry| entry.sidecar.version == version)
-      .map(|entry| Rc::clone(&entry.sidecar))?;
-    self.last_used_ns = current_now_ns();
-    Some(sidecar)
-  }
-
-  pub(crate) fn get_uploaded_ms(&mut self, full_key: &str, version: u64) -> Option<u64> {
-    let entry = self
-      .map
-      .get(full_key)
-      .filter(|entry| entry.sidecar.version == version)?;
-    self.last_used_ns = current_now_ns();
-    entry.sidecar.uploaded_ms
-  }
-
-  fn evict_one(&mut self) -> bool {
-    while let Some((evict_key, evict_gen)) = self.order.pop_front() {
-      if self
-        .map
-        .get(evict_key.as_ref())
-        .is_some_and(|entry| entry.entry_gen == evict_gen)
-        && let Some(removed) = self.map.remove(evict_key.as_ref())
-      {
-        self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
-        return true;
-      }
-    }
-    false
-  }
-
-  fn compact_order(&mut self) {
-    if self.order.len() <= META_CACHE_CAP.saturating_mul(2) {
-      return;
-    }
-    self.order.retain(|(key, entry_gen)| {
-      self
-        .map
-        .get(key.as_ref())
-        .is_some_and(|entry| entry.entry_gen == *entry_gen)
-    });
-    if self.order.capacity() > META_CACHE_CAP.saturating_mul(4) {
-      self.order.shrink_to(META_CACHE_CAP.saturating_mul(2));
-    }
-  }
-
-  pub(crate) fn insert(&mut self, full_key: &str, sidecar: Rc<ResolvedSidecar>) -> bool {
-    let bytes = full_key.len().saturating_add(sidecar.heap_bytes());
-    if bytes > META_CACHE_ENTRY_MAX_BYTES {
-      self.remove(full_key);
-      return false;
-    }
-    self.last_used_ns = current_now_ns();
-    self.next_gen = self.next_gen.wrapping_add(1).max(1);
-    let entry_gen = self.next_gen;
-
-    let key_rc = if let Some((existing_key, _)) = self.map.get_key_value(full_key) {
-      let key_rc = Rc::clone(existing_key);
-      if let Some(prev) = self.map.remove(full_key) {
-        self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
-      }
-      key_rc
-    } else {
-      Rc::from(full_key)
-    };
-
-    while self.map.len() >= META_CACHE_CAP
-      || self.total_bytes.saturating_add(bytes) > META_CACHE_MAX_BYTES
-    {
-      if !self.evict_one() {
-        self.map.clear();
-        self.total_bytes = 0;
-        break;
-      }
-    }
-    self.order.push_back((Rc::clone(&key_rc), entry_gen));
-    self.total_bytes = self.total_bytes.saturating_add(bytes);
-    self.map.insert(
-      key_rc,
-      MetaCacheEntry {
-        entry_gen,
-        bytes,
-        sidecar,
-      },
-    );
-    self.compact_order();
-    true
-  }
-
-  pub(crate) fn remove(&mut self, full_key: &str) {
-    if let Some(removed) = self.map.remove(full_key) {
-      self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
-    }
-    if self.map.is_empty() {
-      self.clear();
-    }
-  }
-
-  pub(crate) fn clear(&mut self) {
-    self.map.clear();
-    self.order.clear();
-    self.order.shrink_to(0);
-    self.map.shrink_to(0);
-    self.total_bytes = 0;
-  }
-
-  pub(crate) fn reclaim_idle(&mut self, now_ns: u64) {
-    if self.map.is_empty() {
-      return;
-    }
-    let idle_ns = now_ns.saturating_sub(self.last_used_ns);
-    if idle_ns >= META_CACHE_DRAIN_NS {
-      self.clear();
-    } else if idle_ns >= META_CACHE_SOFT_IDLE_NS {
-      while self.map.len() > META_CACHE_IDLE_KEEP || self.total_bytes > META_CACHE_IDLE_MAX_BYTES {
-        if !self.evict_one() {
-          break;
-        }
-      }
-      self.compact_order();
-      if self.map.is_empty() {
-        self.clear();
-      }
-    }
-  }
-}
-
-#[derive(Default)]
-pub(crate) struct MetaCacheCell(pub(crate) RefCell<MetaCache>);
-
-impl ReclaimHook for MetaCacheCell {
-  fn on_reclaim(&self, now_ns: u64) {
-    if let Ok(mut cache) = self.0.try_borrow_mut() {
-      cache.reclaim_idle(now_ns);
-    }
-  }
-
-  #[inline]
-  fn has_reclaim(&self) -> bool {
-    self.0.try_borrow().is_ok_and(|cache| !cache.is_empty())
-  }
-}
-
-pub(crate) type DynChunkFuture<'a> =
-  Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, ObjErr>> + 'a>>;
+pub(crate) type ChunkStepFn<'a> =
+  &'a mut (dyn FnMut(&mut Context<'_>) -> Poll<Result<Option<Vec<u8>>, ObjErr>> + 'a);
 pub(crate) type DynPutStreamFuture<'a> =
   Pin<Box<dyn Future<Output = Result<ObjMeta, ObjErr>> + 'a>>;
-pub(crate) type StreamPutFn<S> = for<'a> fn(
-  &'a S,
-  StreamPutInit,
-  &'a mut (dyn FnMut() -> DynChunkFuture<'a> + 'a),
-) -> DynPutStreamFuture<'a>;
+pub(crate) type StreamPutFn<S> =
+  for<'a> fn(&'a S, StreamPutInit, ChunkStepFn<'a>) -> DynPutStreamFuture<'a>;
 
 pub(crate) fn stream_put_impl<'a, S: ObjStreamStore>(
   store: &'a S,
   init: StreamPutInit,
-  next_chunk: &'a mut (dyn FnMut() -> DynChunkFuture<'a> + 'a),
+  step_chunk: ChunkStepFn<'a>,
 ) -> DynPutStreamFuture<'a> {
-  let reader = Rc::new(RefCell::new(next_chunk));
+  let step = RefCell::new(step_chunk);
   Box::pin(async move {
     store
       .put_stream(init, || {
-        let reader = Rc::clone(&reader);
-        async move {
-          let fut = {
-            let mut guard = reader.borrow_mut();
-            guard()
-          };
-          fut.await
-        }
+        let step = &step;
+        poll_fn(move |cx| {
+          if let Ok(mut guard) = step.try_borrow_mut() {
+            (*guard)(cx)
+          } else {
+            Poll::Ready(Err(ObjErr::InvalidArg(Box::from(
+              "concurrent put_stream chunk read",
+            ))))
+          }
+        })
       })
       .await
   })
@@ -747,15 +556,26 @@ where
 {
   let meta = if let Some(put_fn) = stream_put {
     let init = StreamPutInit::new(obj_key.clone(), cond);
-    let mut reader = move || -> DynChunkFuture<'_> {
-      let fut = next_chunk();
-      Box::pin(async move {
-        fut
-          .await
-          .map_err(|err| ObjErr::InvalidArg(err.to_string().into()))
-      })
+    // Reuse one pinned stack slot for every chunk future instead of boxing each chunk on the heap.
+    let mut slot = pin!(None::<Fut>);
+    let mut step = |cx: &mut Context<'_>| -> Poll<Result<Option<Vec<u8>>, ObjErr>> {
+      if slot.as_ref().as_pin_ref().is_none() {
+        slot.set(Some(next_chunk()));
+      }
+      let poll = match slot.as_mut().as_pin_mut() {
+        Some(fut) => fut.poll(cx),
+        None => {
+          return Poll::Ready(Err(ObjErr::InvalidArg(Box::from(
+            "missing put_stream chunk future",
+          ))));
+        }
+      };
+      if poll.is_ready() {
+        slot.set(None);
+      }
+      poll.map_err(|err| ObjErr::InvalidArg(err.to_string().into()))
     };
-    put_fn(store, init, &mut reader).await
+    put_fn(store, init, &mut step).await
   } else {
     let mut assembled = Vec::new();
     while let Some(chunk) = next_chunk().await? {

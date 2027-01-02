@@ -20,10 +20,12 @@ use anydb_spi_worker::{
 use hio_exec::{ReclaimSlot, WeakReclaim};
 pub use obj::{HttpMetaFields, ObjR2Meta, PutSidecarFields, ResolvedSidecar};
 use obj::{
-  MetaCacheCell, R2_META_PREFIX, StreamPutFn, decode_sidecar, encode_sidecar, finish_put_sidecar,
-  list_pages_raw, needs_uploaded_ms, only_if_matches, put_stream_payload, resolve_obj_key,
-  sidecar_key, stream_put_impl, unwrap_sidecar,
+  R2_META_PREFIX, StreamPutFn, decode_sidecar, encode_sidecar, finish_put_sidecar, list_pages_raw,
+  needs_uploaded_ms, only_if_matches, put_stream_payload, resolve_obj_key, sidecar_key,
+  stream_put_impl, unwrap_sidecar,
 };
+
+use crate::obj_cache::{MetaCache, MetaCacheCell};
 
 fn opt_not_found<T>(res: Result<T, ObjErr>) -> WorkerResult<Option<T>> {
   match res {
@@ -33,7 +35,13 @@ fn opt_not_found<T>(res: Result<T, ObjErr>) -> WorkerResult<Option<T>> {
   }
 }
 
-type UploadClock = Rc<dyn Fn() -> u64>;
+#[derive(Clone, Default)]
+enum UploadClock {
+  #[default]
+  System,
+  Custom(Rc<dyn Fn() -> u64>),
+}
+
 const INLINE_OBJ_BYTE: u64 = 16 * 1024;
 
 /// Adapter implementing Cloudflare R2-compatible [`ObjHost`] directly over `ObjStore`.
@@ -42,7 +50,7 @@ pub struct ObjHostAdapter<S> {
   store: S,
   scope_prefix: Option<Box<str>>,
   read_only: bool,
-  clock: Option<UploadClock>,
+  clock: UploadClock,
   meta_cache: Rc<MetaCacheCell>,
   reclaim: Rc<ReclaimSlot>,
   stream_put: Option<StreamPutFn<S>>,
@@ -54,7 +62,7 @@ impl<S: ObjStore> ObjHostAdapter<S> {
       store,
       scope_prefix,
       read_only,
-      clock: None,
+      clock: UploadClock::System,
       meta_cache: Rc::new(MetaCacheCell::default()),
       reclaim: Rc::new(ReclaimSlot::new()),
       stream_put: None,
@@ -97,7 +105,7 @@ impl<S: ObjStore> ObjHostAdapter<S> {
   }
 
   #[inline]
-  fn cache(&self) -> RefMut<'_, obj::MetaCache> {
+  fn cache(&self) -> RefMut<'_, MetaCache> {
     self.meta_cache.0.borrow_mut()
   }
 
@@ -121,14 +129,14 @@ impl<S: ObjStore> ObjHostAdapter<S> {
 
   /// Overrides the millisecond clock used to record upload timestamps on `put`.
   pub fn with_clock(mut self, clock: impl Fn() -> u64 + 'static) -> Self {
-    self.clock = Some(Rc::new(clock));
+    self.clock = UploadClock::Custom(Rc::new(clock));
     self
   }
 
   fn now_ms(&self) -> u64 {
     match &self.clock {
-      Some(clock) => clock(),
-      None => anydb_base::now_ms(),
+      UploadClock::Custom(clock) => clock(),
+      UploadClock::System => anydb_base::now_ms(),
     }
   }
 
@@ -638,17 +646,17 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
     let Some((obj_key, cond)) = self.prepare_put_ex(key, opt.cond, opt.only_if).await? else {
       return Ok(None);
     };
-    let src_slot = Rc::new(RefCell::new(Some(src)));
+    let src_cell = RefCell::new(Some(src));
     let res = self
       .put_stream_with_fields_rc(&obj_key, cond, fields, || {
-        let src_slot = Rc::clone(&src_slot);
+        let src_cell = &src_cell;
         async move {
-          let s = src_slot
+          let s = src_cell
             .borrow_mut()
             .take()
             .ok_or_else(|| WorkerErr::Obj(Box::from("concurrent put_stream chunk read")))?;
           let res = s.next_chunk().await;
-          *src_slot.borrow_mut() = Some(s);
+          *src_cell.borrow_mut() = Some(s);
           let chunk = res?;
           Ok((!chunk.is_empty()).then_some(chunk))
         }

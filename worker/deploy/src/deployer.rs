@@ -1,17 +1,17 @@
 //! Atomic object-store bundle uploader, recoverable pointer swap, cron reconciler, and bundle loader.
 
-use anydb_spi_cron::{CronAction, CronJobMeta, CronStore};
+use anydb_spi_cron::CronStore;
 use anydb_spi_obj::{DeleteCond, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
-use anydb_spi_type::{Epoch, JobId, TenantId};
+use anydb_spi_type::{Epoch, TenantId};
 use anydb_spi_worker::{
   BucketBindingSpec, BundleLoader, DbBindingSpec, EmailBindingSpec, FnPath, ValkeyBindingSpec,
   WorkerBundle, WorkerChunk, WorkerErr, WorkerQuota, WorkerResult,
 };
-use cron_tick::CronExpr;
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt, hash64};
+use ihash::{HashMap, HashMapExt};
 
 use crate::{
   codec::{decode_chunk, encode_chunk},
+  cron_map::reconcile_worker_crons,
   manifest::{
     BundleManifest, DEFAULT_COMPAT_DATE, DeployErr, DeployResult, JOB_MAGIC_VER, POINTER_MAGIC_VER,
     chunk_crc32, decode_etag, decode_frame, encode_etag, encode_frame,
@@ -20,7 +20,6 @@ use crate::{
 
 /// Active bundle pointer persisted at `worker/{tenant_id}/{name}/current`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct CurrentPointer {
   /// Active 256-bit bundle ETag digest.
   pub etag: [u8; 32],
@@ -36,15 +35,20 @@ impl CurrentPointer {
     encode_frame(POINTER_MAGIC_VER, self)
   }
 
-  /// Decodes a framed binary pointer, rejecting invalid magic or version headers.
+  /// Decodes a framed binary pointer, rejecting invalid headers, truncated payloads, and zero ETags.
   pub fn decode_frame(raw: &[u8]) -> DeployResult<Self> {
-    decode_frame(POINTER_MAGIC_VER, "current pointer", raw)
+    let ptr: Self = decode_frame(POINTER_MAGIC_VER, "current pointer", raw)?;
+    if ptr.etag == [0_u8; 32] {
+      return Err(DeployErr::InvalidManifest(Box::from(
+        "empty current pointer etag",
+      )));
+    }
+    Ok(ptr)
   }
 }
 
 /// Recoverable deploy marker persisted at `worker/{tenant_id}/{name}/jobs/{etag}`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct DeployJob {
   /// Target 256-bit bundle ETag digest.
   pub etag: [u8; 32],
@@ -62,9 +66,15 @@ impl DeployJob {
     encode_frame(JOB_MAGIC_VER, self)
   }
 
-  /// Decodes a framed binary job record, rejecting invalid magic or version headers.
+  /// Decodes a framed binary job record, rejecting invalid headers, truncated payloads, and zero ETags.
   pub fn decode_frame(raw: &[u8]) -> DeployResult<Self> {
-    decode_frame(JOB_MAGIC_VER, "deploy job", raw)
+    let job: Self = decode_frame(JOB_MAGIC_VER, "deploy job", raw)?;
+    if job.etag == [0_u8; 32] {
+      return Err(DeployErr::InvalidManifest(Box::from(
+        "empty deploy job etag",
+      )));
+    }
+    Ok(job)
   }
 }
 
@@ -439,6 +449,11 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
     entry: &str,
     expected_rev: Option<u64>,
   ) -> DeployResult<bool> {
+    if etag == [0_u8; 32] {
+      return Err(DeployErr::InvalidManifest(Box::from(
+        "empty current pointer etag",
+      )));
+    }
     let pointer_key = parse_key(&format!("worker/{tenant_id}/{name}/current"))?;
     let scope = format!("worker/{tenant_id}/{name}/current");
     let mut floor_rev = 0_u64;
@@ -498,58 +513,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
   }
 
   async fn reconcile_crons(&self, manifest: &BundleManifest, now_sec: i64) -> DeployResult<()> {
-    let prefix = format!("worker:{}:", manifest.name);
-    let tenant_id = TenantId::new(manifest.tenant_id)
-      .ok_or_else(|| DeployErr::InvalidManifest(Box::from("tenant_id must be non-zero")))?;
-    let mut target_li = Vec::with_capacity(manifest.cron_li.len());
-    let mut target_id_set = HashSet::with_capacity(manifest.cron_li.len());
-    let etag_s = manifest.etag_str();
-    for (idx, expr_str) in manifest.cron_li.iter().enumerate() {
-      let expr = CronExpr::parse(expr_str).map_err(|e| DeployErr::Cron(e.to_string().into()))?;
-      let next_fire_sec = expr
-        .next_fire_sec(now_sec, 0)
-        .map_err(|e| DeployErr::Cron(e.to_string().into()))?;
-      let job_id = JobId::new(stable_job_id(manifest.tenant_id, &manifest.name, idx))
-        .ok_or_else(|| DeployErr::Cron(Box::from("invalid generated job_id")))?;
-      let target = format!("{}/__scheduled@{etag_s}", manifest.name);
-      target_id_set.insert(job_id);
-      target_li.push(CronJobMeta {
-        job_id,
-        tenant_id,
-        username: Box::from(""),
-        name: format!("{prefix}{idx}").into_boxed_str(),
-        expr: expr_str.clone().into_boxed_str(),
-        tz_offset_sec: 0,
-        action: CronAction::WorkerFn {
-          target: target.into_boxed_str(),
-          payload: Vec::new(),
-        },
-        enabled: true,
-        next_fire_sec,
-      });
-    }
-    for meta in target_li {
-      self
-        .cron
-        .upsert_job(meta)
-        .await
-        .map_err(|e| DeployErr::Cron(e.to_string().into()))?;
-    }
-    let existing = self
-      .cron
-      .list_job(tenant_id)
-      .await
-      .map_err(|e| DeployErr::Cron(e.to_string().into()))?;
-    for job in existing {
-      if job.name.starts_with(&prefix) && !target_id_set.contains(&job.job_id) {
-        let _ = self
-          .cron
-          .remove_job(tenant_id, job.job_id)
-          .await
-          .map_err(|e| DeployErr::Cron(e.to_string().into()))?;
-      }
-    }
-    Ok(())
+    reconcile_worker_crons(&self.obj, &self.cron, manifest, now_sec).await
   }
 
   /// Loads one bundle alongside its declared `secret_key_li` metadata (`SO1_05`).
@@ -686,16 +650,4 @@ fn deploy_to_worker(err: DeployErr) -> WorkerErr {
 
 fn parse_key(raw: &str) -> DeployResult<ObjKey> {
   ObjKey::parse(raw).map_err(|e| DeployErr::InvalidManifest(e.to_string().into()))
-}
-
-fn stable_job_id(tenant_id: u64, name: &str, idx: usize) -> u64 {
-  const DOMAIN: &[u8] = b"anydb.worker.cron.job_id.v1\0";
-  let name_bytes = name.as_bytes();
-  let mut buf = Vec::with_capacity(DOMAIN.len() + 8 + 4 + name_bytes.len() + 8);
-  buf.extend_from_slice(DOMAIN);
-  buf.extend_from_slice(&tenant_id.to_le_bytes());
-  buf.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
-  buf.extend_from_slice(name_bytes);
-  buf.extend_from_slice(&(idx as u64).to_le_bytes());
-  (hash64(&buf) & ((1_u64 << 62) - 1)) | (1_u64 << 62)
 }

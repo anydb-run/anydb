@@ -1,6 +1,7 @@
 //! Multi-chunk ESM worker bundle manifest validation, atomic deploy, and cron reconciliation.
 
 mod codec;
+mod cron_map;
 mod deployer;
 mod manifest;
 

@@ -286,9 +286,8 @@ async fn tampered_chunk_triggers_chunk_mismatch_and_bad_magic_triggers_codec_err
 }
 
 #[test]
-fn icode_default_supports_trailing_field_evolution_for_manifest_pointer_and_job() {
+fn strict_manifest_pointer_job_rejects_missing_extra_and_zero_etag() {
   #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
-  #[icode(default)]
   struct BundleManifestVNext {
     tenant_id: u64,
     name: String,
@@ -310,14 +309,15 @@ fn icode_default_supports_trailing_field_evolution_for_manifest_pointer_and_job(
   let mut cur = build_rich_manifest(42, b"export default {};".to_vec());
   cur.etag = cur.compute_etag();
   let cur_frame = cur.encode_frame();
+  assert_eq!(
+    BundleManifest::decode_frame(&cur_frame).expect("round-trip decode"),
+    cur
+  );
+
   let vnext_body = cur_frame
     .strip_prefix(&MANIFEST_MAGIC_VER)
     .expect("manifest header");
-  let decoded_vnext: BundleManifestVNext =
-    icode::decode(vnext_body).expect("decode old into vnext");
-  assert_eq!(decoded_vnext.tenant_id, cur.tenant_id);
-  assert_eq!(decoded_vnext.etag, cur.etag);
-  assert!(decoded_vnext.schema_note.is_empty());
+  assert!(icode::decode::<BundleManifestVNext>(vnext_body).is_err());
 
   let future = BundleManifestVNext {
     tenant_id: cur.tenant_id,
@@ -338,12 +338,19 @@ fn icode_default_supports_trailing_field_evolution_for_manifest_pointer_and_job(
   };
   let mut future_frame = Vec::from(MANIFEST_MAGIC_VER);
   future_frame.extend_from_slice(&icode::encode(&future));
-  let decoded_cur = BundleManifest::decode_frame(&future_frame).expect("decode vnext into current");
-  assert_eq!(decoded_cur, cur);
+  assert!(matches!(
+    BundleManifest::decode_frame(&future_frame),
+    Err(DeployErr::Codec(_))
+  ));
 
-  // Verify CurrentPointer and DeployJob shrink >=40%, round-trip, and evolve trailing fields.
+  let mut zero_manifest = cur.clone();
+  zero_manifest.etag = [0_u8; 32];
+  assert!(matches!(
+    BundleManifest::decode_frame(&zero_manifest.encode_frame()),
+    Err(DeployErr::InvalidManifest(_))
+  ));
+
   #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
-  #[icode(default)]
   struct CurrentPointerVNext {
     etag: [u8; 32],
     entry: String,
@@ -352,7 +359,6 @@ fn icode_default_supports_trailing_field_evolution_for_manifest_pointer_and_job(
   }
 
   #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
-  #[icode(default)]
   struct DeployJobVNext {
     etag: [u8; 32],
     entry: String,
@@ -384,11 +390,22 @@ fn icode_default_supports_trailing_field_evolution_for_manifest_pointer_and_job(
     ptr_frame.len(),
     ptr_json_len
   );
-  let ptr_vnext: CurrentPointerVNext =
-    icode::decode(ptr_frame.strip_prefix(&POINTER_MAGIC_VER).expect("ptr hdr"))
-      .expect("decode old pointer into vnext");
-  assert_eq!(ptr_vnext.rev, ptr.rev);
-  assert!(ptr_vnext.rollout_tag.is_empty());
+  assert!(
+    icode::decode::<CurrentPointerVNext>(
+      ptr_frame.strip_prefix(&POINTER_MAGIC_VER).expect("ptr hdr")
+    )
+    .is_err()
+  );
+
+  let zero_ptr = CurrentPointer {
+    etag: [0_u8; 32],
+    entry: String::from("index.js"),
+    rev: 9,
+  };
+  assert!(matches!(
+    CurrentPointer::decode_frame(&zero_ptr.encode_frame()),
+    Err(DeployErr::InvalidManifest(_))
+  ));
 
   let job = DeployJob {
     etag: cur.etag,
@@ -415,11 +432,21 @@ fn icode_default_supports_trailing_field_evolution_for_manifest_pointer_and_job(
     job_frame.len(),
     job_json_len
   );
-  let job_vnext: DeployJobVNext =
-    icode::decode(job_frame.strip_prefix(&JOB_MAGIC_VER).expect("job hdr"))
-      .expect("decode old job into vnext");
-  assert_eq!(job_vnext.target_rev, job.target_rev);
-  assert!(job_vnext.operator.is_empty());
+  assert!(
+    icode::decode::<DeployJobVNext>(job_frame.strip_prefix(&JOB_MAGIC_VER).expect("job hdr"))
+      .is_err()
+  );
+
+  let zero_job = DeployJob {
+    etag: [0_u8; 32],
+    entry: String::from("index.js"),
+    created_sec: 1_700_000_000,
+    target_rev: 10,
+  };
+  assert!(matches!(
+    DeployJob::decode_frame(&zero_job.encode_frame()),
+    Err(DeployErr::InvalidManifest(_))
+  ));
 
   // Truncated frames always reject with DeployErr::Codec.
   assert!(matches!(
@@ -604,7 +631,7 @@ fn chunk_codec_policy_reentrancy_and_threshold_fallback_roundtrip() {
 }
 
 #[hio::test]
-async fn email_li_evolves_backward_compatibly_and_flows_to_deployer() {
+async fn email_li_rejects_truncated_manifest_and_flows_to_deployer() {
   #[derive(Encode)]
   struct ManifestWithoutEmail(
     u64,
@@ -639,9 +666,10 @@ async fn email_li_evolves_backward_compatibly_and_flows_to_deployer() {
   );
   let mut old_frame = Vec::from(MANIFEST_MAGIC_VER);
   old_frame.extend_from_slice(&icode::encode(&old));
-  let decoded_old = BundleManifest::decode_frame(&old_frame).expect("decode without email_li");
-  assert_eq!(decoded_old.etag, baseline_etag);
-  assert!(decoded_old.email_li.is_empty());
+  assert!(matches!(
+    BundleManifest::decode_frame(&old_frame),
+    Err(DeployErr::Codec(_))
+  ));
 
   manifest.email_li = vec![EmailBundleBinding {
     binding: String::from("EMAIL"),
