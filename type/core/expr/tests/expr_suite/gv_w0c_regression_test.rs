@@ -2,7 +2,7 @@
 
 use std::str::FromStr;
 
-use anydb_base::{Datum, OwnedDatum, SqlDecimal};
+use anydb_base::{Datum, Error as BaseError, OwnedDatum, SqlDecimal};
 use anydb_expr::{
   Error, EvalCtx, ExprId, ExprIr, ExprNode, FuncId, cast_datum_mod, datum_to_text, eval_row,
 };
@@ -130,15 +130,18 @@ fn gv6_82_int_to_bit_supports_wide_typmod_and_caps_abuse() {
 fn gv6_100_array_cast_rejects_space_delimited_and_empty_text() {
   assert!(matches!(
     eval_cast_text("1 2", SqlType::Int2Array),
-    Err(Error::InvalidText(_))
+    Err(Error::Base(err))
+      if matches!(*err, BaseError::InvalidText("expected '{' in array literal"))
   ));
   assert!(matches!(
     eval_cast_text("", SqlType::Int2Array),
-    Err(Error::InvalidText(_))
+    Err(Error::Base(err))
+      if matches!(*err, BaseError::InvalidText("expected '{' in array literal"))
   ));
   assert!(matches!(
     eval_cast_text("1 2", SqlType::OidArray),
-    Err(Error::InvalidText(_))
+    Err(Error::Base(err))
+      if matches!(*err, BaseError::InvalidText("expected '{' in array literal"))
   ));
 
   let valid = eval_cast_text("{1,2}", SqlType::Int2Array).expect("valid int2 array");
