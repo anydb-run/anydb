@@ -524,24 +524,15 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
     assert_eq!(comp.status, 200);
     assert_eq!(comp.header("x-amz-server-side-encryption"), Some("aws:kms"));
 
-    let mp_cur_raw = ok_or_fail(
-      kv.get(&object_current_key(bucket_id, "mp-kms.bin"), None, None)
-        .await,
-      "get mp cur",
-    )
-    .unwrap_or_default();
+    let mp_cur_raw = ok_or_fail(kv.get(&object_current_key(bucket_id, "mp-kms.bin"), None, None).await, "get mp cur")
+      .ok_or("missing mp cur")
+      .unwrap_or_else(|e| panic!("{e}"));
     let mp_cur: ObjectCurrentRecord = ok_or_fail(icode_decode(&mp_cur_raw), "decode mp cur");
     let mp_ex: ObjectExtraMeta = ok_or_fail(icode_decode(&mp_cur.http_meta_raw), "decode mp extra");
-    let manifest = ok_or_fail(
-      mp_ex.part_manifest().ok_or("missing part_manifest"),
-      "mp part_manifest",
-    );
+    let manifest = ok_or_fail(mp_ex.part_manifest().ok_or("missing part_manifest"), "mp part_manifest");
     assert_eq!(manifest.parts.len(), 2);
     for entry in &manifest.parts {
-      let part_ok = ok_or_fail(
-        entry.blob_coord.unwrap_or_default().to_obj_key(),
-        "mp part obj key",
-      );
+      let part_ok = ok_or_fail(ok_or_fail(entry.blob_coord.ok_or("missing mp part coord"), "coord").to_obj_key(), "mp part obj key");
       let part_blob = ok_or_fail(obj.get(&part_ok).await, "get mp part blob").data;
       assert!(part_blob.starts_with(CHUNK_MAGIC));
       assert!(!part_blob.windows(20).any(|w| w == b"MP-SECRET-PART-ONE!!"));
@@ -553,16 +544,7 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
     let got_mp = send_signed((addr, &host), "GET", "/enc-bkt/mp-kms.bin", creds, &[], b"").await;
     assert_eq!(got_mp.status, 200);
     assert_eq!(sha256(&got_mp.body), sha256(&mp_expected));
-
-    let got_mp_range = send_signed(
-      (addr, &host),
-      "GET",
-      "/enc-bkt/mp-kms.bin",
-      creds,
-      &[("Range", "bytes=130000-140000")],
-      b"",
-    )
-    .await;
+    let got_mp_range = send_signed((addr, &host), "GET", "/enc-bkt/mp-kms.bin", creds, &[("Range", "bytes=130000-140000")], b"").await;
     assert_eq!(got_mp_range.status, 206);
     assert_eq!(got_mp_range.body, mp_expected[130000..=140000]);
 
@@ -719,18 +701,10 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
       kms_vids.push(r.header("x-amz-version-id").unwrap_or("").to_owned());
     }
     swap_v1_into_v2_and_assert_rejected(&SwapVerCheck {
-      kv: &kv,
-      addr,
-      host: &host,
-      creds,
-      bucket_id: ver_bkt_id,
-      key: "kms.bin",
-      vid1: &kms_vids[0],
-      vid2: &kms_vids[1],
-    })
-    .await;
+      kv: &kv, addr, host: &host, creds, bucket_id: ver_bkt_id, key: "kms.bin", vid1: &kms_vids[0], vid2: &kms_vids[1],
+    }).await;
 
-    // 5c) Versioned SSE-KMS multipart (`CHKMP001`) cross-version swap rejected on GET & HEAD.
+    // 5c) Versioned SSE-KMS multipart (`PartManifest`) cross-version swap rejected on GET & HEAD.
     let mut mp_vids = Vec::new();
     for fill in [0x51_u8, 0x62_u8] {
       let mp_init = send_signed((addr, &host), "POST", "/ver-bkt/mp.bin?uploads", creds, &sse_kms, b"").await;
@@ -745,16 +719,8 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
       mp_vids.push(mp_comp.header("x-amz-version-id").unwrap_or("").to_owned());
     }
     swap_v1_into_v2_and_assert_rejected(&SwapVerCheck {
-      kv: &kv,
-      addr,
-      host: &host,
-      creds,
-      bucket_id: ver_bkt_id,
-      key: "mp.bin",
-      vid1: &mp_vids[0],
-      vid2: &mp_vids[1],
-    })
-    .await;
+      kv: &kv, addr, host: &host, creds, bucket_id: ver_bkt_id, key: "mp.bin", vid1: &mp_vids[0], vid2: &mp_vids[1],
+    }).await;
 
     stop.trigger();
     ok_or_fail(srv.await, "srv shutdown");

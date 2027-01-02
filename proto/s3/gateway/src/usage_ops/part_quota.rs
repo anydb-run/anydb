@@ -93,7 +93,9 @@ impl<
       bucket_id: req.res.resource_id,
       incarnation: req.res.incarnation,
     };
-    let _ = self.quota.sync_cfg_version(scope_key, cfg_ver);
+    if self.quota.sync_cfg_version(scope_key, cfg_ver) {
+      log::debug!("cleared stale part-quota cache epoch before seeding");
+    }
     let Some((active_cfg, active_ver)) =
       self.ensure_quota_seeded(scope_key, (cfg, cfg_ver)).await?
     else {
@@ -154,7 +156,9 @@ impl<
         else {
           return Ok(None);
         };
-        let _ = self.quota.sync_cfg_version(scope_key, recheck_ver);
+        if self.quota.sync_cfg_version(scope_key, recheck_ver) {
+          log::debug!("cleared stale part-quota cache epoch on recheck");
+        }
         let Some((recheck_cfg, _)) = self
           .ensure_quota_seeded(scope_key, (recheck, recheck_ver))
           .await?

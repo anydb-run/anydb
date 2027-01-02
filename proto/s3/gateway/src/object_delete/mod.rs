@@ -366,10 +366,10 @@ impl<
             blob_ref: cur.blob_ref.clone(),
             hlc_physical_ms: cur_hlc,
             hlc_logical: cur.hlc_logical,
-            http_meta_raw: cur_ex
-              .part_manifest()
-              .map(icode::encode)
-              .unwrap_or_default(),
+            http_meta_raw: match cur_ex.part_manifest() {
+              Some(manifest) => icode::encode(manifest),
+              None => Vec::new(),
+            },
             ..ObjectVersionRecord::default()
           };
           fences.push(kv, &pvk)?;

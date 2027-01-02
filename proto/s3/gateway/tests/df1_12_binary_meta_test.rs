@@ -345,10 +345,11 @@ fn df1_12_full_128bit_etag_without_extra_meta_and_icode_default_compat() {
     );
 
     let cur_key = object_current_key(bucket_id, "mp.bin");
-    let mut mp_cur: ObjectCurrentRecord = ok_or_fail(
-      icode::decode(&ok_or_fail(kv.get(&cur_key, None, None).await, "get cur").unwrap_or_default()),
-      "decode mp cur",
-    );
+    let mut mp_cur: ObjectCurrentRecord = match ok_or_fail(kv.get(&cur_key, None, None).await, "get cur")
+    {
+      Some(raw) => ok_or_fail(icode::decode(&raw), "decode mp cur"),
+      None => panic!("missing cur"),
+    };
     mp_cur.flags &= !ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA;
     mp_cur.http_meta_raw.clear();
     let mut fences = Vec::new();

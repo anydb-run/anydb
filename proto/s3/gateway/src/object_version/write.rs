@@ -468,7 +468,10 @@ impl<
             blob_ref: pc.blob_ref.clone(),
             hlc_physical_ms: prev_hlc,
             hlc_logical: pc.hlc_logical,
-            http_meta_raw: pc_ex.part_manifest().map(icode::encode).unwrap_or_default(),
+            http_meta_raw: match pc_ex.part_manifest() {
+              Some(manifest) => icode::encode(manifest),
+              None => Vec::new(),
+            },
             ..ObjectVersionRecord::default()
           };
           push_unique_fence(kv, fence_li, &pvk)?;
@@ -534,10 +537,10 @@ impl<
     txn.put(vl_key, icode::encode(&vlist))?;
 
     if versioning != BucketVersioningState::Unversioned {
-      let ver_manifest_raw = extra_rec
-        .part_manifest()
-        .map(icode::encode)
-        .unwrap_or_default();
+      let ver_manifest_raw = match extra_rec.part_manifest() {
+        Some(manifest) => icode::encode(manifest),
+        None => Vec::new(),
+      };
       let ver_rec = ObjectVersionRecord {
         size_byte,
         etag,

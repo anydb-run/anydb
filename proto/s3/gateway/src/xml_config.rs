@@ -1,9 +1,10 @@
 //! XML serialization and parsing for bucket configs, object lock, tagging, and versions.
 
+mod quota;
+
 use core::fmt::Write as _;
 
-use itoa::Buffer;
-
+pub use self::quota::{parse_quota_xml, render_quota_xml};
 use crate::{
   auth::percent_decode,
   bucket_cfg::{
@@ -15,8 +16,8 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   meta::{RETENTION_COMPLIANCE, RETENTION_GOVERNANCE, RETENTION_NONE, SseAlg},
   xml::{
-    S3_XMLNS, direct_child_tags, escape_xml, first_tag_text, format_iso8601_ms, iter_tag_blocks,
-    parse_xml_root, unescape_xml,
+    S3_XMLNS, escape_xml, first_tag_text, format_iso8601_ms, iter_tag_blocks, parse_xml_root,
+    unescape_xml,
   },
 };
 
@@ -706,66 +707,5 @@ pub fn render_legal_hold_xml(on: bool) -> String {
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
      <LegalHold xmlns=\"{S3_XMLNS}\"><Status>{}</Status></LegalHold>",
     if on { "ON" } else { "OFF" },
-  )
-}
-
-/// Parses `<QuotaConfiguration>` XML into `(max_logical_bytes, max_object_count)`.
-pub fn parse_quota_xml(raw: &[u8]) -> S3Result<(u64, u64)> {
-  let text = parse_xml_root(
-    raw,
-    "QuotaConfiguration",
-    "missing <QuotaConfiguration>",
-    "Quota XML must be UTF-8",
-  )?;
-  let children = direct_child_tags(text)?;
-  let mut seen_bytes = false;
-  let mut seen_objs = false;
-  let mut seen_incarnation = false;
-  for name in children {
-    match name.as_str() {
-      "MaxLogicalBytes" if !seen_bytes => seen_bytes = true,
-      "MaxObjectCount" if !seen_objs => seen_objs = true,
-      "Incarnation" if !seen_incarnation => seen_incarnation = true,
-      "MaxLogicalBytes" | "MaxObjectCount" | "Incarnation" => {
-        return Err(malformed("duplicate QuotaConfiguration element"));
-      }
-      _ => return Err(malformed("unknown element in QuotaConfiguration")),
-    }
-  }
-  let max_bytes_raw = first_tag_text(text, "MaxLogicalBytes")?
-    .filter(|s| !s.is_empty())
-    .ok_or_else(|| invalid_arg("missing or empty MaxLogicalBytes"))?;
-  let max_bytes = max_bytes_raw
-    .parse::<u64>()
-    .map_err(|_| invalid_arg("invalid MaxLogicalBytes"))?;
-  let max_objs_raw = first_tag_text(text, "MaxObjectCount")?
-    .filter(|s| !s.is_empty())
-    .ok_or_else(|| invalid_arg("missing or empty MaxObjectCount"))?;
-  let max_objs = max_objs_raw
-    .parse::<u64>()
-    .map_err(|_| invalid_arg("invalid MaxObjectCount"))?;
-  if seen_incarnation {
-    let inc_raw = first_tag_text(text, "Incarnation")?
-      .filter(|s| !s.is_empty())
-      .ok_or_else(|| invalid_arg("empty Incarnation"))?;
-    let _ = inc_raw
-      .parse::<u64>()
-      .map_err(|_| invalid_arg("invalid Incarnation"))?;
-  }
-  Ok((max_bytes, max_objs))
-}
-
-/// Renders `<QuotaConfiguration>` XML.
-#[must_use]
-pub fn render_quota_xml(max_logical_bytes: u64, max_object_count: u64, incarnation: u64) -> String {
-  let mut b1 = Buffer::new();
-  let mut b2 = Buffer::new();
-  let mut b3 = Buffer::new();
-  format!(
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-     <QuotaConfiguration xmlns=\"{S3_XMLNS}\"><MaxLogicalBytes>{}</MaxLogicalBytes><MaxObjectCount>{}</MaxObjectCount><Incarnation>{}</Incarnation></QuotaConfiguration>",
-    b1.format(max_logical_bytes),
-    b2.format(max_object_count),
-    b3.format(incarnation),
   )
 }

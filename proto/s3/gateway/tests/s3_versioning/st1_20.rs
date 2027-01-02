@@ -615,15 +615,9 @@ async fn st1_20_restart_never_reuses_deleted_version_ids() {
   let a = vid(&a_resp);
   assert_vid_ms(&a, MS);
   assert_ne!(a, retained);
+  let del_q = format!("/st120x-bkt/shared?versionId={a}");
   expect_status(
-    &srv_call(
-      &srv1,
-      creds,
-      "DELETE",
-      &format!("/st120x-bkt/shared?versionId={a}"),
-      b"",
-    )
-    .await,
+    &srv_call(&srv1, creds, "DELETE", &del_q, b"").await,
     204,
     "delete A",
   );
@@ -632,17 +626,11 @@ async fn st1_20_restart_never_reuses_deleted_version_ids() {
   expect_status(&purged_a_resp, 200, "purged A put");
   let purged_a = vid(&purged_a_resp);
   assert_vid_ms(&purged_a, MS);
+  let pa_q = format!("/st120x-bkt/purged?versionId={purged_a}");
   expect_status(
-    &srv_call(
-      &srv1,
-      creds,
-      "DELETE",
-      &format!("/st120x-bkt/purged?versionId={purged_a}"),
-      b"",
-    )
-    .await,
+    &srv_call(&srv1, creds, "DELETE", &pa_q, b"").await,
     204,
-    "purge last version A",
+    "purge last A",
   );
   srv1.stop().await;
 
@@ -654,28 +642,14 @@ async fn st1_20_restart_never_reuses_deleted_version_ids() {
   assert_vid_ms(&purged_b, MS);
   assert_ne!(purged_b, purged_a);
   expect_status(
-    &srv_call(
-      &srv2,
-      creds,
-      "GET",
-      &format!("/st120x-bkt/purged?versionId={purged_a}"),
-      b"",
-    )
-    .await,
+    &srv_call(&srv2, creds, "GET", &pa_q, b"").await,
     404,
-    "purged A gone after restart",
+    "purged A gone",
   );
   expect_status(
-    &srv_call(
-      &srv2,
-      creds,
-      "DELETE",
-      &format!("/st120x-bkt/purged?versionId={purged_a}"),
-      b"",
-    )
-    .await,
+    &srv_call(&srv2, creds, "DELETE", &pa_q, b"").await,
     204,
-    "purged A delete no-op after restart",
+    "purged A delete",
   );
   let purged_cur = srv_call(&srv2, creds, "GET", "/st120x-bkt/purged", b"").await;
   expect_status(&purged_cur, 200, "purged current reborn-B");

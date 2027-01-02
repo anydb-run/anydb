@@ -87,7 +87,7 @@ async fn start_sse_pack_gateway(
   let addr = bound.local_addr()?;
   let host = addr.to_string();
   let srv = spawn_local(async move {
-    let _ = bound.serve().await;
+    bound.serve().await.expect("serve");
   });
   Ok((addr, host, stop, srv))
 }
@@ -570,7 +570,7 @@ async fn gv6_45_62_73_manifest_zero_copy_part_hash_and_pack_copy() -> Result<(),
   );
 
   stop.trigger();
-  let _ = srv.await;
+  srv.await.expect("join srv");
   Ok(())
 }
 
@@ -712,6 +712,6 @@ async fn gv6_98_and_gv7_58_multipart_quota_and_fail_closed_intent_sweep()
   assert!(obj.head(&active_key).await.is_err());
 
   stop.trigger();
-  let _ = srv.await;
+  srv.await.expect("join srv");
   Ok(())
 }

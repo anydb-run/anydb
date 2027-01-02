@@ -321,7 +321,7 @@ async fn gv6_90_104_110_retired_grace_and_undetermined_pack_safety() -> Result<(
     "Undetermined write intent must not immediately decrement live_byte"
   );
   stop.trigger();
-  let _ = srv.await;
+  srv.await.expect("join srv");
   Ok(())
 }
 
@@ -423,6 +423,6 @@ async fn gv6_86_compaction_undetermined_retains_target_volume_and_claim()
   assert_eq!((got.status, got.body.len()), (200, 32 * 1024));
 
   stop.trigger();
-  let _ = srv.await;
+  srv.await.expect("join srv");
   Ok(())
 }

@@ -161,7 +161,9 @@ impl<
         {
           Ok(Some(blob_bytes)) => copy_dedup_bytes = blob_bytes,
           Ok(None) => {
-            let _ = txn.rollback().await;
+            if let Err(err) = txn.rollback().await {
+              log::warn!("copy manifest missing blob rollback failed: {err}");
+            }
             if attempt < 31 {
               reload_src = true;
               continue;
@@ -185,7 +187,9 @@ impl<
         {
           Ok(Some(blob_bytes)) => copy_dedup_bytes = blob_bytes,
           Ok(None) => {
-            let _ = txn.rollback().await;
+            if let Err(err) = txn.rollback().await {
+              log::warn!("copy manifest missing blob rollback failed: {err}");
+            }
             if attempt < 31 {
               reload_src = true;
               continue;

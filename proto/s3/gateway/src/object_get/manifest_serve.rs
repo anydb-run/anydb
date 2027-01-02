@@ -246,7 +246,10 @@ impl<
       slice_len,
     } = spec;
     let total_plain_len = cur.size_byte;
-    let (start, end) = range_bounds.unwrap_or((0, total_plain_len.saturating_sub(1)));
+    let (start, end) = match range_bounds {
+      Some(bounds) => bounds,
+      None => (0, total_plain_len.saturating_sub(1)),
+    };
     let first_idx = manifest
       .parts
       .partition_point(|p| p.plain_off.saturating_add(p.plain_len) <= start);

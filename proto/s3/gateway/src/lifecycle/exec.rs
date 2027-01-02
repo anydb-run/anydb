@@ -164,17 +164,23 @@ impl<
         )
         .await?;
       let Some(cur_raw) = txn.get(&cur_key, None).await? else {
-        let _ = txn.rollback().await;
+        if let Err(err) = txn.rollback().await {
+          log::warn!("lifecycle cur rollback failed: {err}");
+        }
         return Ok(false);
       };
       let cur: ObjectCurrentRecord = icode::decode(&cur_raw)
         .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))?;
       if cur.version_seq != expected_seq {
-        let _ = txn.rollback().await;
+        if let Err(err) = txn.rollback().await {
+          log::warn!("lifecycle seq rollback failed: {err}");
+        }
         return Ok(false);
       }
       if (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) == 0 {
-        let _ = txn.rollback().await;
+        if let Err(err) = txn.rollback().await {
+          log::warn!("lifecycle inline flag rollback failed: {err}");
+        }
         return Err(S3Error::new(
           S3ErrCode::InternalError,
           "ObjectCurrentRecord missing inline ObjectExtraMeta flag",
@@ -185,7 +191,9 @@ impl<
           .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?,
       );
       if enforce_delete_lock(false, ex.as_ref(), eval_now_ms).is_err() {
-        let _ = txn.rollback().await;
+        if let Err(err) = txn.rollback().await {
+          log::warn!("lifecycle lock rollback failed: {err}");
+        }
         return Ok(false);
       }
       let mut fence_li = Vec::new();
@@ -328,17 +336,23 @@ impl<
         )
         .await?;
       let Some(cur_raw) = txn.get(&cur_key, None).await? else {
-        let _ = txn.rollback().await;
+        if let Err(err) = txn.rollback().await {
+          log::warn!("lifecycle dm rollback failed: {err}");
+        }
         return Ok(false);
       };
       let cur: ObjectCurrentRecord = icode::decode(&cur_raw)
         .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))?;
       if cur.version_seq != expected_seq {
-        let _ = txn.rollback().await;
+        if let Err(err) = txn.rollback().await {
+          log::warn!("lifecycle dm seq rollback failed: {err}");
+        }
         return Ok(false);
       }
       if (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) == 0 {
-        let _ = txn.rollback().await;
+        if let Err(err) = txn.rollback().await {
+          log::warn!("lifecycle dm inline rollback failed: {err}");
+        }
         return Err(S3Error::new(
           S3ErrCode::InternalError,
           "ObjectCurrentRecord missing inline ObjectExtraMeta flag",
@@ -388,10 +402,10 @@ impl<
             blob_ref: cur.blob_ref.clone(),
             hlc_physical_ms: prev_hlc,
             hlc_logical: prev_logical,
-            http_meta_raw: cur_ex
-              .part_manifest()
-              .map(icode::encode)
-              .unwrap_or_default(),
+            http_meta_raw: match cur_ex.part_manifest() {
+              Some(manifest) => icode::encode(manifest),
+              None => Vec::new(),
+            },
             ..ObjectVersionRecord::default()
           };
           push_unique_fence(kv, &mut fence_li, &pvk)?;
@@ -619,7 +633,9 @@ impl<
           }
         };
         if is_current {
-          let _ = txn.rollback().await;
+          if let Err(err) = txn.rollback().await {
+            log::warn!("lifecycle current version rollback failed: {err}");
+          }
           return Ok(false);
         }
         if !is_dm && (ver.flags & ObjectVersionRecord::OBJECT_FLAG_IS_TOMBSTONE) == 0 {

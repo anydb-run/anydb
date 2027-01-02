@@ -705,25 +705,13 @@ async fn fd1_02_direct_version_seek_linear_scan_and_interpage_delete() {
   .await;
   assert_eq!(page_en.version_id, v_en);
   assert!(page_en.is_latest);
-  let page_null = version_page_row(
-    addr,
-    &host,
-    nbucket,
-    &format!("versions&prefix=nulltest.txt&key-marker=nulltest.txt&version-id-marker={v_en}"),
-    creds,
-  )
-  .await;
+  let q_null =
+    format!("versions&prefix=nulltest.txt&key-marker=nulltest.txt&version-id-marker={v_en}");
+  let page_null = version_page_row(addr, &host, nbucket, &q_null, creds).await;
   assert_eq!(page_null.version_id, "null");
   assert!(!page_null.is_latest);
-  let del_null = send_signed(
-    (addr, &host),
-    "DELETE",
-    &format!("/{nbucket}/nulltest.txt?versionId=null"),
-    creds,
-    &[],
-    b"",
-  )
-  .await;
+  let del_q = format!("/{nbucket}/nulltest.txt?versionId=null");
+  let del_null = send_signed((addr, &host), "DELETE", &del_q, creds, &[], b"").await;
   assert_eq!(del_null.status, 204);
   let missing_null = send_signed(
     (addr, &host),

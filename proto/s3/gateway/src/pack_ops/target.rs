@@ -1,16 +1,21 @@
 //! In-flight pack compaction target ownership claims and orphan target sweep.
 
+mod occupancy;
+
 use anydb_base::now_ms;
 use anydb_obj_s3::{
   PackCatalogRecord,
   key::{OBJ_CLEANUP_PENDING, OBJ_PREFIX, pack_catalog_key, pack_obj_ref_pack_range},
 };
 use anydb_spi_kv::{
-  CdcSource, KeyRange, KvErr, KvStore, KvTxn, ShardFence, WriteCond, WriteItem, WriteOp,
+  CdcSource, KeyRange, KvErr, KvStore, ShardFence, WriteCond, WriteItem, WriteOp,
 };
 use anydb_spi_obj::{DeleteCond, ObjErr, ObjStore, ObjStreamStore};
 use icode::{Decode, Encode};
 
+use self::occupancy::{
+  SweepTombstone, TargetPackOccupancy, check_target_pack_occupancy, is_target_pack_free_in_txn,
+};
 use super::retired::{PACK_SCAN_PAGE, RETIRED_PACK_GRACE_MS, next_scan_cursor};
 use crate::{
   error::{S3ErrCode, S3Error, S3Result},
@@ -329,11 +334,15 @@ where
         || cur.generation != generation
         || cur.target_pack_id != expected_target_pack_id
       {
-        let _ = txn.rollback().await;
+        if let Err(err) = txn.rollback().await {
+          log::warn!("compact target mismatch rollback failed: {err}");
+        }
         return Ok(None);
       }
       if !is_target_pack_free_in_txn(&mut txn, cur.target_pack_id).await? {
-        let _ = txn.rollback().await;
+        if let Err(err) = txn.rollback().await {
+          log::warn!("compact target occupancy rollback failed: {err}");
+        }
         return Ok(None);
       }
       cur.writer_id = 0;
@@ -490,7 +499,9 @@ where
         return Ok(SweepTombstone::Skipped);
       };
       let Ok(mut cur) = icode::decode::<PackCompactTargetRecord>(&raw) else {
-        let _ = txn.rollback().await;
+        if let Err(err) = txn.rollback().await {
+          log::warn!("compact tombstone corrupt rollback failed: {err}");
+        }
         return Ok(SweepTombstone::Skipped);
       };
       if cur.writer_id == 0
@@ -499,7 +510,9 @@ where
         || cur.target_pack_id != expected.target_pack_id
         || now_ms().saturating_sub(cur.created_ms) < RETIRED_PACK_GRACE_MS
       {
-        let _ = txn.rollback().await;
+        if let Err(err) = txn.rollback().await {
+          log::warn!("compact tombstone stale rollback failed: {err}");
+        }
         return Ok(SweepTombstone::Skipped);
       }
       match check_target_pack_occupancy(&mut txn, cur.target_pack_id).await? {
@@ -514,13 +527,17 @@ where
           }
         }
         TargetPackOccupancy::Referenced => {
-          let _ = txn.rollback().await;
+          if let Err(err) = txn.rollback().await {
+            log::warn!("compact tombstone referenced rollback failed: {err}");
+          }
           return Ok(SweepTombstone::Skipped);
         }
         TargetPackOccupancy::Free => {}
       }
       if !is_target_pack_free_in_txn(&mut txn, cur.target_pack_id).await? {
-        let _ = txn.rollback().await;
+        if let Err(err) = txn.rollback().await {
+          log::warn!("compact tombstone pack busy rollback failed: {err}");
+        }
         return Ok(None);
       }
       cur.writer_id = 0;
@@ -654,17 +671,23 @@ where
         || cur.target_pack_id != rec.target_pack_id
         || cur.generation != rec.generation
       {
-        let _ = txn.rollback().await;
+        if let Err(err) = txn.rollback().await {
+          log::warn!("delete reclaimed tombstone mismatch rollback failed: {err}");
+        }
         return Ok(false);
       }
       let cat_raw = txn.get(cat_key, None).await?;
       if let Some(cat_raw) = &cat_raw {
         let Ok(cat) = icode::decode::<PackCatalogRecord>(cat_raw) else {
-          let _ = txn.rollback().await;
+          if let Err(err) = txn.rollback().await {
+            log::warn!("delete reclaimed tombstone corrupt cat rollback failed: {err}");
+          }
           return Ok(false);
         };
         if cat.sealed || cat.live_byte > 0 {
-          let _ = txn.rollback().await;
+          if let Err(err) = txn.rollback().await {
+            log::warn!("delete reclaimed tombstone busy cat rollback failed: {err}");
+          }
           return Ok(false);
         }
       }
@@ -674,7 +697,9 @@ where
         .await?
         .is_empty()
       {
-        let _ = txn.rollback().await;
+        if let Err(err) = txn.rollback().await {
+          log::warn!("delete reclaimed tombstone ref scan rollback failed: {err}");
+        }
         return Ok(false);
       }
       let mut fence_li = Vec::new();
@@ -692,48 +717,4 @@ where
     }
     Ok(false)
   }
-}
-
-enum SweepTombstone {
-  Tombstoned(PackCompactTargetRecord),
-  SealedTargetDropped,
-  Skipped,
-}
-
-enum TargetPackOccupancy {
-  Free,
-  Sealed,
-  Referenced,
-}
-
-async fn check_target_pack_occupancy<T: KvTxn>(
-  txn: &mut T,
-  target_pack_id: u64,
-) -> S3Result<TargetPackOccupancy> {
-  let cat_key = pack_catalog_key(target_pack_id);
-  if let Some(raw) = txn.get(&cat_key, None).await?
-    && let Ok(cat) = icode::decode::<PackCatalogRecord>(&raw)
-  {
-    return Ok(if cat.sealed {
-      TargetPackOccupancy::Sealed
-    } else {
-      TargetPackOccupancy::Referenced
-    });
-  }
-  let (rs, re) = pack_obj_ref_pack_range(target_pack_id);
-  if !txn
-    .scan(&KeyRange::forward(rs, re, 1), None)
-    .await?
-    .is_empty()
-  {
-    return Ok(TargetPackOccupancy::Referenced);
-  }
-  Ok(TargetPackOccupancy::Free)
-}
-
-async fn is_target_pack_free_in_txn<T: KvTxn>(txn: &mut T, target_pack_id: u64) -> S3Result<bool> {
-  Ok(matches!(
-    check_target_pack_occupancy(txn, target_pack_id).await?,
-    TargetPackOccupancy::Free
-  ))
 }

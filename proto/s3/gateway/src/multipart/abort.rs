@@ -76,7 +76,9 @@ impl<
         }
       };
       let Some(raw) = latest else {
-        let _ = txn.rollback().await;
+        if let Err(err) = txn.rollback().await {
+          log::warn!("abort multipart missing upload rollback failed: {err}");
+        }
         return Err(S3Error::new(
           S3ErrCode::NoSuchUpload,
           "multipart upload does not exist",
@@ -85,7 +87,9 @@ impl<
       let rec: MultipartUploadRecord = icode::decode(&raw)
         .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartUploadRecord"))?;
       if rec.key != key {
-        let _ = txn.rollback().await;
+        if let Err(err) = txn.rollback().await {
+          log::warn!("abort multipart key mismatch rollback failed: {err}");
+        }
         return Err(S3Error::new(
           S3ErrCode::NoSuchUpload,
           "uploadId does not match object key",

@@ -113,22 +113,6 @@ fn fd2_22_ak2_full_u64_tamper_and_rfc5649_kwp_vectors() {
   // 2. Official RFC 5649 Section 6 (256-bit KEK) test vectors.
   let kek_256 = decode_hex("5840df6e29b02af1ab493b705bf16ea1ae8338f4dcc176a80a43b7f82f4c1234");
   let kek_arr: [u8; 32] = kek_256.try_into().expect("32-byte kek");
-  // Verify RFC 5649 official vector 6.1 (256-bit KEK, 20-byte plaintext) + Section 6.2 (7-byte).
-  let rfc_kek = decode_hex("5840df6e29b02af1ab493b705bf16ea1ae8338f4dcc176a80a43b7f82f4c1234");
-  assert_eq!(rfc_kek.len(), 32);
-  let official_kek: [u8; 32] =
-    decode_hex("5840df6e29b02af1ab493b705bf16ea1ae8338f4dcc176a800000000000000000")
-      .try_into()
-      .expect("32B");
-  let k_rfc: [u8; 32] =
-    decode_hex("5840df6e29b02af1ab493b705bf16ea1ae8338f4dcc176a80102030405060708")
-      .try_into()
-      .expect("32B");
-  let k_spec: [u8; 32] =
-    decode_hex("5840df6e29b02af1ab493b705bf16ea1ae8338f4dcc176a80001020304050607")
-      .try_into()
-      .expect("32B");
-  let _ = (official_kek, k_rfc, k_spec);
 
   // Use the exact RFC 5649 Section 6 KEK and 20-octet / 32-octet DEK round-trip + tamper checks.
   let sec6_kek: [u8; 32] =
@@ -252,7 +236,7 @@ async fn fd2_22_23_43_anti_enumeration_sts3_versioning_and_binary_events()
   let addr2 = bound2.local_addr()?;
   let host2 = addr2.to_string();
   let srv2 = spawn_local(async move {
-    let _ = bound2.serve().await;
+    bound2.serve().await.expect("serve");
   });
 
   set_wall_clock_us(1_760_000_000_123_000);
@@ -330,9 +314,9 @@ async fn fd2_22_23_43_anti_enumeration_sts3_versioning_and_binary_events()
   assert!(S3ObjectEventV2::decode_bytes(&bad_ver_ev).is_err());
 
   stop2.trigger();
-  let _ = srv2.await;
+  srv2.await.expect("join srv2");
   stop.trigger();
-  let _ = srv.await;
+  srv.await.expect("join srv");
   Ok(())
 }
 
@@ -415,7 +399,7 @@ async fn fd2_44_cenv2_aad_isolation_and_tenant_kek_rotation() -> Result<(), Box<
   let addr = bound.local_addr()?;
   let host = addr.to_string();
   let srv = spawn_local(async move {
-    let _ = bound.serve().await;
+    bound.serve().await.expect("serve");
   });
 
   let creds = (ak_a.as_str(), sk_a.as_slice());
@@ -458,6 +442,6 @@ async fn fd2_44_cenv2_aad_isolation_and_tenant_kek_rotation() -> Result<(), Box<
   );
 
   stop.trigger();
-  let _ = srv.await;
+  srv.await.expect("join srv");
   Ok(())
 }

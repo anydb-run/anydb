@@ -479,9 +479,10 @@ async fn lookup_s3_credential<S: KvStore + CdcSource + Clone>(
   let Some(principal) = plane.get_principal(tenant_id, principal_id).await? else {
     return Err(invalid_ak());
   };
-  let gate = match plane.check_gate_fresh(tenant_id) {
-    Ok(gate) => gate,
-    Err(_) => check_gate_fresh_synced(plane, tenant_id).await?,
+  let gate = if let Ok(gate) = plane.check_gate_fresh(tenant_id) {
+    gate
+  } else {
+    check_gate_fresh_synced(plane, tenant_id).await?
   };
   if gate.suspended || !gate.engine_mask.contains(EngineId::S3) {
     return Err(S3Error::new(

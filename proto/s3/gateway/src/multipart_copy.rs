@@ -1,17 +1,14 @@
 //! S3 `UploadPartCopy` (`PUT /{bucket}/{key}?partNumber={n}&uploadId={id}` with `x-amz-copy-source`).
 
-use core::cell::{Cell, RefCell};
+mod reclaim;
+
+use core::cell::RefCell;
 
 use anydb_base::crypto::ct_eq;
 pub use anydb_obj_s3::key::OBJ_WRITE_INTENT;
-use anydb_obj_s3::{
-  INLINE_MAX_BYTE,
-  key::{write_intent_parts_key, write_intent_range},
-};
-use anydb_spi_kv::{
-  CdcSource, KeyRange, KeyVersion, KvErr, KvStore, WriteCond, WriteItem, WriteOp,
-};
-use anydb_spi_obj::{DeleteCond, ObjErr, ObjKey, ObjStore, ObjStreamStore};
+use anydb_obj_s3::{INLINE_MAX_BYTE, key::write_intent_parts_key};
+use anydb_spi_kv::{CdcSource, KeyVersion, KvErr, KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_spi_obj::{ObjKey, ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask};
 use crc32c_simd::crc32c;
 use hio::srv::{Ctx, Response, StatusCode};
@@ -34,7 +31,6 @@ use crate::{
   multipart::{MAX_PART_NUMBER, PartTarget, apply_sse_headers},
   object::{check_read_preconditions, validate_object_key},
   object_copy::parse_copy_source,
-  pack_ops::decode_packed_intent_pair,
   ssec_copy::ReencryptSourceReq,
   usage_ops::PartQuotaReq,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
@@ -53,10 +49,6 @@ fn parse_copy_source_range(raw: &str, total: u64) -> S3Result<(u64, u64)> {
     S3Error::new(S3ErrCode::InvalidArgument, msg)
   })
 }
-
-const WRITE_INTENT_SCAN_BATCH: usize = 256;
-const WRITE_INTENT_MAX_PAGES_PER_ROUND: usize = 32;
-const WRITE_INTENT_ARMED_GRACE_MS: u64 = 120_000;
 
 /// Lifecycle state of one persistent write intent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Encode, Decode)]
@@ -248,20 +240,6 @@ impl Drop for InflightBlobGuard {
   }
 }
 
-async fn delete_intent_version<B: KvStore>(kv: &B, key: &[u8], ver: KeyVersion) -> S3Result<bool> {
-  let fence = kv.shard_fence(key)?;
-  let item = WriteItem {
-    key: key.to_vec(),
-    op: WriteOp::Delete,
-    cond: WriteCond::IfVersion(ver),
-  };
-  match kv.write_batch(&[fence], &[item], None).await {
-    Ok(_) => Ok(true),
-    Err(KvErr::VersionMismatch | KvErr::KeyNotFound) => Ok(false),
-    Err(err) => Err(err.into()),
-  }
-}
-
 pub(crate) async fn put_intent_version<B: KvStore>(
   kv: &B,
   key: &[u8],
@@ -279,19 +257,6 @@ pub(crate) async fn put_intent_version<B: KvStore>(
     Err(KvErr::VersionMismatch | KvErr::KeyNotFound) => Ok(false),
     Err(err) => Err(err.into()),
   }
-}
-
-/// Whether one `Armed` or `Uncertain` intent may be revoked in this round.
-fn write_intent_revocable(rec: &WriteIntentRecord, local_writer: u64) -> bool {
-  if inflight_blob_active(rec.writer_id, rec.coord.ver) {
-    return false;
-  }
-  // An armed intent of an unseen remote writer may still publish on its own core
-  // until its grace window expires.
-  rec.state == WriteIntentState::Uncertain
-    || rec.writer_id == local_writer
-    || writer_known_local_or_dropped(rec.writer_id)
-    || now_ms().saturating_sub(rec.created_ms) >= WRITE_INTENT_ARMED_GRACE_MS
 }
 
 impl<
@@ -570,207 +535,5 @@ impl<
       up.sse.sse_c_alg(),
       up.sse.sse_c_key_md5(),
     ))
-  }
-}
-
-impl<
-  B: KvStore + CdcSource + Clone + 'static,
-  O: ObjStore + ObjStreamStore + Clone + 'static,
-  S: S3UsageSink + 'static,
-  L: S3QuotaLeaseSpi + 'static,
-> S3Store<B, O, S, L>
-{
-  /// Whether a live KV row still names the intent's blob.
-  async fn blob_referenced(&self, rec: &WriteIntentRecord) -> S3Result<bool> {
-    if rec.ref_key.is_empty() {
-      if rec.state == WriteIntentState::Revoked
-        && rec.target == WriteIntentTarget::RetiredBlob
-        && rec.paired_key.is_empty()
-      {
-        return Ok(false);
-      }
-      log::warn!(
-        "s3 write intent missing ref_key (target={:?}, state={:?}, ver={})",
-        rec.target,
-        rec.state,
-        rec.coord.ver
-      );
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "write intent missing required ref_key",
-      ));
-    }
-    let Some(raw) = self.plane.store().get(&rec.ref_key, None, None).await? else {
-      return Ok(false);
-    };
-    if rec.coord.kind != BLOB_KIND_PART {
-      // A live `BlobEntry` row keeps an object blob referenced.
-      return Ok(true);
-    }
-    match icode::decode::<MultipartPartRecord>(&raw) {
-      Ok(part) => Ok(part.blob_coord == Some(rec.coord)),
-      Err(_) => Ok(true),
-    }
-  }
-
-  /// Reclaims eligible write intents; each intent advances at most one step per call.
-  pub async fn sweep_write_intents(&self) -> S3Result<usize> {
-    self.sweep_write_intents_with_stop(&|| false).await
-  }
-
-  /// Applies one bounded, cooperatively cancellable write-intent reclamation round.
-  pub(crate) async fn sweep_write_intents_with_stop<SFn: Fn() -> bool>(
-    &self,
-    should_stop: &SFn,
-  ) -> S3Result<usize> {
-    let kv = self.plane.store();
-    let (base, end) = write_intent_range();
-    let mut start = match &self.sweep_cursors.borrow()[2] {
-      Some(saved) if saved > &base && saved.as_slice() < end.as_slice() => saved.clone(),
-      _ => base,
-    };
-    let mut rem_pages = WRITE_INTENT_MAX_PAGES_PER_ROUND;
-    let swept = Cell::new(0usize);
-    let first_err: RefCell<Option<S3Error>> = RefCell::new(None);
-    while start < end {
-      self.sweep_cursors.borrow_mut()[2] = Some(start.clone());
-      if should_stop() || rem_pages == 0 {
-        return Ok(swept.get());
-      }
-      let pairs = kv
-        .scan(
-          &KeyRange::forward(start, end.clone(), WRITE_INTENT_SCAN_BATCH),
-          None,
-          None,
-        )
-        .await?;
-      rem_pages -= 1;
-      if pairs.is_empty() {
-        break;
-      }
-      let batch_len = pairs.len();
-      let mut last_key = Vec::new();
-      for pair in pairs {
-        if should_stop() {
-          self.sweep_cursors.borrow_mut()[2] = Some(pair.key);
-          return Ok(swept.get());
-        }
-        last_key = pair.key;
-        match self.reclaim_write_intent(&last_key).await {
-          Ok(true) => swept.set(swept.get() + 1),
-          Ok(false) => {}
-          Err(err) => {
-            log::warn!("s3 write intent reclamation failed: {}", err.message());
-            let mut slot = first_err.borrow_mut();
-            if slot.is_none() {
-              *slot = Some(err);
-            }
-          }
-        }
-      }
-      if batch_len < WRITE_INTENT_SCAN_BATCH {
-        break;
-      }
-      last_key.push(0);
-      start = last_key;
-    }
-    self.sweep_cursors.borrow_mut()[2] = None;
-    let done = swept.get();
-    if !should_stop()
-      && let Some(err) = first_err.into_inner()
-    {
-      return Err(err);
-    }
-    Ok(done)
-  }
-
-  async fn paired_intent_pending(&self, rec: &WriteIntentRecord) -> S3Result<bool> {
-    if !matches!(
-      rec.target,
-      WriteIntentTarget::RetiredBlob | WriteIntentTarget::ReplacedPart
-    ) || rec.paired_key.is_empty()
-    {
-      return Ok(false);
-    }
-    let Some(raw) = self.plane.store().get(&rec.paired_key, None, None).await? else {
-      return Ok(false);
-    };
-    Ok(
-      icode::decode::<WriteIntentRecord>(&raw).map_or(true, |paired| {
-        !matches!(paired.state, WriteIntentState::Revoked)
-      }),
-    )
-  }
-
-  async fn reclaim_write_intent(&self, key: &[u8]) -> S3Result<bool> {
-    let kv = self.plane.store();
-    let Some(cur) = kv.get_versioned(key, None, None).await? else {
-      return Ok(false);
-    };
-    let Ok(rec) = icode::decode::<WriteIntentRecord>(&cur.val) else {
-      log::warn!("s3 preserving corrupt write intent row");
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "corrupt write intent record",
-      ));
-    };
-    if write_intent_key(&rec.coord) != key {
-      log::warn!("s3 preserving miskeyed write intent row");
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "miskeyed write intent record",
-      ));
-    }
-    if rec.state != WriteIntentState::Revoked && rec.ref_key.is_empty() {
-      log::warn!("s3 preserving write intent missing ref_key");
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "write intent missing required ref_key",
-      ));
-    }
-    match rec.state {
-      WriteIntentState::Revoked => self.finish_revoked_intent(key, &rec, cur.version).await,
-      WriteIntentState::Armed | WriteIntentState::Uncertain => {
-        if !write_intent_revocable(&rec, self.writer_id) || self.paired_intent_pending(&rec).await?
-        {
-          return Ok(false);
-        }
-        if self.blob_referenced(&rec).await? {
-          // A live KV row still names the blob: the publication decided, drop the intent only.
-          return delete_intent_version(kv, key, cur.version).await;
-        }
-        let mut next = rec;
-        next.state = WriteIntentState::Revoked;
-        put_intent_version(kv, key, &next, cur.version).await
-      }
-    }
-  }
-
-  async fn finish_revoked_intent(
-    &self,
-    key: &[u8],
-    rec: &WriteIntentRecord,
-    ver: KeyVersion,
-  ) -> S3Result<bool> {
-    let kv = self.plane.store();
-    if self.blob_referenced(rec).await? {
-      return delete_intent_version(kv, key, ver).await;
-    }
-    if rec.target == WriteIntentTarget::NewBlob
-      && let Some((pack_id, len)) = decode_packed_intent_pair(&rec.paired_key)
-    {
-      if !self.release_aborted_packed_needle(pack_id, len).await {
-        // Keep the intent row until the release is freed or durably queued.
-        return Ok(false);
-      }
-      return delete_intent_version(kv, key, ver).await;
-    }
-    let ok = rec.coord.to_obj_key()?;
-    if let Err(err) = self.obj.delete(&ok, DeleteCond::any()).await
-      && !matches!(err, ObjErr::NotFound)
-    {
-      return Err(err.into());
-    }
-    delete_intent_version(kv, key, ver).await
   }
 }

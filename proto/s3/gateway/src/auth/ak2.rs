@@ -1,7 +1,5 @@
 //! Self-routing `AK2` S3 access key codec supporting full 64-bit credential ids (`FD2_22`).
 
-use core::fmt::Write as _;
-
 use anydb_base::crypto::ct_eq;
 use anydb_spi_type::TenantId;
 use byte_hex::decode_hex_array;
@@ -53,10 +51,12 @@ pub fn encode_s3_access_key_u64(tenant_id: TenantId, cred_id: u64) -> String {
   payload[9..17].copy_from_slice(&cred_id.to_be_bytes());
   let tag = ak2_tag(&payload);
 
+  const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
   let mut out = String::with_capacity(AK2_PREFIX.len() + AK2_RAW_LEN * 2);
   out.push_str(AK2_PREFIX);
   for &b in payload.iter().chain(tag.iter()) {
-    let _ = write!(out, "{b:02X}");
+    out.push(HEX_UPPER[usize::from(b >> 4)] as char);
+    out.push(HEX_UPPER[usize::from(b & 0x0f)] as char);
   }
   out
 }
@@ -86,8 +86,11 @@ pub fn decode_s3_access_key(raw: &str) -> Option<S3AccessKeyId> {
   if !ct_eq(&bytes[17..], &expected_tag) {
     return None;
   }
-  let tid_raw = u64::from_be_bytes(bytes[1..9].try_into().ok()?);
-  let tenant_id = TenantId::new(tid_raw)?;
-  let cred_id = u64::from_be_bytes(bytes[9..17].try_into().ok()?);
+  let mut tid_buf = [0_u8; 8];
+  tid_buf.copy_from_slice(&bytes[1..9]);
+  let tenant_id = TenantId::new(u64::from_be_bytes(tid_buf))?;
+  let mut cred_buf = [0_u8; 8];
+  cred_buf.copy_from_slice(&bytes[9..17]);
+  let cred_id = u64::from_be_bytes(cred_buf);
   Some(S3AccessKeyId { tenant_id, cred_id })
 }

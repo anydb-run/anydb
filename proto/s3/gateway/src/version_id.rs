@@ -216,14 +216,23 @@ pub(crate) fn parse_version_id(raw: &str) -> Option<(u64, u32, u64)> {
   if body.len() != VERSION_ID_B64_LEN {
     return None;
   }
-  let decoded = decode_url(body.as_bytes()).ok()?;
+  let Ok(decoded) = decode_url(body.as_bytes()) else {
+    return None;
+  };
   if decoded.len() != VERSION_ID_RAW_LEN || decoded[0] != VERSION_ID_WIRE_V2 {
     return None;
   }
-  let hlc_ms = u64::from_be_bytes(decoded[1..9].try_into().ok()?);
-  let hlc_logical = u32::from_be_bytes(decoded[9..13].try_into().ok()?);
-  let seq = u64::from_be_bytes(decoded[13..21].try_into().ok()?);
-  Some((hlc_ms, hlc_logical, seq))
+  let mut ms_buf = [0_u8; 8];
+  ms_buf.copy_from_slice(&decoded[1..9]);
+  let mut log_buf = [0_u8; 4];
+  log_buf.copy_from_slice(&decoded[9..13]);
+  let mut seq_buf = [0_u8; 8];
+  seq_buf.copy_from_slice(&decoded[13..21]);
+  Some((
+    u64::from_be_bytes(ms_buf),
+    u32::from_be_bytes(log_buf),
+    u64::from_be_bytes(seq_buf),
+  ))
 }
 
 /// Formats either `"null"` or `"v{hlc_ms:016x}{hlc_logical:08x}{seq:016x}"` from `VersionListEntry` + KV key parts.

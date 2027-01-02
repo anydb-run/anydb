@@ -161,7 +161,12 @@ fn aes256_decrypt_block(rk: &[u32; 60], mut state: [u8; 16]) -> [u8; 16] {
 
 /// Wraps an arbitrary plaintext (`1..=u32::MAX` bytes) under RFC 5649 AES-256-KWP.
 pub(crate) fn aes256_kwp_wrap_slice(kek: &[u8; 32], plain: &[u8]) -> Option<Vec<u8>> {
-  let mli = u32::try_from(plain.len()).ok().filter(|&n| n > 0)?;
+  let Ok(mli) = u32::try_from(plain.len()) else {
+    return None;
+  };
+  if mli == 0 {
+    return None;
+  }
   let pad = (8 - (plain.len() % 8)) % 8;
   let padded_len = plain.len().checked_add(pad)?;
   let n = padded_len / 8;
@@ -191,7 +196,9 @@ pub(crate) fn aes256_kwp_wrap_slice(kek: &[u8; 32], plain: &[u8]) -> Option<Vec<
       block[..8].copy_from_slice(&a.to_be_bytes());
       block[8..16].copy_from_slice(&out[off..off + 8]);
       let enc = aes256_encrypt_block(&rk, block);
-      let t = u64::try_from(n * j + i + 1).ok()?;
+      let Ok(t) = u64::try_from(n * j + i + 1) else {
+        return None;
+      };
       let msb = u64::from_be_bytes([
         enc[0], enc[1], enc[2], enc[3], enc[4], enc[5], enc[6], enc[7],
       ]);
@@ -226,7 +233,9 @@ pub(crate) fn aes256_kwp_unwrap_slice(kek: &[u8; 32], wrapped: &[u8]) -> Option<
     for j in (0..6_usize).rev() {
       for i in (0..n).rev() {
         let off = 8 + i * 8;
-        let t = u64::try_from(n * j + i + 1).ok()?;
+        let Ok(t) = u64::try_from(n * j + i + 1) else {
+          return None;
+        };
         let mut block = [0_u8; 16];
         block[..8].copy_from_slice(&(a ^ t).to_be_bytes());
         block[8..16].copy_from_slice(&buf[off..off + 8]);
@@ -244,10 +253,11 @@ pub(crate) fn aes256_kwp_unwrap_slice(kek: &[u8; 32], wrapped: &[u8]) -> Option<
   if !ct_eq(&a_bytes[..4], &AIV_PREFIX) {
     return None;
   }
-  let mli = usize::try_from(u32::from_be_bytes([
+  let Ok(mli) = usize::try_from(u32::from_be_bytes([
     a_bytes[4], a_bytes[5], a_bytes[6], a_bytes[7],
-  ]))
-  .ok()?;
+  ])) else {
+    return None;
+  };
   if mli <= 8 * (n - 1) || mli > 8 * n {
     return None;
   }
@@ -264,7 +274,10 @@ pub(crate) fn aes256_kwp_unwrap_slice(kek: &[u8; 32], wrapped: &[u8]) -> Option<
 /// Compact 40-byte RFC 5649 AES-256-KWP wrap for a 32-byte DEK.
 pub(crate) fn aes256_kwp_wrap_dek(kek: &[u8; 32], dek: &[u8; 32]) -> Option<[u8; 40]> {
   let out = aes256_kwp_wrap_slice(kek, dek)?;
-  out.try_into().ok()
+  let Ok(arr) = out.try_into() else {
+    return None;
+  };
+  Some(arr)
 }
 
 /// Verifies and unwraps a 40-byte RFC 5649 AES-256-KWP wrapped 32-byte DEK.
@@ -273,5 +286,8 @@ pub(crate) fn aes256_kwp_unwrap_dek(kek: &[u8; 32], wrapped: &[u8]) -> Option<[u
     return None;
   }
   let plain = aes256_kwp_unwrap_slice(kek, wrapped)?;
-  plain.try_into().ok()
+  let Ok(arr) = plain.try_into() else {
+    return None;
+  };
+  Some(arr)
 }
