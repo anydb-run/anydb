@@ -2,7 +2,6 @@
 
 use anydb_spi_type::DeadlineMs;
 
-pub use super::table_truncate::TruncateDiffParts;
 use super::*;
 
 impl<B: KvStore> Catalog<B> {

@@ -5,10 +5,12 @@
 use core::cell::Cell;
 use std::{error, rc::Rc};
 
-use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SchemaId, TableId, TierPolicy, TimeoutBudget};
+use anydb_base::{
+  ColId, DatabaseId, OrgId, RoleId, SchemaId, TableId, TierPolicy, TimeoutBudget, TimeoutCeiling,
+};
 use anydb_catalog::{
   Catalog, CatalogNameKind, ColumnMeta, DatabaseMeta, Error, FIRST_USER_OID,
-  FIRST_USER_PHYS_TABLE_ID, ReplicaIdentity, SchemaMeta, TableExtList, TableKey, TableMeta,
+  FIRST_USER_PHYS_TABLE_ID, MetaObject, ReplicaIdentity, TableExtList, TableKey, TableMeta,
   meta_name_key, obj_key, oid_value,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
@@ -65,27 +67,41 @@ async fn seed_db_and_schemas(
   budget: TimeoutBudget,
 ) -> TestResult {
   catalog
-    .put_database(
+    .register_database(
+      ORG_ID,
       &DatabaseMeta {
-        org_id: ORG_ID,
-        db_id: DB_ID,
-        name: "app".into(),
         pg_oid: FIRST_USER_OID + 100,
-        owner: RoleId::new(1),
+        db_id: DB_ID,
+        owner_role_id: RoleId::new(1),
+        name: "app".into(),
+        datlocale: "C".into(),
+        datlocprovider: 'c',
+        encoding: 6,
+        collate: "C".into(),
+        ctype: "C".into(),
+        timeout_ceiling: TimeoutCeiling::default(),
+        max_conn: 0,
+        is_template: false,
+        allow_connections: true,
+        phys_extent_li: Vec::new(),
+        phys_alloc_cursor: 0,
       },
+      None,
       budget,
     )
     .await?;
   for (id, name) in [(SCHEMA_SRC, "public"), (SCHEMA_DST, "archive")] {
     catalog
-      .put_schema(
-        &SchemaMeta {
+      .register_schema(
+        &MetaObject {
           org_id: ORG_ID,
           db_id: DB_ID,
           schema_id: id,
+          object_id: id.get(),
           name: name.into(),
           pg_oid: FIRST_USER_OID + 200 + u32::try_from(id.get())?,
-          owner: RoleId::new(1),
+          version: 1,
+          payload: Vec::new(),
         },
         budget,
       )

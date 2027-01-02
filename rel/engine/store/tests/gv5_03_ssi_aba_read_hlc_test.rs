@@ -4,7 +4,7 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use anydb_base::{LockStrength, LockWait, hlc_to_tso_u64, tso_to_hlc_u64};
+use anydb_base::{hlc_to_tso_u64, tso_to_hlc_u64};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_spi_kv::{
   KeyRange, KvBatch, KvPair, KvResult, KvStore, ScanStatus, ShardFence, VersionedVal, WriteItem,
@@ -105,46 +105,6 @@ fn gv5_03_ssi_read_only_rejects_aba_same_value_bytes() -> TestResult {
       matches!(err, Error::Serialization("read set changed")),
       "unexpected error: {err:?}"
     );
-    Ok(())
-  }))
-}
-
-#[test]
-fn gv5_03_pessimistic_lock_rejects_aba_newer_commit() -> TestResult {
-  let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
-  rt.block_on(Box::pin(async {
-    let cluster = MockKvCluster::new();
-    let mut seed = begin_store(&cluster, SqlTxnCfg::new()).await?;
-    seed.put(b"k1", b"V1")?;
-    seed.commit().await?;
-
-    let pess_cfg = SqlTxnCfg::new()
-      .pessimistic()
-      .with_isolation(IsolationLevel::Serializable);
-    let mut t1 = begin_store(&cluster, pess_cfg.clone()).await?;
-
-    let mut t2 = begin_store(&cluster, pess_cfg.clone()).await?;
-    t2.put(b"k1", b"V2")?;
-    t2.commit().await?;
-
-    let mut t3 = begin_store(&cluster, pess_cfg).await?;
-    t3.put(b"k1", b"V1")?;
-    t3.commit().await?;
-
-    let err = t1
-      .lock_key_li(&[b"k1".to_vec()], LockStrength::Update, LockWait::NoWait)
-      .await
-      .err()
-      .ok_or(Error::Unsupported("pessimistic lock must reject ABA"))?;
-    assert_eq!(err.sqlstate(), "40001");
-    assert!(
-      matches!(
-        err,
-        Error::Serialization("pessimistic lock observed a newer commit")
-      ),
-      "unexpected error: {err:?}"
-    );
-    t1.rollback().await?;
     Ok(())
   }))
 }

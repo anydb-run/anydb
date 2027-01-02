@@ -191,6 +191,10 @@ impl KvStore for PendCommitStore {
     read_ts: Option<HlcTs>,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<VersionedVal>> {
+    if read_ts.is_some() && self.pend_check_ts.get() {
+      self.entered_check_ts.set(true);
+      pending::<()>().await;
+    }
     self.inner.get_versioned(key, read_ts, deadline).await
   }
 

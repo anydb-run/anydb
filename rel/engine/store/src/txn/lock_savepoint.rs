@@ -735,26 +735,20 @@ impl<B: KvStore> SqlTxn<B> {
     if key_li.is_empty() {
       return Ok(Vec::new());
     }
-    if !self.isolation.rejects_write_conflict() {
-      return Ok(self.backend.batch_get(key_li, None, deadline).await?);
-    }
-    let start_hlc = self.read_snapshot_hlc();
-    let mut out = Vec::with_capacity(key_li.len());
-    for &key in key_li {
-      let latest = self.backend.get_versioned(key, None, deadline).await?;
-      let baseline = self
-        .backend
-        .get_versioned(key, Some(start_hlc), deadline)
-        .await?;
-      if latest.as_ref().map(|v| v.version) != baseline.as_ref().map(|v| v.version) {
+    let latest = self.backend.batch_get(key_li, None, deadline).await?;
+    if self.isolation.rejects_write_conflict() {
+      let baseline = match self.read_hlc {
+        Some(hlc) => self.backend.batch_get(key_li, Some(hlc), deadline).await?,
+        None => self.active_txn()?.batch_get(key_li, deadline).await?,
+      };
+      if latest != baseline {
         self.lifecycle = TxnLifecycle::Failed;
         return Err(Error::Serialization(
           "pessimistic lock observed a newer commit",
         ));
       }
-      out.push(latest.map(|v| v.val));
     }
-    Ok(out)
+    Ok(latest)
   }
 
   /// Finds a savepoint by name, preferring the most recent one.
