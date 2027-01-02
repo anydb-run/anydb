@@ -210,16 +210,7 @@ impl UdpDriver for PeerEmsgsizeDriver {
     sock: &'a Self::Sock,
     batch: B,
   ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
-    let fault = batch
-      .pkt_meta_li()
-      .first()
-      .is_some_and(|meta| self.is_faulty_peer(meta.addr));
-    async move {
-      if fault {
-        return (Err(IoError::new(ErrorKind::MessageTooLong)), batch);
-      }
-      self.inner.udp_send_batch(sock, batch).await
-    }
+    self.inner.udp_send_batch(sock, batch)
   }
 
   fn udp_send_gso<'a, B: IoBuf>(
@@ -274,28 +265,26 @@ impl UdpDriver for PeerEmsgsizeDriver {
   fn try_send_batch(
     &self,
     sock: &Self::Sock,
-    pkt_li: &[(&[u8], SocketAddr)],
+    pkt_li: &[&[u8]],
+    addr_li: &[SocketAddr],
   ) -> Option<IoResult<usize>> {
-    if pkt_li
-      .first()
-      .is_some_and(|(_, addr)| self.is_faulty_peer(*addr))
-    {
+    if addr_li.iter().any(|addr| self.is_faulty_peer(*addr)) {
       return Some(Err(IoError::new(ErrorKind::MessageTooLong)));
     }
-    self.inner.try_send_batch(sock, pkt_li)
+    self.inner.try_send_batch(sock, pkt_li, addr_li)
   }
 
   fn try_send_gso(
     &self,
     sock: &Self::Sock,
-    buf: &[u8],
+    seg_li: &[&[u8]],
     addr: SocketAddr,
     seg_size: u16,
   ) -> Option<IoResult<usize>> {
     if self.is_faulty_peer(addr) {
       return Some(Err(IoError::new(ErrorKind::MessageTooLong)));
     }
-    self.inner.try_send_gso(sock, buf, addr, seg_size)
+    self.inner.try_send_gso(sock, seg_li, addr, seg_size)
   }
 }
 
@@ -310,7 +299,8 @@ fn peer_emsgsize_below_min_udp_aborts_only_faulty_peer_without_stopping_set() {
   Executor::new(Rc::clone(&drv)).block_on(async {
     let sock_a = UdpSock::bind(core.clone(), loopback()).expect("sock_a");
     let sock_b = UdpSock::bind(core.clone(), loopback()).expect("sock_b");
-    let srv_set = Rc::new(QuicEndpointSet::from_socks(vec![sock_a, sock_b], srv_cfg).expect("set"));
+    let srv_set =
+      Rc::new(QuicEndpointSet::from_socks(vec![sock_a, sock_b], srv_cfg, 16).expect("set"));
     let srv_addrs = srv_set.local_addr_li().expect("addrs");
 
     let cli_ep_a = Rc::new(

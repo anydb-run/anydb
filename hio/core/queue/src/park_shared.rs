@@ -253,7 +253,8 @@ impl SharedPark for OsSharedPark {
     #[cfg(miri)]
     {
       let _ = scope;
-      miri_impl::wake_one(atom)
+      miri_impl::wake_bucket(atom);
+      Ok(())
     }
     #[cfg(all(target_os = "macos", not(miri)))]
     {
@@ -289,7 +290,8 @@ impl SharedPark for OsSharedPark {
     #[cfg(miri)]
     {
       let _ = scope;
-      miri_impl::wake_all(atom)
+      miri_impl::wake_bucket(atom);
+      Ok(())
     }
     #[cfg(all(target_os = "macos", not(miri)))]
     {

@@ -77,19 +77,12 @@ fn server_head_timeout_is_stream_scoped_and_keeps_connection_alive() {
         .expect("accept timeout")
         .expect("accept ok")
         .expect("request");
-      req
-        .send
-        .write_head(
-          ResponseHead {
-            status: 200,
-            field_li: Vec::new(),
-            content_length: Some(2),
-          },
-          false,
-        )
+      let (_, _, writer) = req.into_part();
+      writer
+        .write_head(ResponseHead::new(200).header("content-length", "2"), false)
         .await
         .expect("write head");
-      req.send.write_chunk(b"ok", true).await.expect("write body");
+      writer.write_chunk(b"ok", true).await.expect("write body");
     };
     let ((), resp) = join(
       srv_task,
@@ -139,16 +132,9 @@ fn client_head_timeout_returns_request_incomplete_without_closing_conn() {
         .expect("second accept timeout")
         .expect("second accept")
         .expect("second req");
-      second
-        .send
-        .write_head(
-          ResponseHead {
-            status: 204,
-            field_li: Vec::new(),
-            content_length: None,
-          },
-          true,
-        )
+      let (_, _, writer) = second.into_part();
+      writer
+        .write_head(ResponseHead::new(204), true)
         .await
         .expect("second write_head");
     };
@@ -279,23 +265,12 @@ fn trailer_timeout_fires_without_read_timeout_when_qpack_blocked() {
         .expect("second accept timeout")
         .expect("second accept")
         .expect("second request");
-      ok_req
-        .send
-        .write_head(
-          ResponseHead {
-            status: 200,
-            field_li: Vec::new(),
-            content_length: Some(4),
-          },
-          false,
-        )
+      let (_, _, writer) = ok_req.into_part();
+      writer
+        .write_head(ResponseHead::new(200).header("content-length", "4"), false)
         .await
         .expect("write head");
-      ok_req
-        .send
-        .write_chunk(b"done", true)
-        .await
-        .expect("write body");
+      writer.write_chunk(b"done", true).await.expect("write body");
     };
     let ((), resp) = join(
       srv_task,

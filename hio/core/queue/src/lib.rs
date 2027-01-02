@@ -206,11 +206,13 @@ pub mod __test_fallback {
   }
 
   pub fn wake_one(atom: &AtomicU32) -> IoResult<()> {
-    fallback_impl::wake_one(atom)
+    fallback_impl::wake_bucket(atom);
+    Ok(())
   }
 
   pub fn wake_all(atom: &AtomicU32) -> IoResult<()> {
-    fallback_impl::wake_all(atom)
+    fallback_impl::wake_bucket(atom);
+    Ok(())
   }
 }
 

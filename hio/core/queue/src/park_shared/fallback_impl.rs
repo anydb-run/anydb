@@ -144,15 +144,3 @@ pub(crate) fn wake_bucket(atom: &AtomicU32) {
     }
   }
 }
-
-pub(crate) fn wake_one(atom: &AtomicU32) -> IoResult<()> {
-  // Unrelated addresses share a bucket, so a lone permit could wake a waiter
-  // that is not parked on `atom` and strand the target; wake the whole bucket
-  // and let peers recheck their own word and re-park.
-  wake_all(atom)
-}
-
-pub(crate) fn wake_all(atom: &AtomicU32) -> IoResult<()> {
-  wake_bucket(atom);
-  Ok(())
-}
