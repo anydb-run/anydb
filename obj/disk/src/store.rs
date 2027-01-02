@@ -49,11 +49,11 @@ mod publish;
 mod rotate;
 mod wal_acct;
 
-pub(crate) use self::publish::PublishFrameReq;
 use self::{
   compact::BgCompactState,
   pin::{BgReclaimState, bg_reclaim_high_water},
 };
+pub(crate) use self::{publish::PublishFrameReq, wal_acct::rec_acct_key};
 
 pub(crate) const SCRATCH_STEADY_CAP: usize = 64 * 1024;
 pub(crate) const SCRATCH_IDLE_DROP_NS: u64 = 60 * 1_000_000_000;

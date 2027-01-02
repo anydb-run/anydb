@@ -17,11 +17,11 @@ pub(crate) fn drive_fault_domain(endpoint: &str) -> &str {
   }
 }
 
-fn domain_slot_counts(domains: &[&str], slots: &[usize]) -> Vec<usize> {
+fn domain_slot_counts<D: AsRef<str>>(domains: &[D], slots: &[usize]) -> Vec<usize> {
   let mut slot_domain: HashMap<usize, &str> = HashMap::with_capacity(slots.len());
   for &slot in slots {
-    if let Some(&domain) = domains.get(slot) {
-      slot_domain.insert(slot, domain);
+    if let Some(domain) = domains.get(slot) {
+      slot_domain.insert(slot, domain.as_ref());
     }
   }
   let mut counts: HashMap<&str, usize> = HashMap::with_capacity(domains.len());
@@ -32,8 +32,8 @@ fn domain_slot_counts(domains: &[&str], slots: &[usize]) -> Vec<usize> {
 }
 
 /// Returns surviving confirmed shards after losing the `lose_domains` largest domains.
-pub(crate) fn worst_case_surviving_shards(
-  domains: &[&str],
+pub(crate) fn worst_case_surviving_shards<D: AsRef<str>>(
+  domains: &[D],
   confirmed_slots: &[usize],
   lose_domains: usize,
 ) -> usize {
@@ -47,8 +47,8 @@ pub(crate) fn worst_case_surviving_shards(
 }
 
 /// Returns how many largest domains can be lost while keeping `min_readable` shards.
-pub(crate) fn max_survivable_domain_losses(
-  domains: &[&str],
+pub(crate) fn max_survivable_domain_losses<D: AsRef<str>>(
+  domains: &[D],
   confirmed_slots: &[usize],
   min_readable: usize,
 ) -> u8 {
@@ -82,7 +82,7 @@ pub(crate) struct WriteDurabilityPlan {
   pub(crate) domain_li: Vec<Box<str>>,
 }
 
-fn balanced_subset_survives(domains: &[&str], n: usize, lose: usize, k: usize) -> bool {
+fn balanced_subset_survives<D: AsRef<str>>(domains: &[D], n: usize, lose: usize, k: usize) -> bool {
   let all_slots: Vec<usize> = (0..domains.len()).collect();
   let mut cap = domain_slot_counts(domains, &all_slots);
   cap.sort_unstable_by(|a, b| b.cmp(a));
@@ -108,9 +108,9 @@ fn balanced_subset_survives(domains: &[&str], n: usize, lose: usize, k: usize) -
 }
 
 /// Validates static placement and computes the minimum durable shard count for `budget`.
-pub(crate) fn plan_fault_domain_write(
+pub(crate) fn plan_fault_domain_write<D: AsRef<str>>(
   profile: EcProfile,
-  domains: &[&str],
+  domains: &[D],
   budget: u8,
   meta_fault_tolerance: Option<u8>,
 ) -> PoolResult<usize> {
@@ -162,9 +162,9 @@ pub(crate) fn plan_fault_domain_write(
 }
 
 /// Verifies that confirmed slots satisfy the configured budget and reports achieved margin.
-pub(crate) fn verify_confirmed_fault_domain_budget(
+pub(crate) fn verify_confirmed_fault_domain_budget<D: AsRef<str>>(
   profile: EcProfile,
-  domains: &[&str],
+  domains: &[D],
   confirmed_slots: &[usize],
   budget: u8,
   meta_fault_tolerance: Option<u8>,

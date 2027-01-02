@@ -218,9 +218,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
 
     // Prioritize healthy/returning/transient-suspect drives ordered by static read cost
     // ahead of corrupt-suspect and circuit-open fallback drives.
-    let mut primary_with_cost = Vec::with_capacity(total_slots);
-    let mut suspect_corrupt = Vec::new();
-    let mut circuit_open = Vec::new();
+    let mut ordered = Vec::with_capacity(total_slots);
     {
       let st = self.state.borrow();
       for (shard_idx, (ep, drive_opt)) in target.drive_li.iter().enumerate() {
@@ -236,23 +234,16 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           .read_cost_map
           .get(ep.as_ref())
           .map_or(ShardReadCost::Unknown.rank(), |c| c.rank());
-        match st.health_map.get(ep.as_ref()) {
-          Some(tracker) if tracker.health() == DriveHealth::CircuitOpen => {
-            circuit_open.push((cost_rank, cand));
-          }
-          Some(tracker) if tracker.is_corrupt_suspect() => {
-            suspect_corrupt.push((cost_rank, cand));
-          }
-          _ => primary_with_cost.push((cost_rank, cand)),
-        }
+        let tier = match st.health_map.get(ep.as_ref()) {
+          Some(tracker) if tracker.health() == DriveHealth::CircuitOpen => 2_u8,
+          Some(tracker) if tracker.is_corrupt_suspect() => 1_u8,
+          _ => 0_u8,
+        };
+        ordered.push((tier, cost_rank, cand));
       }
     }
-    primary_with_cost.sort_by_key(|(rank, cand)| (*rank, cand.shard_idx));
-    suspect_corrupt.sort_by_key(|(rank, cand)| (*rank, cand.shard_idx));
-    circuit_open.sort_by_key(|(rank, cand)| (*rank, cand.shard_idx));
-    let mut candidates: Vec<_> = primary_with_cost.into_iter().map(|(_, c)| c).collect();
-    candidates.extend(suspect_corrupt.into_iter().map(|(_, c)| c));
-    candidates.extend(circuit_open.into_iter().map(|(_, c)| c));
+    ordered.sort_by_key(|(tier, rank, cand)| (*tier, *rank, cand.shard_idx));
+    let candidates: Vec<_> = ordered.into_iter().map(|(_, _, c)| c).collect();
 
     let req = ShardReadReq {
       key,

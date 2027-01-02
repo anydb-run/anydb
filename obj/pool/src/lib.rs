@@ -25,7 +25,7 @@ pub use error::{PoolErr, PoolResult};
 pub use gc::{ExtentPinGuard, GcBoundedOutcome, GcPassBudget, GcPassStats};
 pub use heal_signal::{DEFAULT_REPAIR_MRF_CAP, DEFAULT_REPAIR_QUEUE_CAP};
 pub use health::{DriveHealth, DriveRecoveryClass, HealthCfg, ShardReadCost};
-pub use io::PutEcOpts;
+pub use io::{LocalShardPool, PutEcOpts, ShardSlab};
 pub use ops::ListPageStep;
 pub use pack::{
   DEFAULT_PACK_TARGET_BYTES, MAX_PACK_TARGET_BYTES, MAX_PACKED_ITEM_BYTES, MIN_PACKED_ITEM_BYTES,

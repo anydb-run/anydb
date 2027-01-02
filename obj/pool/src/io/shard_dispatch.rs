@@ -1,4 +1,4 @@
-//! Quorum shard dispatch and tail-handoff coordination for slab and owned shard buffers.
+//! Quorum shard dispatch and tail-handoff coordination for slab shard buffers.
 
 use core::cell::Cell;
 use std::rc::Rc;
@@ -8,7 +8,6 @@ use anydb_spi_obj::{ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond};
 use super::{
   pipeline::{LocalShardPool, ShardSlab},
   tail::{TailHandoffReq, settle_write_quorum_outcome},
-  write::ShardDispatchBatch,
 };
 use crate::{
   catalog::make_chunk_shard_key,
@@ -20,15 +19,6 @@ use crate::{
 };
 
 impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B, M> {
-  pub(super) async fn put_shard(
-    drive: B,
-    key: ObjKey,
-    bytes: Vec<u8>,
-    cond: PutCond,
-  ) -> ObjResult<ObjMeta> {
-    drive.put(&key, &bytes, cond).await
-  }
-
   async fn put_shard_slab(
     drive: B,
     key: ObjKey,
@@ -52,7 +42,6 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
   ) -> Result<(bool, u8, bool), (PoolErr, bool)> {
     let attempted_all = put_jobs.len() == prep.drive_li.len();
     let profile = prep.target.codec.profile();
-    let domains: Vec<&str> = prep.durability.domain_li.iter().map(Box::as_ref).collect();
     let durability = &prep.durability;
     let tail_window = self.adaptive_write_tail_window(&prep.drive_li);
     let saw_cancelled = Rc::new(Cell::new(false));
@@ -74,7 +63,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
       |slots| {
         verify_confirmed_fault_domain_budget(
           profile,
-          &domains,
+          &durability.domain_li,
           slots,
           durability.fault_budget,
           durability.meta_fault_tolerance,
@@ -152,42 +141,6 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
       ));
     }
     drop(slab);
-    self.dispatch_shard_jobs(key, prep, put_jobs).await
-  }
-
-  pub(super) async fn dispatch_shard_bufs<Fut: Future<Output = ObjResult<ObjMeta>> + 'static>(
-    &self,
-    key: &ObjKey,
-    prep: &PreparedCasWrite<B>,
-    batch: ShardDispatchBatch,
-    put: fn(B, ObjKey, Vec<u8>, PutCond) -> Fut,
-  ) -> Result<(bool, u8, bool), (PoolErr, bool)> {
-    let ShardDispatchBatch {
-      chunk_idx,
-      shard_li,
-      shard_cond,
-    } = batch;
-    let mut put_jobs = Vec::with_capacity(prep.drive_li.len());
-    for (shard_idx, ((ep, drive_opt), shard_buf)) in prep.drive_li.iter().zip(shard_li).enumerate()
-    {
-      let Some(drive) = drive_opt.as_ref() else {
-        continue;
-      };
-      let shard_key = make_chunk_shard_key(
-        prep.target.pool_id,
-        prep.target.set_id,
-        prep.new_ver,
-        chunk_idx,
-        key,
-        shard_idx,
-      )
-      .map_err(|err| (err, false))?;
-      put_jobs.push((
-        shard_idx,
-        ep.as_ref(),
-        put(drive.clone(), shard_key, shard_buf, shard_cond.clone()),
-      ));
-    }
     self.dispatch_shard_jobs(key, prep, put_jobs).await
   }
 }

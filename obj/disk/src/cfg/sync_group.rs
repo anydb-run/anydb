@@ -19,7 +19,7 @@ use super::{
 use crate::{
   catalog::{CommitOp, CommitRecord, DeltaOp, encode_wal_frame},
   catalog_sync::{WalAppendGuard, apply_wal_record_with_prev},
-  store::{AUTO_CHECKPOINT_OVERLAY_ENTRIES, AUTO_CHECKPOINT_WAL_BYTES, DiskObjStore},
+  store::{AUTO_CHECKPOINT_OVERLAY_ENTRIES, AUTO_CHECKPOINT_WAL_BYTES, DiskObjStore, rec_acct_key},
 };
 
 enum BatchReqKind {
@@ -549,7 +549,7 @@ impl<V: VolStore> DiskObjStore<V> {
       self.reset_staged_locked();
       return Ok(());
     }
-    let (has_vol_writes, base_wal_len, wal_buf, wal_len, commit_lsn, active_seg_off) = {
+    let (has_vol_writes, base_wal_len, wal_buf, wal_len, commit_lsn, active_seg_off, records) = {
       let mut staged = self.sync_group.staged.borrow_mut();
       (
         staged.has_vol_writes,
@@ -558,24 +558,12 @@ impl<V: VolStore> DiskObjStore<V> {
         staged.wal_len,
         staged.next_lsn,
         staged.active_seg_off,
+        take(&mut staged.records),
       )
     };
-    let prev_lsm_map = {
-      let key_li: Vec<String> = {
-        let staged = self.sync_group.staged.borrow();
-        staged
-          .records
-          .iter()
-          .filter_map(|(rec, _)| match &rec.op {
-            CommitOp::Publish { key, .. } | CommitOp::Tombstone { key, .. } => Some(key.clone()),
-            _ => None,
-          })
-          .collect()
-      };
-      self
-        .prefetch_prev_lsm_entries(key_li.iter().map(String::as_str))
-        .await?
-    };
+    let prev_lsm_map = self
+      .prefetch_prev_lsm_entries(records.iter().filter_map(|(rec, _)| rec_acct_key(rec)))
+      .await?;
     let policy = self.cfg.sync_policy;
     let start_ns = try_now_ns().ok();
     let abort_note = CommitAbortNote::arm(&self.sync_group.wal_commit_aborted);
@@ -633,10 +621,6 @@ impl<V: VolStore> DiskObjStore<V> {
     }
     commit_guard.disarm();
     abort_note.disarm();
-    let records = {
-      let mut staged = self.sync_group.staged.borrow_mut();
-      take(&mut staged.records)
-    };
     let mut apply_res: ObjResult<()> = Ok(());
     let mut applied_any = false;
     let mut need_cp = false;

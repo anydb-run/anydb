@@ -436,7 +436,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     // Refresh only for overlapping local operations, before the first CAS is sent.
     let base = if reused {
       let checked = self
-        .load_latest_entry_with_meta_ver(key)
+        .load_latest_entry_with_meta_ver_by_ekey(&ekey)
         .await
         .and_then(|current| CatalogBase::new(current, input.cond.match_cond))
         .and_then(|base| {
@@ -455,7 +455,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
             err,
             PoolErr::VersionConflict { .. } | PoolErr::Obj(ObjErr::AlreadyExists)
           ) && let Some(fence) = input.cond.fence.as_ref()
-            && let Err(fence_err) = self.verify_fence_precheck(key, fence).await
+            && let Err(fence_err) = self.verify_fence_precheck_ekey(&ekey, fence).await
           {
             err = fence_err;
           }
@@ -531,7 +531,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       // Never retry publication of the same version against another catalog state.
       let conflict = matches!(err, ObjErr::AlreadyExists | ObjErr::VersionConflict { .. });
       let definite_reject = matches!(err, ObjErr::StaleEpoch { .. });
-      let latest = match self.load_latest_entry(key).await {
+      let latest = match self.load_latest_entry_by_ekey(&ekey).await {
         Ok(Some(current)) => current,
         Ok(None) => {
           if let Some(ref handoff) = old_handoff {

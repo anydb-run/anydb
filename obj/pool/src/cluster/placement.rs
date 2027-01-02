@@ -87,6 +87,9 @@ impl<B, M> ClusterState<B, M> {
     if set_cnt == 0 {
       return None;
     }
+    if set_cnt == 1 {
+      return Some((0, self.pool_li[pool_idx].set_li[0].set_id));
+    }
     let mut scores = Vec::with_capacity(set_cnt);
     let mut total_score = 0_i128;
     for set_idx in 0..set_cnt {

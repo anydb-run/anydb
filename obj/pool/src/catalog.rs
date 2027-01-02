@@ -64,15 +64,32 @@ fn encode_raw_frame(magic: [u8; 4], version: u16, incompat_flags: u16, payload: 
   out
 }
 
-fn read_u32_le(raw: &[u8], off: usize, fallback: u32) -> u32 {
-  let Some(slice) = raw.get(off..off + 4) else {
-    return fallback;
-  };
-  let mut out = fallback;
-  if let Ok(bytes) = <[u8; 4]>::try_from(slice) {
-    out = u32::from_le_bytes(bytes);
+fn frame_crc_u32_le(raw: &[u8], off: usize, fallback: u32) -> u32 {
+  raw
+    .get(off..off + 4)
+    .and_then(|s| <[u8; 4]>::try_from(s).ok())
+    .map_or(fallback, u32::from_le_bytes)
+}
+
+fn decode_raw_frame(
+  raw: &[u8],
+  magic: [u8; 4],
+  expected_ver: u16,
+  max_bytes: usize,
+) -> PoolResult<&[u8]> {
+  let frame = decode_frame(raw, Some(magic), 0, max_bytes).map_err(|_| {
+    PoolErr::Obj(ObjErr::Corrupt {
+      expected: u32::from(expected_ver),
+      actual: 0,
+    })
+  })?;
+  if frame.hdr.format_ver != expected_ver {
+    return Err(PoolErr::Obj(ObjErr::Corrupt {
+      expected: u32::from(expected_ver),
+      actual: u32::from(frame.hdr.format_ver),
+    }));
   }
-  out
+  Ok(frame.payload)
 }
 
 pub(crate) fn encode_cluster_id(id: [u8; 16]) -> Vec<u8> {
@@ -80,22 +97,11 @@ pub(crate) fn encode_cluster_id(id: [u8; 16]) -> Vec<u8> {
 }
 
 pub(crate) fn decode_cluster_id(raw: &[u8]) -> PoolResult<[u8; 16]> {
-  let frame = decode_frame(raw, Some(CLUSTER_ID_MAGIC), 0, 64).map_err(|_| {
-    PoolErr::Obj(ObjErr::Corrupt {
-      expected: u32::from(CLUSTER_ID_VERSION),
-      actual: 0,
-    })
-  })?;
-  if frame.hdr.format_ver != CLUSTER_ID_VERSION {
-    return Err(PoolErr::Obj(ObjErr::Corrupt {
-      expected: u32::from(CLUSTER_ID_VERSION),
-      actual: u32::from(frame.hdr.format_ver),
-    }));
-  }
-  let id: [u8; 16] = frame.payload.try_into().map_err(|_| {
+  let payload = decode_raw_frame(raw, CLUSTER_ID_MAGIC, CLUSTER_ID_VERSION, 64)?;
+  let id: [u8; 16] = payload.try_into().map_err(|_| {
     PoolErr::Obj(ObjErr::Corrupt {
       expected: 16,
-      actual: frame.payload.len().min(u32::MAX as usize) as u32,
+      actual: payload.len().min(u32::MAX as usize) as u32,
     })
   })?;
   if id == [0; 16] {
@@ -439,12 +445,12 @@ impl PersistedTopo {
           format!("unsupported pool topo incompat_flags={flags:#x}").into(),
         )),
         anyframe::Error::PayloadChecksumMismatch => {
-          let expected = read_u32_le(raw, 16, u32::from(TOPO_VERSION));
+          let expected = frame_crc_u32_le(raw, 16, u32::from(TOPO_VERSION));
           let actual = raw.get(24..).map_or(0, crc32c);
           PoolErr::Obj(ObjErr::Corrupt { expected, actual })
         }
         anyframe::Error::HeaderChecksumMismatch => {
-          let expected = read_u32_le(raw, 20, u32::from(TOPO_VERSION));
+          let expected = frame_crc_u32_le(raw, 20, u32::from(TOPO_VERSION));
           let actual = raw.get(..20).map_or(0, crc32c);
           PoolErr::Obj(ObjErr::Corrupt { expected, actual })
         }
@@ -551,19 +557,8 @@ impl PersistedAuxStats {
   }
 
   pub(crate) fn decode(raw: &[u8]) -> PoolResult<Self> {
-    let frame = decode_frame(raw, Some(STATS_MAGIC), 0, CATALOG_MAX_FRAME_BYTES).map_err(|_| {
-      PoolErr::Obj(ObjErr::Corrupt {
-        expected: u32::from(STATS_VERSION),
-        actual: 0,
-      })
-    })?;
-    if frame.hdr.format_ver != STATS_VERSION {
-      return Err(PoolErr::Obj(ObjErr::Corrupt {
-        expected: u32::from(STATS_VERSION),
-        actual: u32::from(frame.hdr.format_ver),
-      }));
-    }
-    icode::decode_exact(frame.payload).map_err(|_| {
+    let payload = decode_raw_frame(raw, STATS_MAGIC, STATS_VERSION, CATALOG_MAX_FRAME_BYTES)?;
+    icode::decode_exact(payload).map_err(|_| {
       PoolErr::Obj(ObjErr::Corrupt {
         expected: 1,
         actual: 0,
@@ -645,20 +640,8 @@ impl PersistedGcHandoff {
   }
 
   pub(crate) fn decode(raw: &[u8]) -> PoolResult<Self> {
-    let frame =
-      decode_frame(raw, Some(HANDOFF_MAGIC), 0, CATALOG_MAX_FRAME_BYTES).map_err(|_| {
-        PoolErr::Obj(ObjErr::Corrupt {
-          expected: u32::from(HANDOFF_VERSION),
-          actual: 0,
-        })
-      })?;
-    if frame.hdr.format_ver != HANDOFF_VERSION {
-      return Err(PoolErr::Obj(ObjErr::Corrupt {
-        expected: u32::from(HANDOFF_VERSION),
-        actual: u32::from(frame.hdr.format_ver),
-      }));
-    }
-    icode::decode_exact(frame.payload).map_err(|_| {
+    let payload = decode_raw_frame(raw, HANDOFF_MAGIC, HANDOFF_VERSION, CATALOG_MAX_FRAME_BYTES)?;
+    icode::decode_exact(payload).map_err(|_| {
       PoolErr::Obj(ObjErr::Corrupt {
         expected: u32::from(HANDOFF_VERSION),
         actual: 0,

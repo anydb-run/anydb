@@ -41,7 +41,6 @@ use crate::{
 };
 
 pub(crate) type DriveSnapshot<B> = Vec<(Box<str>, Option<B>)>;
-type RawDriveRow<B> = (Box<str>, bool, B);
 
 pub(crate) struct ActivePool<B> {
   pub(crate) pool_id: PoolId,
@@ -440,6 +439,75 @@ impl<B, M> PoolCluster<B, M> {
     snapshot_topology_from(&st, cluster_gen)
   }
 
+  fn snapshot_drives_inner(
+    &self,
+    pool_idx: usize,
+    set_idx: usize,
+    now: Instant,
+    min_needed: usize,
+    collect_fallback: bool,
+  ) -> (DriveSnapshot<B>, DriveSnapshot<B>)
+  where
+    B: Clone,
+  {
+    let mut st = self.state.borrow_mut();
+    let ClusterState {
+      cfg,
+      pool_li,
+      health_map,
+      ..
+    } = &mut *st;
+    let hcfg = cfg.health;
+    let drive_li = &pool_li[pool_idx].set_li[set_idx].drive_li;
+    let mut online_cnt = 0_usize;
+    let mut active_cnt = 0_usize;
+    let mut active = Vec::with_capacity(drive_li.len());
+    let mut fallback = if collect_fallback {
+      Vec::with_capacity(drive_li.len())
+    } else {
+      Vec::new()
+    };
+    let mut skipped_idx = Vec::new();
+    for (idx, drv) in drive_li.iter().enumerate() {
+      if !drv.online {
+        active.push((drv.endpoint.clone(), None));
+        if collect_fallback {
+          fallback.push((drv.endpoint.clone(), None));
+        }
+        continue;
+      }
+      online_cnt += 1;
+      let skip = health_map
+        .entry(drv.endpoint.clone())
+        .or_default()
+        .should_skip(now, &hcfg);
+      if skip {
+        skipped_idx.push(idx);
+        active.push((drv.endpoint.clone(), None));
+        if collect_fallback {
+          fallback.push((drv.endpoint.clone(), Some(drv.store.clone())));
+        }
+      } else {
+        active_cnt += 1;
+        active.push((drv.endpoint.clone(), Some(drv.store.clone())));
+        if collect_fallback {
+          fallback.push((drv.endpoint.clone(), None));
+        }
+      }
+    }
+    // Include skipped online CircuitOpen drives immediately when active drives fall below `k`.
+    if active_cnt < min_needed && online_cnt >= min_needed {
+      for idx in skipped_idx {
+        active[idx].1 = if collect_fallback {
+          fallback[idx].1.take()
+        } else {
+          Some(drive_li[idx].store.clone())
+        };
+      }
+    }
+    (active, fallback)
+  }
+
   pub(crate) fn snapshot_drives_for_read(
     &self,
     pool_idx: usize,
@@ -450,47 +518,7 @@ impl<B, M> PoolCluster<B, M> {
   where
     B: Clone,
   {
-    let mut st = self.state.borrow_mut();
-    let hcfg = st.cfg.health;
-    let drives: Vec<RawDriveRow<B>> = st.pool_li[pool_idx].set_li[set_idx]
-      .drive_li
-      .iter()
-      .map(|d| (d.endpoint.clone(), d.online, d.store.clone()))
-      .collect();
-    let mut online_cnt = 0_usize;
-    let mut active_cnt = 0_usize;
-    let mut active = Vec::with_capacity(drives.len());
-    let mut fallback = Vec::with_capacity(drives.len());
-    let mut skipped_idx = Vec::new();
-    for (idx, (ep, online, store)) in drives.iter().enumerate() {
-      if !*online {
-        active.push((ep.clone(), None));
-        fallback.push((ep.clone(), None));
-        continue;
-      }
-      online_cnt += 1;
-      let skip = st
-        .health_map
-        .entry(ep.clone())
-        .or_default()
-        .should_skip(now, &hcfg);
-      if skip {
-        skipped_idx.push(idx);
-        active.push((ep.clone(), None));
-        fallback.push((ep.clone(), Some(store.clone())));
-      } else {
-        active_cnt += 1;
-        active.push((ep.clone(), Some(store.clone())));
-        fallback.push((ep.clone(), None));
-      }
-    }
-    // Include skipped online CircuitOpen drives immediately when active drives fall below `k`.
-    if active_cnt < min_needed && online_cnt >= min_needed {
-      for idx in skipped_idx {
-        active[idx].1 = fallback[idx].1.take();
-      }
-    }
-    (active, fallback)
+    self.snapshot_drives_inner(pool_idx, set_idx, now, min_needed, true)
   }
 
   pub(crate) fn snapshot_drives_for_write(
@@ -504,7 +532,7 @@ impl<B, M> PoolCluster<B, M> {
     B: Clone,
   {
     self
-      .snapshot_drives_for_read(pool_idx, set_idx, now, min_needed)
+      .snapshot_drives_inner(pool_idx, set_idx, now, min_needed, false)
       .0
   }
 }

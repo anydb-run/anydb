@@ -9,8 +9,7 @@ use anydb_spi_obj::{
 use crc32c_simd::Crc32cHasher;
 
 use super::{
-  CasCommitInput, ChunkWriteReq, PreparedCasWrite, codec::unary_pack_chunk_limit,
-  write::ShardDispatchBatch,
+  CasCommitInput, ChunkWriteReq, PreparedCasWrite, ShardSlab, codec::unary_pack_chunk_limit,
 };
 use crate::{
   cluster::PoolCluster,
@@ -165,7 +164,7 @@ impl<'a, B: ObjStore + Clone + 'static> UnaryPackChunkWriter<'a, B> {
     });
     guard.record_chunk(self.attempted);
     let res = cluster
-      .write_chunk_shards_margin_pool(
+      .write_chunk_shards(
         self.key,
         &self.prep,
         ChunkWriteReq {
@@ -174,7 +173,6 @@ impl<'a, B: ObjStore + Clone + 'static> UnaryPackChunkWriter<'a, B> {
           cond: &self.cond,
           precomputed_crc32c: None,
         },
-        PoolCluster::<B, M>::put_shard,
       )
       .await;
     self.chunk_buf.clear();
@@ -306,17 +304,9 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
       self.new_unpublished_guard(key, prep.target.pool_id, prep.target.set_id, prep.new_ver);
     gc_guard.attach_tail_cancel(Rc::clone(&prep.tail_cancel));
     gc_guard.record_chunk(1);
+    let slab = ShardSlab::from_split(pack.shard_li);
     let (all_written, _margin, abandoned_inflight) = match self
-      .dispatch_shard_bufs(
-        key,
-        &prep,
-        ShardDispatchBatch {
-          chunk_idx: 0,
-          shard_li: pack.shard_li,
-          shard_cond,
-        },
-        Self::put_shard,
-      )
+      .dispatch_shard_slab(key, &prep, 0, slab, shard_cond)
       .await
     {
       Ok(res) => res,

@@ -20,8 +20,9 @@ use hio_sync::KeySlotGuard;
 pub(crate) use pack_stream::COMPACT_UNARY_INLINE_CAP;
 pub(crate) use pack_unary::{PreencodedPackCommit, ShardSliceEncoder, UnaryPackChunkWriter};
 pub(crate) use pipeline::{
-  ChunkSlot, LocalShardPool, WRITE_PIPELINE_WINDOW, drain_chunk_window, pull_while_driving,
+  ChunkSlot, WRITE_PIPELINE_WINDOW, drain_chunk_window, pull_while_driving,
 };
+pub use pipeline::{LocalShardPool, ShardSlab};
 
 use crate::{
   cluster::{DriveSnapshot, WriteTarget},

@@ -65,7 +65,6 @@ pub(super) fn settle_write_quorum_outcome<Fut>(
   attempted_all: bool,
   saw_cancelled: bool,
 ) -> Result<SettledWriteQuorum<Fut>, (PoolErr, bool)> {
-  let domains: Vec<&str> = durability.domain_li.iter().map(Box::as_ref).collect();
   match outcome {
     WriteQuorumOutcome::Confirmed {
       confirmed_slots,
@@ -75,7 +74,7 @@ pub(super) fn settle_write_quorum_outcome<Fut>(
       let sync_abandoned = saw_cancelled;
       let margin = verify_confirmed_fault_domain_budget(
         profile,
-        &domains,
+        &durability.domain_li,
         &confirmed_slots,
         durability.fault_budget,
         durability.meta_fault_tolerance,

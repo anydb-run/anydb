@@ -124,24 +124,17 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     };
     let ekey = obj_entry_key(key)?;
     loop {
-      let Some((existing, meta_ver)) = self.load_latest_entry_with_meta_ver(key).await? else {
-        if cond.fence.is_some() {
-          let _ = meta
-            .delete(
-              &ekey,
-              DeleteCond {
-                fence: cond.fence.clone(),
-                match_cond: DeleteMatch::IfVersion(0),
-              },
-            )
-            .await?;
+      let Some((existing, meta_ver)) = self.load_latest_entry_with_meta_ver_by_ekey(&ekey).await?
+      else {
+        if let Some(fence) = cond.fence.as_ref() {
+          self.verify_fence_precheck_ekey(&ekey, fence).await?;
         }
         return Ok(false);
       };
       if existing.kind == EntryKind::Tombstone {
         let key_slot = key_locks.slot(Rc::<str>::from(key.as_str()));
         let key_guard = key_slot.lock().await;
-        if let Some((cur, cur_ver)) = self.load_latest_entry_with_meta_ver(key).await? {
+        if let Some((cur, cur_ver)) = self.load_latest_entry_with_meta_ver_by_ekey(&ekey).await? {
           if cur.kind != EntryKind::Tombstone {
             drop(key_guard);
             drop(key_slot);
@@ -158,27 +151,11 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
                 },
               )
               .await?;
-          } else if cond.fence.is_some() {
-            let _ = meta
-              .delete(
-                &ekey,
-                DeleteCond {
-                  fence: cond.fence.clone(),
-                  match_cond: DeleteMatch::IfVersion(0),
-                },
-              )
-              .await?;
+          } else if let Some(fence) = cond.fence.as_ref() {
+            self.verify_fence_precheck_ekey(&ekey, fence).await?;
           }
-        } else if cond.fence.is_some() {
-          let _ = meta
-            .delete(
-              &ekey,
-              DeleteCond {
-                fence: cond.fence.clone(),
-                match_cond: DeleteMatch::IfVersion(0),
-              },
-            )
-            .await?;
+        } else if let Some(fence) = cond.fence.as_ref() {
+          self.verify_fence_precheck_ekey(&ekey, fence).await?;
         }
         drop(key_guard);
         return Ok(false);
@@ -186,16 +163,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       if let DeleteMatch::IfVersion(want_ver) = cond.match_cond
         && existing.loc.version != want_ver
       {
-        if cond.fence.is_some() {
-          let _ = meta
-            .delete(
-              &ekey,
-              DeleteCond {
-                fence: cond.fence.clone(),
-                match_cond: DeleteMatch::IfVersion(0),
-              },
-            )
-            .await?;
+        if let Some(fence) = cond.fence.as_ref() {
+          self.verify_fence_precheck_ekey(&ekey, fence).await?;
         }
         return Err(PoolErr::VersionConflict {
           expected: want_ver,
@@ -282,7 +251,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         Err(ObjErr::VersionConflict { actual, .. }) => {
           let latest = if handoff.is_some() || matches!(cond.match_cond, DeleteMatch::IfVersion(_))
           {
-            self.load_latest_entry(key).await?
+            self.load_latest_entry_by_ekey(&ekey).await?
           } else {
             None
           };
@@ -310,7 +279,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         Err(err) => {
           if let Some(ref pending) = handoff
             && matches!(
-              self.load_latest_entry(key).await,
+              self.load_latest_entry_by_ekey(&ekey).await,
               Ok(Some(e)) if e.kind == EntryKind::Live && e.loc.version == pending.version
             )
           {
@@ -569,15 +538,10 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> ObjStore for 
     if entry.kind != EntryKind::Live {
       return Err(ObjErr::NotFound);
     }
-    let target = match self.build_read_target(entry.clone()) {
-      Ok(target) => target,
-      Err(PoolErr::UnknownPool(pool_id)) => match self.sync_persisted_topo_if_configured().await {
-        Ok(Some(_)) => self.build_read_target(entry).map_err(ObjErr::from)?,
-        Ok(None) => return Err(ObjErr::from(PoolErr::UnknownPool(pool_id))),
-        Err(err) => return Err(ObjErr::from(err)),
-      },
-      Err(err) => return Err(ObjErr::from(err)),
-    };
+    let target = self
+      .resolve_entry_to_read_target(entry)
+      .await
+      .map_err(ObjErr::from)?;
     Box::pin(self.range_read_pinned(session.key(), &target, range))
       .await
       .map_err(ObjErr::from)

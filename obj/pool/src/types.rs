@@ -85,6 +85,52 @@ pub struct LrcLayoutHint {
   pub stripe_align_byte: u32,
 }
 
+impl LrcLayoutHint {
+  /// Builds an [`LrcLayoutHint`] anchored to `profile` with `local_group_cnt` local parity groups.
+  #[inline]
+  #[must_use]
+  pub const fn from_profile(profile: EcProfile, local_group_cnt: u8, local_parity_cnt: u8) -> Self {
+    Self {
+      data_cnt: profile.data_cnt,
+      local_group_cnt,
+      local_parity_cnt: if local_group_cnt == 0 {
+        0
+      } else {
+        local_parity_cnt
+      },
+      global_parity_cnt: profile.parity_cnt,
+      stripe_align_byte: adaptive_lrc_stripe_align(profile, local_group_cnt),
+    }
+  }
+
+  /// Validates group divisibility, parity bounds, width ceiling (`<= 255`), and stripe alignment.
+  #[inline]
+  #[must_use]
+  pub const fn is_valid(&self) -> bool {
+    if self.data_cnt == 0 || self.stripe_align_byte < 64 {
+      return false;
+    }
+    let data_u32 = self.data_cnt as u32;
+    if !self.stripe_align_byte.is_multiple_of(data_u32) {
+      return false;
+    }
+    if self.local_group_cnt == 0 {
+      return self.local_parity_cnt == 0
+        && (self.data_cnt as u16) + (self.global_parity_cnt as u16) <= HARD_MAX_EC_WIDTH;
+    }
+    if self.local_parity_cnt == 0 || !self.data_cnt.is_multiple_of(self.local_group_cnt) {
+      return false;
+    }
+    let local_total = (self.local_group_cnt as u16) * (self.local_parity_cnt as u16);
+    let total = (self.data_cnt as u16) + local_total + (self.global_parity_cnt as u16);
+    if total > HARD_MAX_EC_WIDTH {
+      return false;
+    }
+    let lrc_unit = (self.local_group_cnt as u32) * 16;
+    self.stripe_align_byte.is_multiple_of(lrc_unit)
+  }
+}
+
 const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
   while b != 0 {
     let r = a % b;
@@ -94,23 +140,26 @@ const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
   a
 }
 
-const fn lcm_u32(a: u32, b: u32) -> u32 {
+const fn lcm_u32_checked(a: u32, b: u32) -> Option<u32> {
   if a == 0 || b == 0 {
-    return 0;
+    return None;
   }
-  (a / gcd_u32(a, b)).saturating_mul(b)
+  (a / gcd_u32(a, b)).checked_mul(b)
 }
 
 /// Computes the adaptive stripe alignment unit reserving divisibility for future LRC groups.
 #[inline]
 #[must_use]
-pub fn adaptive_lrc_stripe_align(profile: EcProfile, local_group_cnt: u8) -> u32 {
+pub const fn adaptive_lrc_stripe_align(profile: EcProfile, local_group_cnt: u8) -> u32 {
   let base = profile.stripe_byte;
   if local_group_cnt <= 1 {
     return base;
   }
-  let align = lcm_u32(base, u32::from(local_group_cnt).saturating_mul(16));
-  if align == 0 { base } else { align }
+  let group_align = (local_group_cnt as u32) * 16;
+  match lcm_u32_checked(base, group_align) {
+    Some(align) => align,
+    None => base,
+  }
 }
 
 /// Computes an effective chunk limit dynamically aligned to an integer multiple of `profile.stripe_byte`.
@@ -280,9 +329,9 @@ impl PoolCodec {
     }
   }
 
-  pub(crate) fn write_quorum(
+  pub(crate) fn write_quorum<D: AsRef<str>>(
     &self,
-    domains: &[&str],
+    domains: &[D],
     budget: u8,
     meta_fault_tolerance: Option<u8>,
   ) -> PoolResult<usize> {

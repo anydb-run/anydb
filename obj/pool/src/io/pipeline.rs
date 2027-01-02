@@ -18,18 +18,21 @@ pub(crate) const WRITE_PIPELINE_WINDOW: usize = 4;
 const MAX_LOCAL_SHARD_POOL_CAP: usize = 64;
 
 /// Single-core `!Send` lock-free buffer pool reusing shard and chunk buffers across writes.
-#[derive(Clone, Default)]
-pub(crate) struct LocalShardPool {
+#[derive(Debug, Clone, Default)]
+pub struct LocalShardPool {
   free: Rc<RefCell<Vec<Vec<u8>>>>,
 }
 
 /// Contiguous single-allocation shard slab partitioned across `shard_cnt` equal shards.
 #[derive(Debug, Clone)]
-pub(crate) enum ShardSlab {
+pub enum ShardSlab {
   /// Single contiguous allocation backed by [`LocalShardPool`].
   Contiguous {
+    /// Backing contiguous buffer holding `shard_cnt` consecutive slices of `shard_len` bytes.
     buf: Vec<u8>,
+    /// Fixed byte length of each shard slice inside `buf`.
     shard_len: usize,
+    /// Number of logical shards packed in `buf`.
     shard_cnt: usize,
   },
   /// Non-contiguous shards produced by external multi-vec EC codecs.
@@ -37,8 +40,10 @@ pub(crate) enum ShardSlab {
 }
 
 impl ShardSlab {
+  /// Wraps a single contiguous buffer partitioned into `shard_cnt` equal `shard_len` slices.
   #[inline]
-  pub(crate) fn from_contiguous(buf: Vec<u8>, shard_cnt: usize, shard_len: usize) -> Self {
+  #[must_use]
+  pub fn from_contiguous(buf: Vec<u8>, shard_cnt: usize, shard_len: usize) -> Self {
     Self::Contiguous {
       buf,
       shard_len,
@@ -46,13 +51,34 @@ impl ShardSlab {
     }
   }
 
+  /// Wraps per-shard vectors produced by external multi-vec EC codecs.
   #[inline]
-  pub(crate) fn from_split(shards: Vec<Vec<u8>>) -> Self {
+  #[must_use]
+  pub fn from_split(shards: Vec<Vec<u8>>) -> Self {
     Self::Split(shards)
   }
 
+  /// Returns `true` when backed by a single contiguous allocation.
   #[inline]
-  pub(crate) fn shard(&self, idx: usize) -> &[u8] {
+  #[must_use]
+  pub fn is_contiguous(&self) -> bool {
+    matches!(self, Self::Contiguous { .. })
+  }
+
+  /// Returns the number of shard slots represented by this slab.
+  #[inline]
+  #[must_use]
+  pub fn shard_cnt(&self) -> usize {
+    match self {
+      Self::Contiguous { shard_cnt, .. } => *shard_cnt,
+      Self::Split(shards) => shards.len(),
+    }
+  }
+
+  /// Returns the byte slice for shard `idx`, or `&[]` when out of bounds.
+  #[inline]
+  #[must_use]
+  pub fn shard(&self, idx: usize) -> &[u8] {
     match self {
       Self::Contiguous {
         buf,
@@ -62,16 +88,22 @@ impl ShardSlab {
         if idx >= *shard_cnt {
           return &[];
         }
-        let start = idx.saturating_mul(*shard_len);
+        let Some(start) = idx.checked_mul(*shard_len) else {
+          return &[];
+        };
+        if start >= buf.len() {
+          return &[];
+        }
         let end = start.saturating_add(*shard_len).min(buf.len());
-        &buf[start..end]
+        buf.get(start..end).unwrap_or(&[])
       }
       Self::Split(shards) => shards.get(idx).map_or(&[], Vec::as_slice),
     }
   }
 
+  /// Returns all underlying shard buffers to `pool` for lock-free reuse.
   #[inline]
-  pub(crate) fn recycle_into(self, pool: &LocalShardPool) {
+  pub fn recycle_into(self, pool: &LocalShardPool) {
     match self {
       Self::Contiguous { buf, .. } => pool.release(buf),
       Self::Split(shards) => {
@@ -84,21 +116,30 @@ impl ShardSlab {
 }
 
 impl LocalShardPool {
+  /// Acquires a cleared buffer with capacity at least `min_cap`, preferring an existing
+  /// sufficiently sized buffer in the free list before falling back to growth.
   #[inline]
-  pub(crate) fn acquire(&self, min_cap: usize) -> Vec<u8> {
+  #[must_use]
+  pub fn acquire(&self, min_cap: usize) -> Vec<u8> {
     let mut free = self.free.borrow_mut();
-    if let Some(mut buf) = free.pop() {
+    let idx = free
+      .iter()
+      .rposition(|buf| buf.capacity() >= min_cap)
+      .or_else(|| free.len().checked_sub(1));
+    if let Some(pos) = idx {
+      let mut buf = free.swap_remove(pos);
       buf.clear();
       if buf.capacity() < min_cap {
-        buf.reserve(min_cap - buf.len());
+        buf.reserve(min_cap);
       }
       return buf;
     }
     Vec::with_capacity(min_cap)
   }
 
+  /// Returns `buf` to the bounded single-core free list for reuse.
   #[inline]
-  pub(crate) fn release(&self, mut buf: Vec<u8>) {
+  pub fn release(&self, mut buf: Vec<u8>) {
     if buf.capacity() == 0 {
       return;
     }
@@ -107,6 +148,13 @@ impl LocalShardPool {
       buf.clear();
       free.push(buf);
     }
+  }
+
+  /// Number of buffers currently cached in the free list.
+  #[inline]
+  #[must_use]
+  pub fn free_cnt(&self) -> usize {
+    self.free.borrow().len()
   }
 }
 

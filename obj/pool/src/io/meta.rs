@@ -15,21 +15,28 @@ use crate::{
     resolve_hedge_delay_from_p95, resolve_range_p95_hedge, resolve_write_tail_from_p95,
   },
   io::ReadTarget,
-  types::{ChunkMeta, PoolState},
+  types::{ChunkMeta, ObjLocator, PoolCodec, PoolState},
 };
 
 impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
-  pub(crate) async fn load_latest_entry(
+  pub(crate) async fn load_latest_entry_by_ekey(
     &self,
-    key: &ObjKey,
+    ekey: &ObjKey,
   ) -> PoolResult<Option<PersistedObjEntry>> {
     let meta = self.state.borrow().meta_store.clone();
-    let ekey = obj_entry_key(key)?;
-    match meta.get(&ekey).await {
+    match meta.get(ekey).await {
       Ok(obj) => Ok(Some(PersistedObjEntry::decode(&obj.data)?)),
       Err(ObjErr::NotFound) => Ok(None),
       Err(err) => Err(err.into()),
     }
+  }
+
+  pub(crate) async fn load_latest_entry(
+    &self,
+    key: &ObjKey,
+  ) -> PoolResult<Option<PersistedObjEntry>> {
+    let ekey = obj_entry_key(key)?;
+    self.load_latest_entry_by_ekey(&ekey).await
   }
 
   pub(crate) async fn load_latest_raw_entry(
@@ -48,13 +55,12 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     }
   }
 
-  pub(crate) async fn load_latest_entry_with_meta_ver(
+  pub(crate) async fn load_latest_entry_with_meta_ver_by_ekey(
     &self,
-    key: &ObjKey,
+    ekey: &ObjKey,
   ) -> PoolResult<Option<(PersistedObjEntry, u64)>> {
     let meta = self.state.borrow().meta_store.clone();
-    let ekey = obj_entry_key(key)?;
-    match meta.get(&ekey).await {
+    match meta.get(ekey).await {
       Ok(obj) => Ok(Some((
         PersistedObjEntry::decode(&obj.data)?,
         obj.meta.version,
@@ -62,6 +68,14 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       Err(ObjErr::NotFound) => Ok(None),
       Err(err) => Err(err.into()),
     }
+  }
+
+  pub(crate) async fn load_latest_entry_with_meta_ver(
+    &self,
+    key: &ObjKey,
+  ) -> PoolResult<Option<(PersistedObjEntry, u64)>> {
+    let ekey = obj_entry_key(key)?;
+    self.load_latest_entry_with_meta_ver_by_ekey(&ekey).await
   }
 
   pub(crate) fn record_drive_ok(&self, endpoint: &str, elapsed: Duration) {
@@ -179,35 +193,49 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       Some(entry) if entry.kind == EntryKind::Live => entry,
       Some(_) | None => return Err(PoolErr::Obj(ObjErr::NotFound)),
     };
-    match self.build_read_target(entry.clone()) {
+    self.resolve_entry_to_read_target(entry).await
+  }
+
+  pub(crate) async fn resolve_entry_to_read_target(
+    &self,
+    entry: PersistedObjEntry,
+  ) -> PoolResult<ReadTarget<B>> {
+    match self.lookup_pool_for_locator(entry.loc) {
+      Ok(resolved) => self.assemble_read_target(entry, resolved),
       Err(PoolErr::UnknownPool(pool_id)) => {
         if self.sync_persisted_topo_if_configured().await?.is_some() {
-          return self.build_read_target(entry);
+          let resolved = self.lookup_pool_for_locator(entry.loc)?;
+          return self.assemble_read_target(entry, resolved);
         }
         Err(PoolErr::UnknownPool(pool_id))
       }
-      other => other,
+      Err(err) => Err(err),
     }
   }
 
-  pub(crate) fn build_read_target(&self, entry: PersistedObjEntry) -> PoolResult<ReadTarget<B>> {
-    let loc = entry.loc;
-    let (pool_idx, set_idx, codec, pstate) = {
-      let st = self.state.borrow();
-      let pool_idx = *st
-        .pool_idx_map
-        .get(&loc.pool_id)
-        .ok_or(PoolErr::UnknownPool(loc.pool_id))?;
-      let pool = &st.pool_li[pool_idx];
-      let set_idx = *pool
-        .set_idx_map
-        .get(&loc.set_id)
-        .ok_or(PoolErr::UnknownPool(loc.pool_id))?;
-      (pool_idx, set_idx, pool.codec.clone(), pool.state)
-    };
-    if pstate == PoolState::Decommissioned {
+  fn lookup_pool_for_locator(&self, loc: ObjLocator) -> PoolResult<(usize, usize, PoolCodec)> {
+    let st = self.state.borrow();
+    let pool_idx = *st
+      .pool_idx_map
+      .get(&loc.pool_id)
+      .ok_or(PoolErr::UnknownPool(loc.pool_id))?;
+    let pool = &st.pool_li[pool_idx];
+    let set_idx = *pool
+      .set_idx_map
+      .get(&loc.set_id)
+      .ok_or(PoolErr::UnknownPool(loc.pool_id))?;
+    if pool.state == PoolState::Decommissioned {
       return Err(PoolErr::PoolDecommissioned(loc.pool_id));
     }
+    Ok((pool_idx, set_idx, pool.codec.clone()))
+  }
+
+  fn assemble_read_target(
+    &self,
+    entry: PersistedObjEntry,
+    (pool_idx, set_idx, codec): (usize, usize, PoolCodec),
+  ) -> PoolResult<ReadTarget<B>> {
+    let loc = entry.loc;
     let quorum = usize::from(codec.profile().data_cnt);
     let (drive_li, fallback_li) =
       self.snapshot_drives_for_read(pool_idx, set_idx, now_instant(), quorum);

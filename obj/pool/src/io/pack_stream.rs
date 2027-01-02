@@ -314,7 +314,7 @@ impl<B: ObjStore + ObjStreamStore + Clone + 'static, M: ObjStore + Clone + 'stat
           gc_guard.record_chunk(1);
           let pre_crc = (alg == ChecksumAlg::Crc32c).then(|| crc32c(&buf));
           let out = self
-            .write_chunk_shards_margin_pool(
+            .write_chunk_shards(
               key,
               prep_ref,
               ChunkWriteReq {
@@ -323,7 +323,6 @@ impl<B: ObjStore + ObjStreamStore + Clone + 'static, M: ObjStore + Clone + 'stat
                 cond: cond_ref,
                 precomputed_crc32c: pre_crc,
               },
-              Self::put_shard,
             )
             .await?;
           Ok((out.all_written, out.abandoned_inflight))
@@ -361,15 +360,9 @@ impl<B: ObjStore + ObjStreamStore + Clone + 'static, M: ObjStore + Clone + 'stat
               })
             }),
             |slots| {
-              let domains: Vec<&str> = prep_ref
-                .durability
-                .domain_li
-                .iter()
-                .map(Box::as_ref)
-                .collect();
               verify_confirmed_fault_domain_budget(
                 profile,
-                &domains,
+                &prep_ref.durability.domain_li,
                 slots,
                 prep_ref.durability.fault_budget,
                 prep_ref.durability.meta_fault_tolerance,

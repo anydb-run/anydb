@@ -194,10 +194,9 @@ impl QueueDispatcher {
     if remaining.len() < self.durability.needed {
       return false;
     }
-    let domains: Vec<&str> = self.durability.domain_li.iter().map(Box::as_ref).collect();
     verify_confirmed_fault_domain_budget(
       self.codec.profile(),
-      &domains,
+      &self.durability.domain_li,
       remaining,
       self.durability.fault_budget,
       self.durability.meta_fault_tolerance,
