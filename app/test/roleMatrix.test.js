@@ -650,3 +650,95 @@ test('rejects missing anydb-compactd binary target in compact/Cargo.toml', async
     expect(err).toContain('MISSING anydb-compactd:')
   }
 })
+
+test('CG1_24: --no-workerd decouples non-workerd checks from --offline-bazel while preserving strict R16 validation', async () => {
+  const [planCode, planOut, planErr] = await run([
+    '--plan',
+    '--strict-r16',
+    '--no-workerd'
+  ])
+  expect(planCode).toBe(0)
+  expect(planOut).toContain('PLAN cases 16 failed/blocked 0 missing R16 0')
+  expect(planOut).toContain('PLAN role-storage')
+  expect(planOut).not.toContain('PLAN role-full')
+  expect(planOut).not.toContain('PLAN role-gateway')
+  expect(planErr).not.toContain('--offline-bazel')
+
+  const [strictFailCode, , strictFailErr] = await run(
+    ['--plan', '--strict-r16', '--no-workerd'],
+    (features) => {
+      features['role-gateway'] = features['role-gateway'].filter(
+        (f) => f !== 'worker_workerd'
+      )
+    }
+  )
+  expect(strictFailCode).toBe(1)
+  expect(strictFailErr).toContain('R05 GAP')
+
+  const [conflictCode, , conflictErr] = await run([
+    '--plan',
+    '--no-workerd',
+    '--case',
+    'role-full'
+  ])
+  expect(conflictCode).toBe(1)
+  expect(conflictErr).toContain('--no-workerd cannot be combined with workerd case')
+
+  const treeByFeature = JSON.stringify({
+    minimal: [],
+    'role-sql': ['anydb_pg_engine', 'anydb_pg_server', 'anydb_valkey_engine'],
+    'role-kv': [
+      'anydb_kv_lsm',
+      'anydb_cache_hybrid',
+      'anydb_kv_compact_sched',
+      'anydb_kv_shard',
+      'anydb_kv_txn',
+      'anydb_cluster_consensus'
+    ],
+    'role-obj': [
+      'anydb_obj_pool',
+      'anydb_obj_heal',
+      'anydb_obj_wal_rep',
+      'anydb_obj_disk'
+    ],
+    'role-s3': ['anydb_s3_gateway', 'anydb_obj_s3'],
+    'role-consensus': ['anydb_cluster_consensus'],
+    'role-worker': ['anydb_worker_deploy', 'anydb_cron_sched'],
+    'role-cron': ['anydb_cron_sched', 'anydb_worker_trigger'],
+    'role-compact': ['anydb_kv_compact_worker'],
+    dns: ['anydb_dns_server'],
+    mail_send: ['anydb_mail_server'],
+    'role-storage': [
+      'anydb_kv_lsm',
+      'anydb_cache_hybrid',
+      'anydb_kv_compact_sched',
+      'anydb_kv_shard',
+      'anydb_kv_txn',
+      'anydb_obj_pool',
+      'anydb_obj_heal',
+      'anydb_obj_wal_rep',
+      'anydb_obj_disk',
+      'anydb_cluster_consensus',
+      'anydb_kv_compact_worker'
+    ],
+    'proto-pg': ['anydb_pg_engine', 'anydb_pg_server', 'anydb_valkey_engine'],
+    'proto-s3': ['anydb_s3_gateway', 'anydb_obj_s3'],
+    'proto-dns': ['anydb_dns_server'],
+    'proto-mail': ['anydb_mail_server']
+  })
+  const stub = `
+    const trees = ${treeByFeature}
+    Bun.spawnSync = ([, mode, ...args]) => {
+      if (mode === 'check') return { success: true }
+      const name = args[args.indexOf('--features') + 1]
+      return { success: true, stdout: ['anydb_srv', ...(trees[name] ?? [])].join('\\n') }
+    }
+  `
+  const [checkCode, checkOut] = await run(
+    ['--check', '--strict-r16', '--no-workerd'],
+    null,
+    stub
+  )
+  expect(checkCode).toBe(0)
+  expect(checkOut).toContain('check cases 16 failed/blocked 0 missing R16 0')
+})

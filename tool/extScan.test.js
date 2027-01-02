@@ -363,3 +363,43 @@ test('CG1_04: extScan and reexportScan run offline without ../../../i18n/rs or n
   ])
   expect(await reexportScan(root)).toEqual([['app/src/lib.rs', 1, 'hio_buf']])
 })
+
+test('CG1_04: verify --no-cargo checks workspace members without spawning cargo and CLI flags work offline', async () => {
+  await rm(resolve(root, RS), { recursive: true, force: true })
+  put('.', '[workspace]\nmembers=["app"]\nexclude=["standalone","hio"]')
+  put(HIO, '[workspace]\nmembers=["kernel/buf"]')
+  put('app', pkg('app') + '[dependencies]\nhio_buf = "1"\n')
+  write(join(root, 'app/src/lib.rs'), 'pub use hio_buf::Buf;\n')
+
+  expect(await verify(root, { noCargo: true })).toEqual([])
+
+  put('standalone', pkg('extra') + '[dependencies]\nhio_buf = "1"\n')
+  expect(await verify(root, { noCargo: true })).toEqual([
+    [
+      JSON.stringify([
+        'hio_buf',
+        HIO + '/kernel/buf',
+        'standalone/Cargo.toml',
+        'dependencies',
+        'hio_buf',
+        false
+      ]),
+      1
+    ]
+  ])
+
+  const cliPath = resolve(import.meta.dirname, 'extScan.js')
+  const helpRun = Bun.spawnSync([process.execPath, cliPath, '--help'], {
+    stdout: 'pipe',
+    stderr: 'pipe'
+  })
+  expect(helpRun.exitCode).toBe(0)
+  expect(helpRun.stdout.toString()).toContain('--no-cargo')
+
+  const reexportRun = Bun.spawnSync([process.execPath, cliPath, '--reexports'], {
+    cwd: resolve(import.meta.dirname, '..'),
+    stdout: 'pipe',
+    stderr: 'pipe'
+  })
+  expect([0, 1]).toContain(reexportRun.exitCode)
+})

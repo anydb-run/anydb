@@ -3,10 +3,11 @@ import { resolve } from 'node:path'
 import extScan, { dependencyText, reexportScan, verify } from './lib/extScan.js'
 
 const usage = [
-  '用法  ./tool/extScan.js [--json | --verify | --reexports | --help] [--external-root <目录>]',
+  '用法  ./tool/extScan.js [--json | --verify | --reexports | --help] [--external-root <目录>] [--no-cargo]',
   '扫描主仓工作区中 alg、hio 与可选 --external-root 目录的声明与使用者。路径依赖还需匹配源码目录。',
   '--external-root <目录>  额外纳入扫描的外部共享库根目录（可选）。',
-  '--verify                与各工作区及独立适配器的 Cargo 元数据离线对照成员声明，输出差异并在不一致时返回 1。',
+  '--verify                与各工作区及独立适配器的成员声明对照，输出差异并在不一致时返回 1。',
+  '--no-cargo              在 --verify 模式下跳过 cargo metadata，纯基于 TOML 与工作区成员声明校验。',
   '--reexports             检查 src 下公开转导依赖的直接 pub use 和 pub type，命中时列出文件、行号和包别名并返回 1。',
   '--json                  输出数组，每条依次为包名、源码目录、清单、依赖段、别名、版本要求、来源、是否可选、声明清单。'
 ].join('\n')
@@ -14,6 +15,7 @@ const usage = [
 const arg_li = Bun.argv.slice(2)
 let mode = '',
   externalRoot = '',
+  noCargo = false,
   help = false
 
 for (let i = 0; i < arg_li.length; i++) {
@@ -26,6 +28,8 @@ for (let i = 0; i < arg_li.length; i++) {
       process.exit(2)
     }
     mode = arg
+  } else if (arg === '--no-cargo') {
+    noCargo = true
   } else if (arg === '--external-root' && i + 1 < arg_li.length) {
     externalRoot = arg_li[++i]
   } else if (arg.startsWith('--external-root=')) {
@@ -43,7 +47,7 @@ if (help) {
 
 const root = resolve(import.meta.dirname, '..')
 if (mode === '--verify') {
-  const changes = await verify(root, { externalRoot })
+  const changes = await verify(root, { externalRoot, noCargo })
   for (const [fields, n] of changes) console.log(n + '  ' + fields)
   process.exit(changes.length ? 1 : 0)
 }

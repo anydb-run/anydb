@@ -11,6 +11,7 @@ const { values: opt } = parseArgs({
     case: { type: 'string', multiple: true },
     target: { type: 'string' },
     'strict-r16': { type: 'boolean' },
+    'no-workerd': { type: 'boolean' },
     'offline-bazel': { type: 'string' },
     help: { type: 'boolean', short: 'h' }
   }
@@ -18,11 +19,13 @@ const { values: opt } = parseArgs({
 
 if (opt.help) {
   console.log(`bun roleMatrix.js [--plan] [--check] [--case NAME ...] [--target TRIPLE]
-                  [--strict-r16] [--offline-bazel /path/to/offline-wrapper]
+                  [--strict-r16] [--no-workerd] [--offline-bazel /path/to/offline-wrapper]
   --plan        List commands and prerequisites without executing Cargo.
   --check       Check instead of linking the server library and anydbd.
   --case        Select a listed case or R16 name. Repeat for multiple cases.
   --strict-r16  Require the R16 names, their role sets and the R05 full default.
+  --no-workerd  Exclude cases that enable worker_workerd so non-workerd roles
+                run without --offline-bazel while still checking R16 manifests.
   role-compact  Tests anydbd only. Verify anydb-compactd in the app workspace.
   --offline-bazel  Explicit offline wrapper for build //anydb:anydb_workerd_static
                    and Linux info output_base. Pre-cache Bazel, sources, C++ SDK
@@ -110,6 +113,8 @@ if (opt.target !== undefined && !/^[\w.]+(-[\w.]+)+$/.test(opt.target))
   throw new Error('Expected a target triple')
 if (WRAPPER !== undefined && (!isAbsolute(WRAPPER) || !Bun.which(WRAPPER)))
   throw new Error('--offline-bazel requires an executable absolute path')
+if (opt['no-workerd'] && WRAPPER !== undefined)
+  throw new Error('--no-workerd cannot be combined with --offline-bazel')
 
 const SELECTED = new Set(opt.case ?? MATRIX.keys()),
   UNKNOWN = [...SELECTED].filter((name) => !MATRIX.has(name)),
@@ -397,6 +402,18 @@ const SELECTED = new Set(opt.case ?? MATRIX.keys()),
   }
 
 if (UNKNOWN.length) throw new Error('Unknown case: ' + UNKNOWN.join(', '))
+if (opt['no-workerd']) {
+  const workerdCases = [...SELECTED].filter((name) =>
+    featureClosure(MATRIX.get(name)).has(RUNTIME)
+  )
+  if (opt.case?.length && workerdCases.length) {
+    throw new Error(
+      '--no-workerd cannot be combined with workerd case: ' +
+        workerdCases.join(', ')
+    )
+  }
+  for (const name of workerdCases) SELECTED.delete(name)
+}
 for (const name of MISSING)
   console.warn('R16 MISSING', name, '=>', PRESET.get(name).join(','))
 if (MISSING.length)

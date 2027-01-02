@@ -7,14 +7,15 @@ import {
   writeFileSync
 } from 'node:fs'
 import { basename, join, relative, resolve } from 'node:path'
-import repoInfo, {
+import {
+  badgeLineIs,
+  langBar,
+  mdtUpdate,
   REPO_BRANCH,
   REPO_HOST,
-  REPO_SLUG
-} from '../sh/lib/git/repoInfo.js'
-import badgeLineIs from '../sh/lib/readme/badgeLineIs.js'
-import langBar from '../sh/lib/readme/langBar.js'
-import mdtUpdate from '../sh/lib/readme/mdtUpdate.js'
+  REPO_SLUG,
+  repoInfo
+} from './lib/readme.js'
 
 const SKIP_DIRS = new Set([
     '.git',

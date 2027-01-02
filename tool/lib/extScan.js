@@ -190,18 +190,111 @@ const packages = async (root, dir) => {
   return meta.packages
 }
 
+const globMatch = (pattern, relPath) =>
+  new Bun.Glob(pattern.replace(/\/+$/, '')).match(relPath)
+
+// Pure-TOML package resolver used by `--no-cargo` to avoid spawning cargo.
+const tomlPackages = async (root, dir, cachedManifest) => {
+  const baseDir = resolve(root, dir)
+  const localManifest =
+    cachedManifest && cachedManifest.has(baseDir)
+      ? cachedManifest
+      : await manifestRead(root, dir)
+  const rootSpec = localManifest.get(baseDir)
+  if (!rootSpec) return []
+
+  const visited = new Set()
+  const queue = []
+  const enqueue = (pkgDir) => {
+    const abs = resolve(pkgDir)
+    if (!visited.has(abs) && localManifest.get(abs)?.package) {
+      visited.add(abs)
+      queue.push(abs)
+    }
+  }
+
+  if (rootSpec.package) enqueue(baseDir)
+  if (rootSpec.workspace) {
+    const excludes = (rootSpec.workspace.exclude ?? []).map((p) =>
+      p.replace(/\/+$/, '')
+    )
+    const isExcluded = (relDir) =>
+      excludes.some((pat) => relDir === pat || globMatch(pat, relDir))
+    for (const memberPat of rootSpec.workspace.members ?? []) {
+      const clean = memberPat.replace(/\/+$/, '')
+      if (clean === '.' || clean === '') {
+        if (!isExcluded('.')) enqueue(baseDir)
+        continue
+      }
+      const glob = new Bun.Glob(clean + '/Cargo.toml')
+      for await (const match of glob.scan({ cwd: baseDir, onlyFiles: true })) {
+        const pkgDir = resolve(baseDir, dirname(match))
+        const relDir = localPath(baseDir, pkgDir)
+        if (!isExcluded(relDir)) enqueue(pkgDir)
+      }
+    }
+  }
+
+  const out = []
+  for (let i = 0; i < queue.length; i++) {
+    const pkgDir = queue[i]
+    const spec = localManifest.get(pkgDir)
+    const pkg = spec?.package
+    if (!pkg) continue
+    const ws = workspaceDir(localManifest, pkgDir, pkg)
+    const sharedDeps = localManifest.get(ws)?.workspace?.dependencies
+    const deps = []
+    const collect = (depTable, kind, target) => {
+      for (const [alias, entry] of Object.entries(depTable ?? {})) {
+        const base = entry.workspace ? ws : pkgDir
+        const value = entry.workspace ? sharedDeps?.[alias] : entry
+        if (value == null) continue
+        const name = value.package ?? alias
+        const depPath = value.path ? resolve(base, value.path) : null
+        deps.push({
+          name,
+          path: depPath,
+          target: target ?? null,
+          kind: kind ?? null,
+          rename: alias !== name ? alias : null,
+          optional: entry.optional === true
+        })
+        if (depPath && kind !== 'dev') enqueue(depPath)
+      }
+    }
+    collect(spec.dependencies, null, null)
+    collect(spec['build-dependencies'], 'build', null)
+    collect(spec['dev-dependencies'], 'dev', null)
+    for (const [target, group] of Object.entries(spec.target ?? {})) {
+      collect(group.dependencies, null, target)
+      collect(group['build-dependencies'], 'build', target)
+      collect(group['dev-dependencies'], 'dev', target)
+    }
+    out.push({
+      name: pkg.name,
+      manifest_path: join(pkgDir, 'Cargo.toml'),
+      dependencies: deps
+    })
+  }
+  return out
+}
+
 // Keep the metadata projection independent of the TOML reader and compare multisets.
 export const verify = async (dir, opt = {}) => {
   const root = await realpath(dir)
   const externalRoot = opt.externalRoot ?? ''
   const manifest = await manifestRead(root),
     rows = await scanManifest(root, manifest, externalRoot),
-    provider = externalRoot ? await packages(root, externalRoot) : [],
+    loadPackages = (targetDir) =>
+      opt.noCargo
+        ? tomlPackages(root, targetDir, manifest)
+        : packages(root, targetDir),
+    provider = externalRoot ? await loadPackages(externalRoot) : [],
     member = new Map()
   for (const [path, spec] of manifest) {
     if (!spec.workspace && path !== resolve(root, ADAPTER)) continue
     // Cargo includes nested hio path dependencies in the parent workspace too.
-    for (const pkg of await packages(root, path))
+    for (const pkg of await loadPackages(path))
       member.set(pkg.manifest_path, pkg)
   }
   const catalog = new Map(
