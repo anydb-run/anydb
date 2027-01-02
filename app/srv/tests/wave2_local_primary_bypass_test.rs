@@ -173,9 +173,9 @@ fn build_topo(grants: &[LeaseGrant]) -> TestResult<TopoView> {
 struct BypassEnv {
   dir: PathBuf,
   stop: Shutdown,
-  cluster: MemConsensusCluster,
   mgr1: NodeShardMgr,
   mgr2: NodeShardMgr,
+  lc2: LeaseCli,
   grants: [LeaseGrant; 3],
   client: Rc<KvRpcClient<PlatDriver, NodeLocalKv>>,
   backend: NodeKvBackend,
@@ -273,9 +273,9 @@ impl BypassEnv {
     Ok(Self {
       dir,
       stop,
-      cluster,
       mgr1,
       mgr2,
+      lc2,
       grants,
       client,
       backend,
@@ -539,7 +539,7 @@ async fn wave2_local_primary_bypass_reads_prewrite_checks_and_mvcc_visibility() 
 
 #[hio::test]
 async fn wave2_local_primary_bypass_intent_fallback_drain_and_fail_closed() -> TestResult {
-  let env = BypassEnv::start("failover-fence", None).await?;
+  let mut env = BypassEnv::start("failover-fence", None).await?;
   let k0 = env.find_key_for_shard(b'd', LOCAL_SHARD_A)?;
   let k1 = env.find_key_for_shard(b'e', LOCAL_SHARD_B)?;
   let f0 = env.backend.shard_fence(&k0)?;
@@ -676,17 +676,7 @@ async fn wave2_local_primary_bypass_intent_fallback_drain_and_fail_closed() -> T
 
   // Drain local shard A and hand it over to NODE_REMOTE at a higher epoch.
   env.mgr1.drain_shard(LOCAL_SHARD_A).await?;
-  let mut lc2: LeaseCli = ShardLeaseClient::new(
-    Rc::clone(&env.mgr2),
-    PumpDriver {
-      cluster: env.cluster.clone(),
-      inner: env
-        .cluster
-        .driver(NODE_REMOTE)
-        .ok_or("missing remote driver")?,
-    },
-  );
-  let moved_grant = lc2.acquire(LOCAL_SHARD_A).await?;
+  let moved_grant = env.lc2.acquire(LOCAL_SHARD_A).await?;
   let new_topo = build_topo(&[moved_grant, env.grants[1], env.grants[2]])?;
   let _ = env.client.install_snapshot(&new_topo.snapshot())?;
 
