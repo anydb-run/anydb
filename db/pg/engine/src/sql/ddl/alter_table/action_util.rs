@@ -8,6 +8,20 @@ use anydb_spi_tenant::TenantPlaneSpi;
 
 use super::*;
 
+/// Returns whether every action in `tbl` is a `TriggerState` directive.
+pub(in super::super) fn is_all_trigger_state(arena: &AstArena<'_>, tbl: &AlterTable) -> bool {
+  let action_li = arena.list_slice(tbl.action_li);
+  !action_li.is_empty()
+    && action_li.iter().all(|id| {
+      matches!(
+        arena.node(*id),
+        Node::AlterAction(action)
+          if action.kind == AlterActionKind::TriggerState
+            && matches!(action.detail, AlterActionDetail::TriggerState { .. })
+      )
+    })
+}
+
 /// A row-only rewrite cannot update derived values, keys or index entries.
 pub(in super::super) fn column_has_dependents(
   table: &TableMeta,

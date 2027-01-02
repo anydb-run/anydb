@@ -31,7 +31,7 @@ use super::{
   alter_object::{
     alloc_child_index_id, alter_table_rename, alter_table_set_schema, is_unquoted_word,
     map_parent_col_id, remap_constraint_for_child, remap_index_for_child, rename_column_target,
-    rename_constraint_target, rename_to_target,
+    rename_constraint_target, rename_to_target, try_exec_alter_table_as_view,
   },
   alter_table_util::bind_column_constraint_li,
   context::{DdlCtx, node_list_part_li, resolve_object_schema},
@@ -128,45 +128,12 @@ pub(super) async fn exec_alter_table<B: KvStore + Clone + 'static, P: TenantPlan
     temp_owner: _,
   } = *ctx;
   let table_parts = node_list_part_li(arena, tbl.name);
-  let all_trigger_state = {
-    let action_li = arena.list_slice(tbl.action_li);
-    !action_li.is_empty()
-      && action_li.iter().all(|id| {
-        matches!(
-          arena.node(*id),
-          Node::AlterAction(action)
-            if action.kind == AlterActionKind::TriggerState
-              && matches!(action.detail, AlterActionDetail::TriggerState { .. })
-        )
-      })
-  };
+  let all_trigger_state = action_util::is_all_trigger_state(arena, tbl);
   let resolved_table = resolve_target(engine, auth, &table_parts, search_li);
-  if resolved_table.is_none() {
-    let action_li = arena.list_slice(tbl.action_li);
-    let all_view_compat = !action_li.is_empty()
-      && action_li.iter().all(|id| {
-        matches!(
-          arena.node(*id),
-          Node::AlterAction(action)
-            if matches!(action.kind, AlterActionKind::Owner | AlterActionKind::Rename)
-        )
-      });
-    let org = OrgId::new(auth.tenant_id.get());
-    let db = DatabaseId::new(auth.db_id.get());
-    if all_view_compat
-      && resolve_object_schema(engine, auth, &table_parts, search_li, |schema, name| {
-        engine
-          .catalog
-          .dir
-          .borrow()
-          .view_in(org, db, schema, name)
-          .is_some()
-      })
-      .is_some()
-    {
-      super::alter_object::exec_alter_view(ctx, tbl, if_exists).await?;
-      return Ok(CatalogEffect::Shared);
-    }
+  if resolved_table.is_none()
+    && try_exec_alter_table_as_view(ctx, tbl, &table_parts, if_exists).await?
+  {
+    return Ok(CatalogEffect::Shared);
   }
   if resolved_table.is_none() && all_trigger_state {
     let target = resolve_trigger_relation(engine, auth, &table_parts, search_li)?;

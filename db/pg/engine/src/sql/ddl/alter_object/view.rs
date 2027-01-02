@@ -21,6 +21,51 @@ enum ValidatedViewAction {
   Rename(String),
 }
 
+/// Routes `ALTER TABLE ... OWNER TO / RENAME` onto a matching view when no table exists.
+pub(in crate::sql::ddl) async fn try_exec_alter_table_as_view<
+  B: KvStore + Clone + 'static,
+  P: TenantPlaneSpi + 'static,
+>(
+  ctx: &DdlCtx<'_, '_, B, P>,
+  tbl: &AlterTable,
+  table_parts: &[String],
+  if_exists: bool,
+) -> PgResult<bool> {
+  let action_li = ctx.arena.list_slice(tbl.action_li);
+  let all_view_compat = !action_li.is_empty()
+    && action_li.iter().all(|id| {
+      matches!(
+        ctx.arena.node(*id),
+        Node::AlterAction(action)
+          if matches!(action.kind, AlterActionKind::Owner | AlterActionKind::Rename)
+      )
+    });
+  let org = OrgId::new(ctx.auth.tenant_id.get());
+  let db = DatabaseId::new(ctx.auth.db_id.get());
+  if all_view_compat
+    && resolve_object_schema(
+      ctx.engine,
+      ctx.auth,
+      table_parts,
+      ctx.search_li,
+      |schema, name| {
+        ctx
+          .engine
+          .catalog
+          .dir
+          .borrow()
+          .view_in(org, db, schema, name)
+          .is_some()
+      },
+    )
+    .is_some()
+  {
+    exec_alter_view(ctx, tbl, if_exists).await?;
+    return Ok(true);
+  }
+  Ok(false)
+}
+
 /// Applies all modelled `ALTER VIEW` / `ALTER MATERIALIZED VIEW` actions atomically.
 pub(in crate::sql::ddl) async fn exec_alter_view<
   B: KvStore + Clone + 'static,

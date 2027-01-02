@@ -233,9 +233,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
       return Ok(executor);
     }
     let node_id = self.node_id.get();
-    // The DDL executor outlives the borrow, so the watermark source reads the
-    // board through a weak handle and reports only the pending commit timestamp
-    // once the engine is gone.
+    // Weak handle avoids extending the borrow past engine teardown.
     let watermark = Rc::downgrade(&self.lease.watermark);
     let applied: PgWatermarkSource = Box::new(move |commit_ts| {
       watermark.upgrade().map_or(commit_ts, |board| {

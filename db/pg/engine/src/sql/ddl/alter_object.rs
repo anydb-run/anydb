@@ -8,7 +8,7 @@ use anydb_spi_kv::KvStore;
 
 mod view;
 
-pub(super) use view::exec_alter_view;
+pub(super) use view::{exec_alter_view, try_exec_alter_table_as_view};
 
 use super::{
   CatalogEffect, acl_owner_to::require_object_owner, context::DdlCtx,
