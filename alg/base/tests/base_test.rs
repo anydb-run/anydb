@@ -6,14 +6,18 @@ use anydb_alg_base::{
   common_prefix::{common_prefix_len, common_prefix_len_scalar},
   crc32c::{Crc32IeeeHasher, Crc32cHasher, crc32_ieee, crc32c, crc32c_scalar},
   percent_codec::{
-    PercentError, PercentMode, decode_bytes_slice, decode_str, decode_str_slice, encode_uri,
-    encode_uri_slice,
+    PercentError, PercentMode, decode_bytes_slice, decode_str_slice, encode_uri_slice,
   },
   pg_text::{parse_fixed_offset, parse_pg_bool},
   varint::{
-    Error as VarintErr, decode_var_i64, decode_var_u32, decode_var_u64, decode_var_u64_rev,
-    push_var_i64, push_var_u32, push_var_u64,
+    Error as VarintErr, MAX_VARINT_LEN, decode_var_i64, decode_var_u32, decode_var_u64,
+    decode_var_u64_rev, write_var_i64, write_var_u32, write_var_u64,
   },
+};
+#[cfg(feature = "alloc")]
+use anydb_alg_base::{
+  percent_codec::{decode_str, encode_uri},
+  varint::{push_var_i64, push_var_u32, push_var_u64},
 };
 
 #[test]
@@ -104,6 +108,36 @@ fn crc32c_and_ieee_match_standard_vectors() {
 }
 
 #[test]
+fn percent_codec_slice_decodes_and_encodes() {
+  let mut buf = [0_u8; 16];
+  assert_eq!(
+    decode_str_slice("x+y%3D1", &mut buf, PercentMode::PlusAsSpace),
+    Ok("x y=1")
+  );
+  assert_eq!(
+    decode_str_slice("%", &mut buf, PercentMode::Strict),
+    Err(PercentError::TruncatedEscape)
+  );
+  assert_eq!(
+    decode_str_slice("%2G", &mut buf, PercentMode::Strict),
+    Err(PercentError::InvalidHex)
+  );
+  assert_eq!(
+    decode_str_slice("%FF%FE", &mut buf, PercentMode::Strict),
+    Err(PercentError::InvalidUtf8)
+  );
+  assert_eq!(
+    decode_bytes_slice(b"%FF", &mut buf[..1], PercentMode::Strict),
+    Ok(1)
+  );
+  assert_eq!(buf[0], 0xFF);
+  let mut enc_buf = [0_u8; 8];
+  assert_eq!(encode_uri_slice(b"a b", &mut enc_buf, true), Ok(5));
+  assert_eq!(&enc_buf[..5], b"a%20b");
+}
+
+#[cfg(feature = "alloc")]
+#[test]
 fn percent_codec_strict_and_plus_modes_reject_malformed_and_invalid_utf8() {
   assert_eq!(
     decode_str("a+b%20c%2F", PercentMode::Strict),
@@ -129,22 +163,8 @@ fn percent_codec_strict_and_plus_modes_reject_malformed_and_invalid_utf8() {
     decode_str("%FF%FE", PercentMode::Strict),
     Err(PercentError::InvalidUtf8)
   );
-
-  let mut buf = [0_u8; 16];
-  assert_eq!(
-    decode_str_slice("x+y%3D1", &mut buf, PercentMode::PlusAsSpace),
-    Ok("x y=1")
-  );
-  assert_eq!(
-    decode_bytes_slice(b"%FF", &mut buf[..1], PercentMode::Strict),
-    Ok(1)
-  );
-  assert_eq!(buf[0], 0xFF);
   assert_eq!(encode_uri("/a b/c~1", false), "/a%20b/c~1");
   assert_eq!(encode_uri("/a b/c~1", true), "%2Fa%20b%2Fc~1");
-  let mut enc_buf = [0_u8; 8];
-  assert_eq!(encode_uri_slice(b"a b", &mut enc_buf, true), Ok(5));
-  assert_eq!(&enc_buf[..5], b"a%20b");
 }
 
 #[test]
@@ -163,15 +183,33 @@ fn pg_text_parsers_handle_bool_and_offsets() {
 
 #[test]
 fn varint_roundtrips_and_rejects_non_canonical_or_overflow() {
-  let mut buf = Vec::new();
-  push_var_u32(&mut buf, 300);
-  assert_eq!(decode_var_u32(&buf), Ok((300, 2)));
+  let mut buf = [0_u8; MAX_VARINT_LEN];
+  let len_u32 = write_var_u32(300, &mut buf).unwrap();
+  assert_eq!(decode_var_u32(&buf[..len_u32]), Ok((300, 2)));
   assert_eq!(decode_var_u32(&[0x80, 0x00]), Err(VarintErr::NonCanonical));
   assert_eq!(
     decode_var_u64(&[0x81, 0x80, 0x00]),
     Err(VarintErr::NonCanonical)
   );
   assert_eq!(decode_var_u32(&[0x80; 6]), Err(VarintErr::Overflow));
+
+  let len_i64 = write_var_i64(-42_123, &mut buf).unwrap();
+  assert_eq!(decode_var_i64(&buf[..len_i64]), Ok((-42_123, len_i64)));
+
+  let len_u64 = write_var_u64(123_456_789, &mut buf).unwrap();
+  buf[..len_u64].reverse();
+  assert_eq!(
+    decode_var_u64_rev(&buf[..len_u64]),
+    Ok((123_456_789, len_u64))
+  );
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn varint_push_roundtrips() {
+  let mut buf = Vec::new();
+  push_var_u32(&mut buf, 300);
+  assert_eq!(decode_var_u32(&buf), Ok((300, 2)));
 
   buf.clear();
   push_var_i64(&mut buf, -42_123);

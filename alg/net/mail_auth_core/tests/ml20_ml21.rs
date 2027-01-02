@@ -682,7 +682,9 @@ Hello world payload.\r\n";
           name: format!("mx{i}.example.com"),
         }
       );
-      spf_10.feed_dns(SpfDnsAnswer::AddrList(vec![]));
+      // Return a non-matching non-empty A record so RFC 7208 void-lookup limit (2) is not tripped.
+      let other_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 100 + i as u8));
+      spf_10.feed_dns(SpfDnsAnswer::AddrList(vec![other_ip]));
     }
     assert_eq!(
       spf_10.step(),

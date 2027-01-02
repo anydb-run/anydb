@@ -504,7 +504,7 @@ fn gv6_15_boundary_lws_capped_at_128_bytes_prevents_unbounded_buffering() -> Voi
     "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b{lws_128}\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b--{lws_128}\r\n"
   );
   let ok_mail = parse_chunked(valid.as_bytes(), ParserCfg::default(), 17)?;
-  assert_eq!(ok_mail.text_snippet.as_deref(), Some("hi"));
+  assert_eq!(ok_mail.snippet, "hi");
 
   // 129+ spaces (up to 1 MiB) after `--b` must NOT buffer the entire line as a candidate boundary;
   // it falls back to `InLine` body emission and never confuses the real closing `--b--`.
@@ -521,10 +521,10 @@ fn gv6_15_boundary_lws_capped_at_128_bytes_prevents_unbounded_buffering() -> Voi
       ..ParserCfg::default()
     };
     let parsed = parse_chunked(&payload, cfg, step)?;
-    let snip = parsed.text_snippet.as_deref().unwrap_or("");
+    let snip = parsed.snippet.as_str();
     assert!(snip.starts_with("--b"), "step={step} snip={snip:?}");
     assert!(snip.len() <= 512);
-    assert!(parsed.attachments.is_empty());
+    assert!(parsed.attachment_li.is_empty());
   }
   OK
 }
