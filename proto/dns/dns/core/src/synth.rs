@@ -2,7 +2,36 @@
 
 use core::mem::take;
 
+use mail_auth_core::{
+  DkimKeyring, ED25519_SEED_LEN, RSA_PQ_LEN, dkim_aad, ed25519_from_seed, open_dkim_secret,
+  rsa_pq_from_bytes,
+};
 use v6pool::{IP6_ARPA_MAX_LEN, Prefix64};
+
+/// Active DKIM slot state (`mail_dkim_key.state`).
+pub const DKIM_ACTIVE: u8 = 2;
+/// DKIM RSA-2048 algorithm tag (`mail_dkim_key.alg`).
+pub const DKIM_ALG_RSA2048: u8 = 1;
+/// DKIM Ed25519 algorithm tag (`mail_dkim_key.alg`).
+pub const DKIM_ALG_ED25519: u8 = 2;
+
+/// Inputs required to decrypt one encrypted `mail_dkim_key` slot and derive its DNS TXT value.
+pub struct DkimOpenReq<'a> {
+  /// Owning mail domain tenant identifier.
+  pub tenant_id: u64,
+  /// Mail domain identifier.
+  pub domain_id: u64,
+  /// DKIM slot index (`0` or `1`).
+  pub slot: u8,
+  /// Algorithm tag (`DKIM_ALG_RSA2048` or `DKIM_ALG_ED25519`).
+  pub alg: u8,
+  /// Monotonic key generation.
+  pub generation: u32,
+  /// Envelope encryption key version.
+  pub enc_key_ver: u8,
+  /// Encrypted secret ciphertext bytes.
+  pub enc_secret: &'a [u8],
+}
 
 use crate::{
   error::{Error, Result},
@@ -154,25 +183,66 @@ pub fn synth_spf(
   })
 }
 
-/// Synthesizes one DKIM public key TXT record for selector `s1` or `s2`.
-pub fn synth_dkim_txt(
+/// Derives a `v=DKIM1; ...` TXT value from decrypted key material according to `alg`.
+pub fn dkim_txt_value_from_secret(alg: u8, secret: &[u8]) -> Result<String> {
+  match alg {
+    DKIM_ALG_RSA2048 => {
+      let pq: [u8; RSA_PQ_LEN] = secret.try_into().map_err(|_| Error::Crypto)?;
+      let key = rsa_pq_from_bytes(&pq).map_err(|_| Error::Crypto)?;
+      key.dkim_txt_value().map_err(|_| Error::Crypto)
+    }
+    DKIM_ALG_ED25519 => {
+      let seed: [u8; ED25519_SEED_LEN] = secret.try_into().map_err(|_| Error::Crypto)?;
+      Ok(ed25519_from_seed(&seed).dkim_txt_value())
+    }
+    _ => Err(Error::InvalidRow("unsupported dkim algorithm")),
+  }
+}
+
+/// Decrypts an encrypted `mail_dkim_key` secret and formats its `v=DKIM1; ...` TXT value.
+pub fn decrypt_dkim_txt_value(keyring: &DkimKeyring, req: &DkimOpenReq<'_>) -> Result<String> {
+  let enc_key_ver = u32::from(req.enc_key_ver);
+  let aad = dkim_aad(
+    req.tenant_id,
+    req.domain_id,
+    req.slot,
+    u64::from(req.generation),
+    enc_key_ver,
+  );
+  let plain =
+    open_dkim_secret(keyring, enc_key_ver, &aad, req.enc_secret).map_err(|_| Error::Crypto)?;
+  dkim_txt_value_from_secret(req.alg, &plain)
+}
+
+/// Synthesizes one DKIM TXT record for selector `s1` or `s2` from an already formatted `v=DKIM1` string.
+pub fn synth_dkim_txt_value(
   base: &str,
   cname_slug: &str,
   slot: u8,
-  public_key: &[u8],
+  txt_value: &str,
 ) -> Result<SynthRecord> {
   if !(1..=2).contains(&slot) {
     return Err(Error::InvalidArgument("dkim selector slot outside 1..=2"));
   }
   let base_norm = dns_wire::normalize_name(base)?;
   let owner = format!("s{slot}.{cname_slug}.dkim.{base_norm}");
-  let text = format!("v=DKIM1; k=rsa; p={}", byte_b64::encode(public_key));
   Ok(SynthRecord {
     owner_norm: dns_wire::normalize_name(&owner)?,
     rtype: 16,
     ttl: 300,
-    rdata_wire: txt_wire(&text)?,
+    rdata_wire: txt_wire(txt_value)?,
   })
+}
+
+/// Synthesizes one RSA DKIM public key TXT record for selector `s1` or `s2` from SPKI DER bytes.
+pub fn synth_dkim_txt(
+  base: &str,
+  cname_slug: &str,
+  slot: u8,
+  public_key: &[u8],
+) -> Result<SynthRecord> {
+  let text = format!("v=DKIM1; k=rsa; p={}", byte_b64::encode(public_key));
+  synth_dkim_txt_value(base, cname_slug, slot, &text)
 }
 
 /// Synthesizes bidirectional PTR and AAAA records for one `/64` lease.

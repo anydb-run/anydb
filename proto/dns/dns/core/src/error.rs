@@ -31,6 +31,8 @@ pub enum Error {
   InvalidRow(&'static str),
   /// Invalid argument.
   InvalidArgument(&'static str),
+  /// DKIM cryptographic operation failed.
+  Crypto,
 }
 
 impl fmt::Display for Error {
@@ -46,6 +48,7 @@ impl fmt::Display for Error {
       Self::PermissionDenied => f.write_str("permission denied"),
       Self::InvalidRow(reason) => write!(f, "invalid dns record: {reason}"),
       Self::InvalidArgument(reason) => write!(f, "invalid dns argument: {reason}"),
+      Self::Crypto => f.write_str("dkim cryptographic error"),
     }
   }
 }

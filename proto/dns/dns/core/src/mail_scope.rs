@@ -3,11 +3,12 @@
 use anydb_rel_sys::{GlobalNameRow, GlobalNameRowKey};
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
-  Handle, RelCatalog, RelErr, RelKey, RelResult, RelRow, RelStaticTable, RelTxn, TenantRow,
-  TenantRowKey, decode_static_row_at,
+  Handle, RelCatalog, RelErr, RelKey, RelResult, RelRow, RelStaticTable, RelTxn, ShardKey,
+  TableSchema, TenantRow, TenantRowKey, decode_row_ref_at, decode_static_row_at, get_bytes, get_u8,
+  get_u32,
 };
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{DatabaseId, EngineId, RowScratch, SchemaId, TenantId, cname_slug};
+use anydb_spi_type::{ColId, DatabaseId, EngineId, RowScratch, SchemaId, TenantId, cname_slug};
 use anydb_store::KvRelEngine;
 
 /// `global_name.kind` tag for normalized mail domain names (`mail_domain.domain_norm`).
@@ -17,6 +18,119 @@ pub const GLOBAL_NAME_KIND_MAIL_DOMAIN_ID: u8 = 2;
 
 const SCOPE_SUBTREE: u8 = 1;
 const ROOT_MAX_SCOPE: u8 = 1;
+
+/// Resolves `name` from `schema`, returning `Err` with `err` when missing.
+#[inline]
+pub fn require_col<E>(schema: &TableSchema, name: &str, err: E) -> Result<ColId, E> {
+  schema.find_col(name).ok_or(err)
+}
+
+/// Cached `ColId` slots for `mail_dkim_key` (34).
+#[derive(Debug, Clone, Copy)]
+pub struct DkimKeySlotCols {
+  /// Slot index column.
+  pub slot: ColId,
+  /// Algorithm tag column (`DKIM_ALG_RSA2048` / `DKIM_ALG_ED25519`).
+  pub alg: ColId,
+  /// Monotonic key generation column.
+  pub generation: ColId,
+  /// Rotation state column.
+  pub state: ColId,
+  /// Encryption key version column.
+  pub enc_key_ver: ColId,
+  /// Encrypted secret ciphertext column.
+  pub enc_secret: ColId,
+}
+
+impl DkimKeySlotCols {
+  /// Resolves `mail_dkim_key` column slots from `schema`.
+  pub fn from_schema<E: Clone>(schema: &TableSchema, err: E) -> Result<Self, E> {
+    Ok(Self {
+      slot: require_col(schema, "slot", err.clone())?,
+      alg: require_col(schema, "alg", err.clone())?,
+      generation: require_col(schema, "generation", err.clone())?,
+      state: require_col(schema, "state", err.clone())?,
+      enc_key_ver: require_col(schema, "enc_key_ver", err.clone())?,
+      enc_secret: require_col(schema, "enc_secret", err)?,
+    })
+  }
+}
+
+/// Decoded `mail_dkim_key` slot fields shared by authoritative synthesis and DNS verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DkimKeySlotView {
+  /// Slot index (`0` or `1`, or `u8::MAX` for a missing placeholder).
+  pub slot: u8,
+  /// Algorithm tag (`DKIM_ALG_RSA2048` or `DKIM_ALG_ED25519`).
+  pub alg: u8,
+  /// Monotonic key generation.
+  pub generation: u32,
+  /// Rotation state constant.
+  pub state: u8,
+  /// Encryption key version.
+  pub enc_key_ver: u8,
+  /// Encrypted secret ciphertext blob.
+  pub enc_secret: Vec<u8>,
+}
+
+impl DkimKeySlotView {
+  /// Builds an inactive placeholder for a matching domain without a key row.
+  #[must_use]
+  pub fn missing() -> Self {
+    Self {
+      slot: u8::MAX,
+      alg: 0,
+      generation: 0,
+      state: 0,
+      enc_key_ver: 0,
+      enc_secret: Vec::new(),
+    }
+  }
+}
+
+/// Reads and decodes one `mail_dkim_key` slot row from `txn`.
+pub async fn read_dkim_key_slot<T: RelTxn>(
+  txn: &T,
+  cols: &DkimKeySlotCols,
+  tenant_id: TenantId,
+  domain_id: u64,
+  slot: u8,
+) -> RelResult<Option<DkimKeySlotView>> {
+  let shard = ShardKey::from_u64(tenant_id.get());
+  let handle = dkim_key_handle(domain_id, slot);
+  let proj = [
+    cols.slot,
+    cols.alg,
+    cols.generation,
+    cols.state,
+    cols.enc_key_ver,
+    cols.enc_secret,
+  ];
+  let Some(buf) = txn
+    .get(sys_table_id::MAIL_DKIM_KEY, &shard, &handle, &proj)
+    .await?
+  else {
+    return Ok(None);
+  };
+  let mut scratch = RowScratch::new();
+  Ok(Some(decode_row_ref_at(
+    sys_table_id::MAIL_DKIM_KEY,
+    shard.as_slice(),
+    handle.as_slice(),
+    buf.val(),
+    &mut scratch,
+    |row| {
+      Ok(DkimKeySlotView {
+        slot: get_u8(row, cols.slot)?,
+        alg: get_u8(row, cols.alg)?,
+        generation: get_u32(row, cols.generation)?,
+        state: get_u8(row, cols.state)?,
+        enc_key_ver: get_u8(row, cols.enc_key_ver)?,
+        enc_secret: get_bytes(row, cols.enc_secret)?.to_vec(),
+      })
+    },
+  )?))
+}
 
 /// Builds the primary key handle of one `mail_dkim_key` row.
 #[must_use]

@@ -110,6 +110,7 @@ dependencies = [
  "dns_wire",
  "hio_ctrl",
  "hio_exec",
+ "mail_auth_core",
  "rel_derive",
  "v6pool",
 ]

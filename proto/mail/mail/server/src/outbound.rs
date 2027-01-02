@@ -3,7 +3,6 @@
 use core::{net::IpAddr, result::Result as StdResult};
 use std::{
   cell::RefCell,
-  collections::VecDeque,
   net::{Ipv4Addr, Ipv6Addr, SocketAddr},
   rc::Rc,
 };
@@ -22,7 +21,6 @@ use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::TenantId;
 use hio_conn::{DialContext, DialOutcome, SourceIpPickerSpi};
-use hio_sync::Mutex;
 use s3fifo::S3Fifo;
 use smtp_codec::normalize_domain;
 
@@ -32,7 +30,6 @@ use crate::{
 };
 
 const ACTIVE_PICK_CAP: usize = 4096;
-const PENDING_WARMUP_CAP: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PickKey {
@@ -81,8 +78,7 @@ pub struct SrcIpBounceReq<'a> {
 /// Source picker adapter injected into `hio_smtp::SmtpOutboundSpi`.
 pub struct MailSourcePicker<S: KvStore + Clone, O: ObjStore> {
   plane: Rc<MailPlane<S, O>>,
-  router: Mutex<SourceRouter>,
-  pending_warmups: RefCell<VecDeque<(u64, u64)>>,
+  router: RefCell<SourceRouter>,
   active_picks: RefCell<ActivePickCache>,
   last_choice: RefCell<Option<SourceChoice>>,
   pick_cnt: RefCell<u64>,
@@ -97,8 +93,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailSourcePicker<S, O> {
   pub fn new(plane: Rc<MailPlane<S, O>>) -> Self {
     Self {
       plane,
-      router: Mutex::new(SourceRouter::new()),
-      pending_warmups: RefCell::new(VecDeque::new()),
+      router: RefCell::new(SourceRouter::new()),
       active_picks: RefCell::new(S3Fifo::new(ACTIVE_PICK_CAP)),
       last_choice: RefCell::new(None),
       pick_cnt: RefCell::new(0),
@@ -110,26 +105,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailSourcePicker<S, O> {
 
   /// Registers warmup ramp tracking on `host_id` starting at `started_ms`.
   pub fn register_warmup(&self, host_id: u64, started_ms: u64) {
-    if let Ok(mut router) = self.router.try_lock() {
-      let mut q = self.pending_warmups.borrow_mut();
-      while let Some((queued_host, queued_ms)) = q.pop_front() {
-        router.register_warmup(queued_host, queued_ms);
-      }
-      router.register_warmup(host_id, started_ms);
-      return;
-    }
-    let mut q = self.pending_warmups.borrow_mut();
-    if let Some(entry) = q
-      .iter_mut()
-      .find(|(queued_host, _)| *queued_host == host_id)
-    {
-      entry.1 = started_ms;
-    } else {
-      if q.len() >= PENDING_WARMUP_CAP {
-        q.pop_front();
-      }
-      q.push_back((host_id, started_ms));
-    }
+    self
+      .router
+      .borrow_mut()
+      .register_warmup(host_id, started_ms);
   }
 
   /// Returns the number of source picks performed.
@@ -189,26 +168,19 @@ impl<S: KvStore + Clone, O: ObjStore> MailSourcePicker<S, O> {
     let target_only_v4 = matches!(ctx.target_addr, SocketAddr::V4(_));
     let now_ms = anydb_mail_core::current_ms();
 
-    let mut router = self.router.lock().await;
-    {
-      let mut q = self.pending_warmups.borrow_mut();
-      while let Some((host_id, started_ms)) = q.pop_front() {
-        router.register_warmup(host_id, started_ms);
-      }
-    }
-    let choice = router
-      .select_source(
-        &self.plane,
-        &SourceReq {
-          tenant_id,
-          root: TenantId::ROOT,
-          domain_id,
-          preferred_host_id,
-          target_only_v4,
-          now_ms,
-        },
-      )
-      .await?;
+    let choice = SourceRouter::select_source_shared(
+      &self.router,
+      &self.plane,
+      &SourceReq {
+        tenant_id,
+        root: TenantId::ROOT,
+        domain_id,
+        preferred_host_id,
+        target_only_v4,
+        now_ms,
+      },
+    )
+    .await?;
 
     let ip = Self::choice_to_ip(&choice);
     if let Some(bind_ip) = ip {

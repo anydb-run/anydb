@@ -29,9 +29,7 @@ mod worker_sync;
 use core::{future::Future, num::NonZeroU64, result::Result as CoreResult};
 use std::{cell::RefCell, net::IpAddr, rc::Rc};
 
-use anydb_mail_core::{
-  BIND_MODE_BOTH, BIND_MODE_SEND_ONLY, MailPlane, OutboxRecord, VERIFY_DEGRADED, VERIFY_VERIFIED,
-};
+use anydb_mail_core::{MailPlane, OutboxRecord, is_domain_send_ready};
 pub use anydb_mail_route::{AttemptOutcome, MailOutboxScheduler, SchedulerCfg};
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::{ObjKey, ObjStore};
@@ -673,12 +671,7 @@ where
       .plane
       .get_domain_check(principal.tenant_id, principal.domain_id)
       .await?;
-    if !domain.user_send_enabled
-      || !matches!(domain.bind_mode, BIND_MODE_SEND_ONLY | BIND_MODE_BOTH)
-      || !check.is_some_and(|check| {
-        check.send_gate_ok && matches!(check.send_verify_state, VERIFY_VERIFIED | VERIFY_DEGRADED)
-      })
-    {
+    if !is_domain_send_ready(&domain, check.as_ref()) {
       return Err(Error::PermissionDenied);
     }
     let Some(account) = self

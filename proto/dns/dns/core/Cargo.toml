@@ -34,6 +34,7 @@ byte_b64.workspace = true
 dns_wire.workspace = true
 hio_ctrl.workspace = true
 hio_exec.workspace = true
+mail_auth_core.workspace = true
 rel_derive.workspace = true
 v6pool.workspace = true
 

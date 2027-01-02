@@ -4,7 +4,7 @@
 //! on `anydb_mail_core`.
 
 use anydb_dns_core::{
-  GLOBAL_NAME_KIND_MAIL_DOMAIN, GLOBAL_NAME_KIND_MAIL_DOMAIN_ID, dkim_key_handle, load_tenant_row,
+  DkimKeySlotCols, GLOBAL_NAME_KIND_MAIL_DOMAIN, GLOBAL_NAME_KIND_MAIL_DOMAIN_ID, load_tenant_row,
   scope_allowed, tenant_candidates,
 };
 use anydb_rel_sys::{GlobalNameRow, GlobalNameRowKey};
@@ -12,7 +12,7 @@ use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
   Handle, PutMode, RelErr, RelKey, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowBuilder,
   RowBytes, RowRange, ShardKey, decode_row_ref_at, get_bool, get_bytes, get_opt_bytes, get_str,
-  get_u8, get_u16, get_u32, get_u64, static_row_aad_key,
+  get_u8, get_u16, get_u64, static_row_aad_key,
 };
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{
@@ -53,10 +53,6 @@ pub const TRIGGER_KIND_FOLLOWUP: u8 = 3;
 /// Verification trigger kind: initial binding fast-window check.
 pub const TRIGGER_KIND_BINDING: u8 = 4;
 
-/// Active DKIM slot state constant (mirroring `mail_dkim_key.state`).
-pub const DKIM_ACTIVE: u8 = 2;
-/// RSA-2048 `(p, q)` secret byte length.
-pub const RSA_PQ_SECRET_LEN: usize = mail_auth_core::RSA_PQ_LEN;
 const SCAN_BATCH_SIZE: usize = 256;
 
 /// Local view of a `mail_domain` row read through generic `RelTxn`.
@@ -72,23 +68,6 @@ pub struct MailDomainView {
   pub verify_token: Vec<u8>,
   /// Domain bind mode (`BIND_MODE_RECV_ONLY`, `BIND_MODE_SEND_ONLY`, `BIND_MODE_BOTH`).
   pub bind_mode: u8,
-}
-
-/// Local view of a `mail_dkim_key` row read through generic `RelTxn`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MailDkimKeyView {
-  /// Domain identifier.
-  pub domain_id: u64,
-  /// Slot index (`0` or `1`).
-  pub slot: u8,
-  /// Rotation state constant.
-  pub state: u8,
-  /// Monotonic key generation.
-  pub generation: u32,
-  /// Encryption key version.
-  pub enc_key_ver: u8,
-  /// Encrypted RSA secret blob.
-  pub enc_secret: Vec<u8>,
 }
 
 /// Local view of a `mail_host_ip` row read through generic `RelTxn`.
@@ -122,16 +101,6 @@ pub struct MailCnameBaseCols {
   pub scope: ColId,
   pub is_root_ptr_base: ColId,
   pub ns_verified: ColId,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct MailDkimKeyCols {
-  pub domain_id: ColId,
-  pub slot: ColId,
-  pub generation: ColId,
-  pub state: ColId,
-  pub enc_key_ver: ColId,
-  pub enc_secret: ColId,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -195,7 +164,7 @@ pub struct MailVerifyCols {
   /// Cached slots for `mail_cname_base` (18).
   pub cname_base: MailCnameBaseCols,
   /// Cached slots for `mail_dkim_key` (34).
-  pub dkim_key: MailDkimKeyCols,
+  pub dkim_key: DkimKeySlotCols,
   /// Cached slots for `mail_domain_check` (33).
   pub domain_check: MailDomainCheckCols,
   /// Cached slots for `mail_host_ip` (40).
@@ -290,49 +259,6 @@ pub(crate) async fn read_cname_base_domain<S: KvStore + Clone, T: RelTxn>(
     return Ok(Some(base_domain));
   }
   Ok(None)
-}
-
-pub(crate) async fn read_dkim_key<T: RelTxn>(
-  txn: &T,
-  cols: &MailDkimKeyCols,
-  tenant_id: TenantId,
-  domain_id: u64,
-  slot: u8,
-) -> Result<Option<MailDkimKeyView>> {
-  let shard = ShardKey::from_u64(tenant_id.get());
-  let handle = dkim_key_handle(domain_id, slot);
-  let proj = [
-    cols.domain_id,
-    cols.slot,
-    cols.generation,
-    cols.state,
-    cols.enc_key_ver,
-    cols.enc_secret,
-  ];
-  let Some(buf) = txn
-    .get(sys_table_id::MAIL_DKIM_KEY, &shard, &handle, &proj)
-    .await?
-  else {
-    return Ok(None);
-  };
-  let mut scratch = RowScratch::new();
-  Ok(Some(decode_row_ref_at(
-    sys_table_id::MAIL_DKIM_KEY,
-    shard.as_slice(),
-    handle.as_slice(),
-    buf.val(),
-    &mut scratch,
-    |row| {
-      Ok(MailDkimKeyView {
-        domain_id: get_u64(row, cols.domain_id)?,
-        slot: get_u8(row, cols.slot)?,
-        generation: get_u32(row, cols.generation)?,
-        state: get_u8(row, cols.state)?,
-        enc_key_ver: get_u8(row, cols.enc_key_ver)?,
-        enc_secret: get_bytes(row, cols.enc_secret)?.to_vec(),
-      })
-    },
-  )?))
 }
 
 pub(crate) async fn read_domain_check<T: RelTxn>(

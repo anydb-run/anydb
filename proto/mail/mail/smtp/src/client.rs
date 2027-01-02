@@ -29,7 +29,9 @@ use crate::{
     DeliveryReq, FailInfo, PooledOutcome, PreparedPayload, StreamAttempt, TxCtx, deliver_on_fresh,
     deliver_on_pooled, fill_perm_fail, fill_temp_fail_stage, now_ns,
   },
-  dane::{DanePolicy, build_dane_client_config, resolve_dane_policy},
+  dane::{
+    DanePolicy, build_dane_client_config, checked_dns_rcode, match_family, resolve_dane_policy,
+  },
   error::{Result, SmtpError},
   io::BufferedConn,
   pool::{ClientPool, PoolKey, PoolTlsMode},
@@ -739,38 +741,4 @@ where
       body: raw_rfc5322,
     })
   }
-}
-
-fn checked_dns_rcode(msg: &Message) -> Result<RCode> {
-  if msg.header.opcode() != 0 {
-    return Err(SmtpError::Dns(DnsError::MalformedPkt));
-  }
-  let mut opt_seen = false;
-  for rr in &msg.additional_li {
-    if let RData::Opt {
-      ext_rcode_flags, ..
-    } = rr.rdata
-    {
-      if opt_seen {
-        return Err(SmtpError::Dns(DnsError::MalformedPkt));
-      }
-      if (ext_rcode_flags >> 24) != 0 {
-        return Err(SmtpError::Dns(DnsError::ServerFail));
-      }
-      opt_seen = true;
-    }
-  }
-  match msg.header.rcode() {
-    Some(RCode::NoError) => Ok(RCode::NoError),
-    Some(RCode::NxDomain) => Ok(RCode::NxDomain),
-    _ => Err(SmtpError::Dns(DnsError::ServerFail)),
-  }
-}
-
-#[inline]
-const fn match_family(src: IpAddr, target: SocketAddr) -> bool {
-  matches!(
-    (src, target),
-    (IpAddr::V4(_), SocketAddr::V4(_)) | (IpAddr::V6(_), SocketAddr::V6(_))
-  )
 }

@@ -7,21 +7,23 @@
 //! bounded TTL negative cache to prevent missing-selector query amplification.
 
 use core::cell::RefCell;
+use std::time::{Duration, Instant};
 
 use anydb_dns_core::{
-  dkim_key_handle, load_tenant_row, lookup_mail_domain_tenant, scope_allowed, tenant_candidates,
+  DkimKeySlotView, load_tenant_row, lookup_mail_domain_tenant, read_dkim_key_slot, scope_allowed,
+  tenant_candidates,
 };
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
-  Handle, RelResult, RelTxn, ShardKey, decode_row_ref_at, get_bytes, get_str, get_u8, get_u32,
-  get_u64,
+  Handle, RelResult, RelTxn, ShardKey, decode_row_ref_at, get_str, get_u8, get_u64,
 };
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DatabaseId, RowScratch, SchemaId, TenantId};
 use anydb_store::KvRelEngine;
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use s3fifo::S3Fifo;
 
-use crate::dynamic::{DkimKeyView, MailDynamicCols};
+use crate::dynamic::MailDynamicCols;
 
 /// Byte budget of the `domain_id -> owner_tenant` positive lookup cache.
 pub(crate) const DOMAIN_TENANT_CACHE_BYTE: usize = 64 * 1024;
@@ -29,26 +31,89 @@ pub(crate) const DOMAIN_TENANT_CACHE_BYTE: usize = 64 * 1024;
 pub(crate) const NEG_DKIM_CACHE_BYTE: usize = 64 * 1024;
 /// Positive cache weight per `domain_id -> owner_tenant` entry.
 const DOMAIN_TENANT_CACHE_WEIGHT: usize = 16;
-/// Default negative-cache TTL in milliseconds.
-const NEG_DKIM_CACHE_TTL_MS: u64 = 30_000;
+/// Default negative-cache TTL using a monotonic clock.
+const NEG_DKIM_CACHE_TTL: Duration = Duration::from_millis(30_000);
 /// Base byte weight per negative-cache entry.
 const NEG_DKIM_BASE_WEIGHT: usize = 48;
 
 /// Cache key for missing cross-tenant DKIM domain lookups.
 pub(crate) type NegDkimKey = (u64, u64, String);
 
+/// Bounded monotonic-TTL negative cache with O(1) per-domain invalidation.
+pub(crate) struct NegDkimCache {
+  entries: S3Fifo<NegDkimKey, Instant>,
+  by_domain: HashMap<u64, HashSet<NegDkimKey>>,
+}
+
+impl NegDkimCache {
+  pub(crate) fn new(max_byte: usize) -> Self {
+    Self {
+      entries: S3Fifo::new(max_byte),
+      by_domain: HashMap::new(),
+    }
+  }
+
+  fn deindex_key(by_domain: &mut HashMap<u64, HashSet<NegDkimKey>>, key: &NegDkimKey) {
+    if let Some(set) = by_domain.get_mut(&key.1) {
+      set.remove(key);
+      if set.is_empty() {
+        by_domain.remove(&key.1);
+      }
+    }
+  }
+
+  pub(crate) fn is_negative_hit(&mut self, key: &NegDkimKey, now: Instant) -> bool {
+    match self.entries.get(key).copied() {
+      Some(expire_at) if expire_at > now => true,
+      Some(_) => {
+        if self.entries.remove(key).is_some() {
+          Self::deindex_key(&mut self.by_domain, key);
+        }
+        false
+      }
+      None => false,
+    }
+  }
+
+  pub(crate) fn insert(&mut self, zone_tenant: TenantId, domain_id: u64, base: &str, now: Instant) {
+    let key = (zone_tenant.get(), domain_id, base.to_owned());
+    let weight = NEG_DKIM_BASE_WEIGHT.saturating_add(base.len());
+    let expire_at = now.checked_add(NEG_DKIM_CACHE_TTL).unwrap_or(now);
+    let by_domain = &mut self.by_domain;
+    if self
+      .entries
+      .insert_with(key.clone(), expire_at, weight, |evicted| {
+        Self::deindex_key(by_domain, evicted);
+      })
+    {
+      by_domain.entry(domain_id).or_default().insert(key);
+    } else {
+      Self::deindex_key(by_domain, &key);
+    }
+  }
+
+  pub(crate) fn invalidate_domain(&mut self, domain_id: u64) {
+    if let Some(keys) = self.by_domain.remove(&domain_id) {
+      for key in keys {
+        let _ = self.entries.remove(&key);
+      }
+    }
+  }
+
+  pub(crate) fn clear(&mut self) {
+    self.entries.clear();
+    self.by_domain.clear();
+  }
+}
+
 /// Outcome of probing one tenant shard for a `mail_domain` row.
 enum DomainProbe {
   /// The shard owns `domain_id` and yielded a DKIM key view (or an inactive sentinel).
-  Found(DkimKeyView, Option<TenantId>),
+  Found(DkimKeySlotView, Option<TenantId>),
   /// The shard owns `domain_id` but the domain neither matches `base` nor delegates to it.
   WrongBase,
   /// The shard has no `mail_domain` row for `domain_id`.
   NotInShard,
-}
-
-fn current_wall_ms() -> u64 {
-  anydb_base::now_ms()
 }
 
 /// Loads `base_domain_norm` of `mail_cname_base` row `base_id` plus its supplying tenant.
@@ -189,36 +254,17 @@ async fn probe_dkim_in_txn<S: KvStore + Clone, T: RelTxn>(
     return Ok(DomainProbe::WrongBase);
   }
 
-  let proj_dkim = [
-    cols.dkim_key.slot,
-    cols.dkim_key.generation,
-    cols.dkim_key.state,
-    cols.dkim_key.enc_key_ver,
-    cols.dkim_key.enc_secret,
-  ];
-  let key_handle = dkim_key_handle(domain_id, slot.saturating_sub(1));
-  let Some(dkim_buf) = txn
-    .get(sys_table_id::MAIL_DKIM_KEY, &shard, &key_handle, &proj_dkim)
-    .await?
+  let Some(key) = read_dkim_key_slot(
+    txn,
+    &cols.dkim_key,
+    tenant_id,
+    domain_id,
+    slot.saturating_sub(1),
+  )
+  .await?
   else {
-    return Ok(DomainProbe::Found(DkimKeyView::missing(), base_tenant));
+    return Ok(DomainProbe::Found(DkimKeySlotView::missing(), base_tenant));
   };
-  let key = decode_row_ref_at(
-    sys_table_id::MAIL_DKIM_KEY,
-    shard.as_slice(),
-    key_handle.as_slice(),
-    dkim_buf.val(),
-    &mut scratch,
-    |row| {
-      Ok(DkimKeyView {
-        slot: get_u8(row, cols.dkim_key.slot)?,
-        generation: get_u32(row, cols.dkim_key.generation)?,
-        state: get_u8(row, cols.dkim_key.state)?,
-        enc_key_ver: get_u8(row, cols.dkim_key.enc_key_ver)?,
-        enc_secret: get_bytes(row, cols.dkim_key.enc_secret)?.to_vec(),
-      })
-    },
-  )?;
   Ok(DomainProbe::Found(key, base_tenant))
 }
 
@@ -241,59 +287,22 @@ async fn read_dkim_key_in_tenant<S: KvStore + Clone>(
   res
 }
 
-fn record_negative_dkim(
-  neg_cache: &RefCell<S3Fifo<NegDkimKey, u64>>,
-  zone_tenant: TenantId,
-  domain_id: u64,
-  base: &str,
-  now_ms: u64,
-) {
-  let key = (zone_tenant.get(), domain_id, base.to_owned());
-  let weight = NEG_DKIM_BASE_WEIGHT.saturating_add(base.len());
-  let expire_ms = now_ms.saturating_add(NEG_DKIM_CACHE_TTL_MS);
-  let _ = neg_cache.borrow_mut().insert(key, expire_ms, weight);
-}
-
-/// Inputs describing one cross-tenant DKIM key lookup.
-pub(crate) struct DkimKeyQuery<'a> {
-  pub(crate) zone_tenant: TenantId,
-  pub(crate) domain_id: u64,
-  pub(crate) slot: u8,
-  pub(crate) base: &'a str,
-}
-
-/// Resolves a DKIM key row plus its owning and delegated-base tenants in O(1).
-///
-/// The zone tenant shard is probed first, then the positive owner cache, then the
-/// bounded TTL negative cache, and finally the `global_name` domain-to-tenant index.
-/// Any corrupt row surfaces as `Err` immediately without poisoning caches.
 pub(crate) async fn read_dkim_key<S: KvStore + Clone>(
   rel: &KvRelEngine<S>,
   cols: &MailDynamicCols,
   cache: &RefCell<S3Fifo<u64, u64>>,
-  neg_cache: &RefCell<S3Fifo<NegDkimKey, u64>>,
+  neg_cache: &RefCell<NegDkimCache>,
   query: DkimKeyQuery<'_>,
-) -> RelResult<(Option<DkimKeyView>, Option<TenantId>, Option<TenantId>)> {
+) -> RelResult<(Option<DkimKeySlotView>, Option<TenantId>, Option<TenantId>)> {
   let DkimKeyQuery {
     zone_tenant,
     domain_id,
     slot,
     base,
   } = query;
-  let now_ms = current_wall_ms();
+  let now = Instant::now();
   let neg_key = (zone_tenant.get(), domain_id, base.to_owned());
-  let neg_hit = {
-    let mut neg = neg_cache.borrow_mut();
-    match neg.get(&neg_key).copied() {
-      Some(expire_ms) if expire_ms > now_ms => true,
-      Some(_) => {
-        let _ = neg.remove(&neg_key);
-        false
-      }
-      None => false,
-    }
-  };
-  if neg_hit {
+  if neg_cache.borrow_mut().is_negative_hit(&neg_key, now) {
     return Ok((None, None, None));
   }
 
@@ -379,6 +388,8 @@ pub(crate) async fn read_dkim_key<S: KvStore + Clone>(
     }
   }
 
-  record_negative_dkim(neg_cache, zone_tenant, domain_id, base, now_ms);
+  neg_cache
+    .borrow_mut()
+    .insert(zone_tenant, domain_id, base, now);
   Ok((None, None, None))
 }

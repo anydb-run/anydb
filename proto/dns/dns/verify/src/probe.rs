@@ -2,6 +2,9 @@
 
 use std::net::Ipv6Addr;
 
+use anydb_dns_core::{
+  DKIM_ACTIVE, DkimOpenReq, decrypt_dkim_txt_value, dkim_txt_value_from_secret, read_dkim_key_slot,
+};
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::RelTxn;
 use anydb_spi_tenant::sys_table_id;
@@ -9,27 +12,20 @@ use anydb_spi_type::{DatabaseId, SchemaId, TenantId, cname_slug};
 use anydb_store::KvRelEngine;
 use hio_dns::dns_wire::normalize_name;
 use hio_exec::join;
-use mail_auth_core::{
-  DkimKeyring, DmarcPolicy, SPF_MAX_DNS_LOOKUP, dkim_aad, open_dkim_secret, select_dmarc_txt,
-};
+use mail_auth_core::{DkimKeyring, DmarcPolicy, SPF_MAX_DNS_LOOKUP, select_dmarc_txt};
 use v6pool::Prefix64;
 
 use crate::{
   config::VerifyConfig,
   error::{Error, Result},
   lookup::LookupSpi,
-  mail_rel::{
-    DKIM_ACTIVE, MailVerifyCols, RSA_PQ_SECRET_LEN, read_dkim_key, scan_host_ips,
-    update_host_ptr_ready,
-  },
+  mail_rel::{MailVerifyCols, scan_host_ips, update_host_ptr_ready},
   verify::VerifyReq,
 };
 
-/// Derives the `v=DKIM1; ...` TXT value from a raw RSA-2048 `(p, q)` secret.
-pub fn dkim_public_txt_from_secret(secret: &[u8]) -> Result<String> {
-  let pq: [u8; RSA_PQ_SECRET_LEN] = secret.try_into().map_err(|_| Error::Crypto)?;
-  let key = mail_auth_core::rsa_pq_from_bytes(&pq).map_err(|_| Error::Crypto)?;
-  key.dkim_txt_value().map_err(|_| Error::Crypto)
+/// Derives the `v=DKIM1; ...` TXT value from a decrypted DKIM secret for `alg`.
+pub fn dkim_public_txt_from_secret(alg: u8, secret: &[u8]) -> Result<String> {
+  dkim_txt_value_from_secret(alg, secret).map_err(|_| Error::Crypto)
 }
 
 /// Formats an IPv6 address into its dotted `ip6.arpa` reverse DNS name.
@@ -178,7 +174,7 @@ pub(crate) async fn prepare_dkim_target<T: RelTxn>(
   keyring: &DkimKeyring,
   params: DkimTargetReq<'_>,
 ) -> Result<Option<PreparedDkimTarget>> {
-  let Some(key) = read_dkim_key(
+  let Some(key) = read_dkim_key_slot(
     txn,
     &cols.dkim_key,
     params.req.tenant_id,
@@ -192,17 +188,19 @@ pub(crate) async fn prepare_dkim_target<T: RelTxn>(
   if key.state != DKIM_ACTIVE {
     return Ok(None);
   }
-  let enc_key_ver = u32::from(key.enc_key_ver);
-  let aad = dkim_aad(
-    params.req.tenant_id.get(),
-    params.req.domain_id,
-    params.slot,
-    u64::from(key.generation),
-    enc_key_ver,
-  );
-  let plain =
-    open_dkim_secret(keyring, enc_key_ver, &aad, &key.enc_secret).map_err(|_| Error::Crypto)?;
-  let expected_txt = dkim_public_txt_from_secret(&plain)?;
+  let expected_txt = decrypt_dkim_txt_value(
+    keyring,
+    &DkimOpenReq {
+      tenant_id: params.req.tenant_id.get(),
+      domain_id: params.req.domain_id,
+      slot: params.slot,
+      alg: key.alg,
+      generation: key.generation,
+      enc_key_ver: key.enc_key_ver,
+      enc_secret: &key.enc_secret,
+    },
+  )
+  .map_err(|_| Error::Crypto)?;
   let slug = cname_slug(params.req.domain_id);
   let selector = format!("s{}", u16::from(params.slot) + 1);
   let domain_norm =

@@ -6,8 +6,8 @@ use core::{
   future::Future,
   hint::spin_loop,
   net::IpAddr,
-  pin::{Pin, pin},
-  task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+  pin::pin,
+  task::{Context, Poll, Waker},
 };
 use std::{net::SocketAddr, rc::Rc};
 
@@ -169,7 +169,7 @@ fn rl10_08_cancel_and_concurrent_picks_preserve_warmup_and_error_reporting() {
       .expect("host 2");
     assert_eq!(prefix_tag(switched), 2);
 
-    // Concurrent pick_source futures serialize via LocalRouterMutex without losing warmup caps.
+    // Concurrent pick_source futures run without a single-core mutex and keep warmup caps.
     let (res_a, res_b) = {
       let mut f1 = pin!(picker.pick_source(&ctx_alpha));
       let mut f2 = pin!(picker.pick_source(&ctx_alpha));
@@ -262,37 +262,6 @@ fn rl10_08_cancel_and_concurrent_picks_preserve_warmup_and_error_reporting() {
   }));
 }
 
-fn counting_waker(wake_cnt: &Rc<Cell<usize>>) -> Waker {
-  unsafe fn clone_waker(ptr: *const ()) -> RawWaker {
-    // SAFETY: `ptr` was produced by `Rc::into_raw` and remains valid until `drop_waker`.
-    unsafe { Rc::increment_strong_count(ptr.cast::<Cell<usize>>()) };
-    RawWaker::new(ptr, &VTABLE)
-  }
-
-  unsafe fn wake_waker(ptr: *const ()) {
-    // SAFETY: `ptr` holds one strong reference owned by this `RawWaker`.
-    let rc = unsafe { Rc::from_raw(ptr.cast::<Cell<usize>>()) };
-    rc.set(rc.get().saturating_add(1));
-  }
-
-  unsafe fn wake_by_ref_waker(ptr: *const ()) {
-    // SAFETY: `ptr` points to a live `Cell<usize>` whose refcount stays >= 1 during this call.
-    let cnt = unsafe { &*ptr.cast::<Cell<usize>>() };
-    cnt.set(cnt.get().saturating_add(1));
-  }
-
-  unsafe fn drop_waker(ptr: *const ()) {
-    // SAFETY: `ptr` was produced by `Rc::into_raw` (or `increment_strong_count`).
-    unsafe { drop(Rc::from_raw(ptr.cast::<Cell<usize>>())) };
-  }
-
-  static VTABLE: RawWakerVTable =
-    RawWakerVTable::new(clone_waker, wake_waker, wake_by_ref_waker, drop_waker);
-  let ptr = Rc::into_raw(Rc::clone(wake_cnt)).cast::<()>();
-  // SAFETY: `VTABLE` upholds every `RawWakerVTable` invariant for single-core `Rc<Cell<usize>>`.
-  unsafe { Waker::from_raw(RawWaker::new(ptr, &VTABLE)) }
-}
-
 struct YieldOnce {
   yielded: bool,
 }
@@ -300,7 +269,7 @@ struct YieldOnce {
 impl Future for YieldOnce {
   type Output = ();
 
-  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+  fn poll(mut self: core::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
     if self.yielded {
       Poll::Ready(())
     } else {
@@ -499,7 +468,7 @@ impl KvStore for YieldKvStore {
 }
 
 #[test]
-fn rl10_08_drop_pending_pick_preserves_router_and_wakes_waiter() {
+fn rl10_08_drop_pending_pick_preserves_router_and_allows_concurrent_pick() {
   block_on(Box::pin(async {
     let armed = Rc::new(Cell::new(false));
     let kv = YieldKvStore {
@@ -543,28 +512,21 @@ fn rl10_08_drop_pending_pick_preserves_router_and_wakes_waiter() {
     }
     assert_eq!(host2_picks, 1);
 
-    // Arm one deterministic yield on the first scan inside LocalRouterGuard and verify f2 blocks.
-    let f2_wake_cnt = Rc::new(Cell::new(0));
-    let f2_waker = counting_waker(&f2_wake_cnt);
+    // Yield f1 mid-.await during scan, complete f2 concurrently without blocking, then drop f1.
     armed.set(true);
     let mut f1 = Box::pin(picker.pick_source(&ctx));
     let mut cx1 = Context::from_waker(Waker::noop());
     assert!(matches!(f1.as_mut().poll(&mut cx1), Poll::Pending));
 
-    let mut f2 = Box::pin(picker.pick_source(&ctx));
-    let mut cx2 = Context::from_waker(&f2_waker);
-    assert!(matches!(f2.as_mut().poll(&mut cx2), Poll::Pending));
-
-    // Cancel pending f1 mid-.await while LocalRouterGuard is held; f2 must wake immediately.
-    drop(f1);
-    assert!(f2_wake_cnt.get() >= 1);
-
-    let f2_ip = f2
+    let f2_ip = picker
+      .pick_source(&ctx)
       .await
-      .expect("woken waiter pick")
-      .expect("some ip after drop");
+      .expect("concurrent pick must not block")
+      .expect("some ip");
     assert_eq!(prefix_tag(f2_ip), 1);
     host1_picks += 1;
+
+    drop(f1);
 
     while host1_picks < 100 {
       let next_ip = picker

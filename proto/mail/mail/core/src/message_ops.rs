@@ -12,10 +12,10 @@ use crate::{
   error::{Error, Result},
   key::{attachment_object_key, forward_object_key, raw_object_key, worker_object_key},
   model::{
-    AccountRecord, AccountRecordKey, AttachmentRecord, AttachmentRecordKey, MessageRecord,
-    MessageRecordKey,
+    AccountRecord, AccountRecordKey, AttachmentInput, AttachmentRecord, AttachmentRecordKey,
+    InboundMessageInput, MessageRecord, MessageRecordKey,
   },
-  model_folder::{MSG_FLAG_SEEN, MailFolderRecord, MailFolderRecordKey},
+  model_folder::{FOLDER_INBOX, MSG_FLAG_SEEN, MailFolderRecord, MailFolderRecordKey},
   model_meta::{MailMessageMetaRecord, MailMessageMetaRecordKey},
   model_sync::MailSyncStateRecord,
   platform::{MailPlane, current_ms},
@@ -27,6 +27,87 @@ use crate::{
 };
 
 const TXN_RETRY_LIMIT: usize = 8;
+
+/// Pre-parsed inbound delivery request reusing a single [`mime_stream::ParsedMail`] (`ML13`, `ML28`).
+pub struct ParsedInboundReq<'a> {
+  /// Message metadata and raw RFC 5322 bytes.
+  pub input: &'a InboundMessageInput<'a>,
+  /// Pre-parsed MIME structure guaranteeing single-pass parsing across recipients.
+  pub parsed: &'a mime_stream::ParsedMail,
+  /// Extracted attachment slices referencing `input.raw_eml`.
+  pub attachment_li: &'a [AttachmentInput<'a>],
+  /// Target destination folder identifier (`FOLDER_INBOX` by default).
+  pub folder_id: u32,
+  /// Initial IMAP system flag bitmask (`0` by default).
+  pub flag_mask: u32,
+}
+
+impl<'a> ParsedInboundReq<'a> {
+  /// Builds an unread inbound request targeting `FOLDER_INBOX`.
+  #[must_use]
+  pub const fn inbox(
+    input: &'a InboundMessageInput<'a>,
+    parsed: &'a mime_stream::ParsedMail,
+    attachment_li: &'a [AttachmentInput<'a>],
+  ) -> Self {
+    Self {
+      input,
+      parsed,
+      attachment_li,
+      folder_id: FOLDER_INBOX,
+      flag_mask: 0,
+    }
+  }
+
+  /// Overrides the target folder identifier (`FOLDER_INBOX`, `FOLDER_JUNK`, etc.).
+  #[must_use]
+  pub const fn with_folder(mut self, folder_id: u32) -> Self {
+    self.folder_id = folder_id;
+    self
+  }
+
+  /// Overrides initial IMAP flags on the inserted message.
+  #[must_use]
+  pub const fn with_flags(mut self, flag_mask: u32) -> Self {
+    self.flag_mask = flag_mask;
+    self
+  }
+}
+
+/// Request arguments for storing one outbound submission message.
+pub struct OutboundMessageInput<'a> {
+  /// Envelope sender.
+  pub envelope_from: &'a str,
+  /// Destination recipient addresses.
+  pub envelope_to_li: &'a [String],
+  /// Destination recipient domain.
+  pub rcpt_domain: &'a str,
+  /// Raw RFC 5322 message bytes.
+  pub raw_eml: &'a [u8],
+  /// Optional pre-parsed RFC Message-ID.
+  pub rfc_message_id: Option<&'a str>,
+  /// Optional pre-parsed subject.
+  pub subject: Option<&'a str>,
+  /// Owning resource bucket id for the raw blob reference.
+  pub bucket_resource_id: u64,
+  /// Causal trace identifier.
+  pub trace_id: u64,
+  /// Causal hop depth.
+  pub hop_depth: u8,
+  /// Creation timestamp.
+  pub now_ms: u64,
+}
+
+/// Parses one raw RFC 5322 message through the streaming MIME parser.
+pub fn parse_mail_raw(raw: &[u8]) -> Result<mime_stream::ParsedMail> {
+  let mut parser = mime_stream::MimeParser::new(mime_stream::ParserCfg::default());
+  parser
+    .feed(raw)
+    .map_err(|_| Error::InvalidRow("mime parse failure"))?;
+  parser
+    .finish()
+    .map_err(|_| Error::InvalidRow("mime finish failure"))
+}
 
 impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   /// Loads one message row.

@@ -52,7 +52,6 @@ hio_ctrl.workspace = true
 hio_exec.workspace = true
 hio_fs.workspace = true
 hio_smtp = { workspace = true, default-features = false }
-hio_sync.workspace = true
 icode.workspace = true
 ihash.workspace = true
 log.workspace = true

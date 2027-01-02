@@ -16,9 +16,8 @@ use smtp_codec::{
 };
 
 use crate::{
-  BIND_MODE_BOTH, BIND_MODE_SEND_ONLY, DomainCheckRecord, Error, MAX_MAIL_HOP_DEPTH, MailPlane,
-  OutboundMessageInput, Result, VERIFY_DEGRADED, VERIFY_VERIFIED, mailbox::CreateAccountReq,
-  platform::current_ms,
+  BIND_MODE_BOTH, BIND_MODE_SEND_ONLY, Error, MAX_MAIL_HOP_DEPTH, MailPlane, OutboundMessageInput,
+  Result, is_send_gate_ready, mailbox::CreateAccountReq, platform::current_ms,
 };
 
 const MAX_READ_CHUNK_BYTE: usize = 4 * 1024 * 1024;
@@ -63,12 +62,6 @@ fn header_denied(msg: String) -> WorkerErr {
 
 fn is_internal_envelope_header(name: &str) -> bool {
   name.eq_ignore_ascii_case(EMAIL_HDR_ENVELOPE_BCC) || name.eq_ignore_ascii_case(EMAIL_HDR_RAW_MIME)
-}
-
-fn send_gate_ready(check: Option<&DomainCheckRecord>) -> bool {
-  check.is_some_and(|chk| {
-    chk.send_gate_ok && matches!(chk.send_verify_state, VERIFY_VERIFIED | VERIFY_DEGRADED)
-  })
 }
 
 fn build_raw_rfc5322(req: &OutboundEmailReq) -> WorkerResult<Vec<u8>> {
@@ -175,7 +168,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailEmailBinding<S, O> {
         .get_domain_check(self.tenant_id, record.domain_id)
         .await
         .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
-      if !send_gate_ready(check.as_ref()) {
+      if !is_send_gate_ready(check.as_ref()) {
         return Err(WorkerErr::EmailDenied(
           format!("raw MIME {} domain send gate not ready", sender.header).into_boxed_str(),
         ));
@@ -237,7 +230,7 @@ impl<S: KvStore + Clone, O: ObjStore> EmailBinding for MailEmailBinding<S, O> {
       .get_domain_check(self.tenant_id, domain.domain_id)
       .await
       .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
-    if !send_gate_ready(check.as_ref()) {
+    if !is_send_gate_ready(check.as_ref()) {
       return Err(WorkerErr::EmailDenied(Box::from(
         "sender domain send gate not ready",
       )));

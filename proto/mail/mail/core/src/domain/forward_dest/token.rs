@@ -11,23 +11,121 @@ use anydb_spi_rel::{
 };
 use anydb_spi_type::{RowScratch, TenantId};
 use anydb_store::KvRelTxn;
+use smtp_codec::split_mailbox_norm;
 
-use super::{
-  super::{finish_read, finish_write},
-  normalize_forward_dest, normalize_forward_rate_key,
-};
+use super::super::{finish_read, finish_write};
 use crate::{
   error::{Error, Result},
+  model::{MailDailyQuotaRecord, MailDailyQuotaRecordKey},
   model_forward::{
     FWD_DEST_EXPIRED, FWD_DEST_PENDING, FWD_DEST_REVOKED, FWD_DEST_VERIFIED,
-    FWD_MAX_RESEND_PER_WINDOW, FWD_OPTOUT_COOLDOWN_MS, FWD_OPTOUT_TOKEN_TTL_MS,
-    FWD_RESEND_COOLDOWN_MS, FWD_RESEND_WINDOW_MS, FWD_REVOKE_NONE, FWD_REVOKE_OPTOUT,
-    FWD_TOKEN_CONFIRM, FWD_TOKEN_OPTOUT, FWD_TOKEN_TTL_MS, MailForwardDestRecord,
-    MailForwardDestRecordKey, MailForwardTokenIdxRecord, MailForwardTokenIdxRecordKey,
+    FWD_MAX_RESEND_PER_WINDOW, FWD_MAX_TENANT_ADDS_PER_DAY, FWD_OPTOUT_COOLDOWN_MS,
+    FWD_OPTOUT_TOKEN_TTL_MS, FWD_RESEND_COOLDOWN_MS, FWD_RESEND_WINDOW_MS, FWD_REVOKE_NONE,
+    FWD_REVOKE_OPTOUT, FWD_TOKEN_CONFIRM, FWD_TOKEN_OPTOUT, FWD_TOKEN_TTL_MS,
+    MailForwardDestRecord, MailForwardDestRecordKey, MailForwardTokenIdxRecord,
+    MailForwardTokenIdxRecordKey,
   },
   platform::MailPlane,
+  quota::utc_day_bucket,
   reclaim::FORWARD_RATE_KEY_PREFIX,
 };
+
+/// Internal `mail_daily_quota.scope_kind` for the per-tenant 24-hour forwarding add cap.
+const QUOTA_SCOPE_FORWARD_ADD: u8 = 6;
+
+/// Normalizes an external forwarding destination address (`local@domain`, preserving `+tag`)
+/// and validates strict mailbox syntax.
+pub fn normalize_forward_dest(raw: &str) -> Result<String> {
+  let Some((local_norm, domain_norm)) = split_mailbox_norm(raw) else {
+    return Err(Error::InvalidArgument("forward destination syntax"));
+  };
+  if local_norm.is_empty()
+    || local_norm.len() > 64
+    || local_norm
+      .bytes()
+      .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+  {
+    return Err(Error::InvalidArgument("forward destination local part"));
+  }
+  if !domain_norm.contains('.')
+    || domain_norm.starts_with('.')
+    || domain_norm.ends_with('.')
+    || domain_norm.contains("..")
+    || domain_norm
+      .bytes()
+      .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+  {
+    return Err(Error::InvalidArgument("forward destination domain"));
+  }
+  Ok(format!("{local_norm}@{domain_norm}"))
+}
+
+/// Normalizes a forwarding destination into its anti-harassment base address by stripping `+tag`.
+pub fn normalize_forward_rate_key(raw: &str) -> Result<String> {
+  let dest_norm = normalize_forward_dest(raw)?;
+  let Some((local_norm, domain_norm)) = split_mailbox_norm(&dest_norm) else {
+    return Err(Error::InvalidArgument("forward destination syntax"));
+  };
+  let base_local = local_norm.split('+').next().unwrap_or("");
+  if base_local.is_empty() {
+    return Err(Error::InvalidArgument("forward destination local part"));
+  }
+  Ok(format!("{base_local}@{domain_norm}"))
+}
+
+/// Formalized rolling 24-hour forwarding-add rate-limit state (`updated_ms` = window start, `sent_byte` = 0).
+fn forward_add_window(row: &MailDailyQuotaRecord) -> (u64, u32) {
+  let win_start = if row.sent_byte > 0 {
+    row.sent_byte
+  } else {
+    row.updated_ms
+  };
+  (win_start, row.sent_cnt)
+}
+
+pub(super) async fn check_and_bump_tenant_add_quota<S: KvStore>(
+  txn: &mut KvRelTxn<S>,
+  tenant_id: TenantId,
+  now_ms: u64,
+) -> Result<()> {
+  let key = MailDailyQuotaRecordKey {
+    tenant_id: tenant_id.get(),
+    scope_kind: QUOTA_SCOPE_FORWARD_ADD,
+    scope_id: 0,
+  };
+  let existing = MailDailyQuotaRecord::get(txn, &key).await?;
+  let (window_start_ms, count) = match existing.as_ref().map(forward_add_window) {
+    Some((win_start, cnt))
+      if cnt > 0 && now_ms < win_start.saturating_add(FWD_RESEND_WINDOW_MS) =>
+    {
+      if cnt >= FWD_MAX_TENANT_ADDS_PER_DAY {
+        return Err(Error::QuotaExceeded);
+      }
+      (win_start, cnt.saturating_add(1))
+    }
+    _ => (now_ms, 1),
+  };
+  let updated = MailDailyQuotaRecord {
+    tenant_id: tenant_id.get(),
+    scope_kind: QUOTA_SCOPE_FORWARD_ADD,
+    scope_id: 0,
+    day_bucket: utc_day_bucket(window_start_ms),
+    sent_cnt: count,
+    sent_byte: 0,
+    recv_cnt: 0,
+    recv_byte: 0,
+    forward_cnt: 0,
+    updated_ms: window_start_ms,
+  };
+  MailDailyQuotaRecord::put(txn, &updated).await?;
+  Ok(())
+}
+
+pub(super) fn rule_matches_dest(action_target: &str, dest_norm: &str) -> bool {
+  normalize_forward_dest(action_target)
+    .map(|norm| norm == dest_norm)
+    .unwrap_or_else(|_| action_target.trim().eq_ignore_ascii_case(dest_norm))
+}
 
 pub(super) type ForwardTokenPair = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
 

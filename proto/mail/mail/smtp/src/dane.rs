@@ -1,10 +1,13 @@
 //! RFC 6698 / RFC 7672 DNSSEC DANE (`TLSA`) policy resolution and `ClientConfig` wiring.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use dane_tlsa::{TlsaEntry, build_dane_client_cfg};
 use hio_cert::SharedCfg;
-use hio_dns::{DnsClient, DnsError, QueryMode, dns_wire::RCode};
+use hio_dns::{
+  DnsClient, DnsError, QueryMode,
+  dns_wire::{Message, RCode, RData},
+};
 use hio_trait::{TcpDriver, UdpDriver};
 use rustls::ClientConfig;
 
@@ -78,4 +81,38 @@ pub(crate) fn build_dane_client_config(
 ) -> Result<SharedCfg<ClientConfig>> {
   build_dane_client_cfg(entry_li, base_cfg)
     .map_err(|err| SmtpError::Protocol(format!("DANE TLS builder failed: {err}")))
+}
+
+pub(crate) fn checked_dns_rcode(msg: &Message) -> Result<RCode> {
+  if msg.header.opcode() != 0 {
+    return Err(SmtpError::Dns(DnsError::MalformedPkt));
+  }
+  let mut opt_seen = false;
+  for rr in &msg.additional_li {
+    if let RData::Opt {
+      ext_rcode_flags, ..
+    } = rr.rdata
+    {
+      if opt_seen {
+        return Err(SmtpError::Dns(DnsError::MalformedPkt));
+      }
+      if (ext_rcode_flags >> 24) != 0 {
+        return Err(SmtpError::Dns(DnsError::ServerFail));
+      }
+      opt_seen = true;
+    }
+  }
+  match msg.header.rcode() {
+    Some(RCode::NoError) => Ok(RCode::NoError),
+    Some(RCode::NxDomain) => Ok(RCode::NxDomain),
+    _ => Err(SmtpError::Dns(DnsError::ServerFail)),
+  }
+}
+
+#[inline]
+pub(crate) const fn match_family(src: IpAddr, target: SocketAddr) -> bool {
+  matches!(
+    (src, target),
+    (IpAddr::V4(_), SocketAddr::V4(_)) | (IpAddr::V6(_), SocketAddr::V6(_))
+  )
 }

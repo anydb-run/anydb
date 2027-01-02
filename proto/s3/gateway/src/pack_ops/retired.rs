@@ -147,8 +147,7 @@ where
   }
 
   /// Reclaims an empty retired pack volume once its read leases and grace window clear.
-  #[doc(hidden)]
-  pub async fn reclaim_empty_pack(&self, pack_id: u64, pack_key: &ObjKey) -> S3Result<()> {
+  pub(crate) async fn reclaim_empty_pack(&self, pack_id: u64, pack_key: &ObjKey) -> S3Result<()> {
     self.defer_retired_pack_gc(pack_id).await?;
     let kv = self.plane.store();
     let intent_key = retired_pack_intent_key(pack_id);

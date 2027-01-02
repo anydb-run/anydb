@@ -3,13 +3,15 @@
 use core::fmt::Write as _;
 
 use anydb_obj_s3::{BucketNotifyDecl, BucketNotifyDeclConfig, NotifyTargetKind, S3KeyFilter};
+use civil_date::{parse_hms, parse_month_abbrev};
 use itoa::Buffer;
 
 use crate::{
   error::{S3ErrCode, S3Error, S3Result},
+  post_policy::parse_iso8601_utc_secs,
   xml::{
     S3_XMLNS, escape_xml, first_tag_text, fmt_xml_val, format_iso8601_ms, iter_tag_blocks,
-    parse_xml_root, scan_notification_blocks, unescape_xml,
+    parse_xml_root, scan_notification_blocks, unescape_xml, unix_secs_from_utc,
   },
 };
 
@@ -628,4 +630,70 @@ pub fn parse_complete_multipart_xml(raw: &[u8]) -> S3Result<Vec<CompletePartReq>
     });
   }
   Ok(out)
+}
+
+/// Parses an HTTP-date (`IMF-fixdate`, `RFC 850`, `asctime`) or ISO-8601 UTC timestamp into Unix seconds.
+pub fn parse_http_or_iso_secs(raw: &str) -> Option<i64> {
+  let s = raw.trim();
+  if s.is_empty() {
+    return None;
+  }
+  if let Ok(iso) = parse_iso8601_utc_secs(s) {
+    return Some(iso);
+  }
+  if let Some((_, rest)) = s.split_once(',') {
+    let mut it = rest.split_whitespace();
+    let tok = [
+      it.next(),
+      it.next(),
+      it.next(),
+      it.next(),
+      it.next(),
+      it.next(),
+    ];
+    let count = tok.iter().filter(|item| item.is_some()).count();
+    if count == 5
+      && let (Some(day_s), Some(mon_s), Some(year_s), Some(time_s), Some(gmt_s)) =
+        (tok[0], tok[1], tok[2], tok[3], tok[4])
+      && gmt_s.eq_ignore_ascii_case("GMT")
+    {
+      let day = day_s.parse::<u8>().ok()?;
+      let month = parse_month_abbrev(mon_s)?;
+      let year = year_s.parse::<i64>().ok()?;
+      let (h, m, sec) = parse_hms(time_s)?;
+      return unix_secs_from_utc(year, month, day, h, m, sec);
+    }
+    if count == 3
+      && let (Some(first), Some(time_s), Some(gmt_s)) = (tok[0], tok[1], tok[2])
+      && gmt_s.eq_ignore_ascii_case("GMT")
+      && let Some((day_s, mon_year)) = first.split_once('-')
+      && let Some((mon_s, year_s)) = mon_year.split_once('-')
+      && !year_s.contains('-')
+    {
+      let day = day_s.parse::<u8>().ok()?;
+      let month = parse_month_abbrev(mon_s)?;
+      let y_short = year_s.parse::<i64>().ok()?;
+      let year = if y_short < 70 {
+        2000 + y_short
+      } else {
+        1900 + y_short
+      };
+      let (h, m, sec) = parse_hms(time_s)?;
+      return unix_secs_from_utc(year, month, day, h, m, sec);
+    }
+  }
+  let mut it = s.split_whitespace();
+  let _weekday = it.next()?;
+  let month_s = it.next()?;
+  let day_s = it.next()?;
+  let time_s = it.next()?;
+  let year_s = it.next()?;
+  if it.next().is_some() {
+    return None;
+  }
+  let month = parse_month_abbrev(month_s)?;
+  let day = day_s.parse::<u8>().ok()?;
+  let (h, m, sec) = parse_hms(time_s)?;
+  let year = year_s.parse::<i64>().ok()?;
+  unix_secs_from_utc(year, month, day, h, m, sec)
 }

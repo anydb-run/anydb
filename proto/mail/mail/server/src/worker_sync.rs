@@ -13,9 +13,9 @@ use core::{
 };
 
 use anydb_mail_core::{
-  AttachmentInput, BIND_MODE_BOTH, BIND_MODE_SEND_ONLY, FOLDER_INBOX, InboundMessageInput,
-  MAX_MAIL_HOP_DEPTH, MailAllocCategory, MailPlane, OutboxReq, ParsedInboundReq, VERIFY_DEGRADED,
-  VERIFY_VERIFIED, blob_ref, forward_object_key, placement_for_size,
+  AttachmentInput, FOLDER_INBOX, InboundMessageInput, MAX_MAIL_HOP_DEPTH, MailAllocCategory,
+  MailPlane, OutboxReq, ParsedInboundReq, blob_ref, forward_object_key, is_domain_send_ready,
+  placement_for_size,
 };
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::{DeleteCond, ObjKey, ObjStore, PutCond};
@@ -303,12 +303,7 @@ where
       .plane
       .get_domain_check(req.route.tenant_id, req.route.domain_id)
       .await?;
-    if !domain.user_send_enabled
-      || !matches!(domain.bind_mode, BIND_MODE_SEND_ONLY | BIND_MODE_BOTH)
-      || !check.is_some_and(|check| {
-        check.send_gate_ok && matches!(check.send_verify_state, VERIFY_VERIFIED | VERIFY_DEGRADED)
-      })
-    {
+    if !is_domain_send_ready(&domain, check.as_ref()) {
       return Err(Error::PermissionDenied);
     }
     if should_suppress_auto_reply(req.sender, req.raw_eml) {

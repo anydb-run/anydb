@@ -6,16 +6,18 @@ use std::{borrow::Cow, cell::RefCell};
 
 use anydb_dns_core::{DnsPlane, RecordRecord, ZoneRecord};
 use anydb_spi_kv::{CdcEvent, KvStore};
-use anydb_spi_rel::decode_static_row_at;
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{RowScratch, TenantId};
-use anydb_store::{DecodedKey, KvRelTxn, decode_kv_key};
+use anydb_spi_type::TenantId;
+use anydb_store::{KvRelTxn, decode_kv_key};
 use dns_wire::{QType, RCode, RData, ResourceRecord};
 use hio_dns::{DnsQuery, DnsZoneReply, DnsZoneSpi};
 use s3fifo::S3Fifo;
 
 use crate::{
-  cache::{BoundedGen, CacheDep, CacheEntry, CacheKey, CacheStats, SuffixDep, rr_weight_byte},
+  cache::{
+    BoundedGen, CacheDep, CacheEntry, CacheKey, CacheStats, SuffixDep, current_ms, decode_cdc_row,
+    decoded_handle_u64, empty_reply, is_within_zone, rr_weight_byte,
+  },
   config::{DnsServerConfig, validate_dns_config},
   dynamic::{DynamicZoneSpi, NoDynamic},
   error::{Error, Result},
@@ -716,51 +718,6 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
     stats.miss_cnt = stats.miss_cnt.saturating_add(1);
     Ok(reply)
   }
-}
-
-#[inline]
-fn empty_reply(rcode: RCode) -> DnsZoneReply {
-  DnsZoneReply {
-    rcode,
-    authoritative: false,
-    answer_li: Vec::new(),
-    authority_li: Vec::new(),
-    additional_li: Vec::new(),
-  }
-}
-
-#[inline]
-fn is_within_zone(name: &str, zone_norm: &str) -> bool {
-  name == zone_norm
-    || (name.len() > zone_norm.len()
-      && name.ends_with(zone_norm)
-      && name.as_bytes()[name.len() - zone_norm.len() - 1] == b'.')
-}
-
-fn current_ms() -> u64 {
-  anydb_base::now_ms()
-}
-
-fn decode_cdc_row<R: anydb_spi_rel::RelRow>(
-  shard: &[u8],
-  handle: &[u8],
-  val: Option<&[u8]>,
-) -> anydb_spi_rel::RelResult<Option<R>> {
-  val
-    .map(|bytes| decode_static_row_at::<R>(R::TABLE, shard, handle, bytes, &mut RowScratch::new()))
-    .transpose()
-}
-
-fn decoded_handle_u64(decoded: &DecodedKey<'_>, table_raw: u64) -> Option<u64> {
-  let DecodedKey::Row { handle, .. } = decoded else {
-    return None;
-  };
-  let raw: [u8; 8] = handle.get(..8)?.try_into().ok()?;
-  let value = u64::from_be_bytes(raw);
-  if table_raw == sys_table_id::MAIL_DKIM_KEY.get() {
-    return Some(value);
-  }
-  Some(value ^ (1u64 << 63))
 }
 
 impl<S: KvStore + Clone, D: DynamicZoneSpi> DnsZoneSpi for AuthorityService<S, D> {

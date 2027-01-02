@@ -200,6 +200,15 @@ fn gv2_36_concurrent_cross_cycle_route_rule_writes_reject_at_least_one() {
     let t1 = tid(501);
     let t2 = tid(502);
 
+    plane
+      .allow_forward_dest(t1, "u@beta.example", false, 14)
+      .await
+      .expect("allow alpha->beta");
+    plane
+      .allow_forward_dest(t2, "u@alpha.example", false, 15)
+      .await
+      .expect("allow beta->alpha");
+
     let (dom1, _) = plane
       .create_domain(t1, "alpha.example", 0, 1, 10)
       .await
@@ -216,15 +225,6 @@ fn gv2_36_concurrent_cross_cycle_route_rule_writes_reject_at_least_one() {
       .verify_domain(t2, dom2.domain_id, 13)
       .await
       .expect("verify dom2");
-
-    plane
-      .allow_forward_dest(t1, "u@beta.example", false, 14)
-      .await
-      .expect("allow alpha->beta");
-    plane
-      .allow_forward_dest(t2, "u@alpha.example", false, 15)
-      .await
-      .expect("allow beta->alpha");
 
     kv.set_yield_each_call(true);
     let req_ab = RouteRuleReq {

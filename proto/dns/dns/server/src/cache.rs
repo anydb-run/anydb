@@ -3,8 +3,11 @@
 use core::hash::Hash;
 use std::collections::VecDeque;
 
+use anydb_spi_rel::{DecodedKey, RelResult, RelRow, decode_static_row_at};
+use anydb_spi_tenant::sys_table_id;
+use anydb_spi_type::RowScratch;
 use dns_wire::{RData, ResourceRecord};
-use hio_dns::DnsZoneReply;
+use hio_dns::{DnsZoneReply, RCode};
 use ihash::{HashMap, HashMapExt};
 
 /// Cache key scoped to `(zone_id, owner_norm, qtype)`.
@@ -178,4 +181,49 @@ pub(crate) fn rdata_weight_byte(rdata: &RData) -> usize {
 #[inline]
 pub(crate) fn rr_weight_byte(rr: &ResourceRecord) -> usize {
   rr.name.len() + 32 + rdata_weight_byte(&rr.rdata)
+}
+
+#[inline]
+pub(crate) fn empty_reply(rcode: RCode) -> DnsZoneReply {
+  DnsZoneReply {
+    rcode,
+    authoritative: false,
+    answer_li: Vec::new(),
+    authority_li: Vec::new(),
+    additional_li: Vec::new(),
+  }
+}
+
+#[inline]
+pub(crate) fn is_within_zone(name: &str, zone_norm: &str) -> bool {
+  name == zone_norm
+    || (name.len() > zone_norm.len()
+      && name.ends_with(zone_norm)
+      && name.as_bytes()[name.len() - zone_norm.len() - 1] == b'.')
+}
+
+pub(crate) fn current_ms() -> u64 {
+  anydb_base::now_ms()
+}
+
+pub(crate) fn decode_cdc_row<R: RelRow>(
+  shard: &[u8],
+  handle: &[u8],
+  val: Option<&[u8]>,
+) -> RelResult<Option<R>> {
+  val
+    .map(|bytes| decode_static_row_at::<R>(R::TABLE, shard, handle, bytes, &mut RowScratch::new()))
+    .transpose()
+}
+
+pub(crate) fn decoded_handle_u64(decoded: &DecodedKey<'_>, table_raw: u64) -> Option<u64> {
+  let DecodedKey::Row { handle, .. } = decoded else {
+    return None;
+  };
+  let raw: [u8; 8] = handle.get(..8)?.try_into().ok()?;
+  let value = u64::from_be_bytes(raw);
+  if table_raw == sys_table_id::MAIL_DKIM_KEY.get() {
+    return Some(value);
+  }
+  Some(value ^ (1u64 << 63))
 }

@@ -1,15 +1,12 @@
 //! S3 XML serialization, lightweight request parsing, and ISO-8601 / IMF-fixdate formatting.
 
-use core::{fmt::Write as _, str::from_utf8};
+use core::{fmt::Write as _, ops::ControlFlow, str::from_utf8};
 
 use aws_sigv4::uri_encode;
-use civil_date::{format_http_date_gmt, parse_hms, parse_month_abbrev};
+use civil_date::format_http_date_gmt;
 use itoa::Buffer;
 
-use crate::{
-  error::{S3ErrCode, S3Error, S3Result},
-  post_policy::parse_iso8601_utc_secs,
-};
+use crate::error::{S3ErrCode, S3Error, S3Result};
 
 pub(crate) const S3_XMLNS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
 
@@ -352,8 +349,8 @@ pub fn render_delete_objects(
 
 pub use crate::xml_version::{
   CompletePartReq, ListPartsXml, ListUploadsXml, PartXmlEntry, UploadXmlEntry,
-  parse_complete_multipart_xml, render_complete_multipart, render_create_multipart,
-  render_list_parts, render_list_uploads,
+  parse_complete_multipart_xml, parse_http_or_iso_secs, render_complete_multipart,
+  render_create_multipart, render_list_parts, render_list_uploads,
 };
 
 /// One target object inside `DeleteObjects`.
@@ -374,51 +371,81 @@ pub struct DeleteObjectsReq {
   pub target_li: Vec<DeleteTarget>,
 }
 
-fn reject_unsafe_xml_decls(xml: &str) -> S3Result<()> {
-  let bytes = xml.as_bytes();
-  let mut pos = 0usize;
-  while let Some(rel) = xml[pos..].find('<') {
-    let lt = pos + rel;
-    let tail = &bytes[lt..];
-    if tail.get(1) == Some(&b'!')
-      && (tail
-        .get(..9)
-        .is_some_and(|s| s.eq_ignore_ascii_case(b"<!doctype"))
-        || tail
-          .get(..8)
-          .is_some_and(|s| s.eq_ignore_ascii_case(b"<!entity")))
-    {
-      return Err(S3Error::new(
-        S3ErrCode::MalformedXml,
-        "DOCTYPE and ENTITY declarations are forbidden",
-      ));
-    }
-    pos = lt + 1;
-  }
-  Ok(())
+const MAX_XML_DEPTH: usize = 32;
+
+#[inline]
+fn malformed(msg: &'static str) -> S3Error {
+  S3Error::new(S3ErrCode::MalformedXml, msg)
 }
 
-fn skip_comment_or_cdata(xml: &str, pos: usize) -> S3Result<Option<usize>> {
-  let rest = &xml[pos..];
-  if let Some(after) = rest.strip_prefix("<!--") {
-    let Some(end) = after.find("-->") else {
-      return Err(S3Error::new(
-        S3ErrCode::MalformedXml,
-        "unclosed XML comment",
-      ));
-    };
-    return Ok(Some(pos + 4 + end + 3));
+fn check_bang_decl(tail: &[u8]) -> S3Error {
+  if tail
+    .get(..9)
+    .is_some_and(|s| s.eq_ignore_ascii_case(b"<!doctype"))
+    || tail
+      .get(..8)
+      .is_some_and(|s| s.eq_ignore_ascii_case(b"<!entity"))
+  {
+    malformed("DOCTYPE and ENTITY declarations are forbidden")
+  } else {
+    malformed("unexpected XML declaration")
   }
-  if let Some(after) = rest.strip_prefix("<![CDATA[") {
-    let Some(end) = after.find("]]>") else {
-      return Err(S3Error::new(
-        S3ErrCode::MalformedXml,
-        "unclosed XML CDATA section",
-      ));
-    };
-    return Ok(Some(pos + 9 + end + 3));
+}
+
+fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
+  while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+    pos += 1;
   }
-  Ok(None)
+  pos
+}
+
+fn skip_delimited(
+  xml: &str,
+  pos: usize,
+  open: &str,
+  close: &str,
+  msg: &'static str,
+) -> S3Result<Option<usize>> {
+  let Some(after) = xml[pos..].strip_prefix(open) else {
+    return Ok(None);
+  };
+  let Some(end) = after.find(close) else {
+    return Err(malformed(msg));
+  };
+  Ok(Some(pos + open.len() + end + close.len()))
+}
+
+fn skip_comment_or_pi(xml: &str, pos: usize) -> S3Result<Option<usize>> {
+  if let Some(next) = skip_delimited(xml, pos, "<!--", "-->", "unclosed XML comment")? {
+    return Ok(Some(next));
+  }
+  skip_delimited(xml, pos, "<?", "?>", "unclosed XML processing instruction")
+}
+
+fn skip_comment_cdata_or_pi(xml: &str, pos: usize) -> S3Result<Option<usize>> {
+  if let Some(next) = skip_comment_or_pi(xml, pos)? {
+    return Ok(Some(next));
+  }
+  skip_delimited(xml, pos, "<![CDATA[", "]]>", "unclosed XML CDATA section")
+}
+
+fn is_tag_boundary(b: Option<u8>) -> bool {
+  matches!(b, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/'))
+}
+
+fn parse_tag_name(xml: &str, start: usize) -> S3Result<(&str, usize)> {
+  let bytes = xml.as_bytes();
+  let mut end = start;
+  while end < bytes.len() && !is_tag_boundary(Some(bytes[end])) {
+    if matches!(bytes[end], b'<' | b'"' | b'\'') {
+      return Err(malformed("invalid XML tag name"));
+    }
+    end += 1;
+  }
+  if end == start {
+    return Err(malformed("missing XML tag name"));
+  }
+  Ok((&xml[start..end], end))
 }
 
 fn find_tag_end(xml: &str, start: usize) -> S3Result<usize> {
@@ -431,216 +458,227 @@ fn find_tag_end(xml: &str, start: usize) -> S3Result<usize> {
       Some(q) if b == q => quote = None,
       Some(_) => {}
       None if b == b'"' || b == b'\'' => quote = Some(b),
+      None if b == b'<' => return Err(malformed("unexpected '<' inside XML tag")),
       None if b == b'>' => return Ok(i),
       None => {}
     }
     i += 1;
   }
-  Err(S3Error::new(S3ErrCode::MalformedXml, "unclosed XML tag"))
+  Err(malformed("unclosed XML tag"))
 }
 
-fn is_tag_boundary(b: Option<u8>) -> bool {
-  matches!(b, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/'))
-}
-
-fn extract_matching_element<'a>(
-  xml: &'a str,
-  lt: usize,
-  tag_bytes: &[u8],
-) -> S3Result<Option<(&'a str, usize)>> {
+fn parse_close_tag(xml: &str, lt: usize) -> S3Result<(&str, usize)> {
   let bytes = xml.as_bytes();
-  let after_lt = &bytes[lt + 1..];
-  if !(after_lt.starts_with(tag_bytes) && is_tag_boundary(after_lt.get(tag_bytes.len()).copied())) {
-    return Ok(None);
+  let (name, name_end) = parse_tag_name(xml, lt + 2)?;
+  let gt = skip_ws(bytes, name_end);
+  if bytes.get(gt) != Some(&b'>') {
+    return Err(malformed("malformed closing XML tag"));
   }
-  let gt = find_tag_end(xml, lt + 1 + tag_bytes.len())?;
+  Ok((name, gt + 1))
+}
+
+fn extract_any_element<'a>(xml: &'a str, lt: usize) -> S3Result<(&'a str, &'a str, usize)> {
+  let bytes = xml.as_bytes();
+  let (name, name_end) = parse_tag_name(xml, lt + 1)?;
+  let gt = find_tag_end(xml, name_end)?;
   if gt > lt && bytes[gt - 1] == b'/' {
-    return Ok(Some(("", gt + 1)));
+    return Ok((name, "", gt + 1));
   }
   let body_start = gt + 1;
   let mut j = body_start;
   let mut depth = 1usize;
   while j < bytes.len() && depth > 0 {
-    let Some(inner_rel) = xml[j..].find('<') else {
+    let Some(rel) = xml[j..].find('<') else {
       break;
     };
-    let inner_lt = j + inner_rel;
-    if let Some(next_j) = skip_comment_or_cdata(xml, inner_lt)? {
+    let inner_lt = j + rel;
+    if let Some(next_j) = skip_comment_cdata_or_pi(xml, inner_lt)? {
       j = next_j;
       continue;
     }
-    let after_inner = &bytes[inner_lt + 1..];
-    if after_inner.first().copied() == Some(b'/') && after_inner[1..].starts_with(tag_bytes) {
-      let after_name = &xml[inner_lt + 2 + tag_bytes.len()..];
-      let trimmed = after_name.trim_start_matches([' ', '\t', '\r', '\n']);
-      if trimmed.starts_with('>') {
-        let close_gt = inner_lt + 2 + tag_bytes.len() + (after_name.len() - trimmed.len());
-        depth -= 1;
-        if depth == 0 {
-          return Ok(Some((&xml[body_start..inner_lt], close_gt + 1)));
-        }
-        j = close_gt + 1;
-        continue;
+    if bytes.get(inner_lt + 1) == Some(&b'/') {
+      let (_cname, next_j) = parse_close_tag(xml, inner_lt)?;
+      depth -= 1;
+      if depth == 0 {
+        return Ok((name, &xml[body_start..inner_lt], next_j));
       }
-    } else if after_inner.starts_with(tag_bytes)
-      && is_tag_boundary(after_inner.get(tag_bytes.len()).copied())
-    {
-      let inner_gt = find_tag_end(xml, inner_lt + 1 + tag_bytes.len())?;
-      if inner_gt > inner_lt && bytes[inner_gt - 1] != b'/' {
-        depth += 1;
-      }
-      j = inner_gt + 1;
+      j = next_j;
       continue;
     }
-    j = inner_lt + 1;
+    if bytes.get(inner_lt + 1) == Some(&b'!') {
+      return Err(check_bang_decl(&bytes[inner_lt..]));
+    }
+    let (_inner_name, inner_end) = parse_tag_name(xml, inner_lt + 1)?;
+    let inner_gt = find_tag_end(xml, inner_end)?;
+    if inner_gt > inner_lt && bytes[inner_gt - 1] != b'/' {
+      depth += 1;
+    }
+    j = inner_gt + 1;
   }
-  Err(S3Error::new(
-    S3ErrCode::MalformedXml,
-    "missing closing XML tag",
-  ))
+  Err(malformed("missing closing XML tag"))
 }
 
-/// Decodes UTF-8, runs a single-pass `<!DOCTYPE`/`<!ENTITY` check, validates the root element,
-/// and returns its inner slice.
+/// Decodes UTF-8, runs a single-pass lexical cursor validating depth `<= 32`,
+/// rejecting `<!DOCTYPE`/`<!ENTITY` and trailing dirty data, and returns the root body.
 pub(crate) fn parse_xml_root<'a>(
   raw: &'a [u8],
   root_tag: &str,
   missing_msg: &'static str,
   utf8_msg: &'static str,
 ) -> S3Result<&'a str> {
-  let text = from_utf8(raw).map_err(|_| S3Error::new(S3ErrCode::MalformedXml, utf8_msg))?;
-  reject_unsafe_xml_decls(text)?;
+  let text = from_utf8(raw).map_err(|_| malformed(utf8_msg))?;
   let text = text.strip_prefix('\u{feff}').unwrap_or(text);
   let bytes = text.as_bytes();
-  let mut pos = 0usize;
+  let mut pos = skip_ws(bytes, 0);
   while pos < bytes.len() {
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-      pos += 1;
+    if bytes[pos] != b'<' {
+      return Err(malformed(missing_msg));
     }
-    if pos >= bytes.len() || bytes[pos] != b'<' {
-      break;
-    }
-    if let Some(next_pos) = skip_comment_or_cdata(text, pos)? {
-      pos = next_pos;
+    if let Some(next_pos) = skip_comment_or_pi(text, pos)? {
+      pos = skip_ws(bytes, next_pos);
       continue;
     }
-    if text[pos..].starts_with("<?") {
-      let Some(end) = text[pos + 2..].find("?>") else {
-        return Err(S3Error::new(
-          S3ErrCode::MalformedXml,
-          "unclosed XML processing instruction",
-        ));
-      };
-      pos += 2 + end + 2;
-      continue;
+    if bytes.get(pos + 1) == Some(&b'!') {
+      return Err(check_bang_decl(&bytes[pos..]));
     }
-    if let Some((body, _)) = extract_matching_element(text, pos, root_tag.as_bytes())? {
-      return Ok(body);
+    if bytes.get(pos + 1) == Some(&b'/') {
+      return Err(malformed(missing_msg));
     }
-    break;
-  }
-  Err(S3Error::new(S3ErrCode::MalformedXml, missing_msg))
-}
-
-fn scan_tag_blocks<'a>(xml: &'a str, tag: &str, first_only: bool) -> S3Result<Vec<&'a str>> {
-  let bytes = xml.as_bytes();
-  let tag_bytes = tag.as_bytes();
-  let mut out = Vec::new();
-  let mut i = 0usize;
-
-  while i < bytes.len() {
-    let Some(rel) = xml[i..].find('<') else {
-      break;
-    };
-    let lt = i + rel;
-    if let Some(next_i) = skip_comment_or_cdata(xml, lt)? {
-      i = next_i;
-      continue;
+    let (name, name_end) = parse_tag_name(text, pos + 1)?;
+    if name != root_tag {
+      return Err(malformed(missing_msg));
     }
-    if let Some((body, next_i)) = extract_matching_element(xml, lt, tag_bytes)? {
-      out.push(body);
-      if first_only {
-        break;
-      }
-      i = next_i;
+    let gt = find_tag_end(text, name_end)?;
+    let (body, mut after_root) = if gt > pos && bytes[gt - 1] == b'/' {
+      ("", gt + 1)
     } else {
-      i = lt + 1;
+      let body_start = gt + 1;
+      let mut j = body_start;
+      let mut stack = Vec::with_capacity(MAX_XML_DEPTH);
+      stack.push(root_tag);
+      let mut body_end = None;
+      let mut end_pos = body_start;
+      while j < bytes.len() {
+        let Some(rel) = text[j..].find('<') else {
+          break;
+        };
+        let lt = j + rel;
+        if let Some(next_j) = skip_comment_cdata_or_pi(text, lt)? {
+          j = next_j;
+          continue;
+        }
+        if bytes.get(lt + 1) == Some(&b'!') {
+          return Err(check_bang_decl(&bytes[lt..]));
+        }
+        if bytes.get(lt + 1) == Some(&b'/') {
+          let (cname, next_j) = parse_close_tag(text, lt)?;
+          if stack.pop() != Some(cname) {
+            return Err(malformed("mismatched closing XML tag"));
+          }
+          j = next_j;
+          if stack.is_empty() {
+            body_end = Some(lt);
+            end_pos = next_j;
+            break;
+          }
+          continue;
+        }
+        let (child, child_end) = parse_tag_name(text, lt + 1)?;
+        let inner_gt = find_tag_end(text, child_end)?;
+        if stack.len() >= MAX_XML_DEPTH {
+          return Err(malformed("XML nesting depth exceeds 32"));
+        }
+        if bytes[inner_gt - 1] != b'/' {
+          stack.push(child);
+        }
+        j = inner_gt + 1;
+      }
+      let end_lt = body_end.ok_or_else(|| malformed("missing closing XML tag"))?;
+      (&text[body_start..end_lt], end_pos)
+    };
+    after_root = skip_ws(bytes, after_root);
+    while after_root < bytes.len() {
+      if bytes[after_root] != b'<' {
+        return Err(malformed("trailing data after XML root"));
+      }
+      if let Some(next_pos) = skip_comment_or_pi(text, after_root)? {
+        after_root = skip_ws(bytes, next_pos);
+        continue;
+      }
+      if bytes.get(after_root + 1) == Some(&b'!') && !text[after_root..].starts_with("<![CDATA[") {
+        return Err(check_bang_decl(&bytes[after_root..]));
+      }
+      return Err(malformed("trailing data after XML root"));
     }
+    return Ok(body);
   }
-  Ok(out)
+  Err(malformed(missing_msg))
 }
 
-/// Extracts every top-level `<tag>...</tag>` (or self-closing `<tag/>`) inner slice in source order.
-///
-/// Caller must already have validated the root document via [`parse_xml_root`].
-pub(crate) fn iter_tag_blocks<'a>(xml: &'a str, tag: &str) -> S3Result<Vec<&'a str>> {
-  scan_tag_blocks(xml, tag, false)
-}
-
-/// Returns the direct child element names of a validated element body in source order.
-pub(crate) fn direct_child_tags(xml: &str) -> S3Result<Vec<String>> {
+fn visit_direct_children<'a, F>(xml: &'a str, mut visitor: F) -> S3Result<()>
+where
+  F: FnMut(&'a str, &'a str) -> S3Result<ControlFlow<()>>,
+{
   let bytes = xml.as_bytes();
-  let mut names = Vec::new();
   let mut i = 0usize;
   while i < bytes.len() {
     let Some(rel) = xml[i..].find('<') else {
       break;
     };
     let lt = i + rel;
-    if let Some(next_i) = skip_comment_or_cdata(xml, lt)? {
+    if let Some(next_i) = skip_comment_cdata_or_pi(xml, lt)? {
       i = next_i;
       continue;
     }
-    let after_lt = &bytes[lt + 1..];
-    if after_lt.starts_with(b"?") {
-      let Some(end) = xml[lt + 2..].find("?>") else {
-        return Err(S3Error::new(
-          S3ErrCode::MalformedXml,
-          "unclosed XML processing instruction",
-        ));
-      };
-      i = lt + 2 + end + 2;
-      continue;
-    }
-    if after_lt.is_empty() || after_lt[0] == b'/' || after_lt[0] == b'!' {
+    if matches!(bytes.get(lt + 1), None | Some(b'/' | b'!')) {
       return Err(S3Error::new(
         S3ErrCode::MalformedXml,
         "unexpected XML markup",
       ));
     }
-    let mut name_end = 0usize;
-    while name_end < after_lt.len() && !is_tag_boundary(Some(after_lt[name_end])) {
-      name_end += 1;
+    let (name, inner, next_i) = extract_any_element(xml, lt)?;
+    if visitor(name, inner)?.is_break() {
+      break;
     }
-    if name_end == 0 {
-      return Err(S3Error::new(
-        S3ErrCode::MalformedXml,
-        "missing XML tag name",
-      ));
-    }
-    let name = from_utf8(&after_lt[..name_end])
-      .map_err(|_| S3Error::new(S3ErrCode::MalformedXml, "invalid XML tag name"))?;
-    let gt = find_tag_end(xml, lt + 1 + name_end)?;
-    if gt > lt && bytes[gt - 1] == b'/' {
-      names.push(name.to_owned());
-      i = gt + 1;
-      continue;
-    }
-    let Some((_, next_i)) = extract_matching_element(xml, lt, name.as_bytes())? else {
-      return Err(S3Error::new(
-        S3ErrCode::MalformedXml,
-        "malformed XML element",
-      ));
-    };
-    names.push(name.to_owned());
     i = next_i;
   }
+  Ok(())
+}
+
+/// Extracts every direct-child `<tag>...</tag>` (or self-closing `<tag/>`) inner slice in source order.
+///
+/// Caller must already have validated the root document via [`parse_xml_root`].
+pub(crate) fn iter_tag_blocks<'a>(xml: &'a str, tag: &str) -> S3Result<Vec<&'a str>> {
+  let mut out = Vec::new();
+  visit_direct_children(xml, |name, inner| {
+    if name == tag {
+      out.push(inner);
+    }
+    Ok(ControlFlow::Continue(()))
+  })?;
+  Ok(out)
+}
+
+/// Returns the direct child element names of a validated element body in source order.
+pub(crate) fn direct_child_tags(xml: &str) -> S3Result<Vec<String>> {
+  let mut names = Vec::new();
+  visit_direct_children(xml, |name, _| {
+    names.push(name.to_owned());
+    Ok(ControlFlow::Continue(()))
+  })?;
   Ok(names)
 }
 
 pub(crate) fn first_tag_text(xml: &str, tag: &str) -> S3Result<Option<String>> {
-  let blocks = scan_tag_blocks(xml, tag, true)?;
-  Ok(blocks.first().map(|raw| unescape_xml(raw.trim())))
+  let mut found = None;
+  visit_direct_children(xml, |name, inner| {
+    if name == tag {
+      found = Some(unescape_xml(inner.trim()));
+      return Ok(ControlFlow::Break(()));
+    }
+    Ok(ControlFlow::Continue(()))
+  })?;
+  Ok(found)
 }
 
 /// Single-pass scanner for `<NotificationConfiguration>` body collecting `<CloudFunctionConfiguration>`
@@ -649,36 +687,16 @@ pub(crate) fn scan_notification_blocks<'a>(
   body: &'a str,
   unsupported_msg: &'static str,
 ) -> S3Result<Vec<&'a str>> {
-  let bytes = body.as_bytes();
   let mut out = Vec::new();
-  let mut i = 0usize;
-  while i < bytes.len() {
-    let Some(rel) = body[i..].find('<') else {
-      break;
-    };
-    let lt = i + rel;
-    if let Some(next_i) = skip_comment_or_cdata(body, lt)? {
-      i = next_i;
-      continue;
+  visit_direct_children(body, |name, inner| {
+    if matches!(name, "QueueConfiguration" | "TopicConfiguration") {
+      return Err(S3Error::new(S3ErrCode::InvalidArgument, unsupported_msg));
     }
-    let after_lt = &bytes[lt + 1..];
-    for bad in [
-      b"QueueConfiguration".as_slice(),
-      b"TopicConfiguration".as_slice(),
-    ] {
-      if after_lt.starts_with(bad) && is_tag_boundary(after_lt.get(bad.len()).copied()) {
-        return Err(S3Error::new(S3ErrCode::InvalidArgument, unsupported_msg));
-      }
-    }
-    if let Some((inner, next_i)) =
-      extract_matching_element(body, lt, b"CloudFunctionConfiguration")?
-    {
+    if name == "CloudFunctionConfiguration" {
       out.push(inner);
-      i = next_i;
-    } else {
-      i = lt + 1;
     }
-  }
+    Ok(ControlFlow::Continue(()))
+  })?;
   Ok(out)
 }
 
@@ -716,70 +734,4 @@ pub fn parse_delete_xml(raw: &[u8]) -> S3Result<DeleteObjectsReq> {
     target_li.push(DeleteTarget { key, version_id });
   }
   Ok(DeleteObjectsReq { quiet, target_li })
-}
-
-/// Parses an HTTP-date (`IMF-fixdate`, `RFC 850`, `asctime`) or ISO-8601 UTC timestamp into Unix seconds.
-pub fn parse_http_or_iso_secs(raw: &str) -> Option<i64> {
-  let s = raw.trim();
-  if s.is_empty() {
-    return None;
-  }
-  if let Ok(iso) = parse_iso8601_utc_secs(s) {
-    return Some(iso);
-  }
-  if let Some((_, rest)) = s.split_once(',') {
-    let mut it = rest.split_whitespace();
-    let tok = [
-      it.next(),
-      it.next(),
-      it.next(),
-      it.next(),
-      it.next(),
-      it.next(),
-    ];
-    let count = tok.iter().filter(|item| item.is_some()).count();
-    if count == 5
-      && let (Some(day_s), Some(mon_s), Some(year_s), Some(time_s), Some(gmt_s)) =
-        (tok[0], tok[1], tok[2], tok[3], tok[4])
-      && gmt_s.eq_ignore_ascii_case("GMT")
-    {
-      let day = day_s.parse::<u8>().ok()?;
-      let month = parse_month_abbrev(mon_s)?;
-      let year = year_s.parse::<i64>().ok()?;
-      let (h, m, sec) = parse_hms(time_s)?;
-      return unix_secs_from_utc(year, month, day, h, m, sec);
-    }
-    if count == 3
-      && let (Some(first), Some(time_s), Some(gmt_s)) = (tok[0], tok[1], tok[2])
-      && gmt_s.eq_ignore_ascii_case("GMT")
-      && let Some((day_s, mon_year)) = first.split_once('-')
-      && let Some((mon_s, year_s)) = mon_year.split_once('-')
-      && !year_s.contains('-')
-    {
-      let day = day_s.parse::<u8>().ok()?;
-      let month = parse_month_abbrev(mon_s)?;
-      let y_short = year_s.parse::<i64>().ok()?;
-      let year = if y_short < 70 {
-        2000 + y_short
-      } else {
-        1900 + y_short
-      };
-      let (h, m, sec) = parse_hms(time_s)?;
-      return unix_secs_from_utc(year, month, day, h, m, sec);
-    }
-  }
-  let mut it = s.split_whitespace();
-  let _weekday = it.next()?;
-  let month_s = it.next()?;
-  let day_s = it.next()?;
-  let time_s = it.next()?;
-  let year_s = it.next()?;
-  if it.next().is_some() {
-    return None;
-  }
-  let month = parse_month_abbrev(month_s)?;
-  let day = day_s.parse::<u8>().ok()?;
-  let (h, m, sec) = parse_hms(time_s)?;
-  let year = year_s.parse::<i64>().ok()?;
-  unix_secs_from_utc(year, month, day, h, m, sec)
 }

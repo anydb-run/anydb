@@ -1,5 +1,7 @@
 //! Controlled zone and record upsert/delete primitives over `dns_zone` and `dns_record`.
 
+use core::ops::ControlFlow;
+
 use anydb_rel_sys::{GlobalNameRow, GlobalNameRowKey};
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
@@ -81,11 +83,18 @@ impl<S: KvStore + Clone> DnsPlane<S> {
         )
         .await?
       } else {
+        let mut found = None;
         self
-          .scan_shard_rows::<ZoneRecord>(&txn, &shard)
-          .await?
-          .into_iter()
-          .find(|zone| zone.zone_norm == zone_norm)
+          .visit_shard_rows_until::<ZoneRecord, _>(&txn, &shard, |zone| {
+            if zone.zone_norm == zone_norm {
+              found = Some(zone);
+              ControlFlow::Break(())
+            } else {
+              ControlFlow::Continue(())
+            }
+          })
+          .await?;
+        found
       };
       let zone_id = match existing.as_ref() {
         Some(zone) => zone.zone_id,
@@ -184,20 +193,33 @@ impl<S: KvStore + Clone> DnsPlane<S> {
         .await?
       } else {
         let zone_norm = dns_wire::normalize_name(raw_zone)?;
+        let mut found = None;
         self
-          .scan_shard_rows::<ZoneRecord>(&txn, &shard)
-          .await?
-          .into_iter()
-          .find(|zone| zone.zone_norm == zone_norm)
+          .visit_shard_rows_until::<ZoneRecord, _>(&txn, &shard, |zone| {
+            if zone.zone_norm == zone_norm {
+              found = Some(zone);
+              ControlFlow::Break(())
+            } else {
+              ControlFlow::Continue(())
+            }
+          })
+          .await?;
+        found
       };
       let Some(zone) = zone else {
         return Ok(None);
       };
-      let has_active_record = self
-        .scan_shard_rows::<RecordRecord>(&txn, &shard)
-        .await?
-        .iter()
-        .any(|record| record.zone_id == zone.zone_id);
+      let mut has_active_record = false;
+      self
+        .visit_shard_rows_until::<RecordRecord, _>(&txn, &shard, |record| {
+          if record.zone_id == zone.zone_id {
+            has_active_record = true;
+            ControlFlow::Break(())
+          } else {
+            ControlFlow::Continue(())
+          }
+        })
+        .await?;
       validate_zone_row(&zone, DnsRowOp::Delete, has_active_record)?;
       let gkey = zone_global_key(zone.zone_norm.as_str());
       if let Some(global) = GlobalNameRow::get(&txn, &gkey).await?

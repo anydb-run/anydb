@@ -1,13 +1,16 @@
 //! `MailVerifyCols` static-schema slot resolution split from `mail_rel`.
 
+use anydb_dns_core::{DkimKeySlotCols, require_col};
 use anydb_spi_rel::{RelCatalog, TableSchema};
 use anydb_spi_tenant::sys_table_id;
 
 use super::{
-  MailCnameBaseCols, MailDkimKeyCols, MailDomainCheckCols, MailDomainCols, MailHostHealthCols,
-  MailHostIpCols, MailVerifyCols, MailVerifyQueueCols,
+  MailCnameBaseCols, MailDomainCheckCols, MailDomainCols, MailHostHealthCols, MailHostIpCols,
+  MailVerifyCols, MailVerifyQueueCols,
 };
 use crate::error::{Error, Result};
+
+const MISSING_COL: Error = Error::Config("missing expected mail column in static schema");
 
 fn require_schema<C: RelCatalog>(
   catalog: &C,
@@ -56,9 +59,7 @@ impl MailVerifyCols {
         tenant_id: cb.find_col("tenant_id").ok_or(Error::Config(
           "missing expected mail column in static schema",
         ))?,
-        base_domain_norm: cb.find_col("base_domain_norm").ok_or(Error::Config(
-          "missing expected mail column in static schema",
-        ))?,
+        base_domain_norm: require_col(cb, "base_domain_norm", MISSING_COL)?,
         scope: cb.find_col("scope").ok_or(Error::Config(
           "missing expected mail column in static schema",
         ))?,
@@ -69,26 +70,7 @@ impl MailVerifyCols {
           "missing expected mail column in static schema",
         ))?,
       },
-      dkim_key: MailDkimKeyCols {
-        domain_id: dkim.find_col("domain_id").ok_or(Error::Config(
-          "missing expected mail column in static schema",
-        ))?,
-        slot: dkim.find_col("slot").ok_or(Error::Config(
-          "missing expected mail column in static schema",
-        ))?,
-        generation: dkim.find_col("generation").ok_or(Error::Config(
-          "missing expected mail column in static schema",
-        ))?,
-        state: dkim.find_col("state").ok_or(Error::Config(
-          "missing expected mail column in static schema",
-        ))?,
-        enc_key_ver: dkim.find_col("enc_key_ver").ok_or(Error::Config(
-          "missing expected mail column in static schema",
-        ))?,
-        enc_secret: dkim.find_col("enc_secret").ok_or(Error::Config(
-          "missing expected mail column in static schema",
-        ))?,
-      },
+      dkim_key: DkimKeySlotCols::from_schema(dkim, MISSING_COL)?,
       domain_check: MailDomainCheckCols {
         domain_id: chk.find_col("domain_id").ok_or(Error::Config(
           "missing expected mail column in static schema",

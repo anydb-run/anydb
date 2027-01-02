@@ -54,6 +54,30 @@ pub const VERIFY_DEGRADED: u8 = 2;
 /// Domain suspended by operator or gate.
 pub const VERIFY_SUSPENDED: u8 = 3;
 
+/// Returns `true` when `check` passes the outbound send gate (`send_gate_ok` and `Verified | Degraded`).
+#[must_use]
+#[inline]
+pub const fn is_send_gate_ready(check: Option<&DomainCheckRecord>) -> bool {
+  match check {
+    Some(chk) => {
+      chk.send_gate_ok && matches!(chk.send_verify_state, VERIFY_VERIFIED | VERIFY_DEGRADED)
+    }
+    None => false,
+  }
+}
+
+/// Returns `true` when `domain` and its `check` permit outbound sending.
+#[must_use]
+#[inline]
+pub const fn is_domain_send_ready(
+  domain: &MailDomainRecord,
+  check: Option<&DomainCheckRecord>,
+) -> bool {
+  domain.user_send_enabled
+    && matches!(domain.bind_mode, BIND_MODE_SEND_ONLY | BIND_MODE_BOTH)
+    && is_send_gate_ready(check)
+}
+
 /// DKIM RSA-2048 algorithm tag.
 pub const DKIM_ALG_RSA2048: u8 = 1;
 /// DKIM Ed25519 algorithm tag.

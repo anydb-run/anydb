@@ -2,7 +2,10 @@
 
 use core::{cell::RefCell, future::Future, iter};
 
-use anydb_dns_core::{SynthRecord, synth_dkim_txt, synth_fcrdns, synth_mx, synth_spf};
+use anydb_dns_core::{
+  DKIM_ACTIVE, DkimKeySlotCols, DkimKeySlotView, DkimOpenReq, SynthRecord, decrypt_dkim_txt_value,
+  require_col, synth_dkim_txt_value, synth_fcrdns, synth_mx, synth_spf,
+};
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
   RelCatalog, RelErr, RelResult, RelScan, RelTxn, RowBatch, RowRange, ShardKey, TableSchema,
@@ -11,19 +14,17 @@ use anydb_spi_rel::{
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{ColId, DatabaseId, RowScratch, SchemaId, TenantId, parse_cname_slug};
 use anydb_store::KvRelEngine;
-use mail_auth_core::{DkimKeyring, dkim_aad, open_dkim_secret, rsa_pq_from_bytes};
+use mail_auth_core::DkimKeyring;
 use s3fifo::S3Fifo;
 use v6pool::Prefix64;
 
 use crate::{
   error::{Error, Result},
   mail_scope::{
-    DOMAIN_TENANT_CACHE_BYTE, DkimKeyQuery, NEG_DKIM_CACHE_BYTE, NegDkimKey, read_dkim_key,
+    DOMAIN_TENANT_CACHE_BYTE, DkimKeyQuery, NEG_DKIM_CACHE_BYTE, NegDkimCache, read_dkim_key,
   },
 };
 
-const DKIM_ACTIVE: u8 = 2;
-const RSA_PQ_SECRET_LEN: usize = mail_auth_core::RSA_PQ_LEN;
 const SCAN_BATCH_SIZE: usize = 256;
 
 /// Result of one authoritative dynamic synthesis probe for `(owner_norm, qtype_u16)`.
@@ -126,21 +127,12 @@ pub(crate) struct CnameBaseCols {
   pub(crate) scope: Option<ColId>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct DkimKeyCols {
-  pub(crate) slot: ColId,
-  pub(crate) generation: ColId,
-  pub(crate) state: ColId,
-  pub(crate) enc_key_ver: ColId,
-  pub(crate) enc_secret: ColId,
-}
-
 /// Cached `ColId` slots resolved at startup from `RelCatalog::static_schema`.
 #[derive(Debug, Clone, Copy)]
 pub struct MailDynamicCols {
   host_ip: HostIpCols,
   pub(crate) domain: DomainCols,
-  pub(crate) dkim_key: DkimKeyCols,
+  pub(crate) dkim_key: DkimKeySlotCols,
   pub(crate) cname_base: Option<CnameBaseCols>,
 }
 
@@ -152,6 +144,8 @@ fn require_schema<C: RelCatalog>(
     .static_schema(table_id)
     .ok_or(Error::Config("missing mail static schema in RelCatalog"))
 }
+
+const MISSING_COL: Error = Error::Config("missing expected mail column in static schema");
 
 impl MailDynamicCols {
   /// Resolves mail host, domain, DKIM and optional CNAME base slots at startup.
@@ -166,51 +160,23 @@ impl MailDynamicCols {
       .static_schema(sys_table_id::MAIL_CNAME_BASE)
       .map(|schema| -> Result<CnameBaseCols> {
         Ok(CnameBaseCols {
-          base_domain_norm: schema.find_col("base_domain_norm").ok_or(Error::Config(
-            "missing expected mail column in static schema",
-          ))?,
+          base_domain_norm: require_col(schema, "base_domain_norm", MISSING_COL)?,
           scope: schema.find_col("scope"),
         })
       })
       .transpose()?;
     Ok(Self {
       host_ip: HostIpCols {
-        host_id: hip.find_col("host_id").ok_or(Error::Config(
-          "missing expected mail column in static schema",
-        ))?,
-        host_name: hip.find_col("host_name").ok_or(Error::Config(
-          "missing expected mail column in static schema",
-        ))?,
-        ipv4_raw: hip.find_col("ipv4_raw").ok_or(Error::Config(
-          "missing expected mail column in static schema",
-        ))?,
-        v6_prefix: hip.find_col("v6_prefix").ok_or(Error::Config(
-          "missing expected mail column in static schema",
-        ))?,
+        host_id: require_col(hip, "host_id", MISSING_COL)?,
+        host_name: require_col(hip, "host_name", MISSING_COL)?,
+        ipv4_raw: require_col(hip, "ipv4_raw", MISSING_COL)?,
+        v6_prefix: require_col(hip, "v6_prefix", MISSING_COL)?,
       },
       domain: DomainCols {
-        domain_norm: dom.find_col("domain_norm").ok_or(Error::Config(
-          "missing expected mail column in static schema",
-        ))?,
+        domain_norm: require_col(dom, "domain_norm", MISSING_COL)?,
         cname_base_id: dom.find_col("cname_base_id"),
       },
-      dkim_key: DkimKeyCols {
-        slot: dkim.find_col("slot").ok_or(Error::Config(
-          "missing expected mail column in static schema",
-        ))?,
-        generation: dkim.find_col("generation").ok_or(Error::Config(
-          "missing expected mail column in static schema",
-        ))?,
-        state: dkim.find_col("state").ok_or(Error::Config(
-          "missing expected mail column in static schema",
-        ))?,
-        enc_key_ver: dkim.find_col("enc_key_ver").ok_or(Error::Config(
-          "missing expected mail column in static schema",
-        ))?,
-        enc_secret: dkim.find_col("enc_secret").ok_or(Error::Config(
-          "missing expected mail column in static schema",
-        ))?,
-      },
+      dkim_key: DkimKeySlotCols::from_schema(dkim, MISSING_COL)?,
       cname_base,
     })
   }
@@ -224,27 +190,6 @@ struct HostIpView {
   v6_prefix: Option<[u8; 8]>,
 }
 
-pub(crate) struct DkimKeyView {
-  pub(crate) slot: u8,
-  pub(crate) generation: u32,
-  pub(crate) state: u8,
-  pub(crate) enc_key_ver: u8,
-  pub(crate) enc_secret: Vec<u8>,
-}
-
-impl DkimKeyView {
-  /// Builds an inactive placeholder for a matching domain without a key row.
-  pub(crate) fn missing() -> Self {
-    Self {
-      slot: u8::MAX,
-      generation: 0,
-      state: 0,
-      enc_key_ver: 0,
-      enc_secret: Vec::new(),
-    }
-  }
-}
-
 /// Dynamic provider reading live mail host IP, domain, and DKIM tables via generic `RelTxn`.
 pub struct MailDynamic<S: KvStore + Clone> {
   rel: KvRelEngine<S>,
@@ -253,8 +198,8 @@ pub struct MailDynamic<S: KvStore + Clone> {
   dkim_keyring: DkimKeyring,
   /// Bounded `domain_id -> owning_tenant_id` lookup cache for cross-shard probes.
   domain_tenant_cache: RefCell<S3Fifo<u64, u64>>,
-  /// Bounded TTL negative cache for missing cross-tenant DKIM selectors.
-  neg_dkim_cache: RefCell<S3Fifo<NegDkimKey, u64>>,
+  /// Bounded monotonic-TTL negative cache with per-domain invalidation index.
+  neg_dkim_cache: RefCell<NegDkimCache>,
   /// Local snapshot of the root `mail_host_ip` table invalidated by CDC events.
   host_ip_cache: RefCell<Option<Vec<HostIpView>>>,
 }
@@ -269,7 +214,7 @@ impl<S: KvStore + Clone> MailDynamic<S> {
       root_base: root_base.into(),
       dkim_keyring: DkimKeyring::new(),
       domain_tenant_cache: RefCell::new(S3Fifo::new(DOMAIN_TENANT_CACHE_BYTE)),
-      neg_dkim_cache: RefCell::new(S3Fifo::new(NEG_DKIM_CACHE_BYTE)),
+      neg_dkim_cache: RefCell::new(NegDkimCache::new(NEG_DKIM_CACHE_BYTE)),
       host_ip_cache: RefCell::new(None),
     })
   }
@@ -485,7 +430,7 @@ impl<S: KvStore + Clone> MailDynamic<S> {
     {
       dep_li.push(base_tenant);
     }
-    let Some(record) = record else {
+    let Some(record): Option<DkimKeySlotView> = record else {
       return Ok((SynthOutcome::default(), dep_li));
     };
     if record.state != DKIM_ACTIVE || record.slot != slot.saturating_sub(1) {
@@ -496,27 +441,24 @@ impl<S: KvStore + Clone> MailDynamic<S> {
     };
     let enc_key_ver = u32::from(record.enc_key_ver);
     // Keep missing master key version silent so unkeyed DNS nodes do not synthesize DKIM,
-    // while corrupt ciphertext, invalid RSA material, or synthesis failures propagate.
+    // while corrupt ciphertext, invalid key material, or synthesis failures propagate.
     if self.dkim_keyring.get(enc_key_ver).is_none() {
       return Ok((SynthOutcome::default(), dep_li));
     }
-    let aad = dkim_aad(
-      owner_tenant.get(),
-      domain_id,
-      record.slot,
-      u64::from(record.generation),
-      enc_key_ver,
-    );
-    let secret = open_dkim_secret(&self.dkim_keyring, enc_key_ver, &aad, &record.enc_secret)
-      .map_err(|err| RelErr::Internal(format!("dkim secret open failed: {err}").into()))?;
-    let pq = <[u8; RSA_PQ_SECRET_LEN]>::try_from(secret.as_slice())
-      .map_err(|_| RelErr::Internal(Box::from("invalid dkim rsa secret length")))?;
-    let key = rsa_pq_from_bytes(&pq)
-      .map_err(|err| RelErr::Internal(format!("invalid dkim rsa key: {err}").into()))?;
-    let der = key
-      .public_key_der()
-      .map_err(|err| RelErr::Internal(format!("dkim public key der failed: {err}").into()))?;
-    let txt = synth_dkim_txt(&base, slug, slot, &der)
+    let txt_val = decrypt_dkim_txt_value(
+      &self.dkim_keyring,
+      &DkimOpenReq {
+        tenant_id: owner_tenant.get(),
+        domain_id,
+        slot: record.slot,
+        alg: record.alg,
+        generation: record.generation,
+        enc_key_ver: record.enc_key_ver,
+        enc_secret: &record.enc_secret,
+      },
+    )
+    .map_err(|err| RelErr::Internal(format!("dkim txt open failed: {err}").into()))?;
+    let txt = synth_dkim_txt_value(&base, slug, slot, &txt_val)
       .map_err(|err| RelErr::Internal(format!("synth dkim txt failed: {err}").into()))?;
     if txt.owner_norm != owner_norm {
       return Ok((SynthOutcome::default(), dep_li));
@@ -660,7 +602,10 @@ impl<S: KvStore + Clone> DynamicZoneSpi for MailDynamic<S> {
 
   fn invalidate_domain(&self, domain_id: u64) {
     let _ = self.domain_tenant_cache.borrow_mut().remove(&domain_id);
-    self.neg_dkim_cache.borrow_mut().clear();
+    self
+      .neg_dkim_cache
+      .borrow_mut()
+      .invalidate_domain(domain_id);
   }
 
   fn invalidate_host_ip(&self) {

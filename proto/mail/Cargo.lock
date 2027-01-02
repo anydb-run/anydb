@@ -219,7 +219,6 @@ dependencies = [
  "hio_exec",
  "hio_fs",
  "hio_smtp",
- "hio_sync",
  "icode",
  "ihash",
  "log",

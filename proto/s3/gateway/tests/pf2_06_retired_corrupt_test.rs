@@ -63,68 +63,6 @@ async fn write_raw_key(kv: &MemKvStore, key: Vec<u8>, val: Vec<u8>) {
 }
 
 #[hio::test]
-async fn pf2_06_reclaim_empty_pack_rejects_corrupt_intent_and_preserves_key() {
-  let kv = MemKvStore::new();
-  let obj = MemObjStore::new();
-  let store = S3Store::new(kv.clone(), obj.clone()).expect("store");
-  let pack_id = 7u64;
-  let pack_key = pack_volume_key(pack_id);
-  obj
-    .put(&pack_key, b"PKVOL001dummy", PutCond::default())
-    .await
-    .expect("seed pack volume");
-  let intent_key = retired_pack_intent_key(pack_id);
-  let bad = malformed_record_bytes();
-  write_raw_key(&kv, intent_key.clone(), bad.clone()).await;
-
-  let err = store
-    .reclaim_empty_pack(pack_id, &pack_key)
-    .await
-    .expect_err("corrupt retired pack intent must return InternalError");
-  assert_eq!(err.code(), S3ErrCode::InternalError);
-  assert_eq!(
-    kv.get(&intent_key, None, None).await.expect("probe key"),
-    Some(bad),
-    "corrupt retired pack intent key must be preserved for diagnosis"
-  );
-  assert!(
-    obj.head(&pack_key).await.is_ok(),
-    "pack volume must not be deleted when intent decode fails"
-  );
-}
-
-#[hio::test]
-async fn pf2_06_reclaim_empty_pack_rejects_mismatched_target_and_preserves_key() {
-  let kv = MemKvStore::new();
-  let obj = MemObjStore::new();
-  let store = S3Store::new(kv.clone(), obj.clone()).expect("store");
-  let pack_id = 8u64;
-  let pack_key = pack_volume_key(pack_id);
-  obj
-    .put(&pack_key, b"PKVOL001dummy", PutCond::default())
-    .await
-    .expect("seed pack volume");
-  let intent_key = retired_pack_intent_key(pack_id);
-  let wrong_target = encoded_intent_record(pack_id, WriteIntentTarget::NewBlob);
-  write_raw_key(&kv, intent_key.clone(), wrong_target.clone()).await;
-
-  let err = store
-    .reclaim_empty_pack(pack_id, &pack_key)
-    .await
-    .expect_err("non-RetiredBlob intent must return InternalError");
-  assert_eq!(err.code(), S3ErrCode::InternalError);
-  assert_eq!(
-    kv.get(&intent_key, None, None).await.expect("probe key"),
-    Some(wrong_target),
-    "mismatched retired pack intent key must be preserved for diagnosis"
-  );
-  assert!(
-    obj.head(&pack_key).await.is_ok(),
-    "pack volume must not be deleted when intent target mismatches"
-  );
-}
-
-#[hio::test]
 async fn pf2_06_flush_retired_packs_rejects_corrupt_intent_and_preserves_key() {
   let kv = MemKvStore::new();
   let obj = MemObjStore::new();

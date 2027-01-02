@@ -1,11 +1,11 @@
 //! Source address selection with weights, IPv6 warm-up ramp, PTR fallback,
 //! and outcome-driven cooldown/retirement feedback.
 
-use core::cmp::Reverse;
+use core::{cell::RefCell, cmp::Reverse};
 
 use anydb_mail_core::{
-  HEALTH_ONLINE, HostHealthRecord, HostIpRecord, IpPoolMemberRecord, MailPlane, V6_ACTIVE,
-  V6_RETIRED, V6LeaseRecord,
+  HEALTH_ONLINE, HostHealthRecord, HostIpRecord, IpPoolMemberRecord, MailDomainRecord, MailPlane,
+  V6_ACTIVE, V6_RETIRED, V6LeaseRecord,
 };
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::TenantId;
@@ -129,6 +129,56 @@ struct WeightCursor {
   current_weight: i64,
 }
 
+struct SourceTopology {
+  domain: MailDomainRecord,
+  health_li: Vec<HostHealthRecord>,
+  host_ip_li: Vec<HostIpRecord>,
+  pool_member_li: Vec<IpPoolMemberRecord>,
+}
+
+async fn fetch_topology<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
+  plane: &MailPlane<S, O>,
+  req: &SourceReq,
+) -> Result<SourceTopology> {
+  let Some(domain) = plane.get_domain(req.tenant_id, req.domain_id).await? else {
+    return Err(Error::NotFound);
+  };
+  let health_li = plane.list_host_health(req.root).await?;
+  let host_ip_li = plane.list_host_ips(req.root).await?;
+  let pool_member_li = plane.list_pool_members(req.root, None).await?;
+  Ok(SourceTopology {
+    domain,
+    health_li,
+    host_ip_li,
+    pool_member_li,
+  })
+}
+
+async fn ensure_v6_leases<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
+  plane: &MailPlane<S, O>,
+  req: &SourceReq,
+  eligible: &[(u64, [u8; 8])],
+) -> Result<Vec<(u64, u16, [u8; 16])>> {
+  let mut active_leases = Vec::new();
+  for &(host_id, prefix) in eligible {
+    let lease = ensure_v6_lease(
+      plane,
+      req.tenant_id,
+      req.domain_id,
+      host_id,
+      Prefix64::from_octets(prefix),
+      req.now_ms,
+    )
+    .await?;
+    if lease.state == V6_ACTIVE
+      && let Some(ipv6) = lease.ipv6_addr_arr()
+    {
+      active_leases.push((host_id, lease.state as u16, ipv6));
+    }
+  }
+  Ok(active_leases)
+}
+
 /// Per-core source selector tracking smooth weighted round-robin and IPv6 warm-up caps.
 #[derive(Debug, Clone, Default)]
 pub struct SourceRouter {
@@ -202,103 +252,100 @@ impl SourceRouter {
     }
   }
 
-  /// Selects one weighted source respecting warm-up daily caps and `preferred_host_id`.
-  pub async fn select_source<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
+  fn prepare_v6_candidates(
     &mut self,
-    plane: &MailPlane<S, O>,
     req: &SourceReq,
-  ) -> Result<SourceChoice> {
-    let Some(domain) = plane.get_domain(req.tenant_id, req.domain_id).await? else {
-      return Err(Error::NotFound);
-    };
-    let health_li = plane.list_host_health(req.root).await?;
-    let host_ip_li = plane.list_host_ips(req.root).await?;
-    let pool_member_li = plane.list_pool_members(req.root, None).await?;
-    for host in &host_ip_li {
+    topo: &SourceTopology,
+  ) -> Vec<(u64, [u8; 8])> {
+    for host in &topo.host_ip_li {
       self.seed_persisted_warmup(host.host_id, host.warmup_started_ms);
+    }
+    if req.target_only_v4 {
+      return Vec::new();
+    }
+    topo
+      .host_ip_li
+      .iter()
+      .filter_map(|host| {
+        if host.weight == 0 || !self.allows_warmup(host.host_id, req.now_ms) {
+          return None;
+        }
+        let health = topo
+          .health_li
+          .iter()
+          .find(|health| health.host_id == host.host_id)?;
+        if health.health_state != HEALTH_ONLINE || !health.v6_egress_ok || !health.v6_ptr_ready {
+          return None;
+        }
+        let prefix = host.v6_prefix_arr()?;
+        Some((host.host_id, prefix))
+      })
+      .collect()
+  }
+
+  fn finish_select(
+    &mut self,
+    req: &SourceReq,
+    topo: &SourceTopology,
+    active_leases: &[(u64, u16, [u8; 16])],
+  ) -> SourceChoice {
+    for host in &topo.host_ip_li {
+      self.seed_persisted_warmup(host.host_id, host.warmup_started_ms);
+    }
+    for member in &topo.pool_member_li {
+      if member.pool_id == topo.domain.ipv4_pool_id && member.family_u8 == 4 {
+        self.seed_persisted_warmup(member.host_id, member.warmup_started_ms);
+      }
     }
 
     if !req.target_only_v4 {
-      let mut eligible: Vec<(&HostIpRecord, [u8; 8])> = host_ip_li
-        .iter()
-        .filter_map(|host| {
-          if host.weight == 0 || !self.allows_warmup(host.host_id, req.now_ms) {
-            return None;
-          }
-          let health = health_li
-            .iter()
-            .find(|health| health.host_id == host.host_id)?;
-          if health.health_state != HEALTH_ONLINE || !health.v6_egress_ok || !health.v6_ptr_ready {
-            return None;
-          }
-          let prefix = host.v6_prefix_arr()?;
-          Some((host, prefix))
-        })
-        .collect();
-
-      let mut active_leases: Vec<(&HostIpRecord, V6LeaseRecord)> = Vec::new();
-      for (host, prefix) in eligible.drain(..) {
-        let lease = ensure_v6_lease(
-          plane,
-          req.tenant_id,
-          req.domain_id,
-          host.host_id,
-          Prefix64::from_octets(prefix),
-          req.now_ms,
-        )
-        .await?;
-        if lease.state == V6_ACTIVE && lease.ipv6_addr_arr().is_some() {
-          active_leases.push((host, lease));
+      // Re-check warmup caps synchronously so concurrent futures on this core never overshoot.
+      let mut eligible_leases: Vec<(u64, u16, [u8; 16])> = Vec::new();
+      for &(host_id, _, ipv6) in active_leases {
+        if !self.allows_warmup(host_id, req.now_ms) {
+          continue;
         }
+        let weight = topo
+          .host_ip_li
+          .iter()
+          .find(|h| h.host_id == host_id)
+          .map_or(1, |h| h.weight.max(1));
+        eligible_leases.push((host_id, weight, ipv6));
       }
-
-      if !active_leases.is_empty() {
+      if !eligible_leases.is_empty() {
         if let Some(preferred) = req.preferred_host_id
-          && let Some((_, lease)) = active_leases
-            .iter()
-            .find(|(host, _)| host.host_id == preferred)
-          && let Some(ipv6) = lease.ipv6_addr_arr()
+          && let Some(&(_, _, ipv6)) = eligible_leases.iter().find(|&&(hid, ..)| hid == preferred)
         {
           self.record_warmup_send(preferred, req.now_ms);
-          return Ok(SourceChoice::LocalV6 {
+          return SourceChoice::LocalV6 {
             host_id: preferred,
             ipv6,
-          });
+          };
         }
-
-        let picked_idx = self.pick_smooth_wrr(
-          1,
-          &active_leases
-            .iter()
-            .map(|(h, _)| (h.host_id, i64::from(h.weight.max(1))))
-            .collect::<Vec<_>>(),
-        );
-        let (host, lease) = &active_leases[picked_idx];
-        if let Some(ipv6) = lease.ipv6_addr_arr() {
-          self.record_warmup_send(host.host_id, req.now_ms);
-          return Ok(if req.preferred_host_id == Some(host.host_id) {
-            SourceChoice::LocalV6 {
-              host_id: host.host_id,
-              ipv6,
-            }
-          } else {
-            SourceChoice::PeerV6 {
-              host_id: host.host_id,
-              ipv6,
-            }
-          });
-        }
+        let items: Vec<(u64, i64)> = eligible_leases
+          .iter()
+          .map(|&(hid, w, _)| (hid, i64::from(w)))
+          .collect();
+        let picked_idx = self.pick_smooth_wrr(1, &items);
+        let (host_id, _, ipv6) = eligible_leases[picked_idx];
+        self.record_warmup_send(host_id, req.now_ms);
+        return if req.preferred_host_id == Some(host_id) {
+          SourceChoice::LocalV6 { host_id, ipv6 }
+        } else {
+          SourceChoice::PeerV6 { host_id, ipv6 }
+        };
       }
     }
 
-    let mut v4_candidates: Vec<V4Candidate> = pool_member_li
+    let mut v4_candidates: Vec<V4Candidate> = topo
+      .pool_member_li
       .iter()
       .filter_map(|member| {
-        if member.pool_id != domain.ipv4_pool_id
+        if member.pool_id != topo.domain.ipv4_pool_id
           || !member.enabled
           || member.family_u8 != 4
           || member.weight == 0
-          || !is_online(&health_li, member.host_id)
+          || !is_online(&topo.health_li, member.host_id)
         {
           return None;
         }
@@ -309,11 +356,6 @@ impl SourceRouter {
         ))
       })
       .collect();
-    for member in &pool_member_li {
-      if member.pool_id == domain.ipv4_pool_id && member.family_u8 == 4 {
-        self.seed_persisted_warmup(member.host_id, member.warmup_started_ms);
-      }
-    }
     let v4_warm: Vec<V4Candidate> = v4_candidates
       .iter()
       .copied()
@@ -331,19 +373,47 @@ impl SourceRouter {
       let idx = self.pick_smooth_wrr(2, &keys);
       let (host_id, ipv4, _) = v4_candidates[idx];
       self.record_warmup_send(host_id, req.now_ms);
-      return Ok(SourceChoice::Ipv4 {
+      return SourceChoice::Ipv4 {
         host_id,
-        pool_id: domain.ipv4_pool_id,
+        pool_id: topo.domain.ipv4_pool_id,
         ipv4,
-      });
+      };
     }
 
-    Ok(pool_ipv4_fallback(
-      domain.ipv4_pool_id,
-      &pool_member_li,
-      &host_ip_li,
-      &health_li,
-    ))
+    pool_ipv4_fallback(
+      topo.domain.ipv4_pool_id,
+      &topo.pool_member_li,
+      &topo.host_ip_li,
+      &topo.health_li,
+    )
+  }
+
+  /// Selects one weighted source without holding any lock or `RefMut` across `.await`.
+  pub async fn select_source_shared<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
+    router: &RefCell<Self>,
+    plane: &MailPlane<S, O>,
+    req: &SourceReq,
+  ) -> Result<SourceChoice> {
+    let topo = fetch_topology(plane, req).await?;
+    let candidates = router.borrow_mut().prepare_v6_candidates(req, &topo);
+    let active_leases = ensure_v6_leases(plane, req, &candidates).await?;
+    Ok(
+      router
+        .borrow_mut()
+        .finish_select(req, &topo, &active_leases),
+    )
+  }
+
+  /// Selects one weighted source respecting warm-up daily caps and `preferred_host_id`.
+  pub async fn select_source<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
+    &mut self,
+    plane: &MailPlane<S, O>,
+    req: &SourceReq,
+  ) -> Result<SourceChoice> {
+    let topo = fetch_topology(plane, req).await?;
+    let candidates = self.prepare_v6_candidates(req, &topo);
+    let active_leases = ensure_v6_leases(plane, req, &candidates).await?;
+    Ok(self.finish_select(req, &topo, &active_leases))
   }
 
   /// Records delivery outcome for `choice`, driving IPv6 cooldown/retirement and failover state.

@@ -58,8 +58,6 @@ fn em1_11_direct_self_loops_rejected_across_exact_plus_and_catchall() {
   block_on(Box::pin(async {
     let plane = new_plane();
     let t1 = tid(10);
-    let dom1 = setup_verified_domain(&plane, t1, "alpha.example", 10).await;
-
     for target in [
       "a@alpha.example",
       "a+tag@alpha.example",
@@ -68,8 +66,9 @@ fn em1_11_direct_self_loops_rejected_across_exact_plus_and_catchall() {
       plane
         .allow_forward_dest(t1, target, false, 15)
         .await
-        .expect("allow dest");
+        .expect("allow dest before domain registration");
     }
+    let dom1 = setup_verified_domain(&plane, t1, "alpha.example", 10).await;
 
     let exact_loop = plane
       .create_route_rule(&RouteRuleReq {
@@ -151,10 +150,6 @@ fn em1_11_multi_hop_and_depth_limit_forwarding_cycles_rejected() {
     let t2 = tid(21);
     let t3 = tid(22);
 
-    let dom_a = setup_verified_domain(&plane, t1, "a.example", 10).await;
-    let dom_b = setup_verified_domain(&plane, t2, "b.example", 20).await;
-    let dom_c = setup_verified_domain(&plane, t3, "c.example", 30).await;
-
     plane
       .allow_forward_dest(t1, "u@b.example", false, 31)
       .await
@@ -167,6 +162,10 @@ fn em1_11_multi_hop_and_depth_limit_forwarding_cycles_rejected() {
       .allow_forward_dest(t3, "u@a.example", false, 33)
       .await
       .expect("allow a");
+
+    let dom_a = setup_verified_domain(&plane, t1, "a.example", 10).await;
+    let dom_b = setup_verified_domain(&plane, t2, "b.example", 20).await;
+    let dom_c = setup_verified_domain(&plane, t3, "c.example", 30).await;
 
     plane
       .create_route_rule(&RouteRuleReq {
@@ -211,14 +210,20 @@ fn em1_11_multi_hop_and_depth_limit_forwarding_cycles_rejected() {
     assert!(matches!(close_cycle, Err(Error::LoopDepthExceeded)));
 
     // Forwarding deeper than MAX_ROUTE_CYCLE_DEPTH (8) across managed domains is rejected.
+    plane
+      .allow_forward_dest(t1, "end@external.example", false, 200)
+      .await
+      .expect("allow chain end");
+    for idx in 2..=9_usize {
+      plane
+        .allow_forward_dest(t1, &format!("u@hop{idx}.example"), false, 200 + idx as u64)
+        .await
+        .expect("allow chain hop");
+    }
     let mut prev_target = String::from("end@external.example");
     for idx in (1..=9_usize).rev() {
       let name = format!("hop{idx}.example");
       let dom_id = setup_verified_domain(&plane, t1, &name, 100 + idx as u64 * 2).await;
-      plane
-        .allow_forward_dest(t1, &prev_target, false, 200 + idx as u64)
-        .await
-        .expect("allow chain hop");
       let res = plane
         .create_route_rule(&RouteRuleReq {
           tenant_id: t1,

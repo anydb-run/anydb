@@ -3,9 +3,7 @@
 use core::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
-use anydb_mail_core::{
-  BIND_MODE_BOTH, BIND_MODE_SEND_ONLY, MailPlane, VERIFY_DEGRADED, VERIFY_VERIFIED,
-};
+use anydb_mail_core::{MailPlane, is_domain_send_ready};
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::TenantId;
@@ -328,16 +326,8 @@ impl AuthState {
       self.record_failure(fail_key, ip_key, now_ms);
       return Ok(None);
     };
-    if !domain.user_send_enabled
-      || !matches!(domain.bind_mode, BIND_MODE_SEND_ONLY | BIND_MODE_BOTH)
-    {
-      self.record_failure(fail_key, ip_key, now_ms);
-      return Ok(None);
-    }
     let check = plane.get_domain_check(tenant_id, domain_id).await?;
-    if !check.is_some_and(|check| {
-      check.send_gate_ok && matches!(check.send_verify_state, VERIFY_VERIFIED | VERIFY_DEGRADED)
-    }) {
+    if !is_domain_send_ready(&domain, check.as_ref()) {
       self.record_failure(fail_key, ip_key, now_ms);
       return Ok(None);
     }

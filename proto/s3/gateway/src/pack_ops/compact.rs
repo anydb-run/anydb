@@ -1,6 +1,6 @@
 //! Pack volume compaction and live-needle index migration.
 
-use core::{cell::RefCell, pin::pin, time::Duration};
+use core::{pin::pin, time::Duration};
 
 use anydb_base::now_ms;
 use anydb_obj_s3::{
@@ -18,7 +18,10 @@ use ihash::{HashMap, HashMapExt};
 
 mod scan;
 
-use self::scan::{CompactCopyReq, catalog_label, catalog_of, decode_pack_ref_hlc};
+use self::scan::{
+  CompactCopyReq, catalog_label, catalog_of, check_blobs_with_read_lock, decode_pack_ref_hlc,
+  merge_sorted_unique,
+};
 use super::{
   retired::{PACK_SCAN_PAGE, next_scan_cursor},
   target::{COMPACT_TARGET_RENEW_MS, PackCompactTargetRecord, compact_target_key},
@@ -26,8 +29,7 @@ use super::{
 use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   keys::{decode_pack_obj_ref_key, pack_obj_key, pack_obj_ref_key, pack_obj_ref_pack_range},
-  meta::{S3Store, blob_entry_key, push_unique_fence},
-  pack::PackBatchState,
+  meta::{S3Store, push_unique_fence},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
 
@@ -40,11 +42,13 @@ struct CompactBatchPrep {
   fence_li: Vec<ShardFence>,
   is_final: bool,
   batch_blobs: Vec<(u64, u64)>,
+  next_counted: Option<(Vec<u64>, u64)>,
   new_live_zero: bool,
 }
 
 enum CompactBatchPrepOutcome {
   Ready(CompactBatchPrep),
+  Retry,
   Abandon,
   Lost,
 }
@@ -54,47 +58,6 @@ enum CompactCopyOutcome {
   Lost,
 }
 
-/// RAII read lease guarding an active packed needle read from eager physical deletion.
-pub(crate) struct PackReadLease<'a> {
-  state: &'a RefCell<PackBatchState>,
-  pack_id: u64,
-}
-
-impl Drop for PackReadLease<'_> {
-  fn drop(&mut self) {
-    let mut st = self.state.borrow_mut();
-    if let Some(cnt) = st.read_leases.get_mut(&self.pack_id) {
-      if *cnt <= 1 {
-        st.read_leases.remove(&self.pack_id);
-      } else {
-        *cnt -= 1;
-      }
-    }
-  }
-}
-
-/// RAII guard preventing same-instance reentry on one old pack compaction target.
-struct CompactClaimGuard<'a> {
-  state: &'a RefCell<PackBatchState>,
-  old_pack_id: u64,
-  token: u64,
-}
-
-impl CompactClaimGuard<'_> {
-  fn token(&self) -> u64 {
-    self.token
-  }
-}
-
-impl Drop for CompactClaimGuard<'_> {
-  fn drop(&mut self) {
-    self
-      .state
-      .borrow_mut()
-      .end_compact_claim(self.old_pack_id, self.token);
-  }
-}
-
 impl<B, O, S, L> S3Store<B, O, S, L>
 where
   B: KvStore + CdcSource + Clone + 'static,
@@ -102,28 +65,6 @@ where
   S: S3UsageSink + 'static,
   L: S3QuotaLeaseSpi + 'static,
 {
-  pub(crate) fn acquire_pack_read_lease(&self, pack_id: u64) -> PackReadLease<'_> {
-    let mut st = self.pack_acc.borrow_mut();
-    let cnt = st.read_leases.entry(pack_id).or_insert(0);
-    *cnt = cnt.saturating_add(1);
-    PackReadLease {
-      state: &self.pack_acc,
-      pack_id,
-    }
-  }
-
-  fn acquire_compact_claim(&self, old_pack_id: u64) -> Option<CompactClaimGuard<'_>> {
-    let token = self
-      .pack_acc
-      .borrow_mut()
-      .begin_compact_claim(old_pack_id)?;
-    Some(CompactClaimGuard {
-      state: &self.pack_acc,
-      old_pack_id,
-      token,
-    })
-  }
-
   async fn delete_uncommitted_pack_volume(&self, pack_key: &ObjKey, pack_id: u64) {
     if let Err(err) = self.obj.delete(pack_key, DeleteCond::any()).await
       && !matches!(err, ObjErr::NotFound)
@@ -471,7 +412,10 @@ where
 
     let (rs_base, re_end) = pack_obj_ref_pack_range(old_pack_id);
     let mut final_new_live_zero = false;
-    let mut migrated_blobs: HashMap<u64, u64> = HashMap::new();
+    target.counted_blob_li.sort_unstable();
+    target.counted_blob_li.dedup();
+    let mut migrated_blobs: HashMap<u64, u64> =
+      HashMap::with_capacity(target.counted_blob_li.len());
     for &blob_id in &target.counted_blob_li {
       let len = needles
         .get(&blob_id)
@@ -608,33 +552,31 @@ where
             push_unique_fence(kv, &mut fence_li, &new_ref)?;
             txn.put(new_ref, pair.val.clone())?;
           }
-          // Touch every migrated BlobEntry so concurrent zero-copy CopyObject or Delete conflicts
-          // under OCC, keeping only blobs whose BlobEntry is still live inside this transaction.
+          // Verify live migrated BlobEntry rows under shared read locks instead of rewriting them.
           let mut live_batch_blobs: HashMap<u64, u64> = HashMap::new();
           if !batch_live.is_empty() {
             let entries: Vec<(u64, u64)> = batch_live.into_iter().collect();
-            let bkeys: Vec<Vec<u8>> = entries
-              .iter()
-              .map(|&(bid, _)| blob_entry_key(bid))
-              .collect();
-            let bref_li: Vec<&[u8]> = bkeys.iter().map(Vec::as_slice).collect();
-            let bvals = txn.batch_get(&bref_li, None).await?;
-            for (((bid, len), bkey), braw_opt) in entries.into_iter().zip(bkeys).zip(bvals) {
-              push_unique_fence(kv, &mut fence_li, &bkey)?;
-              if let Some(braw) = braw_opt {
-                txn.put(bkey, braw)?;
-                live_batch_blobs.insert(bid, len);
-              }
-            }
+            let Some(live_entries) =
+              check_blobs_with_read_lock(kv, &mut txn, &mut fence_li, &entries).await?
+            else {
+              return Ok(CompactBatchPrepOutcome::Retry);
+            };
+            live_batch_blobs.extend(live_entries);
           }
           let mut new_live_zero = false;
+          let mut next_counted = None;
           push_unique_fence(kv, &mut fence_li, &new_cat_key)?;
           if !is_final {
-            let added_bytes: u64 = live_batch_blobs
-              .iter()
-              .filter(|&(&bid, _)| !migrated_blobs.contains_key(&bid))
-              .map(|(_, &len)| len)
-              .sum();
+            let mut added_bytes = 0u64;
+            let mut new_ids = Vec::new();
+            for (&bid, &len) in &live_batch_blobs {
+              if !migrated_blobs.contains_key(&bid) {
+                added_bytes = added_bytes.saturating_add(len);
+                new_ids.push(bid);
+              }
+            }
+            new_ids.sort_unstable();
+            let counted_blob_li = merge_sorted_unique(&target.counted_blob_li, &new_ids);
             let base_live = cur_new_cat_opt.as_ref().map_or(0, |cat| cat.live_byte);
             let new_cat = PackCatalogRecord {
               bucket_id: 0,
@@ -644,18 +586,11 @@ where
               sealed: false,
             };
             txn.put(new_cat_key.clone(), icode::encode(&new_cat))?;
-            let mut counted_blob_li: Vec<u64> = migrated_blobs.keys().copied().collect();
-            for &blob_id in live_batch_blobs.keys() {
-              if !migrated_blobs.contains_key(&blob_id) {
-                counted_blob_li.push(blob_id);
-              }
-            }
-            counted_blob_li.sort_unstable();
             let created_ms = now_ms();
             let mut next_target = target.clone();
             next_target.created_ms = created_ms;
-            next_target.counted_blob_li = counted_blob_li;
-            target.created_ms = created_ms;
+            next_target.counted_blob_li = counted_blob_li.clone();
+            next_counted = Some((counted_blob_li, created_ms));
             self.stage_compact_target_update_in_txn(
               kv,
               &mut txn,
@@ -670,16 +605,14 @@ where
               .filter(|&(&bid, _)| !live_batch_blobs.contains_key(&bid))
               .map(|(&bid, &len)| (bid, len))
               .collect();
-            for chunk in prior_only.chunks(LIVE_BLOB_BATCH_GET) {
-              let bkeys: Vec<Vec<u8>> = chunk.iter().map(|&(bid, _)| blob_entry_key(bid)).collect();
-              let bref_li: Vec<&[u8]> = bkeys.iter().map(Vec::as_slice).collect();
-              let bvals = txn.batch_get(&bref_li, None).await?;
-              for (((_, len), bkey), braw_opt) in chunk.iter().zip(bkeys).zip(bvals) {
-                push_unique_fence(kv, &mut fence_li, &bkey)?;
-                if let Some(braw) = braw_opt {
-                  txn.put(bkey, braw)?;
-                  exact_live = exact_live.saturating_add(*len);
-                }
+            if !prior_only.is_empty() {
+              let Some(prior_live) =
+                check_blobs_with_read_lock(kv, &mut txn, &mut fence_li, &prior_only).await?
+              else {
+                return Ok(CompactBatchPrepOutcome::Retry);
+              };
+              for (_, len) in prior_live {
+                exact_live = exact_live.saturating_add(len);
               }
             }
             if exact_live == 0 {
@@ -707,6 +640,7 @@ where
             fence_li,
             is_final,
             batch_blobs,
+            next_counted,
             new_live_zero,
           }))
         }
@@ -715,9 +649,14 @@ where
           fence_li,
           is_final,
           batch_blobs,
+          next_counted,
           new_live_zero,
         } = match prep {
           Ok(CompactBatchPrepOutcome::Ready(res)) => res,
+          Ok(CompactBatchPrepOutcome::Retry) => {
+            let _ = txn.rollback().await;
+            continue;
+          }
           Ok(CompactBatchPrepOutcome::Abandon) => {
             let _ = txn.rollback().await;
             if !any_batch_committed {
@@ -745,12 +684,16 @@ where
           Ok(_) => {
             any_batch_committed = true;
             migrated_blobs.extend(batch_blobs);
+            if let Some((counted, created_ms)) = next_counted {
+              target.counted_blob_li = counted;
+              target.created_ms = created_ms;
+            }
             chunk_committed = true;
             chunk_final = is_final;
             final_new_live_zero = new_live_zero;
             break;
           }
-          Err(KvErr::Conflict) => continue,
+          Err(KvErr::Conflict | KvErr::KeyLocked) => continue,
           Err(err) => {
             if !any_batch_committed {
               self

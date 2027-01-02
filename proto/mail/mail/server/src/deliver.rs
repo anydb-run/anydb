@@ -4,10 +4,9 @@ use core::mem::take;
 use std::{net::SocketAddr, rc::Rc};
 
 use anydb_mail_core::{
-  BIND_MODE_BOTH, BIND_MODE_SEND_ONLY, Error as MailCoreErr, FOLDER_JUNK, MAX_MAIL_HOP_DEPTH,
-  MSG_FLAG_JUNK, MailDomainRecord, MessageRecord, ObjBlobRef, OutboundMessageInput, OutboxRecord,
-  SUPPRESS_COMPLAINT, SuppressRecipientReq, VERIFY_DEGRADED, VERIFY_VERIFIED,
-  group_recipients_by_domain,
+  Error as MailCoreErr, FOLDER_JUNK, MAX_MAIL_HOP_DEPTH, MSG_FLAG_JUNK, MailDomainRecord,
+  MessageRecord, ObjBlobRef, OutboundMessageInput, OutboxRecord, SUPPRESS_COMPLAINT,
+  SuppressRecipientReq, group_recipients_by_domain, is_domain_send_ready,
 };
 use anydb_spi_obj::{DeleteCond, ObjStore};
 use anydb_spi_rel::RelRow;
@@ -627,12 +626,7 @@ where
       .plane
       .get_domain_check(ctx.principal.tenant_id, ctx.principal.domain_id)
       .await?;
-    if !domain.user_send_enabled
-      || !matches!(domain.bind_mode, BIND_MODE_SEND_ONLY | BIND_MODE_BOTH)
-      || !check.is_some_and(|check| {
-        check.send_gate_ok && matches!(check.send_verify_state, VERIFY_VERIFIED | VERIFY_DEGRADED)
-      })
-    {
+    if !is_domain_send_ready(&domain, check.as_ref()) {
       return Err(Error::PermissionDenied);
     }
     let Some((sender_local, _)) = split_mailbox_norm(ctx.sender) else {

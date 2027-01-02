@@ -20,8 +20,9 @@ pub use control::RecordUpsertReq;
 pub use dns_wire::encode_name_wire;
 pub use error::{Error, Result};
 pub use mail_scope::{
-  GLOBAL_NAME_KIND_MAIL_DOMAIN, GLOBAL_NAME_KIND_MAIL_DOMAIN_ID, dkim_key_handle, load_tenant_row,
-  lookup_mail_domain_tenant, scope_allowed, tenant_candidates,
+  DkimKeySlotCols, DkimKeySlotView, GLOBAL_NAME_KIND_MAIL_DOMAIN, GLOBAL_NAME_KIND_MAIL_DOMAIN_ID,
+  dkim_key_handle, load_tenant_row, lookup_mail_domain_tenant, read_dkim_key_slot, require_col,
+  scope_allowed, tenant_candidates,
 };
 pub use model::{
   DNS_ALLOC_SCHEMA, DNS_RECORD_SCHEMA, DNS_SCHEMA_LI, DNS_ZONE_SCHEMA, DnsAllocCategory,
@@ -30,8 +31,9 @@ pub use model::{
 };
 pub use platform::{DNS_ALLOC_TABLE, DnsPlane, register_dns_schemas};
 pub use synth::{
-  FcrdnsSynthesis, SpfSynthesis, SynthRecord, explicit_first, synth_dkim_txt, synth_fcrdns,
-  synth_mx, synth_spf,
+  DKIM_ACTIVE, DKIM_ALG_ED25519, DKIM_ALG_RSA2048, DkimOpenReq, FcrdnsSynthesis, SpfSynthesis,
+  SynthRecord, decrypt_dkim_txt_value, dkim_txt_value_from_secret, explicit_first, synth_dkim_txt,
+  synth_dkim_txt_value, synth_fcrdns, synth_mx, synth_spf,
 };
 pub use validate::{
   DnsRowOp, MAX_RDATA_LEN, MAX_RECORD_TTL, validate_record_row, validate_zone_row,

@@ -1,5 +1,7 @@
 //! DNS zones, explicit records, global lookup, and cascade cleanup over `rel` static tables.
 
+use core::ops::ControlFlow;
+
 use anydb_rel_sys::{GlobalNameRow, GlobalNameRowKey};
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
@@ -253,12 +255,18 @@ impl<S: KvStore + Clone> DnsPlane<S> {
         return Ok(Some(zone));
       }
     }
-    for zone in self.scan_shard_rows::<ZoneRecord>(&txn, &shard).await? {
-      if zone.zone_norm == zone_norm {
-        return Ok(Some(zone));
-      }
-    }
-    Ok(None)
+    let mut found = None;
+    self
+      .visit_shard_rows_until::<ZoneRecord, _>(&txn, &shard, |zone| {
+        if zone.zone_norm == zone_norm {
+          found = Some(zone);
+          ControlFlow::Break(())
+        } else {
+          ControlFlow::Continue(())
+        }
+      })
+      .await?;
+    Ok(found)
   }
 
   /// Deletes one zone and all its explicit records, releasing the global zone key.
@@ -291,14 +299,21 @@ impl<S: KvStore + Clone> DnsPlane<S> {
       .lookup(RecordRecord::TABLE, &shard, RECORD_IDX_ZONE, &record_key_li)
       .await?;
     if handle_li.is_empty() {
-      for record in self.scan_shard_rows::<RecordRecord>(&txn, &shard).await? {
-        if record.zone_id == zone_id {
-          let full_key = RecordRecordKey {
-            tenant_id: tenant_id.get(),
-            record_id: record.record_id,
-          };
-          RecordRecord::remove(&mut txn, &full_key).await?;
-        }
+      let mut record_ids = Vec::new();
+      self
+        .visit_shard_rows_until::<RecordRecord, _>(&txn, &shard, |record| {
+          if record.zone_id == zone_id {
+            record_ids.push(record.record_id);
+          }
+          ControlFlow::Continue(())
+        })
+        .await?;
+      for record_id in record_ids {
+        let full_key = RecordRecordKey {
+          tenant_id: tenant_id.get(),
+          record_id,
+        };
+        RecordRecord::remove(&mut txn, &full_key).await?;
       }
     } else {
       for handle in handle_li {
@@ -427,14 +442,17 @@ impl<S: KvStore + Clone> DnsPlane<S> {
     };
     let mut out = Vec::with_capacity(handle_li.len());
     if handle_li.is_empty() {
-      for record in self.scan_shard_rows::<RecordRecord>(txn, &shard).await? {
-        if record.zone_id == zone_id
-          && record.owner_norm == owner_norm
-          && rtype.is_none_or(|kind| kind == record.rtype)
-        {
-          out.push(record);
-        }
-      }
+      self
+        .visit_shard_rows_until::<RecordRecord, _>(txn, &shard, |record| {
+          if record.zone_id == zone_id
+            && record.owner_norm == owner_norm
+            && rtype.is_none_or(|kind| kind == record.rtype)
+          {
+            out.push(record);
+          }
+          ControlFlow::Continue(())
+        })
+        .await?;
     } else {
       for handle in handle_li {
         let decoded_key = RecordRecordKey::decode(handle.as_slice())?;
@@ -455,59 +473,137 @@ impl<S: KvStore + Clone> DnsPlane<S> {
     Ok(out)
   }
 
-  /// Releases all global DNS keys of one retired tenant and removes its DNS table rows.
+  /// Releases all global DNS keys of one retired tenant and removes its DNS table rows
+  /// across bounded paginated transactions (`<= 256` rows per transaction).
   pub async fn cascade_purge_tenant(&self, tenant_id: TenantId) -> Result<usize> {
     let mut removed = 0usize;
     let shard = ShardKey::from_u64(tenant_id.get());
-    let mut txn = self.begin_for(tenant_id, ZoneRecord::TABLE).await?;
 
-    let zone_li = self.scan_shard_rows::<ZoneRecord>(&txn, &shard).await?;
-    for zone in &zone_li {
-      let gkey = GlobalNameRowKey {
-        kind: GLOBAL_NAME_KIND_ZONE,
-        engine_id: EngineId::DNS.get(),
-        name: zone.zone_norm.clone(),
+    let mut zone_cursor = Vec::new();
+    let mut batch = RowBatch::new();
+    loop {
+      let mut txn = self.begin_for(tenant_id, ZoneRecord::TABLE).await?;
+      let (page_cnt, next_cursor, zone_li) = {
+        let mut scan = txn
+          .scan(
+            ZoneRecord::TABLE,
+            &RowRange::forward(shard.clone(), zone_cursor, Vec::new(), SCAN_BATCH_SIZE),
+          )
+          .await?;
+        let cnt = scan.next_batch(&mut batch, SCAN_BATCH_SIZE).await?;
+        let mut next = Vec::new();
+        let mut rows = Vec::with_capacity(cnt);
+        for raw in batch.iter() {
+          next = raw.handle.to_vec();
+          rows.push(decode_row_val::<ZoneRecord>(
+            raw.shard, raw.handle, raw.val,
+          )?);
+        }
+        next.push(0);
+        (cnt, next, rows)
       };
-      if let Some(global) = GlobalNameRow::get(&txn, &gkey).await?
-        && global.tenant_id == tenant_id.get()
-        && global.subject_id == zone.zone_id
-      {
-        GlobalNameRow::remove(&mut txn, &gkey).await?;
+      if page_cnt == 0 {
+        let _ = txn.rollback().await;
+        break;
+      }
+      for zone in &zone_li {
+        let gkey = GlobalNameRowKey {
+          kind: GLOBAL_NAME_KIND_ZONE,
+          engine_id: EngineId::DNS.get(),
+          name: zone.zone_norm.clone(),
+        };
+        if let Some(global) = GlobalNameRow::get(&txn, &gkey).await?
+          && global.tenant_id == tenant_id.get()
+          && global.subject_id == zone.zone_id
+        {
+          GlobalNameRow::remove(&mut txn, &gkey).await?;
+          removed += 1;
+        }
+        ZoneRecord::remove(&mut txn, &zone.key()).await?;
         removed += 1;
       }
-      ZoneRecord::remove(&mut txn, &zone.key()).await?;
-      removed += 1;
+      txn.commit().await?;
+      if page_cnt < SCAN_BATCH_SIZE {
+        break;
+      }
+      zone_cursor = next_cursor;
     }
 
-    let record_li = self.scan_shard_rows::<RecordRecord>(&txn, &shard).await?;
-    for record in &record_li {
-      RecordRecord::remove(&mut txn, &record.key()).await?;
-      removed += 1;
+    let mut record_cursor = Vec::new();
+    loop {
+      let mut txn = self.begin_for(tenant_id, RecordRecord::TABLE).await?;
+      let (page_cnt, next_cursor, key_li) = {
+        let mut scan = txn
+          .scan(
+            RecordRecord::TABLE,
+            &RowRange::forward(shard.clone(), record_cursor, Vec::new(), SCAN_BATCH_SIZE),
+          )
+          .await?;
+        let cnt = scan.next_batch(&mut batch, SCAN_BATCH_SIZE).await?;
+        let mut next = Vec::new();
+        let mut keys = Vec::with_capacity(cnt);
+        for raw in batch.iter() {
+          next = raw.handle.to_vec();
+          let decoded = decode_row_val::<RecordRecord>(raw.shard, raw.handle, raw.val)?;
+          keys.push(decoded.key());
+        }
+        next.push(0);
+        (cnt, next, keys)
+      };
+      if page_cnt == 0 {
+        let _ = txn.rollback().await;
+        break;
+      }
+      for key in &key_li {
+        RecordRecord::remove(&mut txn, key).await?;
+        removed += 1;
+      }
+      txn.commit().await?;
+      if page_cnt < SCAN_BATCH_SIZE {
+        break;
+      }
+      record_cursor = next_cursor;
     }
 
-    txn.commit().await?;
     Ok(removed)
   }
 
-  pub(super) async fn scan_shard_rows<R: RelRow>(
+  pub(super) async fn visit_shard_rows_until<R: RelRow, F>(
     &self,
     txn: &anydb_store::KvRelTxn<S>,
     shard: &ShardKey,
-  ) -> Result<Vec<R>> {
-    let mut scan = txn
-      .scan(R::TABLE, &RowRange::all_in_shard(shard.clone(), usize::MAX))
-      .await?;
+    mut on_row: F,
+  ) -> Result<()>
+  where
+    F: FnMut(R) -> ControlFlow<()>,
+  {
+    let mut cursor = Vec::new();
     let mut batch = RowBatch::new();
-    let mut out = Vec::new();
     loop {
+      let mut scan = txn
+        .scan(
+          R::TABLE,
+          &RowRange::forward(shard.clone(), cursor, Vec::new(), SCAN_BATCH_SIZE),
+        )
+        .await?;
       let cnt = scan.next_batch(&mut batch, SCAN_BATCH_SIZE).await?;
       if cnt == 0 {
         break;
       }
+      let mut next = Vec::new();
       for raw in batch.iter() {
-        out.push(decode_row_val::<R>(raw.shard, raw.handle, raw.val)?);
+        next = raw.handle.to_vec();
+        let row = decode_row_val::<R>(raw.shard, raw.handle, raw.val)?;
+        if on_row(row).is_break() {
+          return Ok(());
+        }
       }
+      if cnt < SCAN_BATCH_SIZE {
+        break;
+      }
+      next.push(0);
+      cursor = next;
     }
-    Ok(out)
+    Ok(())
   }
 }
