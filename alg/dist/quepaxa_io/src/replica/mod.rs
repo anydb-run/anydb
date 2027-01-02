@@ -14,7 +14,10 @@ use core::{
   fmt::{Debug, Formatter, Result as FmtResult},
   mem::replace,
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+  collections::{BTreeMap, BTreeSet, VecDeque},
+  rc::Rc,
+};
 
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use memento_hash::NodeId;
@@ -22,7 +25,10 @@ use memento_hash::NodeId;
 use self::{
   reads::ReadsState,
   recover::CheckpointSnap,
-  types::{PendingPersist, PendingReconfig, PersistEffect, RegisterEntry, StepBuf},
+  types::{
+    InboundSlotStatus, MAX_PIPELINE_GAP, PendingPersist, PendingReconfig, PersistEffect,
+    RegisterEntry,
+  },
 };
 pub use self::{
   reads::{ReadAction, ReadId, ReadReply, ReadReq},
@@ -30,11 +36,12 @@ pub use self::{
 };
 use crate::{
   config::{ConfigCmd, VoterConfig, normalize_voter_li},
-  durable::{PersistId, PersistMode, PersistRecord, Snapshot},
+  durable::{PersistId, PersistMode, PersistRecord, Snapshot, merge_watermark_pair},
   error::{ConsensusErr, ConsensusResult},
-  msg::{Envelope, Msg},
-  proposal::{PriorityRng, SharedBytes, SharedProposal, Slot, ValueKey},
-  proposer::SlotProposer,
+  msg::Msg,
+  pipeline_tuner::PipelineTuner,
+  proposal::{MAX_SLOT, PriorityRng, SharedBytes, SharedProposal, Slot, ValueKey},
+  proposer::{SlotProposer, VoterView},
 };
 
 /// Pure Sans-IO witness group replica driven exclusively by [`Replica::step`].
@@ -44,6 +51,7 @@ pub struct Replica {
   initial_voter_li: Vec<NodeId>,
   committed_cfg: VoterConfig,
   cfg_history: Vec<VoterConfig>,
+  voter_views: Vec<Rc<VoterView>>,
   member_li: Vec<NodeId>,
   member_set: HashSet<NodeId>,
   preferred_leader: NodeId,
@@ -79,6 +87,8 @@ pub struct Replica {
   reads: ReadsState,
   gap_first_seen: BTreeMap<Slot, u64>,
   pending_gap_slots: BTreeSet<Slot>,
+  tuner: PipelineTuner,
+  slot_meta: [(u64, u64, u32); MAX_PIPELINE_GAP as usize],
   fast_path_count: u64,
   fenced: bool,
 }
@@ -88,6 +98,7 @@ impl Debug for PendingPersist {
     f.debug_struct("PendingPersist")
       .field("slots", &self.slots)
       .field("effect_cnt", &self.effects.len())
+      .field("parked_cnt", &self.parked.len())
       .finish()
   }
 }
@@ -113,6 +124,7 @@ impl Replica {
       return Err(ConsensusErr::InvalidMemberSet);
     }
     let committed_cfg = VoterConfig::genesis(initial_voter_li.clone())?;
+    let initial_view = Rc::new(VoterView::from_config(&committed_cfg)?);
     let member_li = committed_cfg.voter_li();
     let mut member_set = HashSet::with_capacity(member_li.len());
     for &id in &member_li {
@@ -121,10 +133,18 @@ impl Replica {
     let preferred_leader = committed_cfg
       .preferred_leader()
       .ok_or(ConsensusErr::InvalidMemberSet)?;
+    let max_payload_u32 = cfg.max_payload_byte.min(u32::MAX as usize) as u32;
+    let tuner = PipelineTuner::new(
+      MAX_PIPELINE_GAP as u32,
+      max_payload_u32,
+      cfg.retransmit_tick,
+      0,
+    );
     Ok(Self {
       self_id: cfg.self_id,
       initial_voter_li,
       cfg_history: vec![committed_cfg.clone()],
+      voter_views: vec![initial_view],
       committed_cfg,
       member_li,
       member_set,
@@ -161,6 +181,8 @@ impl Replica {
       reads: ReadsState::default(),
       gap_first_seen: BTreeMap::new(),
       pending_gap_slots: BTreeSet::new(),
+      tuner,
+      slot_meta: [(0, 0, 0); MAX_PIPELINE_GAP as usize],
       fast_path_count: 0,
       fenced: false,
     })
@@ -281,6 +303,43 @@ impl Replica {
     self.next_open_slot()
   }
 
+  /// Returns the online-tuned in-flight proposal window target (`1..=MAX_PIPELINE_GAP`).
+  #[inline]
+  #[must_use]
+  pub const fn pipeline_window(&self) -> usize {
+    self.tuner.current() as usize
+  }
+
+  /// Returns `true` when active local proposers have reached the tuned concurrency window.
+  #[inline]
+  #[must_use]
+  pub fn is_pipeline_saturated(&self) -> bool {
+    self.proposer_map.len() >= self.pipeline_window()
+  }
+
+  #[inline]
+  pub(super) fn note_local_slot_start(&mut self, slot: Slot, payload_len: usize) {
+    let idx = (slot.0 as usize) & (MAX_PIPELINE_GAP as usize - 1);
+    self.slot_meta[idx] = (
+      slot.0,
+      self.tick_now,
+      payload_len.min(u32::MAX as usize) as u32,
+    );
+  }
+
+  #[inline]
+  pub(super) fn finish_local_slot_tuner(&mut self, slot: Slot) {
+    let idx = (slot.0 as usize) & (MAX_PIPELINE_GAP as usize - 1);
+    let (meta_slot, start_tick, weight) = self.slot_meta[idx];
+    if meta_slot == slot.0 && weight > 0 {
+      self.slot_meta[idx] = (0, 0, 0);
+      let res = self.tick_now.saturating_sub(start_tick);
+      let _ = self
+        .tuner
+        .on_slot_committed(weight, res, res, self.tick_now);
+    }
+  }
+
   /// Returns `true` while local proposal, register, or decided state still blocks commit progress.
   #[inline]
   #[must_use]
@@ -380,12 +439,16 @@ impl Replica {
     Ok(())
   }
 
-  fn has_unconfirmed_config_after(&self, slot: Slot) -> bool {
-    let start = Slot(self.durable_next_commit_slot.max(slot.0.saturating_add(1)));
+  pub(super) fn has_decided_config_from(&self, start: Slot) -> bool {
     self
       .decided_map
       .range(start..)
       .any(|(_, p)| ConfigCmd::is_config_payload(p.payload()))
+  }
+
+  fn has_unconfirmed_config_after(&self, slot: Slot) -> bool {
+    let start = Slot(self.durable_next_commit_slot.max(slot.0.saturating_add(1)));
+    self.has_decided_config_from(start)
   }
 
   /// Prepares an atomic checkpoint through `slot`; memory compaction completes on [`Input::Persisted`].
@@ -524,86 +587,21 @@ impl Replica {
     Ok(out)
   }
 
-  fn alloc_persist_id(&mut self) -> PersistId {
-    let id = PersistId(self.next_persist_id);
-    self.next_persist_id = self.next_persist_id.saturating_add(1);
-    id
-  }
-
-  fn track_persist(
-    &mut self,
-    records: &[PersistRecord],
-    mut effects: Vec<PersistEffect>,
-  ) -> PersistId {
-    let id = self.alloc_persist_id();
-    let mut slots = Vec::new();
-    for rec in records {
-      match rec {
-        PersistRecord::Register { slot, .. } | PersistRecord::Decided { slot, .. } => {
-          if !slots.contains(slot) {
-            slots.push(*slot);
-            *self.unpersisted_slots.entry(*slot).or_insert(0) += 1;
-          }
-        }
-        PersistRecord::Incarnation(inc) => {
-          effects.push(PersistEffect::Incarnation(*inc));
-        }
-        _ => {}
-      }
+  #[inline]
+  pub(super) fn check_inbound_slot(&self, slot: Slot, window: u64) -> InboundSlotStatus {
+    if slot.0 > MAX_SLOT {
+      return InboundSlotStatus::OutOfWindow;
     }
-    if !slots.is_empty() || !effects.is_empty() {
-      self
-        .pending_persist
-        .insert(id, PendingPersist { slots, effects });
+    if self.snap_through.is_some_and(|s| slot <= s) {
+      return InboundSlotStatus::Compacted;
     }
-    id
-  }
-
-  fn emit_persist(
-    &mut self,
-    mode: PersistMode,
-    records: Vec<PersistRecord>,
-    then: Vec<Envelope>,
-    effects: Vec<PersistEffect>,
-    out: &mut Vec<Action>,
-  ) {
-    let id = self.track_persist(&records, effects);
-    out.push(Action::Persist {
-      id,
-      mode,
-      records,
-      then,
-    });
-  }
-
-  fn flush_step_buf(&mut self, buf: StepBuf, out: &mut Vec<Action>) {
-    out.extend(buf.pre_act);
-    let has_gated_unpersisted = buf.gated_env.iter().any(|env| match &env.msg {
-      Msg::RecordReq { slot, .. } | Msg::Decided { slot, .. } => {
-        self.unpersisted_slots.contains_key(slot)
-      }
-      _ => false,
-    });
-    let mut effects = Vec::new();
-    if !buf.pending_commits.is_empty() {
-      effects.push(PersistEffect::Commits {
-        entries: buf.pending_commits,
-        new_next_commit: buf.scheduled_next_commit,
-      });
+    if self.pending_install_through.is_some_and(|s| slot <= s) {
+      return InboundSlotStatus::OutOfWindow;
     }
-    if !buf.dur_rec.is_empty() || has_gated_unpersisted || !effects.is_empty() {
-      self.emit_persist(
-        PersistMode::Append,
-        buf.dur_rec,
-        buf.gated_env,
-        effects,
-        out,
-      );
-    } else {
-      for env in buf.gated_env {
-        out.push(Action::Send(env));
-      }
+    if slot.0 >= self.next_commit_slot.saturating_add(window) {
+      return InboundSlotStatus::OutOfWindow;
     }
+    InboundSlotStatus::Active
   }
 
   #[inline]
@@ -718,9 +716,5 @@ impl Replica {
 
 pub(super) fn merge_origin_watermark(map: &mut BTreeMap<NodeId, (u64, u64)>, key: ValueKey) {
   let entry = map.entry(key.origin).or_insert((0, 0));
-  if key.incarnation > entry.0 {
-    *entry = (key.incarnation, key.seq);
-  } else if key.incarnation == entry.0 && key.seq > entry.1 {
-    entry.1 = key.seq;
-  }
+  merge_watermark_pair(entry, key.incarnation, key.seq);
 }

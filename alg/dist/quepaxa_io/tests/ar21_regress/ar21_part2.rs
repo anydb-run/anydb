@@ -514,7 +514,7 @@ fn cs2_02_step_env_and_needs_persist_gating() -> Void {
 }
 
 #[test]
-fn cs2_02_duplicate_decided_while_unpersisted_emits_persist_barrier() -> Void {
+fn cs2_02_duplicate_decided_while_unpersisted_emits_no_empty_persist_barrier() -> Void {
   let (a, b, c) = (NodeId(1), NodeId(2), NodeId(3));
   let mut rep = Replica::new(cfg_for(a, &[a, b, c]))?;
   let env = Envelope {
@@ -534,16 +534,19 @@ fn cs2_02_duplicate_decided_while_unpersisted_emits_persist_barrier() -> Void {
     },
   };
   let first = rep.step_env(env.clone(), true)?;
-  let _first_pid = first_pid(&first);
+  let first_pid = first_pid(&first);
   let second = rep.step_env(env.clone(), true)?;
   assert!(
-    second.iter().any(|act| matches!(
-      act,
-      Action::Persist { mode: PersistMode::Append, records, .. } if records.is_empty()
-    )),
-    "duplicate Decided while slot unpersisted must emit empty append persist barrier, got {second:?}"
+    second.is_empty(),
+    "duplicate Decided while slot unpersisted must not emit empty persist barrier or premature commit, got {second:?}"
   );
-  let _ = ack_all(&mut rep, first, &mut Vec::new());
+  let committed = rep.step(Input::Persisted(first_pid))?;
+  assert!(
+    committed
+      .iter()
+      .any(|act| matches!(act, Action::Commit { slot: Slot(0), .. })),
+    "original Persist ack must commit Slot(0), got {committed:?}"
+  );
   let third = rep.step_env(env, true)?;
   assert!(
     !third

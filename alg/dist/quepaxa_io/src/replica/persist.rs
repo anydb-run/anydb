@@ -3,16 +3,139 @@
 use super::{
   Replica, merge_origin_watermark,
   recover::CheckpointSnap,
-  types::{Action, CFG_LAG, DropReason, PersistEffect, StepBuf},
+  types::{Action, CFG_LAG, DropReason, PendingPersist, PersistEffect, StepBuf},
 };
 use crate::{
   config::{ConfigCmd, VoterConfig, VoterPhase},
-  durable::{PersistId, PersistMode, Snapshot, SnapshotMeta},
+  durable::{PersistId, PersistMode, PersistRecord, Snapshot, SnapshotMeta},
   error::{ConsensusErr, ConsensusResult},
+  msg::{Envelope, Msg},
   proposal::Slot,
 };
 
 impl Replica {
+  pub(super) fn alloc_persist_id(&mut self) -> PersistId {
+    let id = PersistId(self.next_persist_id);
+    self.next_persist_id = self.next_persist_id.saturating_add(1);
+    id
+  }
+
+  pub(super) fn track_persist(
+    &mut self,
+    records: &[PersistRecord],
+    mut effects: Vec<PersistEffect>,
+  ) -> PersistId {
+    let id = self.alloc_persist_id();
+    let mut slots = Vec::new();
+    for rec in records {
+      match rec {
+        PersistRecord::Register { slot, .. } | PersistRecord::Decided { slot, .. } => {
+          if !slots.contains(slot) {
+            slots.push(*slot);
+            *self.unpersisted_slots.entry(*slot).or_insert(0) += 1;
+          }
+        }
+        PersistRecord::Incarnation(inc) => {
+          effects.push(PersistEffect::Incarnation(*inc));
+        }
+        _ => {}
+      }
+    }
+    if !slots.is_empty() || !effects.is_empty() {
+      self.pending_persist.insert(
+        id,
+        PendingPersist {
+          slots,
+          effects,
+          parked: Vec::new(),
+        },
+      );
+    }
+    id
+  }
+
+  pub(super) fn park_until_slot_persisted(
+    &mut self,
+    slot: Slot,
+    env: Option<Envelope>,
+    out: &mut Vec<Action>,
+  ) {
+    let Some(env) = env else {
+      return;
+    };
+    let target_id = self
+      .pending_persist
+      .iter()
+      .filter(|(_, p)| p.slots.contains(&slot))
+      .map(|(&id, _)| id)
+      .max();
+    if let Some(pid) = target_id
+      && let Some(pending) = self.pending_persist.get_mut(&pid)
+    {
+      pending.parked.push((slot, env));
+    } else {
+      out.push(Action::Send(env));
+    }
+  }
+
+  pub(super) fn emit_persist(
+    &mut self,
+    mode: PersistMode,
+    records: Vec<PersistRecord>,
+    then: Vec<Envelope>,
+    effects: Vec<PersistEffect>,
+    out: &mut Vec<Action>,
+  ) {
+    let id = self.track_persist(&records, effects);
+    out.push(Action::Persist {
+      id,
+      mode,
+      records,
+      then,
+    });
+  }
+
+  pub(super) fn flush_step_buf(&mut self, buf: StepBuf, out: &mut Vec<Action>) {
+    out.extend(buf.pre_act);
+    let mut effects = Vec::new();
+    if !buf.pending_commits.is_empty() {
+      effects.push(PersistEffect::Commits {
+        entries: buf.pending_commits,
+        new_next_commit: buf.scheduled_next_commit,
+      });
+    }
+    if !buf.dur_rec.is_empty() || !effects.is_empty() {
+      self.emit_persist(
+        PersistMode::Append,
+        buf.dur_rec,
+        buf.gated_env,
+        effects,
+        out,
+      );
+    } else {
+      for env in buf.gated_env {
+        match &env.msg {
+          Msg::RecordReq { slot, .. } | Msg::Decided { slot, .. }
+            if self.unpersisted_slots.contains_key(slot) =>
+          {
+            let slot = *slot;
+            self.park_until_slot_persisted(slot, Some(env), out);
+          }
+          _ => out.push(Action::Send(env)),
+        }
+      }
+    }
+  }
+
+  fn release_parked_envelopes(&mut self, parked: Vec<(Slot, Envelope)>, out: &mut Vec<Action>) {
+    for (slot, env) in parked {
+      if self.unpersisted_slots.contains_key(&slot) {
+        self.park_until_slot_persisted(slot, Some(env), out);
+      } else {
+        out.push(Action::Send(env));
+      }
+    }
+  }
   fn release_unpersisted_slots(&mut self, slots: &[Slot]) -> Vec<Slot> {
     let mut cleared_slots = Vec::new();
     for slot in slots {
@@ -62,6 +185,7 @@ impl Replica {
       }
     }
     let mut out = Vec::new();
+    self.release_parked_envelopes(pending.parked, &mut out);
     if cleared_install {
       let mut buf = StepBuf::new(self.next_commit_slot);
       self.drain_commit(&mut buf);
@@ -87,6 +211,9 @@ impl Replica {
       return;
     };
     let cleared_slots = self.release_unpersisted_slots(&pending.slots);
+    let mut out_parked = Vec::new();
+    self.release_parked_envelopes(pending.parked, &mut out_parked);
+    out.extend(out_parked);
     let mut check_drain = false;
     let mut check_reconfig = false;
     for effect in pending.effects {
@@ -179,18 +306,18 @@ impl Replica {
           }
         }
         PersistEffect::InstallSnapshot(snap) => {
-          if !self.apply_installed_snap_meta(&snap.meta(), out) {
+          let meta = snap.meta();
+          if !self.finish_install_snap(&meta, Action::SnapshotInstalled(snap), out) {
             return;
           }
-          out.push(Action::SnapshotInstalled(snap));
           check_drain = true;
           check_reconfig = true;
         }
         PersistEffect::InstallSnapshotMeta(meta) => {
-          if !self.apply_installed_snap_meta(&meta, out) {
+          let action = Action::SnapshotMetaInstalled(meta.clone());
+          if !self.finish_install_snap(&meta, action, out) {
             return;
           }
-          out.push(Action::SnapshotMetaInstalled(meta));
           check_drain = true;
           check_reconfig = true;
         }
@@ -409,6 +536,19 @@ impl Replica {
     Ok(())
   }
 
+  fn finish_install_snap(
+    &mut self,
+    meta: &SnapshotMeta,
+    action: Action,
+    out: &mut Vec<Action>,
+  ) -> bool {
+    if !self.apply_installed_snap_meta(meta, out) {
+      return false;
+    }
+    out.push(action);
+    true
+  }
+
   fn apply_installed_snap_meta(&mut self, meta: &SnapshotMeta, out: &mut Vec<Action>) -> bool {
     self.merge_snap_watermarks(&meta.origin_watermarks);
     let snap_self_inc = meta
@@ -479,6 +619,7 @@ impl Replica {
         cfg: pc,
       });
     }
+    self.tuner.reset(1, self.tick_now);
     true
   }
 
@@ -540,30 +681,32 @@ impl Replica {
     Ok((target_next, target_cfg, target_inc))
   }
 
+  fn install_snapshot_inner(
+    &mut self,
+    snap: CheckpointSnap,
+    out: &mut Vec<Action>,
+  ) -> ConsensusResult<()> {
+    let (meta, effect) = match &snap {
+      CheckpointSnap::Full(s) => {
+        if !s.verify() {
+          return Err(ConsensusErr::CorruptSnapshot);
+        }
+        (s.meta(), PersistEffect::InstallSnapshot(s.clone()))
+      }
+      CheckpointSnap::Meta(m) => (m.clone(), PersistEffect::InstallSnapshotMeta(m.clone())),
+    };
+    let (target_next, target_cfg, target_inc) = self.prepare_install_snapshot_meta(&meta)?;
+    let records = self.export_checkpoint_with_cfg(Some(snap), target_next, target_cfg, target_inc);
+    self.emit_persist(PersistMode::Replace, records, Vec::new(), vec![effect], out);
+    Ok(())
+  }
+
   pub(super) fn on_install_snapshot(
     &mut self,
     snap: Snapshot,
     out: &mut Vec<Action>,
   ) -> ConsensusResult<()> {
-    if !snap.verify() {
-      return Err(ConsensusErr::CorruptSnapshot);
-    }
-    let meta = snap.meta();
-    let (target_next, target_cfg, target_inc) = self.prepare_install_snapshot_meta(&meta)?;
-    let records = self.export_checkpoint_with_cfg(
-      Some(CheckpointSnap::Full(snap.clone())),
-      target_next,
-      target_cfg,
-      target_inc,
-    );
-    self.emit_persist(
-      PersistMode::Replace,
-      records,
-      Vec::new(),
-      vec![PersistEffect::InstallSnapshot(snap)],
-      out,
-    );
-    Ok(())
+    self.install_snapshot_inner(CheckpointSnap::Full(snap), out)
   }
 
   pub(super) fn on_install_snapshot_meta(
@@ -571,20 +714,6 @@ impl Replica {
     meta: SnapshotMeta,
     out: &mut Vec<Action>,
   ) -> ConsensusResult<()> {
-    let (target_next, target_cfg, target_inc) = self.prepare_install_snapshot_meta(&meta)?;
-    let records = self.export_checkpoint_with_cfg(
-      Some(CheckpointSnap::Meta(meta.clone())),
-      target_next,
-      target_cfg,
-      target_inc,
-    );
-    self.emit_persist(
-      PersistMode::Replace,
-      records,
-      Vec::new(),
-      vec![PersistEffect::InstallSnapshotMeta(meta)],
-      out,
-    );
-    Ok(())
+    self.install_snapshot_inner(CheckpointSnap::Meta(meta), out)
   }
 }

@@ -1,21 +1,24 @@
 //! Voter configuration tracking, catch-up gating, and log-persisted reconfiguration.
 
+use std::rc::Rc;
+
 use memento_hash::NodeId;
 
 use super::{
   Replica,
-  types::{Action, CFG_LAG, MAX_PIPELINE_GAP, PendingReconfig, ReconfigStage, StepBuf},
+  types::{Action, CFG_LAG, DrainState, MAX_PIPELINE_GAP, PendingReconfig, ReconfigStage, StepBuf},
 };
 use crate::{
   config::{ConfigCmd, VoterConfig, VoterPhase, normalize_voter_li},
   durable::PersistRecord,
   error::{ConsensusErr, ConsensusResult},
   msg::{Envelope, Msg},
-  proposal::{Proposal, SharedProposal, Slot, ValueKey},
-  proposer::{ProposerRole, QuorumSpec, SlotProposer},
+  proposal::{Proposal, SharedBytes, SharedProposal, Slot, ValueKey},
+  proposer::{ProposerRole, SlotProposer, VoterView},
 };
 
 const DRAIN_CATCHUP_GAP: u64 = 4;
+const MAX_RECONFIG_PADDING_PER_STEP: u64 = 16;
 
 impl Replica {
   /// Returns the committed voter configuration currently active at `next_commit_slot`.
@@ -51,28 +54,6 @@ impl Replica {
   #[must_use]
   pub fn is_learner(&self, node: NodeId) -> bool {
     self.learner_set.contains(&node)
-  }
-
-  /// Returns all peers requiring network communication (active/scheduled voters, pending config voters, and learners).
-  #[must_use]
-  pub fn comm_peer_li(&self) -> Vec<NodeId> {
-    self.collect_peer_li(self.committed_cfg.voter_li())
-  }
-
-  fn collect_peer_li(&self, mut out: Vec<NodeId>) -> Vec<NodeId> {
-    for cfg in &self.cfg_history {
-      if cfg.effective_slot > Slot(self.durable_next_commit_slot) {
-        out.extend(cfg.voter_li());
-      }
-    }
-    if let Some(reconf) = &self.reconfig_state {
-      out.extend_from_slice(&reconf.target_li);
-    }
-    out.extend(self.learner_set.iter().copied());
-    out.retain(|&id| id != self.self_id);
-    out.sort_unstable();
-    out.dedup();
-    out
   }
 
   /// Returns the committed [`VoterConfig`] governing `slot`.
@@ -145,7 +126,7 @@ impl Replica {
       candidate_li: candidate_li.clone(),
       auto_finalize: true,
       stage: ReconfigStage::WaitingCatchup,
-      drain_deadline_tick: None,
+      drain_state: DrainState::Idle,
     });
     let mut out = Vec::new();
     let committed = self.heartbeat_committed_slot();
@@ -161,6 +142,21 @@ impl Replica {
     }
     self.try_drive_reconfig(&mut out);
     Ok(out)
+  }
+
+  /// Cancels a pending reconfiguration while still waiting for candidate catch-up.
+  pub fn cancel_reconfig(&mut self) -> ConsensusResult<bool> {
+    if self.fenced {
+      return Err(ConsensusErr::Fenced);
+    }
+    let Some(reconf) = &self.reconfig_state else {
+      return Ok(false);
+    };
+    if reconf.stage != ReconfigStage::WaitingCatchup {
+      return Err(ConsensusErr::ReconfigInProgress);
+    }
+    self.reconfig_state = None;
+    Ok(true)
   }
 
   /// Proposes `ConfigCmd::Joint` immediately, failing with [`ConsensusErr::CatchupIncomplete`] if any candidate lags.
@@ -186,7 +182,7 @@ impl Replica {
       candidate_li,
       auto_finalize: false,
       stage: ReconfigStage::WaitingCatchup,
-      drain_deadline_tick: None,
+      drain_state: DrainState::Idle,
     });
     let mut out = Vec::new();
     self.try_drive_reconfig(&mut out);
@@ -213,25 +209,27 @@ impl Replica {
     {
       return Err(ConsensusErr::ReconfigInProgress);
     }
+    let cfg_epoch = self
+      .committed_cfg
+      .cfg_epoch
+      .checked_add(1)
+      .ok_or(ConsensusErr::InvalidConfig)?;
     let new_li = new_li.clone();
-    self.reconfig_state = Some(PendingReconfig {
-      target_li: new_li.clone(),
-      candidate_li: Vec::new(),
-      auto_finalize: false,
-      stage: ReconfigStage::JointCommitted,
-      drain_deadline_tick: None,
-    });
     let mut out = Vec::new();
     let slot = self.submit_config_cmd(
       ConfigCmd::Finalize {
-        cfg_epoch: self.committed_cfg.cfg_epoch.saturating_add(1),
-        new_li,
+        cfg_epoch,
+        new_li: new_li.clone(),
       },
       &mut out,
     )?;
-    if let Some(reconf) = &mut self.reconfig_state {
-      reconf.stage = ReconfigStage::FinalizeInFlight { slot };
-    }
+    self.reconfig_state = Some(PendingReconfig {
+      target_li: new_li,
+      candidate_li: Vec::new(),
+      auto_finalize: false,
+      stage: ReconfigStage::FinalizeInFlight { slot },
+      drain_state: DrainState::Idle,
+    });
     Ok(out)
   }
 
@@ -298,7 +296,7 @@ impl Replica {
       None => self.peer_seen.contains(&cand),
     });
     if !within_gap {
-      reconf.drain_deadline_tick = None;
+      reconf.drain_state = DrainState::Idle;
       return false;
     }
     let budget = self
@@ -306,19 +304,39 @@ impl Replica {
       .saturating_mul(3)
       .saturating_add(self.retransmit_tick.saturating_mul(2))
       .max(6);
-    let deadline = *reconf
-      .drain_deadline_tick
-      .get_or_insert_with(|| self.tick_now.saturating_add(budget));
-    self.tick_now <= deadline
+    match reconf.drain_state {
+      DrainState::Idle => {
+        reconf.drain_state = DrainState::Draining {
+          until: self.tick_now.saturating_add(budget),
+        };
+        true
+      }
+      DrainState::Draining { until } => {
+        if self.tick_now <= until {
+          true
+        } else {
+          reconf.drain_state = DrainState::Cooldown {
+            until: self.tick_now.saturating_add(budget),
+          };
+          false
+        }
+      }
+      DrainState::Cooldown { until } => {
+        if self.tick_now < until {
+          false
+        } else {
+          reconf.drain_state = DrainState::Draining {
+            until: self.tick_now.saturating_add(budget),
+          };
+          true
+        }
+      }
+    }
   }
 
   pub(super) fn has_uncommitted_config(&self) -> bool {
     let start = Slot(self.durable_next_commit_slot);
-    if self
-      .decided_map
-      .range(start..)
-      .any(|(_, p)| ConfigCmd::is_config_payload(p.payload()))
-    {
+    if self.has_decided_config_from(start) {
       return true;
     }
     if self
@@ -340,7 +358,7 @@ impl Replica {
     role: ProposerRole,
     value: Proposal,
   ) -> ConsensusResult<SlotProposer> {
-    let shared = self.intern_proposal(value);
+    let shared = self.intern_proposal(value)?;
     self.create_slot_proposer_shared(slot, role, shared)
   }
 
@@ -350,15 +368,40 @@ impl Replica {
     role: ProposerRole,
     value: SharedProposal,
   ) -> ConsensusResult<SlotProposer> {
-    let slot_cfg = self.config_at(slot);
-    let cfg_epoch = slot_cfg.cfg_epoch;
-    let spec = quorum_spec_for(slot_cfg);
-    SlotProposer::new_shared_with_epoch(spec, cfg_epoch, role, value, &mut self.rng)
+    let slot_cfg = self.config_at(slot).clone();
+    let view = self.voter_view_for_cfg(&slot_cfg)?;
+    Ok(SlotProposer::new_with_view(
+      view,
+      role,
+      value,
+      &mut self.rng,
+    ))
+  }
+
+  fn voter_view_for_cfg(&mut self, cfg: &VoterConfig) -> ConsensusResult<Rc<VoterView>> {
+    if let Some(view) = self
+      .voter_views
+      .iter()
+      .find(|v| v.cfg_epoch == cfg.cfg_epoch)
+    {
+      return Ok(Rc::clone(view));
+    }
+    let min_epoch = self
+      .committed_cfg
+      .cfg_epoch
+      .min(self.cfg_history.first().map_or(0, |c| c.cfg_epoch));
+    self.voter_views.retain(|v| v.cfg_epoch >= min_epoch);
+    let view = Rc::new(VoterView::from_config(cfg)?);
+    self.voter_views.push(Rc::clone(&view));
+    Ok(view)
   }
 
   pub(super) fn validate_incoming_config_cmd(&self, slot: Slot, cmd: &ConfigCmd) -> bool {
     let slot_cfg = self.config_at(slot);
-    if cmd.cfg_epoch() != slot_cfg.cfg_epoch.saturating_add(1) {
+    let Some(expected_epoch) = slot_cfg.cfg_epoch.checked_add(1) else {
+      return false;
+    };
+    if cmd.cfg_epoch() != expected_epoch {
       return false;
     }
     match (cmd, &slot_cfg.phase) {
@@ -390,7 +433,45 @@ impl Replica {
       self.reconfig_state = None;
     } else {
       pending.stage = next;
-      pending.drain_deadline_tick = None;
+      pending.drain_state = DrainState::Idle;
+    }
+  }
+
+  fn drive_pending_effective_padding(&mut self, effective_slot: Slot, out: &mut Vec<Action>) {
+    if !self.committed_cfg.is_voter(self.self_id)
+      || !self.proposer_map.is_empty()
+      || !self.unpersisted_slots.is_empty()
+    {
+      return;
+    }
+    if self.committed_cfg.preferred_leader() == Some(self.self_id) {
+      self.pending_cfg_idle = None;
+      self.drive_reconfig_padding(effective_slot, out);
+      return;
+    }
+    let frontier = self.durable_next_commit_slot;
+    let threshold = self.retransmit_tick.saturating_mul(2);
+    let idle_ticks = match self.pending_cfg_idle {
+      Some((f, since)) if f == frontier => self.tick_now.saturating_sub(since),
+      _ => {
+        self.pending_cfg_idle = Some((frontier, self.tick_now));
+        0
+      }
+    };
+    if idle_ticks >= threshold {
+      self.pending_cfg_idle = None;
+      self.drive_reconfig_padding(effective_slot, out);
+    }
+  }
+
+  fn submit_driven_config(&mut self, cmd: ConfigCmd, out: &mut Vec<Action>) -> Option<Slot> {
+    match self.submit_config_cmd(cmd, out) {
+      Ok(slot) => Some(slot),
+      Err(ConsensusErr::PipelineFull { .. } | ConsensusErr::ReconfigInProgress) => None,
+      Err(_) => {
+        out.extend(self.fence());
+        None
+      }
     }
   }
 
@@ -399,38 +480,17 @@ impl Replica {
       return;
     }
     let Some(reconf) = self.reconfig_state.clone() else {
-      if self.has_pending_effective_config()
-        && self.committed_cfg.is_voter(self.self_id)
-        && self.proposer_map.is_empty()
-        && self.unpersisted_slots.is_empty()
-      {
+      if self.has_pending_effective_config() {
         let eff = self.latest_cfg().effective_slot;
-        if self.committed_cfg.preferred_leader() == Some(self.self_id) {
-          self.pending_cfg_idle = None;
-          self.drive_reconfig_padding(eff, out);
-        } else {
-          let frontier = self.durable_next_commit_slot;
-          let threshold = self.retransmit_tick.saturating_mul(2);
-          let idle_ticks = match self.pending_cfg_idle {
-            Some((f, since)) if f == frontier => self.tick_now.saturating_sub(since),
-            _ => {
-              self.pending_cfg_idle = Some((frontier, self.tick_now));
-              0
-            }
-          };
-          if idle_ticks >= threshold {
-            self.pending_cfg_idle = None;
-            self.drive_reconfig_padding(eff, out);
-          }
-        }
+        self.drive_pending_effective_padding(eff, out);
       } else {
         self.pending_cfg_idle = None;
       }
       return;
     };
-    self.pending_cfg_idle = None;
     match reconf.stage {
       ReconfigStage::WaitingCatchup => {
+        self.pending_cfg_idle = None;
         if !self.committed_cfg.is_voter(self.self_id)
           || self.committed_cfg.is_joint()
           || self.has_pending_effective_config()
@@ -448,24 +508,29 @@ impl Replica {
         let VoterPhase::Single { voter_li: old_li } = &self.committed_cfg.phase else {
           return;
         };
-        let cmd = ConfigCmd::Joint {
-          cfg_epoch: self.committed_cfg.cfg_epoch.saturating_add(1),
-          old_li: old_li.clone(),
-          new_li: reconf.target_li,
-        };
-        let Ok(slot) = self.submit_config_cmd(cmd, out) else {
+        let Some(cfg_epoch) = self.committed_cfg.cfg_epoch.checked_add(1) else {
           out.extend(self.fence());
           return;
         };
-        if let Some(st) = &mut self.reconfig_state {
+        let cmd = ConfigCmd::Joint {
+          cfg_epoch,
+          old_li: old_li.clone(),
+          new_li: reconf.target_li,
+        };
+        if let Some(slot) = self.submit_driven_config(cmd, out)
+          && let Some(st) = &mut self.reconfig_state
+        {
           st.stage = ReconfigStage::JointInFlight { slot };
         }
       }
-      ReconfigStage::JointInFlight { .. } => {}
+      ReconfigStage::JointInFlight { .. } => {
+        self.pending_cfg_idle = None;
+      }
       ReconfigStage::JointWaitingEffective { effective_slot } => {
-        self.drive_reconfig_padding(effective_slot, out);
+        self.drive_pending_effective_padding(effective_slot, out);
       }
       ReconfigStage::JointCommitted => {
+        self.pending_cfg_idle = None;
         if !reconf.auto_finalize || self.has_pending_effective_config() {
           return;
         }
@@ -475,21 +540,25 @@ impl Replica {
         if !self.committed_cfg.is_voter(self.self_id) || self.has_uncommitted_work() {
           return;
         }
-        let cmd = ConfigCmd::Finalize {
-          cfg_epoch: self.committed_cfg.cfg_epoch.saturating_add(1),
-          new_li: new_li.clone(),
-        };
-        let Ok(slot) = self.submit_config_cmd(cmd, out) else {
+        let Some(cfg_epoch) = self.committed_cfg.cfg_epoch.checked_add(1) else {
           out.extend(self.fence());
           return;
         };
-        if let Some(st) = &mut self.reconfig_state {
+        let cmd = ConfigCmd::Finalize {
+          cfg_epoch,
+          new_li: new_li.clone(),
+        };
+        if let Some(slot) = self.submit_driven_config(cmd, out)
+          && let Some(st) = &mut self.reconfig_state
+        {
           st.stage = ReconfigStage::FinalizeInFlight { slot };
         }
       }
-      ReconfigStage::FinalizeInFlight { .. } => {}
+      ReconfigStage::FinalizeInFlight { .. } => {
+        self.pending_cfg_idle = None;
+      }
       ReconfigStage::FinalizeWaitingEffective { effective_slot } => {
-        self.drive_reconfig_padding(effective_slot, out);
+        self.drive_pending_effective_padding(effective_slot, out);
       }
     }
   }
@@ -504,21 +573,23 @@ impl Replica {
     let start = self.next_open_slot().0;
     let end = effective_slot
       .0
-      .min(self.next_commit_slot.saturating_add(MAX_PIPELINE_GAP));
+      .min(self.next_commit_slot.saturating_add(MAX_PIPELINE_GAP))
+      .min(start.saturating_add(MAX_RECONFIG_PADDING_PER_STEP));
     if start >= end {
       return;
     }
     let mut buf = StepBuf::new(self.next_commit_slot);
-    let noop_payload = ConfigCmd::encode_noop();
+    let noop_shared: SharedBytes = Rc::from(ConfigCmd::encode_noop());
     let mut launched = false;
+    let mut fence_after = false;
     for raw in start..end {
       let slot = Slot(raw);
       if !self.config_at(slot).is_voter(self.self_id) {
         break;
       }
       let Some(next_seq) = self.next_seq.checked_add(1) else {
-        out.extend(self.fence());
-        return;
+        fence_after = true;
+        break;
       };
       let seq = self.next_seq;
       let role = self.proposer_role_for_slot(slot);
@@ -527,14 +598,10 @@ impl Replica {
         incarnation: self.incarnation,
         seq,
       };
-      let value = Proposal {
-        priority: 0,
-        key,
-        payload: noop_payload.clone(),
-      };
-      let Ok(proposer) = self.create_slot_proposer(slot, role, value) else {
-        out.extend(self.fence());
-        return;
+      let value = SharedProposal::new(0, key, Rc::clone(&noop_shared));
+      let Ok(proposer) = self.create_slot_proposer_shared(slot, role, value) else {
+        fence_after = true;
+        break;
       };
       self.next_seq = next_seq;
       self.note_known_slot(slot);
@@ -553,6 +620,9 @@ impl Replica {
       });
     }
     self.flush_step_buf(buf, out);
+    if fence_after {
+      out.extend(self.fence());
+    }
   }
 
   fn submit_config_cmd(&mut self, cmd: ConfigCmd, out: &mut Vec<Action>) -> ConsensusResult<Slot> {
@@ -634,13 +704,18 @@ impl Replica {
       self.member_set.insert(id);
     }
     if let Some(leader) = self.committed_cfg.preferred_leader() {
+      let leader_changed = self.preferred_leader != leader;
       self.preferred_leader = leader;
+      if leader_changed {
+        self.tuner.reset(1, self.tick_now);
+      }
     }
     self.learner_set.retain(|id| !self.member_set.contains(id));
 
     if !self.committed_cfg.is_voter(self.self_id) {
       self.reconfig_state = None;
       self.learner_set.clear();
+      self.tuner.reset(1, self.tick_now);
       return;
     }
 
@@ -679,33 +754,6 @@ impl Replica {
     if keep_idx > 1 {
       self.cfg_history.drain(..keep_idx - 1);
     }
-  }
-
-  pub(super) fn comm_peer_contains(&self, node: NodeId) -> bool {
-    node != self.self_id
-      && (self.member_set.contains(&node)
-        || self.learner_set.contains(&node)
-        || self.cfg_history.iter().any(|cfg| {
-          cfg.effective_slot > Slot(self.durable_next_commit_slot) && cfg.is_voter(node)
-        })
-        || self
-          .reconfig_state
-          .as_ref()
-          .is_some_and(|r| r.target_li.contains(&node)))
-  }
-
-  pub(super) fn broadcast_peer_li(&self, slot_cfg: &VoterConfig) -> Vec<NodeId> {
-    self.collect_peer_li(slot_cfg.voter_li())
-  }
-}
-
-pub(super) fn quorum_spec_for(cfg: &VoterConfig) -> QuorumSpec {
-  match &cfg.phase {
-    VoterPhase::Single { voter_li } => QuorumSpec::Single(voter_li.clone()),
-    VoterPhase::Joint { old_li, new_li } => QuorumSpec::Joint {
-      old_li: old_li.clone(),
-      new_li: new_li.clone(),
-    },
   }
 }
 

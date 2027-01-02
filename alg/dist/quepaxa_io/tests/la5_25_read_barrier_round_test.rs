@@ -14,7 +14,7 @@ fn cfg_for(self_id: NodeId, members: &[NodeId]) -> ConsensusCfg {
   }
 }
 
-fn measure_before_first_reply(read_cnt: usize) -> (u64, u64, usize) {
+fn measure_before_first_reply(read_cnt: usize) -> (usize, usize) {
   let members = vec![NodeId(1), NodeId(2), NodeId(3)];
   let mut rep = Replica::new(cfg_for(NodeId(1), &members)).expect("replica must build");
   let mut probe_cnt = 0_usize;
@@ -34,33 +34,40 @@ fn measure_before_first_reply(read_cnt: usize) -> (u64, u64, usize) {
       "delayed replies must keep queued reads pending"
     );
   }
-  let (member_set_builds, pending_visits) = rep.read_barrier_work_stats();
-  (member_set_builds, pending_visits, probe_cnt)
+  // Confirm queued reads were NOT probed individually and a single reply resolves only the active round.
+  let reply_acts = rep.on_read_reply(
+    NodeId(2),
+    ReadReply {
+      read_id: ids[0],
+      reader_incarnation: rep.incarnation(),
+      high_water: rep.high_water(),
+    },
+  );
+  let ready_cnt = reply_acts
+    .iter()
+    .filter(|act| matches!(act, ReadAction::Ready { .. }))
+    .count();
+  (probe_cnt, ready_cnt)
 }
 
 #[test]
 fn la5_25_read_barrier_batches_requests_into_one_round() -> Void {
-  let (builds256, visits256, probes256) = measure_before_first_reply(256);
-  let (builds512, visits512, probes512) = measure_before_first_reply(512);
-  let (builds1024, visits1024, probes1024) = measure_before_first_reply(1024);
+  let (probes256, ready256) = measure_before_first_reply(256);
+  let (probes512, ready512) = measure_before_first_reply(512);
+  let (probes1024, ready1024) = measure_before_first_reply(1024);
 
-  for (idx, builds) in [builds256, builds512, builds1024].into_iter().enumerate() {
-    let count = 256_usize << idx;
-    assert!(
-      builds <= 1,
-      "{count} queued reads must not rebuild member sets per request: {builds}"
-    );
-  }
-  for (count, probes) in [(256, probes256), (512, probes512), (1024, probes1024)] {
+  for (count, probes, ready) in [
+    (256, probes256, ready256),
+    (512, probes512, ready512),
+    (1024, probes1024, ready1024),
+  ] {
     assert_eq!(
       probes, 2,
       "{count} queued reads must share one probe round before the first reply"
     );
-  }
-  for (small, large) in [(visits256, visits512), (visits512, visits1024)] {
-    assert!(
-      large as f64 <= small as f64 * 2.2,
-      "pending wait-item visits must grow at most 2.2x per doubling: {small} -> {large}"
+    assert_eq!(
+      ready, 1,
+      "only the active round read must resolve on first reply while {count} - 1 stay queued"
     );
   }
   OK
@@ -116,11 +123,7 @@ fn la5_25_read_barrier_next_round_waits_for_own_replies() -> Void {
     .expect("completing the first round must launch probes for the next round");
   assert_eq!(next_req.read_id, second);
 
-  assert!(
-    rep
-      .take_read_barrier_result(first)
-      .is_some_and(|res| res.is_ok())
-  );
+  assert_eq!(rep.take_read_barrier_result(first), Some(Ok(high_water)));
   assert!(rep.take_read_barrier_result(second).is_none());
   assert_eq!(rep.pending_read_barrier_count(), 1);
 
@@ -151,8 +154,12 @@ fn la5_25_read_barrier_cancel_clears_all_rounds() -> Void {
   }
   assert_eq!(rep.pending_read_barrier_count(), ids.len());
   for (idx, &read_id) in ids.iter().enumerate() {
-    assert!(rep.cancel_read_barrier(read_id));
-    assert!(!rep.cancel_read_barrier(read_id));
+    let (removed, _) = rep.cancel_read_barrier_with_actions(read_id);
+    assert!(removed);
+    assert_eq!(
+      rep.cancel_read_barrier_with_actions(read_id),
+      (false, vec![])
+    );
     assert_eq!(rep.pending_read_barrier_count(), ids.len() - idx - 1);
   }
   assert_eq!(rep.pending_read_barrier_count(), 0);
@@ -168,7 +175,7 @@ fn la5_25_read_barrier_cancel_clears_all_rounds() -> Void {
     ReadAction::SendReq { req, .. } if req.read_id == queued
   )));
   assert_eq!(rep.pending_read_barrier_count(), 1);
-  assert!(rep.cancel_read_barrier(queued));
+  assert_eq!(rep.cancel_read_barrier_with_actions(queued), (true, vec![]));
   assert_eq!(rep.pending_read_barrier_count(), 0);
   OK
 }

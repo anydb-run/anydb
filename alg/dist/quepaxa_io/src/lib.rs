@@ -6,6 +6,7 @@ mod config;
 mod durable;
 mod error;
 mod msg;
+mod pipeline_tuner;
 mod proposal;
 mod proposer;
 mod register;

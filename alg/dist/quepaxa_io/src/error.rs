@@ -78,6 +78,9 @@ pub enum ConsensusErr {
     /// Local next commit slot at rejection time.
     next_commit: Slot,
   },
+  /// Same `ValueKey` observed with conflicting payload bytes.
+  #[error("conflicting payload bytes for value key {0:?}")]
+  PayloadConflict(crate::proposal::ValueKey),
 }
 
 /// Result alias for consensus engine operations.

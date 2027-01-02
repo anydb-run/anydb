@@ -4,15 +4,15 @@ use memento_hash::NodeId;
 
 use super::{
   Replica,
-  types::{Action, StepBuf},
+  types::{Action, InboundSlotStatus, MAX_CATCHUP_REPLY_ENTRIES, MAX_CATCHUP_WINDOW, StepBuf},
 };
 use crate::{
+  config::VoterConfig,
   msg::{Envelope, Msg},
-  proposal::{Proposal, Slot},
+  proposal::{MAX_SLOT, Proposal, Slot},
 };
 
 const MAX_CATCHUP_REPLY_BYTES: usize = 256 * 1024;
-const MAX_CATCHUP_REPLY_ENTRIES: usize = 256;
 
 impl Replica {
   pub(super) fn on_catch_up_req(&self, from: NodeId, from_slot: Slot, out: &mut Vec<Action>) {
@@ -65,6 +65,9 @@ impl Replica {
     out: &mut Vec<Action>,
   ) {
     if let Some(through) = snap_slot {
+      if through.0 > MAX_SLOT {
+        return;
+      }
       if !self.committed_cfg.is_voter(from) && !self.config_at(through).is_voter(from) {
         return;
       }
@@ -82,12 +85,15 @@ impl Replica {
     let before_commit = self.next_commit_slot;
     let mut buf = StepBuf::new(self.next_commit_slot);
     for (slot, prop) in entry_li {
-      if (!self.config_at(slot).is_voter(from) && !self.committed_cfg.is_voter(from))
+      if self.check_inbound_slot(slot, MAX_CATCHUP_WINDOW) != InboundSlotStatus::Active
+        || (!self.config_at(slot).is_voter(from) && !self.committed_cfg.is_voter(from))
         || prop.payload.len() > self.max_payload_byte
       {
         continue;
       }
-      let shared = self.intern_proposal(prop);
+      let Ok(shared) = self.intern_proposal(prop) else {
+        continue;
+      };
       if self.record_decision(slot, &shared, &mut buf).is_err() {
         out.extend(
           buf
@@ -139,6 +145,9 @@ impl Replica {
         }
         self.emit_proposer_req(slot, proposer, &mut env_li);
       }
+      if !env_li.is_empty() {
+        let _ = self.tuner.on_distress(self.tick_now);
+      }
       for env in env_li {
         out.push(Action::Send(env));
       }
@@ -176,5 +185,44 @@ impl Replica {
     if persist_budget.is_none_or(|b| gap_persists < b) {
       self.try_drive_reconfig(out);
     }
+  }
+
+  /// Returns all peers requiring network communication (active/scheduled voters, pending config voters, and learners).
+  #[must_use]
+  pub fn comm_peer_li(&self) -> Vec<NodeId> {
+    self.collect_peer_li(self.committed_cfg.voter_li())
+  }
+
+  fn collect_peer_li(&self, mut out: Vec<NodeId>) -> Vec<NodeId> {
+    for cfg in &self.cfg_history {
+      if cfg.effective_slot > Slot(self.durable_next_commit_slot) {
+        out.extend(cfg.voter_li());
+      }
+    }
+    if let Some(reconf) = &self.reconfig_state {
+      out.extend_from_slice(&reconf.target_li);
+    }
+    out.extend(self.learner_set.iter().copied());
+    out.retain(|&id| id != self.self_id);
+    out.sort_unstable();
+    out.dedup();
+    out
+  }
+
+  pub(super) fn comm_peer_contains(&self, node: NodeId) -> bool {
+    node != self.self_id
+      && (self.member_set.contains(&node)
+        || self.learner_set.contains(&node)
+        || self.cfg_history.iter().any(|cfg| {
+          cfg.effective_slot > Slot(self.durable_next_commit_slot) && cfg.is_voter(node)
+        })
+        || self
+          .reconfig_state
+          .as_ref()
+          .is_some_and(|r| r.target_li.contains(&node)))
+  }
+
+  pub(super) fn broadcast_peer_li(&self, slot_cfg: &VoterConfig) -> Vec<NodeId> {
+    self.collect_peer_li(slot_cfg.voter_li())
   }
 }

@@ -657,3 +657,27 @@ fn flat_replacer_and_map_modes_match_snapshot_chain_across_8192_boundary() -> Vo
   assert!(map_removed_hits > 0);
   OK
 }
+
+#[test]
+fn cs1_43_node_ring_preserves_one_slot_per_node_and_compact_snapshot() -> Void {
+  let nodes = [NodeId(10), NodeId(20), NodeId(30), NodeId(40)];
+  let ring = NodeRing::new(&nodes)?;
+  assert_eq!(ring.node_count(), nodes.len());
+  let snap = ring.snapshot();
+  assert_eq!(snap.engine.b_array_size, nodes.len() as u32);
+  assert_eq!(snap.slot_li, nodes);
+
+  let mut counts: HashMap<NodeId, usize> = HashMap::with_capacity(nodes.len());
+  for shard in 0..10_000_u64 {
+    *counts.entry(ring.route_shard(ShardId(shard))).or_insert(0) += 1;
+  }
+  assert_eq!(counts.len(), nodes.len());
+  for &n in &nodes {
+    let c = counts[&n];
+    assert!(
+      (2_000..=3_000).contains(&c),
+      "uniform 1-slot ring must balance shards across {n}, got {c}"
+    );
+  }
+  OK
+}

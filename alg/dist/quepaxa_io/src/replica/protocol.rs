@@ -6,16 +6,16 @@ use memento_hash::NodeId;
 
 use super::{
   Replica,
-  types::{Action, MAX_PIPELINE_GAP, RegisterEntry, StepBuf},
+  types::{
+    Action, InboundSlotStatus, MAX_CATCHUP_WINDOW, MAX_PIPELINE_GAP, RegisterEntry, StepBuf,
+  },
 };
 use crate::{
   config::{ConfigCmd, VoterConfig},
   durable::{PersistMode, PersistRecord},
   error::{ConsensusErr, ConsensusResult},
   msg::{Envelope, Msg},
-  proposal::{
-    DecidedKey, FIRST_STEP, MAX_STEP, Proposal, SharedBytes, SharedProposal, Slot, Step, ValueKey,
-  },
+  proposal::{FIRST_STEP, MAX_STEP, Proposal, SharedBytes, SharedProposal, Slot, Step, ValueKey},
   proposer::{ProposerRole, Reply, SharedProgress, SlotProposer},
   register::Register,
   replica::{ReadReply, ReadReq},
@@ -77,12 +77,17 @@ impl Replica {
       incarnation: self.incarnation,
       seq,
     };
-    let shared_payload = self.intern_shared(key, payload);
+    let shared_payload = self.intern_shared(key, payload)?;
+    let payload_len = shared_payload.len();
     let value = SharedProposal::new(0, key, shared_payload);
     let proposer = self.create_slot_proposer_shared(slot, role, value)?;
     self.note_known_slot(slot);
     self.next_seq = next_seq;
     self.proposer_map.insert(slot, proposer);
+    self.note_local_slot_start(slot, payload_len);
+    if self.proposer_map.len() >= self.pipeline_window() {
+      let _ = self.tuner.on_saturated(self.tick_now);
+    }
     if track_live {
       self.live_proposals.insert(key, Some(slot));
     }
@@ -98,11 +103,7 @@ impl Replica {
     Ok((slot, key))
   }
 
-  pub(super) fn on_propose(
-    &mut self,
-    payload: Vec<u8>,
-    out: &mut Vec<Action>,
-  ) -> ConsensusResult<ValueKey> {
+  fn validate_propose(&mut self, payload: &[u8]) -> ConsensusResult<()> {
     if !self.committed_cfg.is_voter(self.self_id) {
       return Err(ConsensusErr::NotVoter(self.self_id));
     }
@@ -112,7 +113,7 @@ impl Replica {
         max: self.max_payload_byte,
       });
     }
-    if ConfigCmd::is_reserved_payload(&payload) {
+    if ConfigCmd::is_reserved_payload(payload) {
       return Err(ConsensusErr::InvalidConfig);
     }
     let slot = self.next_open_slot();
@@ -123,6 +124,15 @@ impl Replica {
     {
       return Err(ConsensusErr::ReconfigInProgress);
     }
+    Ok(())
+  }
+
+  pub(super) fn on_propose(
+    &mut self,
+    payload: Vec<u8>,
+    out: &mut Vec<Action>,
+  ) -> ConsensusResult<ValueKey> {
+    self.validate_propose(&payload)?;
     self
       .launch_local_proposer(payload, true, out)
       .map(|(_, key)| key)
@@ -133,26 +143,7 @@ impl Replica {
     payload: SharedBytes,
     out: &mut Vec<Action>,
   ) -> ConsensusResult<ValueKey> {
-    if !self.committed_cfg.is_voter(self.self_id) {
-      return Err(ConsensusErr::NotVoter(self.self_id));
-    }
-    if payload.len() > self.max_payload_byte {
-      return Err(ConsensusErr::PayloadTooLarge {
-        len: payload.len(),
-        max: self.max_payload_byte,
-      });
-    }
-    if ConfigCmd::is_reserved_payload(&payload) {
-      return Err(ConsensusErr::InvalidConfig);
-    }
-    let slot = self.next_open_slot();
-    if self.pending_install_through.is_some()
-      || self.has_uncommitted_config()
-      || (self.has_pending_effective_config() && slot >= self.latest_cfg().effective_slot)
-      || self.is_reconfig_draining()
-    {
-      return Err(ConsensusErr::ReconfigInProgress);
-    }
+    self.validate_propose(&payload)?;
     self
       .launch_local_proposer_shared(payload, true, out)
       .map(|(_, key)| key)
@@ -263,6 +254,7 @@ impl Replica {
         });
       }
       if own_key != decided_key {
+        let _ = self.tuner.on_distress(self.tick_now);
         self.on_config_slot_lost(slot, decided_is_config);
       }
     }
@@ -277,23 +269,30 @@ impl Replica {
     proposal: &SharedProposal,
     buf: &mut StepBuf,
   ) -> Result<bool, ()> {
-    if self.snap_through.is_some_and(|s| slot <= s)
-      || self.pending_install_through.is_some_and(|s| slot <= s)
-    {
+    if self.check_inbound_slot(slot, MAX_CATCHUP_WINDOW) != InboundSlotStatus::Active {
       return Ok(false);
     }
     if let Some(existing) = self.decided_map.get(&slot) {
       if existing.key != proposal.key {
         return Err(());
       }
+      if existing.payload() != proposal.payload() {
+        return Err(());
+      }
       return Ok(false);
+    }
+    if self
+      .intern_shared(proposal.key, proposal.clone_payload())
+      .is_err()
+    {
+      return Err(());
     }
     let is_cfg_prop = ConfigCmd::is_config_payload(proposal.payload());
     self.notify_preempted_if_lost(slot, proposal.key, is_cfg_prop, &mut buf.pre_act);
     self.register_map.remove(&slot);
     self.pending_gap_slots.remove(&slot);
     self.note_known_slot(slot);
-    self.intern_shared(proposal.key, proposal.clone_payload());
+    self.tuner.note_decided(slot, self.tick_now);
     self.decided_map.insert(slot, proposal.clone());
     buf.dur_rec.push(PersistRecord::Decided {
       slot,
@@ -309,7 +308,9 @@ impl Replica {
     from_local_proposer: bool,
     buf: &mut StepBuf,
   ) {
-    let shared = self.intern_proposal(proposal);
+    let Ok(shared) = self.intern_proposal(proposal) else {
+      return;
+    };
     self.finish_decision_shared(slot, shared, from_local_proposer, buf);
   }
 
@@ -375,6 +376,9 @@ impl Replica {
         .push((slot, prop.key, prop.clone_payload()));
     }
     if self.next_commit_slot > before {
+      for raw in before..self.next_commit_slot {
+        self.finish_local_slot_tuner(Slot(raw));
+      }
       self
         .gap_first_seen
         .retain(|&s, _| s.0 >= self.next_commit_slot);
@@ -428,7 +432,9 @@ impl Replica {
         self.on_record_reply(env.from, slot, (cfg_epoch, req_incarnation), reply, out);
       }
       Msg::Decided { slot, proposal } => {
-        if !self.config_at(slot).is_voter(env.from) && !self.committed_cfg.is_voter(env.from) {
+        if (!self.config_at(slot).is_voter(env.from) && !self.committed_cfg.is_voter(env.from))
+          || self.check_inbound_slot(slot, MAX_PIPELINE_GAP) != InboundSlotStatus::Active
+        {
           return;
         }
         if proposal.is_key_only() {
@@ -440,11 +446,7 @@ impl Replica {
         }
         let mut buf = StepBuf::new(self.next_commit_slot);
         self.finish_decision(slot, proposal, false, &mut buf);
-        let had_persist = !buf.dur_rec.is_empty() || !buf.pending_commits.is_empty();
         self.flush_step_buf(buf, out);
-        if !self.fenced && !had_persist && self.unpersisted_slots.contains_key(&slot) {
-          self.emit_persist(PersistMode::Append, Vec::new(), Vec::new(), Vec::new(), out);
-        }
       }
       Msg::CatchUpReq { from_slot } => {
         if !self.comm_peer_contains(env.from) {
@@ -475,6 +477,16 @@ impl Replica {
         self.peer_seen.insert(env.from);
         if let Some(peer_slot) = committed_slot {
           self.note_peer_committed(env.from, peer_slot);
+          if self.preferred_leader == self.self_id {
+            let silence = self.heartbeat_tick.saturating_mul(3);
+            let _ = self.tuner.on_peer_commit(
+              env.from,
+              peer_slot.0.saturating_add(1),
+              self.next_commit_slot,
+              self.tick_now,
+              silence,
+            );
+          }
           if peer_slot.0 >= self.next_commit_slot {
             out.push(Action::Send(Envelope {
               from: self.self_id,
@@ -528,49 +540,12 @@ impl Replica {
     }
   }
 
-  fn note_peer_committed(&mut self, peer: NodeId, slot: Slot) {
+  pub(super) fn note_peer_committed(&mut self, peer: NodeId, slot: Slot) {
     self
       .peer_committed
       .entry(peer)
       .and_modify(|cur| *cur = (*cur).max(slot))
       .or_insert(slot);
-  }
-
-  /// Applies a key-only `Decided` notification without transporting payload bytes.
-  ///
-  /// The payload is resolved from local cache state; when the value was never replicated
-  /// locally the replica asks the sender for catch-up instead of deciding without bytes.
-  fn on_decided_key_only(
-    &mut self,
-    from: NodeId,
-    slot: Slot,
-    priority: u64,
-    key: ValueKey,
-    out: &mut Vec<Action>,
-  ) {
-    let meta = DecidedKey {
-      slot,
-      priority,
-      key,
-    };
-    match self.try_decide_key_with_fence(meta) {
-      Ok(Some(act_li)) => out.extend(act_li),
-      Ok(None) => {
-        if !self.comm_peer_contains(from) {
-          return;
-        }
-        self.peer_seen.insert(from);
-        if let Some(prev) = slot.0.checked_sub(1) {
-          self.note_peer_committed(from, Slot(prev));
-        }
-        out.push(Action::Send(Envelope {
-          from: self.self_id,
-          to: from,
-          msg: Msg::CatchUpReq { from_slot: slot },
-        }));
-      }
-      Err(dropped) => out.extend(dropped),
-    }
   }
 }
 
@@ -621,29 +596,23 @@ impl Replica {
           proposal: Proposal::key_only(decided.priority, decided.key),
         },
       };
-      if self.unpersisted_slots.contains_key(&slot) {
-        self.emit_persist(
-          PersistMode::Append,
-          Vec::new(),
-          vec![reply_env],
-          Vec::new(),
-          out,
-        );
-      } else {
-        out.push(Action::Send(reply_env));
-      }
+      self.park_until_slot_persisted(slot, Some(reply_env), out);
       return;
     }
-    if self.snap_through.is_some_and(|s| slot <= s) {
-      out.push(Action::Send(Envelope {
-        from: self.self_id,
-        to: from,
-        msg: Msg::CatchUpReply {
-          entry_li: Vec::new(),
-          snap_slot: self.snap_through,
-        },
-      }));
-      return;
+    match self.check_inbound_slot(slot, MAX_PIPELINE_GAP) {
+      InboundSlotStatus::Compacted => {
+        out.push(Action::Send(Envelope {
+          from: self.self_id,
+          to: from,
+          msg: Msg::CatchUpReply {
+            entry_li: Vec::new(),
+            snap_slot: self.snap_through,
+          },
+        }));
+        return;
+      }
+      InboundSlotStatus::OutOfWindow => return,
+      InboundSlotStatus::Active => {}
     }
     if !slot_cfg.is_voter(self.self_id) {
       return;
@@ -652,9 +621,6 @@ impl Replica {
       return;
     }
     if self.is_stale_incarnation_key(proposal.key) {
-      return;
-    }
-    if slot.0 >= self.next_commit_slot.saturating_add(MAX_PIPELINE_GAP) {
       return;
     }
     if let Some(cmd) = ConfigCmd::decode(&proposal.payload)
@@ -685,6 +651,9 @@ impl Replica {
     {
       return;
     }
+    if self.intern_proposal_ref(&proposal).is_err() {
+      return;
+    }
     self.note_known_slot(slot);
     if slot.0 >= self.next_commit_slot
       && !self.decided_map.contains_key(&slot)
@@ -692,7 +661,6 @@ impl Replica {
     {
       self.gap_first_seen.entry(slot).or_insert(self.tick_now);
     }
-    let _ = self.intern_proposal_ref(&proposal);
     let entry = self
       .register_map
       .entry(slot)
@@ -732,16 +700,8 @@ impl Replica {
         Vec::new(),
         out,
       );
-    } else if self.unpersisted_slots.contains_key(&slot) {
-      self.emit_persist(
-        PersistMode::Append,
-        Vec::new(),
-        vec![reply_env],
-        Vec::new(),
-        out,
-      );
     } else {
-      out.push(Action::Send(reply_env));
+      self.park_until_slot_persisted(slot, Some(reply_env), out);
     }
   }
 

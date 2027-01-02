@@ -1,6 +1,6 @@
 //! Slotless linearizable read-barrier state machine for [`Replica`].
 
-use core::{cell::Cell, iter::once, mem::take};
+use core::{iter::once, mem::take};
 use std::collections::{BTreeMap, BTreeSet};
 
 use ihash::{HashSet, HashSetExt};
@@ -11,7 +11,7 @@ use crate::{
   config::VoterPhase,
   error::{ConsensusErr, ConsensusResult},
   msg::{Envelope, Msg},
-  proposal::Slot,
+  proposal::{MAX_NEXT_SLOT, Slot},
 };
 
 /// Monotonic identifier assigned to one slotless read barrier round.
@@ -102,6 +102,22 @@ struct ReadRound {
   req: ReadReq,
 }
 
+impl ReadRound {
+  #[inline]
+  fn group_has_quorum(group: &[NodeId], replied: &HashSet<NodeId>) -> bool {
+    let hits = group.iter().filter(|id| replied.contains(*id)).count();
+    hits > group.len() / 2
+  }
+
+  #[inline]
+  fn all_groups_have_quorum(&self) -> bool {
+    self
+      .member_sets
+      .iter()
+      .all(|group| Self::group_has_quorum(group, &self.replied))
+  }
+}
+
 /// Maximum retained completed read-barrier outcomes when callers only use `poll_read_barriers`.
 const MAX_FINISHED_READS: usize = 4096;
 
@@ -118,10 +134,6 @@ pub(super) struct ReadsState {
   signals: BTreeMap<ReadId, ReadAction>,
   /// Monotonic count of recorded finished outcomes for event-driven wakeup checks.
   finished_seq: u64,
-  /// Number of member-set constructions performed so far.
-  member_set_builds: Cell<u64>,
-  /// Number of pending read items touched by round bookkeeping.
-  pending_visits: Cell<u64>,
 }
 
 impl ReadsState {
@@ -175,20 +187,6 @@ impl ReadsState {
   #[inline]
   pub(super) fn take_result(&mut self, read_id: ReadId) -> Option<ConsensusResult<Slot>> {
     self.finished.remove(&read_id)
-  }
-
-  #[inline]
-  fn note_member_set_build(&self) {
-    self
-      .member_set_builds
-      .set(self.member_set_builds.get().saturating_add(1));
-  }
-
-  #[inline]
-  fn note_pending_visits(&self, count: u64) {
-    self
-      .pending_visits
-      .set(self.pending_visits.get().saturating_add(count));
   }
 }
 
@@ -244,9 +242,13 @@ impl Replica {
     let Some(round) = &self.reads.round else {
       return act_li;
     };
+    if round.all_groups_have_quorum() {
+      return act_li;
+    }
     let mut targets: Vec<NodeId> = round
       .member_sets
       .iter()
+      .filter(|group| !ReadRound::group_has_quorum(group, &round.replied))
       .flatten()
       .copied()
       .filter(|id| *id != self.self_id && !round.replied.contains(id))
@@ -281,7 +283,6 @@ impl Replica {
   /// read-barrier quorums intersect across membership transitions.
   #[must_use]
   pub fn read_member_sets(&self, since_epoch: u64) -> Vec<Vec<NodeId>> {
-    self.reads.note_member_set_build();
     let mut sets: Vec<Vec<NodeId>> = Vec::new();
     let mut push_unique = |group: Vec<NodeId>| {
       if !group.is_empty() && !sets.iter().any(|existing| existing == &group) {
@@ -323,7 +324,6 @@ impl Replica {
     }
     let read_id = self.reads.alloc_id();
     self.reads.queued.insert(read_id);
-    self.reads.note_pending_visits(1);
     let mut act_li = Vec::new();
     if self.reads.round.is_none() {
       self.pump_read_rounds(&mut act_li);
@@ -334,11 +334,21 @@ impl Replica {
   /// Handles an incoming slotless [`ReadReq`] from `from` and returns the local high-water reply.
   #[must_use]
   pub fn on_read_req(&self, from: NodeId, req: ReadReq) -> Option<ReadAction> {
-    if self.fenced || from == self.self_id {
+    if self.fenced || from == self.self_id || req.min_committed.0 > MAX_NEXT_SLOT {
       return None;
     }
-    let known = self.comm_peer_contains(from) || self.config_at(req.min_committed).is_voter(from);
-    if !known {
+    if req.cfg_epoch < self.committed_cfg.cfg_epoch || req.cfg_epoch > self.latest_cfg().cfg_epoch {
+      return None;
+    }
+    let epoch_cfg = if req.cfg_epoch == self.committed_cfg.cfg_epoch {
+      Some(&self.committed_cfg)
+    } else {
+      self
+        .cfg_history
+        .iter()
+        .find(|cfg| cfg.cfg_epoch == req.cfg_epoch)
+    }?;
+    if !epoch_cfg.is_voter(from) {
       return None;
     }
     Some(ReadAction::SendReply {
@@ -353,7 +363,7 @@ impl Replica {
 
   /// Incorporates a voter's [`ReadReply`] into the in-flight round and returns new transitions.
   pub fn on_read_reply(&mut self, from: NodeId, reply: ReadReply) -> Vec<ReadAction> {
-    if self.fenced {
+    if self.fenced || reply.high_water.0 > MAX_NEXT_SLOT {
       return Vec::new();
     }
     if reply.reader_incarnation != self.incarnation {
@@ -402,11 +412,6 @@ impl Replica {
     act_li
   }
 
-  /// Cancels an active slotless read barrier, returning `true` if it was pending.
-  pub fn cancel_read_barrier(&mut self, read_id: ReadId) -> bool {
-    self.reads.cancel(read_id)
-  }
-
   /// Cancels a read barrier and returns transitions needed to advance queued rounds.
   pub fn cancel_read_barrier_with_actions(&mut self, read_id: ReadId) -> (bool, Vec<ReadAction>) {
     let removed = self.reads.cancel(read_id);
@@ -421,15 +426,6 @@ impl Replica {
   #[must_use]
   pub fn pending_read_barrier_count(&self) -> usize {
     self.reads.len()
-  }
-
-  /// Returns `(member_set_builds, pending_read_visits)` for slotless read barriers.
-  #[must_use]
-  pub fn read_barrier_work_stats(&self) -> (u64, u64) {
-    (
-      self.reads.member_set_builds.get(),
-      self.reads.pending_visits.get(),
-    )
   }
 
   /// Returns a monotonic sequence advanced whenever a read-barrier outcome is recorded.
@@ -495,7 +491,6 @@ impl Replica {
     let Some(&probe_id) = reads.iter().next() else {
       return;
     };
-    self.reads.note_pending_visits(1);
     let k = self.high_water();
     let since_epoch = self.committed_cfg.cfg_epoch;
     let member_sets = self.read_member_sets(since_epoch);
@@ -715,13 +710,7 @@ impl Replica {
         if self.durable_next_commit_slot < round.k.0 {
           break;
         }
-        round.member_sets.iter().all(|group| {
-          let hits = group
-            .iter()
-            .filter(|id| round.replied.contains(*id))
-            .count();
-          hits > group.len() / 2
-        })
+        round.all_groups_have_quorum()
       };
       if !ready {
         break;
@@ -730,7 +719,6 @@ impl Replica {
         break;
       };
       let high_water = round.k;
-      self.reads.note_pending_visits(round.reads.len() as u64);
       for read_id in round.reads {
         self.reads.record_finished(read_id, Ok(high_water));
         out.push(ReadAction::Ready {

@@ -2,10 +2,12 @@
 
 use std::rc::Rc;
 
+use memento_hash::NodeId;
+
 use super::{Replica, types::StepBuf};
 use crate::{
-  durable::PersistMode,
   error::{ConsensusErr, ConsensusResult},
+  msg::{Envelope, Msg},
   proposal::{DecidedKey, Proposal, SharedBytes, SharedProposal, Slot, ValueKey},
   replica::Action,
 };
@@ -14,49 +16,62 @@ const MAX_PAYLOAD_CACHE_ENTRIES: usize = 4096;
 
 impl Replica {
   #[inline]
-  pub(super) fn intern_shared(&mut self, key: ValueKey, payload: SharedBytes) -> SharedBytes {
-    if let Some(existing) = self.payload_cache.get(&key)
-      && existing.as_ref() == payload.as_ref()
-    {
-      return Rc::clone(existing);
-    }
-    self.cache_payload(key, Rc::clone(&payload));
-    payload
+  pub(super) fn intern_shared(
+    &mut self,
+    key: ValueKey,
+    payload: SharedBytes,
+  ) -> ConsensusResult<SharedBytes> {
+    self.cache_payload(key, payload)
   }
 
   #[inline]
-  pub(super) fn intern_proposal(&mut self, proposal: Proposal) -> SharedProposal {
-    if let Some(existing) = self.payload_cache.get(&proposal.key)
-      && existing.as_ref() == proposal.payload.as_slice()
-    {
-      return SharedProposal::new(proposal.priority, proposal.key, Rc::clone(existing));
+  pub(super) fn intern_proposal(&mut self, proposal: Proposal) -> ConsensusResult<SharedProposal> {
+    if let Some(existing) = self.payload_cache.get(&proposal.key) {
+      if existing.as_ref() == proposal.payload.as_slice() {
+        return Ok(SharedProposal::new(
+          proposal.priority,
+          proposal.key,
+          Rc::clone(existing),
+        ));
+      }
+      return Err(ConsensusErr::PayloadConflict(proposal.key));
     }
     let shared = SharedProposal::from_proposal(proposal);
-    self.cache_payload(shared.key, shared.clone_payload());
-    shared
+    let _ = self.cache_payload(shared.key, shared.clone_payload())?;
+    Ok(shared)
   }
 
   #[inline]
-  pub(super) fn intern_proposal_ref(&mut self, proposal: &Proposal) -> SharedProposal {
-    if let Some(existing) = self.payload_cache.get(&proposal.key)
-      && existing.as_ref() == proposal.payload.as_slice()
-    {
-      return SharedProposal::new(proposal.priority, proposal.key, Rc::clone(existing));
+  pub(super) fn intern_proposal_ref(
+    &mut self,
+    proposal: &Proposal,
+  ) -> ConsensusResult<SharedProposal> {
+    if let Some(existing) = self.payload_cache.get(&proposal.key) {
+      if existing.as_ref() == proposal.payload.as_slice() {
+        return Ok(SharedProposal::new(
+          proposal.priority,
+          proposal.key,
+          Rc::clone(existing),
+        ));
+      }
+      return Err(ConsensusErr::PayloadConflict(proposal.key));
     }
     let shared = SharedProposal::new(
       proposal.priority,
       proposal.key,
       Rc::from(proposal.payload.as_slice()),
     );
-    self.cache_payload(shared.key, shared.clone_payload());
-    shared
+    let _ = self.cache_payload(shared.key, shared.clone_payload())?;
+    Ok(shared)
   }
 
   #[inline]
-  fn cache_payload(&mut self, key: ValueKey, payload: SharedBytes) {
-    if let Some(existing) = self.payload_cache.get_mut(&key) {
-      *existing = payload;
-      return;
+  fn cache_payload(&mut self, key: ValueKey, payload: SharedBytes) -> ConsensusResult<SharedBytes> {
+    if let Some(existing) = self.payload_cache.get(&key) {
+      if existing.as_ref() == payload.as_ref() {
+        return Ok(Rc::clone(existing));
+      }
+      return Err(ConsensusErr::PayloadConflict(key));
     }
     while self.payload_cache.len() >= MAX_PAYLOAD_CACHE_ENTRIES {
       let Some(old_key) = self.payload_order.pop_front() else {
@@ -68,7 +83,8 @@ impl Replica {
       self.compact_payload_order();
     }
     self.payload_order.push_back(key);
-    self.payload_cache.insert(key, payload);
+    self.payload_cache.insert(key, Rc::clone(&payload));
+    Ok(payload)
   }
 
   #[inline]
@@ -150,21 +166,41 @@ impl Replica {
     Ok((key, out))
   }
 
-  /// Resolves a remote key-only `Decided` notification from locally cached payload state.
+  /// Applies a key-only `Decided` notification without transporting payload bytes.
   ///
-  /// Returns `Ok(Some(actions))` when `meta.key` is cached locally (or `meta.slot` is already
-  /// decided/covered), and `Ok(None)` when the caller must fetch full payload via `CatchUpReq`.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`ConsensusErr::Fenced`] if the replica is fenced or detects a conflicting decision.
-  pub fn try_decide_key(&mut self, meta: DecidedKey) -> ConsensusResult<Option<Vec<Action>>> {
-    if self.fenced {
-      return Err(ConsensusErr::Fenced);
+  /// The payload is resolved from local cache state; when the value was never replicated
+  /// locally the replica asks the sender for catch-up instead of deciding without bytes.
+  pub(super) fn on_decided_key_only(
+    &mut self,
+    from: NodeId,
+    slot: Slot,
+    priority: u64,
+    key: ValueKey,
+    out: &mut Vec<Action>,
+  ) {
+    let meta = DecidedKey {
+      slot,
+      priority,
+      key,
+    };
+    match self.try_decide_key_with_fence(meta) {
+      Ok(Some(act_li)) => out.extend(act_li),
+      Ok(None) => {
+        if !self.comm_peer_contains(from) {
+          return;
+        }
+        self.peer_seen.insert(from);
+        if let Some(prev) = slot.0.checked_sub(1) {
+          self.note_peer_committed(from, Slot(prev));
+        }
+        out.push(Action::Send(Envelope {
+          from: self.self_id,
+          to: from,
+          msg: Msg::CatchUpReq { from_slot: slot },
+        }));
+      }
+      Err(dropped) => out.extend(dropped),
     }
-    self
-      .try_decide_key_with_fence(meta)
-      .map_err(|_dropped| ConsensusErr::Fenced)
   }
 
   /// Resolves a key-only decision, returning any [`Action::Dropped`] produced on a conflict fence.
@@ -176,17 +212,7 @@ impl Replica {
       if existing.key != meta.key {
         return Err(self.fence());
       }
-      let mut out = Vec::new();
-      if self.unpersisted_slots.contains_key(&meta.slot) {
-        self.emit_persist(
-          PersistMode::Append,
-          Vec::new(),
-          Vec::new(),
-          Vec::new(),
-          &mut out,
-        );
-      }
-      return Ok(Some(out));
+      return Ok(Some(Vec::new()));
     }
     if self.snap_through.is_some_and(|s| meta.slot <= s)
       || self.pending_install_through.is_some_and(|s| meta.slot <= s)
@@ -202,18 +228,8 @@ impl Replica {
     let shared = SharedProposal::new(meta.priority, meta.key, payload);
     let mut buf = StepBuf::new(self.next_commit_slot);
     self.finish_decision_shared(meta.slot, shared, false, &mut buf);
-    let had_persist = !buf.dur_rec.is_empty() || !buf.pending_commits.is_empty();
     let mut out = Vec::new();
     self.flush_step_buf(buf, &mut out);
-    if !self.fenced && !had_persist && self.unpersisted_slots.contains_key(&meta.slot) {
-      self.emit_persist(
-        PersistMode::Append,
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        &mut out,
-      );
-    }
     Ok(Some(out))
   }
 

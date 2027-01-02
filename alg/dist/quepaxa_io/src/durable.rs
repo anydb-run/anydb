@@ -27,6 +27,14 @@ pub fn crc32_slices(parts: &[&[u8]]) -> u32 {
   hasher.finalize()
 }
 
+/// Merges `(inc, seq)` into `cur`, retaining the highest `(incarnation, seq)` watermark.
+#[inline]
+pub(crate) fn merge_watermark_pair(cur: &mut (u64, u64), inc: u64, seq: u64) {
+  if (inc, seq) > *cur {
+    *cur = (inc, seq);
+  }
+}
+
 /// Validates embedded voter configurations and sorted unique origin watermarks.
 #[must_use]
 fn verify_snap_meta_parts(
@@ -128,10 +136,24 @@ impl Snapshot {
     self
   }
 
-  /// Attaches sorted `(origin, max_incarnation, max_seq)` watermarks covered by this snapshot.
+  /// Attaches sorted, deduplicated `(origin, max_incarnation, max_seq)` watermarks covered by this snapshot.
   #[must_use]
   pub fn with_origin_watermarks(mut self, mut origin_watermarks: Vec<(NodeId, u64, u64)>) -> Self {
     origin_watermarks.sort_unstable_by_key(|(id, ..)| *id);
+    let mut write = 0_usize;
+    for read in 0..origin_watermarks.len() {
+      let (id, inc, seq) = origin_watermarks[read];
+      if write > 0 && origin_watermarks[write - 1].0 == id {
+        let prev = &mut origin_watermarks[write - 1];
+        let mut pair = (prev.1, prev.2);
+        merge_watermark_pair(&mut pair, inc, seq);
+        (prev.1, prev.2) = pair;
+      } else {
+        origin_watermarks[write] = (id, inc, seq);
+        write += 1;
+      }
+    }
+    origin_watermarks.truncate(write);
     self.origin_watermarks = origin_watermarks;
     self
   }

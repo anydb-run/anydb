@@ -208,13 +208,32 @@ fn gv1_11_try_decide_key_resolves_from_record_req_cache_without_payload_bytes() 
   );
   let dkey = r1.decided_key(Slot(0)).unwrap();
 
-  // NodeId(3) never saw the payload -> try_decide_key cleanly signals fallback (Ok(None)).
-  assert_eq!(r3.try_decide_key(dkey)?, None);
+  // NodeId(3) never saw the payload -> key-only Decided emits CatchUpReq without committing.
+  let key_only_msg = Msg::Decided {
+    slot: Slot(0),
+    proposal: Proposal::key_only(dkey.priority, dkey.key),
+  };
+  let r3_acts = r3.step(Input::Msg(Envelope {
+    from: NodeId(1),
+    to: NodeId(3),
+    msg: key_only_msg.clone(),
+  }))?;
+  assert!(r3_acts.iter().any(|a| matches!(
+    a,
+    Action::Send(Envelope {
+      msg: Msg::CatchUpReq { from_slot: Slot(0) },
+      ..
+    })
+  )));
+  assert_eq!(r3.decided_key(Slot(0)), None);
 
   // NodeId(2) resolves decision from key-only metadata using its RecordReq payload cache.
-  let dec_acts = r2
-    .try_decide_key(dkey)?
-    .expect("NodeId(2) must resolve DecidedKey locally without network payload");
+  let dec_env_r2 = Envelope {
+    from: NodeId(1),
+    to: NodeId(2),
+    msg: key_only_msg,
+  };
+  let dec_acts = r2.step(Input::Msg(dec_env_r2.clone()))?;
   let r2_cached = r2.shared_payload_by_key(key).unwrap();
   let r2_decided = r2.decided_shared(Slot(0)).unwrap();
   assert!(Rc::ptr_eq(&r2_cached, r2_decided.shared_payload()));
@@ -227,13 +246,19 @@ fn gv1_11_try_decide_key_resolves_from_record_req_cache_without_payload_bytes() 
   ));
 
   // Idempotent on already decided slot, fences on key mismatch, and Err(Fenced) once fenced.
-  assert_eq!(r2.try_decide_key(dkey)?, Some(Vec::new()));
-  let mut conflict = dkey;
-  conflict.key.seq = conflict.key.seq.wrapping_add(1);
-  assert_eq!(r3.try_decide_key(dkey)?, None);
-  assert_eq!(r2.try_decide_key(conflict), Err(ConsensusErr::Fenced));
+  assert_eq!(r2.step(Input::Msg(dec_env_r2.clone()))?, Vec::new());
+  let mut conflict_key = dkey.key;
+  conflict_key.seq = conflict_key.seq.wrapping_add(1);
+  let _ = r2.step(Input::Msg(Envelope {
+    from: NodeId(1),
+    to: NodeId(2),
+    msg: Msg::Decided {
+      slot: Slot(0),
+      proposal: Proposal::key_only(dkey.priority, conflict_key),
+    },
+  }))?;
   assert!(r2.is_fenced());
-  assert_eq!(r2.try_decide_key(dkey), Err(ConsensusErr::Fenced));
+  assert_eq!(r2.step(Input::Msg(dec_env_r2)), Err(ConsensusErr::Fenced));
   OK
 }
 
@@ -373,8 +398,8 @@ fn gv1_11_read_barrier_cancels_and_fences_cleanly() -> Void {
   let (r1, _) = rep.begin_read_barrier()?;
   let (r2, _) = rep.begin_read_barrier()?;
   assert_eq!(rep.pending_read_barrier_count(), 2);
-  assert!(rep.cancel_read_barrier(r1));
-  assert!(!rep.cancel_read_barrier(r1));
+  assert_eq!(rep.cancel_read_barrier_with_actions(r1), (true, vec![]));
+  assert_eq!(rep.cancel_read_barrier_with_actions(r1), (false, vec![]));
   assert_eq!(rep.pending_read_barrier_count(), 1);
 
   let _ = rep.fence();

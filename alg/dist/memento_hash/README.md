@@ -55,6 +55,10 @@ fn main() -> Result<(), Box<dyn StdError>> {
 - `NodeId` and `ShardId`: Node and shard identifier types implementing `icode::Encode` and `icode::Decode`.
 - `Error` and `Result`: Error states covering an empty ring, invalid bucket count, duplicate nodes, and index overflow.
 
+## Design boundary
+
+`NodeRing` assigns exactly one active slot per `NodeId` to preserve division-free `fast_range32` lookup, minimal LIFO slot churn, and compact `NodeRingSnapshot` serialization without virtual-node bloat. Heterogeneous node-capacity or fault-domain weighted placement is left to upper-layer shard/bucket schedulers and explicit placement overrides.
+
 ## Dependencies
 
 - [ihash](https://crates.io/crates/ihash)

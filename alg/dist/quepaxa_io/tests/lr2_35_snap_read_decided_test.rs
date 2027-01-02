@@ -287,7 +287,7 @@ fn lr2_35_snapshot_incarnation_advance_resets_read_round() -> Void {
 }
 
 #[test]
-fn lr2_35_key_only_decided_emits_append_barrier_while_unpersisted() -> Void {
+fn lr2_35_key_only_decided_skips_empty_barrier_while_unpersisted() -> Void {
   let (_, mut r2, key, priority) = setup_decided_slot0_on_r2();
   let decided_env = Envelope {
     from: NodeId(1),
@@ -303,33 +303,21 @@ fn lr2_35_key_only_decided_emits_append_barrier_while_unpersisted() -> Void {
   assert_eq!(mode1, PersistMode::Append);
   assert!(rec1 > 0);
 
-  // Second key-only Decided before p1 fsyncs must emit an empty Append barrier.
+  // Second key-only Decided before p1 fsyncs must NOT emit a redundant empty Append persist.
   let second_acts = r2.step(Input::Msg(decided_env.clone()))?;
-  let (p2, mode2, rec2) =
-    find_first_persist(&second_acts).expect("duplicate unpersisted Decided must emit barrier");
-  assert_eq!(mode2, PersistMode::Append);
-  assert_eq!(rec2, 0);
+  assert!(
+    second_acts.is_empty(),
+    "duplicate unpersisted key-only Decided must not emit empty Append persist: {second_acts:?}"
+  );
 
-  // Direct try_decide_key must emit the same empty Append barrier while unpersisted.
-  let dkey = r2.decided_key(Slot(0)).unwrap();
-  let direct_acts = r2
-    .try_decide_key(dkey)?
-    .expect("decided slot must resolve locally");
-  let (_, direct_mode, direct_rec) =
-    find_first_persist(&direct_acts).expect("direct unpersisted Decided must emit barrier");
-  assert_eq!(direct_mode, PersistMode::Append);
-  assert_eq!(direct_rec, 0);
-
-  // After durability completes, further duplicate key-only Decided notifications emit no barrier.
+  // After durability completes, further duplicate key-only Decided notifications emit no actions.
   let committed = r2.step(Input::Persisted(p1))?;
   assert!(
     committed
       .iter()
       .any(|a| matches!(a, Action::Commit { slot: Slot(0), key: ck, .. } if *ck == key))
   );
-  assert!(r2.step(Input::Persisted(p2))?.is_empty());
   assert!(r2.step(Input::Msg(decided_env))?.is_empty());
-  assert_eq!(r2.try_decide_key(dkey)?, Some(Vec::new()));
   OK
 }
 
@@ -347,7 +335,6 @@ fn lr2_35_key_only_decided_conflict_emits_dropped_fenced() -> Void {
   let mut q = VecDeque::new();
   let first_acts = r2.step(Input::Msg(decided_env.clone()))?;
   let _ = ack_all_persists(&mut r2, first_acts, &mut q);
-  let dkey = r2.decided_key(Slot(0)).unwrap();
 
   let (local_key, _) = r2.propose(b"in-flight-local".to_vec())?;
   let conflict_key = ValueKey {
@@ -371,6 +358,5 @@ fn lr2_35_key_only_decided_conflict_emits_dropped_fenced() -> Void {
     reason: DropReason::Fenced,
   }));
   assert_eq!(r2.step(Input::Msg(decided_env)), Err(ConsensusErr::Fenced));
-  assert_eq!(r2.try_decide_key(dkey), Err(ConsensusErr::Fenced));
   OK
 }

@@ -28,6 +28,12 @@ pub const FIRST_STEP: Step = 4;
 /// Upper bound guarding step arithmetic from overflow.
 pub const MAX_STEP: Step = u32::MAX - 16;
 
+/// Upper slot bound guarding window arithmetic from `u64` overflow.
+pub(crate) const MAX_SLOT: u64 = u64::MAX - (1 << 32);
+
+/// First exclusive slot index past [`MAX_SLOT`].
+pub(crate) const MAX_NEXT_SLOT: u64 = MAX_SLOT + 1;
+
 /// Reserved priority for the preferred leader's round-1 fast path.
 pub const LEADER_PRIORITY: u64 = u64::MAX;
 
@@ -220,6 +226,23 @@ impl PriorityRng {
   pub fn next_priority(&mut self) -> u64 {
     let z = splitmix64(self.state);
     self.state = self.state.wrapping_add(SPLITMIX_GAMMA);
+    (z % (LEADER_PRIORITY - 1)) + 1
+  }
+
+  /// Returns the current seed and advances the RNG state by `count` draws in `O(1)`.
+  #[inline]
+  pub(crate) fn next_seed_and_advance(&mut self, count: usize) -> u64 {
+    let seed = self.state;
+    self.state = self
+      .state
+      .wrapping_add((count as u64).wrapping_mul(SPLITMIX_GAMMA));
+    seed
+  }
+
+  /// Computes the `idx`-th priority derived from `seed` without allocating a per-peer table.
+  #[inline]
+  pub(crate) fn priority_at(seed: u64, idx: usize) -> u64 {
+    let z = splitmix64(seed.wrapping_add((idx as u64).wrapping_mul(SPLITMIX_GAMMA)));
     (z % (LEADER_PRIORITY - 1)) + 1
   }
 

@@ -16,8 +16,21 @@ pub const MAX_WITNESS_MEMBER: usize = 15;
 /// Maximum slot gap allowed ahead of `next_commit_slot` for pipelined recording.
 pub(super) const MAX_PIPELINE_GAP: u64 = 64;
 
+/// Maximum decided entries returned in one `CatchUpReply` batch.
+pub(super) const MAX_CATCHUP_REPLY_ENTRIES: usize = 256;
+
+/// Maximum slot gap ahead of `next_commit_slot` accepted from `CatchUpReply`.
+pub(super) const MAX_CATCHUP_WINDOW: u64 = MAX_CATCHUP_REPLY_ENTRIES as u64;
+
 /// Fixed reconfiguration activation lag matching the pipeline window (`effective_slot = slot + CFG_LAG`).
 pub const CFG_LAG: u64 = MAX_PIPELINE_GAP;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InboundSlotStatus {
+  Active,
+  Compacted,
+  OutOfWindow,
+}
 
 /// Configuration for a single witness [`crate::Replica`].
 #[derive(Debug, Clone)]
@@ -162,12 +175,25 @@ pub(super) enum PersistEffect {
 pub(super) struct PendingPersist {
   pub(super) slots: Vec<Slot>,
   pub(super) effects: Vec<PersistEffect>,
+  pub(super) parked: Vec<(Slot, Envelope)>,
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct RegisterEntry {
   pub(super) cfg_epoch: u64,
   pub(super) register: Register,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum DrainState {
+  #[default]
+  Idle,
+  Draining {
+    until: u64,
+  },
+  Cooldown {
+    until: u64,
+  },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,5 +212,5 @@ pub(super) struct PendingReconfig {
   pub(super) candidate_li: Vec<NodeId>,
   pub(super) auto_finalize: bool,
   pub(super) stage: ReconfigStage,
-  pub(super) drain_deadline_tick: Option<u64>,
+  pub(super) drain_state: DrainState,
 }

@@ -20,6 +20,12 @@ pub struct NodeRingSnapshot {
 }
 
 /// Consistent hashing ring mapping keys and shards onto arbitrary [`NodeId`] values.
+///
+/// Design boundary (`CS1_43`): `NodeRing` intentionally assigns exactly one slot per
+/// active `NodeId` to preserve division-free `fast_range32` lookup, minimal LIFO churn,
+/// and compact `NodeRingSnapshot` encoding without duplicate-node virtual-slot bloat.
+/// Heterogeneous capacity or fault-domain weighted placement is handled by upper-layer
+/// bucket tables and shard/prefix overrides rather than inflating `NodeRing` slots.
 #[derive(Debug, Clone)]
 pub struct NodeRing {
   engine: MementoHash,

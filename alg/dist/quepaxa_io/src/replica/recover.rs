@@ -7,7 +7,7 @@ use crate::{
   config::{ConfigCmd, VoterConfig},
   durable::{PersistRecord, Snapshot, SnapshotMeta},
   error::{ConsensusErr, ConsensusResult},
-  proposal::Slot,
+  proposal::{MAX_SLOT, MAX_STEP, Slot},
   replica::{ConsensusCfg, Replica},
 };
 
@@ -111,6 +111,9 @@ impl Replica {
           cfg_epoch,
           register,
         } => {
+          if slot.0 > MAX_SLOT || register.step > MAX_STEP {
+            return Err(ConsensusErr::InvalidConfig);
+          }
           for p in [&register.first, &register.agg, &register.prev_agg]
             .into_iter()
             .flatten()
@@ -131,15 +134,24 @@ impl Replica {
           }
         }
         PersistRecord::Decided { slot, proposal } => {
+          if slot.0 > MAX_SLOT {
+            return Err(ConsensusErr::InvalidConfig);
+          }
           if proposal.key.origin == self.self_id {
             max_seen_inc = max_seen_inc.max(proposal.key.incarnation);
             self.next_seq = self.next_seq.max(proposal.key.seq.saturating_add(1));
           }
           if self.snap_through.is_none_or(|s| *slot > s) {
-            self.register_map.remove(slot);
-            let shared = self.intern_proposal_ref(proposal);
-            self.decided_map.insert(*slot, shared);
-            self.note_known_slot(*slot);
+            let shared = self.intern_proposal_ref(proposal)?;
+            if let Some(existing) = self.decided_map.get(slot) {
+              if existing.key != proposal.key {
+                return Err(ConsensusErr::InvalidConfig);
+              }
+            } else {
+              self.register_map.remove(slot);
+              self.decided_map.insert(*slot, shared);
+              self.note_known_slot(*slot);
+            }
           }
         }
         PersistRecord::CommitFrontier { next_commit_slot } => {
@@ -242,7 +254,10 @@ impl Replica {
       }
     }
 
-    // Drop any register whose persisted cfg_epoch does not match the governing config_at(slot).
+    // Drop any register shadowed by a decided slot or mismatched with the governing config_at(slot).
+    self
+      .register_map
+      .retain(|s, _| !self.decided_map.contains_key(s));
     let stale_slots: Vec<Slot> = self
       .register_map
       .iter()
@@ -259,6 +274,7 @@ impl Replica {
       .ok_or(ConsensusErr::InvalidConfig)?;
     self.incarnation_persisted = false;
     self.rng.mix_seed(self.next_seq, self.tick_now);
+    self.tuner.reset(1, self.tick_now);
     Ok(())
   }
 
