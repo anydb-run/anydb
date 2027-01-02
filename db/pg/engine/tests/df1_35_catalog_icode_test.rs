@@ -321,3 +321,271 @@ fn cfunc_txn_and_autocommit_cold_reload_roundtrip() -> TestResult {
     Ok(())
   }))
 }
+
+#[test]
+fn catalog_codec_rejects_truncated_and_corrupt_payloads() -> TestResult {
+  use anydb_catalog::{MetaKind, PartitionMeta, TableExt, TableExtList};
+
+  #[derive(icode::Encode, icode::Decode)]
+  enum TestRlsNode {
+    True,
+    False,
+    Pred(String, bool),
+    And(Vec<u32>),
+    Or(Vec<u32>),
+    Not(u32),
+  }
+
+  #[derive(icode::Encode, icode::Decode)]
+  struct TestPolicyMeta(
+    u64,
+    String,
+    Option<String>,
+    Option<String>,
+    bool,
+    bool,
+    u8,
+    Vec<String>,
+  );
+
+  #[derive(icode::Encode, icode::Decode)]
+  struct TestRlsPolicy(
+    u64,
+    u64,
+    u8,
+    bool,
+    Vec<u64>,
+    Option<Vec<TestRlsNode>>,
+    Option<Vec<TestRlsNode>>,
+    bool,
+  );
+
+  #[derive(icode::Encode, icode::Decode)]
+  enum TestExtPayload {
+    Extension(String, String, String, bool, String, bool),
+    CFunc(String, String, String, Vec<u32>, u32, bool, bool, u8),
+    Routine(String, Option<u64>),
+    TableAcl(u64, Vec<(u64, u16, u16, u64)>),
+    ObjAcl(u8, u64, Vec<(u64, u16, u16, u64)>),
+    ObjOwner(u8, u64, u64),
+    DefaultAcl(u64, u64, u8, u64, u16),
+    RoleDefaultRole(u64, Option<u64>, Option<(u64, String)>, Option<String>),
+    DbAclStrict,
+    ColAcl(u64, u32, Vec<(u64, u16, u16, u64)>),
+  }
+
+  #[derive(icode::Encode, icode::Decode)]
+  enum TestPartVal {
+    Bool(bool),
+    Int(i64),
+    Float(u64),
+    Text(String),
+    Bytes(Vec<u8>),
+    Null,
+    Uint(u64),
+    Decimal(i128, u32),
+  }
+
+  #[derive(icode::Encode, icode::Decode)]
+  enum TestBoundVal {
+    Min,
+    Value(TestPartVal),
+    Max,
+  }
+
+  #[derive(icode::Encode, icode::Decode)]
+  enum TestPartBound {
+    Range(Vec<TestBoundVal>, Vec<TestBoundVal>),
+    List(Vec<Vec<TestPartVal>>),
+    Hash(u32, u32),
+    Default,
+  }
+
+  #[derive(icode::Encode, icode::Decode)]
+  struct TestPartTree(
+    String,
+    u64,
+    i64,
+    Vec<u8>,
+    Vec<(
+      String,
+      u64,
+      i64,
+      Option<(u8, u8, u64, u64, u64)>,
+      (u8, u64),
+      TestPartBound,
+    )>,
+  );
+
+  let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+  rt.block_on(Box::pin(async {
+    let cfg = AnyDbConfig::default();
+    let engine = Rc::new(support::mock_engine(&cfg).map_err(|e| e.to_string())?);
+    let (org, db, role) = engine
+      .seed("gv7_10_org", "main_db", "admin", TimeoutCeiling::default())
+      .await
+      .map_err(|e| format!("seed: {e:?}"))?;
+    let mut sess = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      try_auth_lookup(org, db.clone(), role)
+        .expect("auth lookup requires non-zero tenant and role ids")
+        .identity,
+    );
+
+    exec_ok(
+      &mut sess,
+      "CREATE ROLE reader LOGIN PASSWORD 'p' NOSUPERUSER;\
+       CREATE TABLE t_hash (id int4 PRIMARY KEY) PARTITION BY HASH (id);\
+       CREATE TABLE t_hash_0 PARTITION OF t_hash FOR VALUES WITH (MODULUS 2, REMAINDER 0);\
+       CREATE TABLE t_rls (id int4 PRIMARY KEY, tag text);\
+       ALTER TABLE t_rls ENABLE ROW LEVEL SECURITY;\
+       CREATE POLICY p_rls ON t_rls FOR SELECT TO reader USING (id > 0);\
+       CREATE VIEW v_strict AS SELECT id FROM t_rls;\
+       GRANT SELECT ON t_rls TO reader WITH GRANT OPTION;",
+    )
+    .await?;
+
+    let org_id = OrgId::new(sess.identity().tenant_id.get());
+    let db_id = db.db_id;
+    let budget = TimeoutBudget::empty();
+    let kv = Rc::clone(engine.probe().kv);
+
+    let assert_reload_fails = |label: &str| {
+      let engine_ref = Rc::clone(&engine);
+      let cfg_clone = cfg.clone();
+      let label = label.to_owned();
+      async move {
+        let probe_node = Rc::new(
+          engine_ref
+            .clone_node(&cfg_clone)
+            .map_err(|e| e.to_string())?,
+        );
+        let res = probe_node.ensure_db_loaded(org_id, db_id, budget).await;
+        if res.is_ok() {
+          return Err(format!("expected corrupt payload failure for {label}"));
+        }
+        Ok(())
+      }
+    };
+
+    // 1) Truncated View payload must be rejected (no #[icode(default)]).
+    let view_li = kv
+      .list_meta_object_db_li(MetaKind::View, org_id, db_id, budget)
+      .await
+      .map_err(|e| e.to_string())?;
+    let view_orig = view_li
+      .into_iter()
+      .find(|obj| obj.name.as_str() == "v_strict")
+      .ok_or_else(|| String::from("missing v_strict MetaObject"))?;
+    let mut view_trunc = view_orig.clone();
+    view_trunc.payload.pop();
+    kv.put_meta_object(MetaKind::View, &view_trunc, budget)
+      .await
+      .map_err(|e| e.to_string())?;
+    assert_reload_fails("truncated view payload").await?;
+    kv.put_meta_object(MetaKind::View, &view_orig, budget)
+      .await
+      .map_err(|e| e.to_string())?;
+
+    // 2) Truncated Policy payload and orphan RLS expression node must be rejected.
+    let policy_li = kv
+      .list_meta_object_db_li(MetaKind::Policy, org_id, db_id, budget)
+      .await
+      .map_err(|e| e.to_string())?;
+    let pol_orig = policy_li
+      .into_iter()
+      .find(|obj| obj.name.as_str() == "p_rls")
+      .ok_or_else(|| String::from("missing p_rls MetaObject"))?;
+    let mut pol_trunc = pol_orig.clone();
+    pol_trunc.payload.pop();
+    kv.put_meta_object(MetaKind::Policy, &pol_trunc, budget)
+      .await
+      .map_err(|e| e.to_string())?;
+    assert_reload_fails("truncated policy payload").await?;
+
+    let (pm, mut rls): (TestPolicyMeta, TestRlsPolicy) =
+      icode::decode(&pol_orig.payload).map_err(|e| format!("decode policy wire: {e}"))?;
+    rls.5 = Some(vec![TestRlsNode::True, TestRlsNode::False]);
+    let mut pol_orphan = pol_orig.clone();
+    pol_orphan.payload = icode::encode(&(pm, rls));
+    kv.put_meta_object(MetaKind::Policy, &pol_orphan, budget)
+      .await
+      .map_err(|e| e.to_string())?;
+    assert_reload_fails("orphan rls expr node").await?;
+    kv.put_meta_object(MetaKind::Policy, &pol_orig, budget)
+      .await
+      .map_err(|e| e.to_string())?;
+
+    // 3) Grant option bits exceeding granted bits must be rejected.
+    let ext_li = kv
+      .list_meta_object_db_li(MetaKind::Extension, org_id, db_id, budget)
+      .await
+      .map_err(|e| e.to_string())?;
+    let mut acl_orig = None;
+    for obj in ext_li {
+      if let Ok(TestExtPayload::TableAcl(..)) = icode::decode::<TestExtPayload>(&obj.payload) {
+        acl_orig = Some(obj);
+        break;
+      }
+    }
+    let acl_orig = acl_orig.ok_or_else(|| String::from("missing TableAcl MetaObject"))?;
+    let TestExtPayload::TableAcl(tid, mut grants) =
+      icode::decode::<TestExtPayload>(&acl_orig.payload).map_err(|e| e.to_string())?
+    else {
+      return Err(String::from("unexpected extension variant"));
+    };
+    if let Some(first) = grants.first_mut() {
+      first.2 = first.1 | 0x0040;
+    }
+    let mut acl_bad = acl_orig.clone();
+    acl_bad.payload = icode::encode(&TestExtPayload::TableAcl(tid, grants));
+    kv.put_meta_object(MetaKind::Extension, &acl_bad, budget)
+      .await
+      .map_err(|e| e.to_string())?;
+    assert_reload_fails("excessive grant_option_bits").await?;
+    kv.put_meta_object(MetaKind::Extension, &acl_orig, budget)
+      .await
+      .map_err(|e| e.to_string())?;
+
+    // 4) Hash partition bound with zero modulus must be rejected.
+    let table_li = kv
+      .list_table_with_ext_li(org_id, db_id, budget)
+      .await
+      .map_err(|e| e.to_string())?;
+    let (hash_meta, hash_ext) = table_li
+      .into_iter()
+      .find(|(m, _)| m.name.as_str() == "t_hash")
+      .ok_or_else(|| String::from("missing t_hash table"))?;
+    let orig_part = hash_ext
+      .partition()
+      .ok_or_else(|| String::from("missing t_hash partition ext"))?
+      .clone();
+    let mut tree: TestPartTree =
+      icode::decode(&orig_part.tree_raw).map_err(|e| format!("decode part tree: {e}"))?;
+    if let Some(child) = tree.4.first_mut() {
+      child.5 = TestPartBound::Hash(0, 5);
+    }
+    let bad_part = PartitionMeta {
+      tree_raw: icode::encode(&tree),
+      ..orig_part
+    };
+    let bad_ext = TableExtList::new(
+      hash_ext
+        .items()
+        .iter()
+        .map(|item| match item {
+          TableExt::Partition(_) => TableExt::Partition(bad_part.clone()),
+          other => other.clone(),
+        })
+        .collect(),
+    );
+    kv.put_table_with_ext(&hash_meta, 1, &bad_ext, budget)
+      .await
+      .map_err(|e| e.to_string())?;
+    assert_reload_fails("invalid hash partition modulus").await?;
+    kv.put_table_with_ext(&hash_meta, 1, &hash_ext, budget)
+      .await
+      .map_err(|e| e.to_string())?;
+    Ok(())
+  }))
+}

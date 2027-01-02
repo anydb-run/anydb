@@ -7,13 +7,14 @@ use anydb_catalog::{
   EnumLabelMeta, EnumTypeMeta, IndexKind, IndexMeta, MetaObject, PartitionMeta, PgTableExt,
   TableExt, TableExtList, TableMeta,
 };
-use anydb_partition::PartitionStrategy;
+use anydb_partition::{BoundValue, PartBound, PartValue, PartitionStrategy, ValueKind};
 use anydb_plan::{
   ForeignKey, PolicyMeta, SchemaMeta, SequenceMeta, ViewColumn, ViewMeta, rls::RlsPolicy,
 };
 use anydb_spi_type::SqlType;
 use anydb_trigger::TriggerMeta;
 use hipstr::LocalHipStr;
+use ihash::{HashSet, HashSetExt};
 
 use super::{
   ext_codec::{GinKindDecoded, HnswKindDecoded, decode_gin_kind_raw, decode_hnsw_kind_raw},
@@ -58,8 +59,8 @@ pub(crate) struct DecodedTrigger {
 struct TableExtPgWire(
   Option<u32>,
   Vec<ForeignKeyWire>,
-  #[icode(default)] Option<u32>,
-  #[icode(default)] Vec<(u32, u32, bool)>,
+  Option<u32>,
+  Vec<(u32, u32, bool)>,
 );
 
 type ViewMatRefreshWire = ([u8; 16], u64, u64);
@@ -72,7 +73,7 @@ struct ViewWire(
   Option<u64>,
   bool,
   u64,
-  #[icode(default)] Option<ViewMatRefreshWire>,
+  Option<ViewMatRefreshWire>,
 );
 
 #[derive(Debug, Default, icode::Encode, icode::Decode)]
@@ -86,25 +87,17 @@ struct SeqWire(
   bool,
   Option<(u64, u32)>,
   bool,
-  #[icode(default)] u64,
+  u64,
 );
 
 #[derive(Debug, Default, icode::Encode, icode::Decode)]
-struct EnumWire(u32, #[icode(default)] Vec<(String, u32, u32)>);
+struct EnumWire(u32, Vec<(String, u32, u32)>);
 
 #[derive(Debug, Default, icode::Encode, icode::Decode)]
-struct PubWire(bool, #[icode(default)] Vec<String>);
+struct PubWire(bool, Vec<String>);
 
 #[derive(Debug, Default, icode::Encode, icode::Decode)]
-struct SubWire(
-  String,
-  Vec<String>,
-  bool,
-  bool,
-  bool,
-  bool,
-  #[icode(default)] String,
-);
+struct SubWire(String, Vec<String>, bool, bool, bool, bool, String);
 
 pub(super) fn decode_sql_type(raw: u32) -> Result<SqlType> {
   OidMap::from_oid(Oid::new(raw))
@@ -230,6 +223,20 @@ fn hnsw_key_col(meta: &TableMeta, index: &IndexMeta) -> Result<ColId> {
   Ok(*cid)
 }
 
+fn pv_matches_kind(pv: &PartValue, expected: ValueKind) -> bool {
+  match (pv, expected) {
+    (PartValue::Null, _) | (_, ValueKind::Null) => true,
+    (PartValue::Bool(_), ValueKind::Bool)
+    | (PartValue::Int(_), ValueKind::Int)
+    | (PartValue::Uint(_), ValueKind::Uint)
+    | (PartValue::Float(_), ValueKind::Float)
+    | (PartValue::Decimal(_), ValueKind::Decimal)
+    | (PartValue::Text(_), ValueKind::Text)
+    | (PartValue::Bytes(_), ValueKind::Bytes) => true,
+    _ => false,
+  }
+}
+
 fn validate_partition_snapshot(meta: &TableMeta, part: &PartEntrySnapshot) -> Result<()> {
   if part.root_table_id != meta.table_id.get() {
     return Err(corrupt("partition snapshot root does not match its table"));
@@ -247,6 +254,50 @@ fn validate_partition_snapshot(meta: &TableMeta, part: &PartEntrySnapshot) -> Re
       ));
     }
   }
+  if let PartitionStrategy::Hash { modulus } = part.strategy
+    && modulus == 0
+  {
+    return Err(corrupt("hash partition modulus must be positive"));
+  }
+  for (_, _, bound) in &part.child_li {
+    match (&part.strategy, bound) {
+      (_, PartBound::Default) => {}
+      (PartitionStrategy::Range, PartBound::Range { lower, upper }) => {
+        if lower.len() != part.key_kind_li.len() || upper.len() != part.key_kind_li.len() {
+          return Err(corrupt("partition range bound arity mismatch"));
+        }
+        for (bv, &expected) in lower
+          .iter()
+          .chain(upper.iter())
+          .zip(part.key_kind_li.iter().chain(part.key_kind_li.iter()))
+        {
+          if let BoundValue::Value(pv) = bv
+            && !pv_matches_kind(pv, expected)
+          {
+            return Err(corrupt("partition range bound value kind mismatch"));
+          }
+        }
+      }
+      (PartitionStrategy::List, PartBound::List { value_li }) => {
+        for tuple in value_li {
+          if tuple.len() != part.key_kind_li.len() {
+            return Err(corrupt("partition list bound arity mismatch"));
+          }
+          for (pv, &expected) in tuple.iter().zip(part.key_kind_li.iter()) {
+            if !pv_matches_kind(pv, expected) {
+              return Err(corrupt("partition list bound value kind mismatch"));
+            }
+          }
+        }
+      }
+      (PartitionStrategy::Hash { modulus: root_mod }, PartBound::Hash { modulus, remainder }) => {
+        if *modulus == 0 || *modulus != *root_mod || *remainder >= *modulus {
+          return Err(corrupt("invalid hash partition bound"));
+        }
+      }
+      _ => return Err(corrupt("partition bound strategy mismatch")),
+    }
+  }
   Ok(())
 }
 
@@ -260,10 +311,19 @@ pub(crate) fn decode_table_ext(meta: &TableMeta, ext_li: &TableExtList) -> Resul
   if fk_li.len() != meta.foreign_key_li.len() {
     return Err(corrupt("foreign-key count mismatch in table extension"));
   }
+  if fk_conindid_li.len() != meta.foreign_key_li.len() {
+    return Err(corrupt("foreign-key index binding count mismatch"));
+  }
+  let mut seen_fk_cid = HashSet::with_capacity(fk_conindid_li.len());
+  for &(cid, ..) in &fk_conindid_li {
+    if !seen_fk_cid.insert(cid) {
+      return Err(corrupt("duplicate foreign-key index binding"));
+    }
+  }
   if meta
     .foreign_key_li
     .iter()
-    .any(|fk| !fk_conindid_li.iter().any(|&(cid, ..)| cid == fk.pg_oid))
+    .any(|fk| !seen_fk_cid.contains(&fk.pg_oid))
   {
     return Err(corrupt(
       "foreign key is missing its referenced index binding",

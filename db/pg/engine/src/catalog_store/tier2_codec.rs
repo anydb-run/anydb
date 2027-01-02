@@ -64,7 +64,7 @@ pub(super) struct PolicyMetaWire(
   pub bool,
   pub bool,
   pub u8,
-  #[icode(default)] pub Vec<String>,
+  pub Vec<String>,
 );
 
 #[derive(Debug, Default, icode::Encode, icode::Decode)]
@@ -101,7 +101,7 @@ pub(super) struct RlsPolicyWire(
   pub Vec<u64>,
   pub Option<Vec<RlsExprNodeWire>>,
   pub Option<Vec<RlsExprNodeWire>>,
-  #[icode(default)] pub bool,
+  pub bool,
 );
 
 #[derive(Debug, icode::Encode, icode::Decode)]
@@ -142,14 +142,21 @@ pub(super) struct PartTreeWire(
   pub u64,
   pub i64,
   pub Vec<u8>,
-  #[icode(default)] pub Vec<PartChildWire>,
+  pub Vec<PartChildWire>,
 );
 
+fn policy_cmd_tag(cmd: PolicyCommand) -> u8 {
+  match cmd {
+    PolicyCommand::All => 0,
+    PolicyCommand::Select => 1,
+    PolicyCommand::Insert => 2,
+    PolicyCommand::Update => 3,
+    PolicyCommand::Delete => 4,
+  }
+}
+
 pub(super) fn policy_meta_to_wire(p: &PolicyMeta) -> PolicyMetaWire {
-  let cmd = POLICY_CMDS
-    .iter()
-    .position(|c| *c == p.command)
-    .map_or(0, |i| i as u8);
+  let cmd = policy_cmd_tag(p.command);
   PolicyMetaWire(
     p.table_id.get(),
     p.name.to_string(),
@@ -267,10 +274,14 @@ fn rebuild_rls_expr(nodes: Vec<RlsExprNodeWire>) -> Result<RlsExpr> {
     };
     built.push(Some(expr));
   }
-  built
+  let root = built
     .pop()
     .flatten()
-    .ok_or_else(|| corrupt("missing root rls expr node"))
+    .ok_or_else(|| corrupt("missing root rls expr node"))?;
+  if built.iter().any(Option::is_some) {
+    return Err(corrupt("unconsumed rls expr node in stream"));
+  }
+  Ok(root)
 }
 
 pub(super) fn rls_policy_to_wire(p: &RlsPolicy) -> RlsPolicyWire {
@@ -281,10 +292,7 @@ pub(super) fn rls_policy_to_wire(p: &RlsPolicy) -> RlsPolicyWire {
       n
     })
   };
-  let cmd = POLICY_CMDS
-    .iter()
-    .position(|c| *c == p.cmd)
-    .map_or(0, |i| i as u8);
+  let cmd = policy_cmd_tag(p.cmd);
   RlsPolicyWire(
     p.id,
     p.table_id,
@@ -314,10 +322,16 @@ pub(super) fn rls_policy_from_wire(w: RlsPolicyWire) -> Result<RlsPolicy> {
 }
 
 pub(super) fn value_kind_tag(kind: ValueKind) -> u8 {
-  VALUE_KINDS
-    .iter()
-    .position(|k| *k == kind)
-    .map_or(0, |i| i as u8)
+  match kind {
+    ValueKind::Null => 0,
+    ValueKind::Bool => 1,
+    ValueKind::Int => 2,
+    ValueKind::Uint => 3,
+    ValueKind::Float => 4,
+    ValueKind::Decimal => 5,
+    ValueKind::Text => 6,
+    ValueKind::Bytes => 7,
+  }
 }
 
 pub(super) fn decode_value_kind(tag: u8) -> Result<ValueKind> {
@@ -427,27 +441,52 @@ pub(super) fn decode_part_child(w: PartChildWire) -> Result<(String, PartitionMe
     BoundValWire::Max => BoundValue::Max,
   };
   let bound = match bound_w {
-    PartBoundWire::Range(l, u) => PartBound::Range {
-      lower: l.into_iter().map(map_b).collect(),
-      upper: u.into_iter().map(map_b).collect(),
-    },
+    PartBoundWire::Range(l, u) => {
+      if l.len() != u.len() {
+        return Err(corrupt("partition range bound arity mismatch"));
+      }
+      PartBound::Range {
+        lower: l.into_iter().map(map_b).collect(),
+        upper: u.into_iter().map(map_b).collect(),
+      }
+    }
     PartBoundWire::List(rows) => PartBound::List {
       value_li: rows
         .into_iter()
         .map(|r| r.into_iter().map(pv_from_wire).collect())
         .collect(),
     },
-    PartBoundWire::Hash(modulus, remainder) => PartBound::Hash { modulus, remainder },
+    PartBoundWire::Hash(modulus, remainder) => {
+      if modulus == 0 || remainder >= modulus {
+        return Err(corrupt("invalid hash partition bound"));
+      }
+      PartBound::Hash { modulus, remainder }
+    }
     PartBoundWire::Default => PartBound::Default,
   };
   Ok((name, meta, bound))
 }
 
 pub(crate) fn ts_config_tag(cfg: TsConfig) -> u8 {
-  TS_CONFIGS
-    .iter()
-    .position(|c| *c == cfg)
-    .map_or(0, |i| i as u8)
+  match cfg {
+    TsConfig::Auto => 0,
+    TsConfig::Simple => 1,
+    TsConfig::English => 2,
+    TsConfig::German => 3,
+    TsConfig::French => 4,
+    TsConfig::Spanish => 5,
+    TsConfig::Portuguese => 6,
+    TsConfig::Italian => 7,
+    TsConfig::Dutch => 8,
+    TsConfig::Swedish => 9,
+    TsConfig::Turkish => 10,
+    TsConfig::Chinese => 11,
+    TsConfig::Japanese => 12,
+    TsConfig::Korean => 13,
+    TsConfig::Russian => 14,
+    TsConfig::Arabic => 15,
+    TsConfig::Greek => 16,
+  }
 }
 
 pub(crate) fn ts_config_from_tag(tag: u8) -> Result<TsConfig> {

@@ -93,22 +93,13 @@ pub(crate) enum DecodedExtPayload {
 }
 
 #[derive(Debug, Default, icode::Encode, icode::Decode)]
-struct ExtWire(String, String, String, bool, String, #[icode(default)] bool);
+struct ExtWire(String, String, String, bool, String, bool);
 
 #[derive(Debug, Default, icode::Encode, icode::Decode)]
-struct CFuncWire(
-  String,
-  String,
-  String,
-  Vec<u32>,
-  u32,
-  bool,
-  bool,
-  #[icode(default)] u8,
-);
+struct CFuncWire(String, String, String, Vec<u32>, u32, bool, bool, u8);
 
 #[derive(Debug, Default, icode::Encode, icode::Decode)]
-struct DefaultAclWire(u64, u64, u8, u64, #[icode(default)] u16);
+struct DefaultAclWire(u64, u64, u8, u64, u16);
 
 #[derive(Debug, Default, icode::Encode, icode::Decode)]
 struct RoleDefaultWire(u64, Option<u64>, Option<(u64, String)>, Option<String>);
@@ -230,8 +221,8 @@ pub(crate) fn decode_ext_payload(obj: &MetaObject) -> Result<DecodedExtPayload> 
       src,
       owner_role_id: owner.map(RoleId::new),
     },
-    ExtPayloadWire::TableAcl(t) => DecodedExtPayload::TableAcl(table_acl_from_wire(t)),
-    ExtPayloadWire::ColAcl(c) => DecodedExtPayload::ColAcl(col_acl_from_wire(c)),
+    ExtPayloadWire::TableAcl(t) => DecodedExtPayload::TableAcl(table_acl_from_wire(t)?),
+    ExtPayloadWire::ColAcl(c) => DecodedExtPayload::ColAcl(col_acl_from_wire(c)?),
     ExtPayloadWire::ObjAcl(o) => DecodedExtPayload::ObjAcl(obj_acl_from_wire(o)?),
     ExtPayloadWire::ObjOwner(o) => DecodedExtPayload::ObjOwner(obj_owner_from_wire(o)?),
     ExtPayloadWire::DefaultAcl(d) => DecodedExtPayload::DefaultAcl(DefaultAclPayload {

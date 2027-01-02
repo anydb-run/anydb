@@ -31,7 +31,7 @@ struct ViewWire(
   Option<u64>,
   bool,
   u64,
-  #[icode(default)] Option<RefreshFence>,
+  Option<RefreshFence>,
 );
 
 /// Rewrites the trailing refresh fence of an encoded `SYS_META_VIEW` payload.

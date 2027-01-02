@@ -11,7 +11,7 @@ use crate::{
 };
 
 #[derive(Debug, Default, icode::Encode, icode::Decode)]
-pub(super) struct AclGrantWire(pub u64, pub u16, pub u16, #[icode(default)] pub u64);
+pub(super) struct AclGrantWire(pub u64, pub u16, pub u16, pub u64);
 
 pub(super) type TableAclWire = (u64, Vec<AclGrantWire>);
 pub(super) type ColAclWire = (u64, u32, Vec<AclGrantWire>);
@@ -31,13 +31,18 @@ fn to_grants(li: &[TableAclGrant]) -> Vec<AclGrantWire> {
     .collect()
 }
 
-fn from_grants(li: Vec<AclGrantWire>) -> Vec<TableAclGrant> {
+fn from_grants(li: Vec<AclGrantWire>) -> Result<Vec<TableAclGrant>> {
   li.into_iter()
-    .map(|g| TableAclGrant {
-      role_id: RoleId::new(g.0),
-      bits: g.1,
-      grant_option_bits: g.2 & g.1,
-      grantor: RoleId::new(g.3),
+    .map(|g| {
+      if g.2 & !g.1 != 0 {
+        return Err(corrupt("grant_option_bits exceed granted privilege bits"));
+      }
+      Ok(TableAclGrant {
+        role_id: RoleId::new(g.0),
+        bits: g.1,
+        grant_option_bits: g.2,
+        grantor: RoleId::new(g.3),
+      })
     })
     .collect()
 }
@@ -46,23 +51,23 @@ pub(super) fn table_acl_to_wire(a: &TableAclPayload) -> TableAclWire {
   (a.table_id.get(), to_grants(&a.grant_li))
 }
 
-pub(super) fn table_acl_from_wire((tid, li): TableAclWire) -> TableAclPayload {
-  TableAclPayload {
+pub(super) fn table_acl_from_wire((tid, li): TableAclWire) -> Result<TableAclPayload> {
+  Ok(TableAclPayload {
     table_id: TableId::new(tid),
-    grant_li: from_grants(li),
-  }
+    grant_li: from_grants(li)?,
+  })
 }
 
 pub(super) fn col_acl_to_wire(a: &ColAclPayload) -> ColAclWire {
   (a.table_id.get(), a.col_id.get(), to_grants(&a.grant_li))
 }
 
-pub(super) fn col_acl_from_wire((tid, cid, li): ColAclWire) -> ColAclPayload {
-  ColAclPayload {
+pub(super) fn col_acl_from_wire((tid, cid, li): ColAclWire) -> Result<ColAclPayload> {
+  Ok(ColAclPayload {
     table_id: TableId::new(tid),
     col_id: ColId::new(cid),
-    grant_li: from_grants(li),
-  }
+    grant_li: from_grants(li)?,
+  })
 }
 
 pub(super) fn obj_acl_to_wire(a: &ObjAclPayload) -> ObjAclWire {
@@ -74,7 +79,7 @@ pub(super) fn obj_acl_from_wire((k, id, li): ObjAclWire) -> Result<ObjAclPayload
   Ok(ObjAclPayload {
     kind,
     obj_id: id,
-    grant_li: from_grants(li),
+    grant_li: from_grants(li)?,
   })
 }
 
