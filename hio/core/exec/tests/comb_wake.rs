@@ -273,3 +273,63 @@ fn maybe_yield_custom_non_noop_waker_yields_once() {
   );
   assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(()));
 }
+
+#[test]
+fn null_data_real_waker_is_not_treated_as_noop() {
+  use core::{
+    ptr,
+    task::{RawWaker, RawWakerVTable},
+  };
+
+  static WOKE: AtomicBool = AtomicBool::new(false);
+
+  unsafe fn clone_raw(data: *const ()) -> RawWaker {
+    RawWaker::new(data, &VTABLE)
+  }
+  unsafe fn wake_raw(_data: *const ()) {
+    WOKE.store(true, Ordering::Release);
+  }
+  unsafe fn drop_raw(_data: *const ()) {}
+
+  static VTABLE: RawWakerVTable = RawWakerVTable::new(clone_raw, wake_raw, wake_raw, drop_raw);
+
+  // SAFETY: `VTABLE` functions handle the null data pointer without dereferencing it.
+  let real_null_waker = unsafe { Waker::from_raw(RawWaker::new(ptr::null(), &VTABLE)) };
+  let mut cx = Context::from_waker(&real_null_waker);
+
+  // 1. `yield_now` must yield `Pending` and wake the custom null-data waker.
+  WOKE.store(false, Ordering::Release);
+  let mut y = pin!(yield_now());
+  assert_eq!(y.as_mut().poll(&mut cx), Poll::Pending);
+  assert!(WOKE.load(Ordering::Acquire));
+  assert_eq!(y.as_mut().poll(&mut cx), Poll::Ready(()));
+
+  // 2. `maybe_yield` must yield `Pending` when the slice expired.
+  let _guard = SliceGuard(preempt_slice_ns());
+  set_preempt_slice_ns(0);
+  WOKE.store(false, Ordering::Release);
+  let mut my = pin!(maybe_yield());
+  assert_eq!(my.as_mut().poll(&mut cx), Poll::Pending);
+  assert!(WOKE.load(Ordering::Acquire));
+  assert_eq!(my.as_mut().poll(&mut cx), Poll::Ready(()));
+
+  // 3. `join_all` must not spuriously re-poll unwoken pending slots when no slot woke.
+  let poll_cnt = Rc::new(Cell::new(0_usize));
+  struct CountPendingFut(Rc<Cell<usize>>);
+  impl Future for CountPendingFut {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+      self.0.set(self.0.get() + 1);
+      Poll::Pending
+    }
+  }
+  let mut joined = pin!(join_all([
+    CountPendingFut(Rc::clone(&poll_cnt)),
+    CountPendingFut(Rc::clone(&poll_cnt)),
+  ]));
+  assert_eq!(joined.as_mut().poll(&mut cx), Poll::Pending);
+  assert_eq!(poll_cnt.get(), 2);
+  // Second poll with no slot woken: `is_noop_waker` must be false so slots are not re-polled.
+  assert_eq!(joined.as_mut().poll(&mut cx), Poll::Pending);
+  assert_eq!(poll_cnt.get(), 2);
+}

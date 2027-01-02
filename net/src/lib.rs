@@ -4,7 +4,6 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod cancel;
-mod error;
 mod framed;
 mod identity;
 mod idle;
@@ -22,9 +21,8 @@ pub use cancel::{
   encode_pid, is_local_pid, is_valid_session_pid, pid_core, pid_is_broadcast, pid_node_id,
   serve_cancel,
 };
-pub use error::{Error, Result};
 pub use framed::{FrameCodec, FramedStream, IdleFramed};
-pub use hio_conn::{OverlayReader, OverlayWriter, Shutdown};
+pub use hio_conn::{Error, OverlayReader, OverlayWriter, Result, Shutdown};
 pub use identity::SessionIdentityTable;
 pub use idle::{IdleConnPool, IdleResume, IdleSlotHandle, IdleSweep, IdleTake};
 pub use listener::NetListener;

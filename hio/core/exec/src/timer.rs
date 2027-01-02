@@ -31,9 +31,6 @@ pub use entry::{
   set_wall_clock_us, try_set_wall_clock_us, try_wall_clock_ms, try_wall_clock_us, wall_clock_ms,
   wall_clock_us,
 };
-#[cfg(feature = "test-support")]
-#[doc(hidden)]
-pub use reclaim::__test_reclaim;
 pub use reclaim::{RECLAIM_INTERVAL_NS, ReclaimId, ReclaimSlot, WakeHookId, WeakReclaim};
 pub(crate) use reclaim::{ReclaimHookList, WakeHookList};
 pub use slot::TimerSlot;

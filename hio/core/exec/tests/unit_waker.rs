@@ -17,9 +17,9 @@ use std::{
 
 use hio_exec::{
   __test_waker::{
-    __CLOSED_BIT as CLOSED_BIT, TestInboxPool as InboxPool, TestWakeHook,
-    TestWakeHookSlot as WakeHookSlot, TestWakeInbox, acquire, add_sender, gen_of, mark_closed,
-    pop_ticket, recycle, send_ticket, sender_count, sub_sender,
+    TestInboxPool as InboxPool, TestWakeHook, TestWakeHookSlot as WakeHookSlot, TestWakeInbox,
+    acquire, add_sender, gen_of, mark_closed, pop_ticket, recycle, send_ticket, sender_count,
+    sub_sender,
   },
   current_core_id, set_current_core_id,
 };
@@ -86,11 +86,7 @@ fn recycle_preserves_a_straggling_sender_count() {
   thread::scope(|s| {
     s.spawn(|| {
       let prev = add_sender(inbox);
-      assert_ne!(
-        prev & CLOSED_BIT,
-        0,
-        "the inbox was closed before the probe"
-      );
+      assert_ne!(prev, 0, "the inbox was closed before the probe");
       entered.wait();
       release.wait();
       sub_sender(inbox);

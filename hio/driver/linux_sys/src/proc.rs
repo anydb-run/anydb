@@ -29,14 +29,13 @@ use std::{
 use hio_posix::{
   err::{retry_eintr, retry_eintr_size},
   guard::check_raw_fd,
-  proc::build_envp,
+  proc::{build_envp, lift_fd},
 };
 use hio_trait::{ErrorKind, IoError, IoResult, PathView, SpawnOpt, SpawnedProc, StdioMode};
 use libc::{
-  _exit, EACCES, EINTR, ENOENT, F_DUPFD_CLOEXEC, F_GETFD, F_SETFD, O_CLOEXEC, O_DIRECTORY,
-  O_RDONLY, O_WRONLY, S_IFMT, S_IFREG, SYS_close_range, SYS_getdents64, X_OK, access, c_char,
-  c_int, c_void, chdir, close, dup2, execve, fcntl, fork, open, pid_t, pipe2, read, stat, syscall,
-  waitpid, write,
+  _exit, EACCES, EINTR, ENOENT, F_GETFD, F_SETFD, O_CLOEXEC, O_DIRECTORY, O_RDONLY, O_WRONLY,
+  S_IFMT, S_IFREG, SYS_close_range, SYS_getdents64, X_OK, access, c_char, c_int, c_void, chdir,
+  close, dup2, execve, fcntl, fork, open, pid_t, pipe2, read, stat, syscall, waitpid, write,
 };
 
 use crate::dirent;
@@ -201,20 +200,6 @@ fn open_null(is_input: bool) -> IoResult<OwnedFd> {
     unsafe { open(DEV_NULL.as_ptr(), flag) }
   })?;
   // SAFETY: the successful call returned one fresh descriptor owned here.
-  Ok(unsafe { OwnedFd::from_raw_fd(raw) })
-}
-
-/// Moves `fd` at or above `min_fd` so no later `dup2` can clobber it.
-fn lift_fd(fd: OwnedFd, min_fd: RawFd) -> IoResult<OwnedFd> {
-  if fd.as_raw_fd() >= min_fd {
-    return Ok(fd);
-  }
-  let raw = retry_eintr(|| {
-    // SAFETY: `fd` is live and `min_fd` is a valid lower bound.
-    unsafe { fcntl(fd.as_raw_fd(), F_DUPFD_CLOEXEC, min_fd) }
-  })?;
-  // SAFETY: the successful call returned one fresh descriptor owned here; the
-  // original `fd` closes when it drops at the end of this call.
   Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 

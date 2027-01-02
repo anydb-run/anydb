@@ -642,39 +642,3 @@ impl TaskSlab {
     unsafe { arena_give(class, block.as_ptr()) };
   }
 }
-
-#[cfg(feature = "test-support")]
-#[doc(hidden)]
-pub mod __test_slab {
-  use core::ptr::NonNull;
-
-  use super::{BLOCK_ALIGN, CLASS_CNT, CLASS_SIZE_LI, TaskSlab, block_cnt};
-
-  pub const __BLOCK_ALIGN: usize = BLOCK_ALIGN;
-  pub const __CLASS_CNT: usize = CLASS_CNT;
-  pub const __CLASS_SIZE_LI: [usize; CLASS_CNT] = CLASS_SIZE_LI;
-
-  pub fn block_cnt_of(class: usize) -> usize {
-    block_cnt(class)
-  }
-
-  pub fn class_of(size: usize, align: usize) -> Option<usize> {
-    TaskSlab::class_of(size, align)
-  }
-
-  pub fn alloc(class: usize) -> NonNull<u8> {
-    TaskSlab::alloc(class)
-  }
-
-  pub fn free(class: usize, block: NonNull<u8>) {
-    TaskSlab::free(class, block);
-  }
-
-  pub fn has_cached() -> bool {
-    TaskSlab::has_cached()
-  }
-
-  pub fn reclaim_idle() {
-    TaskSlab::reclaim_idle();
-  }
-}

@@ -37,7 +37,7 @@ tcp = ["net"]
 idle = ["tcp", "hio_trait/idle"]
 udp = ["net"]
 uds = ["net"]
-signal = ["dep:parking_lot", "windows-sys/Win32_System_Console"]
+signal = ["windows-sys/Win32_System_Console"]
 fs = [
   "dep:hio_buf",
   "windows-sys/Win32_Security",
@@ -127,10 +127,6 @@ features = ["std"]
 path = "../../core/slab"
 version = "0.2.2"
 
-[target."cfg(target_os = \"windows\")".dependencies.parking_lot]
-version = "0.12.5"
-optional = true
-
 [target."cfg(target_os = \"windows\")".dependencies.hio_trait]
 path = "../../core/trait"
 version = "0.2.2"
@@ -148,9 +144,6 @@ features = [
   "Win32_System_SystemInformation",
   "Win32_System_Threading"
 ]
-
-[target."cfg(target_os = \"windows\")".dev-dependencies]
-parking_lot = "0.12.5"
 
 [[example]]
 name = "wake_cancel"

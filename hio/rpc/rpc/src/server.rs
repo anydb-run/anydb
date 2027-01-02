@@ -204,6 +204,12 @@ impl<D: UdpDriver + 'static> RpcSetServer<D> {
     self.set.begin_drain();
   }
 
+  /// Immediately closes all sockets in the set and waits for active connection tasks to drop.
+  pub async fn shutdown(&self) {
+    self.set.close_now();
+    self.core.shutdown().await;
+  }
+
   /// Returns `true` when the set is draining.
   #[must_use]
   pub fn is_draining(&self) -> bool {

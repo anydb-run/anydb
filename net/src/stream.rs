@@ -15,7 +15,7 @@ use hio_tcp::TcpStream as HioTcpStream;
 use hio_tls::TlsState;
 use hio_uds::UnixStream as HioUnixStream;
 
-use crate::{error::Result, rt::PlatDriver, tls::TlsAcceptorSlot};
+use crate::{Result, rt::PlatDriver, server::UserTlsBridge, tls::TlsAcceptorSlot};
 
 type TcpStream = HioTcpStream<PlatDriver>;
 type UnixStream = HioUnixStream<PlatDriver>;
@@ -26,11 +26,7 @@ pub type IdleTls = SpiIdleTls<Box<TlsState>>;
 /// Converts an AnyDB parked TLS payload into its `hio_conn` equivalent.
 #[inline]
 pub(crate) fn to_hio_idle_tls(tls: IdleTls) -> HioIdleTls {
-  match tls {
-    IdleTls::Plain => HioIdleTls::Plain,
-    IdleTls::Ktls => HioIdleTls::Ktls,
-    IdleTls::UserTls(state) => HioIdleTls::UserTls(state),
-  }
+  UserTlsBridge::into_hio_tls(tls)
 }
 
 /// Converts a `hio_conn` parked TLS payload into its AnyDB equivalent.

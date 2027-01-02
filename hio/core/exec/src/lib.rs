@@ -42,6 +42,8 @@
 
 extern crate alloc;
 
+use core::task::Waker;
+
 #[cfg(feature = "std")]
 mod blocking;
 #[cfg(feature = "std")]
@@ -74,6 +76,12 @@ pub mod trampoline;
 mod ui_wake;
 mod waker;
 
+/// Returns `true` when `waker` matches the core library's no-op waker.
+#[inline]
+pub(crate) fn is_noop_waker(waker: &Waker) -> bool {
+  waker.will_wake(Waker::noop())
+}
+
 #[cfg(feature = "std")]
 pub use blocking::{
   BlockingCancel, BlockingCfg, BlockingHandle, BlockingPool, DEFAULT_IDLE_TIMEOUT,
@@ -99,31 +107,19 @@ pub use fast_wake::{
 #[cfg(feature = "std")]
 pub use hio_queue::deadline_after;
 pub use join::{ExecResult, JoinHandle, JoinResultExt};
-#[cfg(feature = "test-support")]
-#[doc(hidden)]
-pub use queue::__test_queue;
 pub use queue::{
   COOP_BUDGET, CoreContext, CoreGuard, DriveStat, YieldNow, group_share, sched_group,
   set_group_share, spawn_local, spawn_local_detached, spawn_local_in, try_group_share,
   try_set_group_share, try_spawn_local, try_spawn_local_detached, try_spawn_local_in, yield_now,
 };
-#[cfg(feature = "test-support")]
-#[doc(hidden)]
-pub use sched::__test_group;
 pub use sched::{
   DEFAULT_PREEMPT_SLICE_NS, DEFAULT_SHARE, MAX_SCHED_GROUP, MaybeYield, SchedGroup, maybe_yield,
   need_preempt, preempt_slice_ns, set_preempt_slice_ns,
 };
-#[cfg(feature = "test-support")]
-#[doc(hidden)]
-pub use slab::__test_slab;
 #[cfg(feature = "std")]
 pub use stack::worker_stack_byte;
 pub use step::StepOutcome;
 pub use task::{RawTask, TaskHdr, TaskSched, current_owner_id};
-#[cfg(feature = "test-support")]
-#[doc(hidden)]
-pub use timer::__test_reclaim;
 pub use timer::{
   Deadline, Elapsed, Interval, NS_PER_TICK, NS_PER_TICK_NZ, RECLAIM_INTERVAL_NS, ReclaimId,
   ReclaimSlot, Sleep, Timeout, TimerNode, TimerSlot, TimerStat, TimerWheel, WakeHookId,
@@ -164,13 +160,8 @@ pub fn reset_wall_clock() {
     panic!("{err}");
   }
 }
-#[cfg(feature = "test-support")]
-#[doc(hidden)]
-pub use tls::__test_tls;
-#[cfg(any(not(feature = "std"), feature = "test-support"))]
-pub use tls::BareCoreTlsSlot;
 #[cfg(not(feature = "std"))]
-pub use tls::register_bare_tls_hook;
+pub use tls::{BareCoreTlsSlot, register_bare_tls_hook};
 pub use tls::{current_core_id, set_current_core_id};
 pub use trampoline::{ReplayBuffer, Trampoline};
 #[cfg(feature = "std")]

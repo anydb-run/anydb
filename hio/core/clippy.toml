@@ -25,6 +25,13 @@ disallowed-types = [
   "std::sync::Mutex",
   "std::sync::RwLock",
 
+  "parking_lot::Mutex",
+  "parking_lot::RwLock",
+  "parking_lot::Condvar",
+  "parking_lot::ReentrantMutex",
+  "parking_lot::RawMutex",
+  "parking_lot::RawRwLock",
+
   "std::sync::atomic::Atomic",
   "std::sync::atomic::AtomicBool",
   "std::sync::atomic::AtomicI8",

@@ -27,7 +27,8 @@ use hio_win::WinDriver as PlatDriver;
 
 const HELLO_MAGIC: u8 = 0x50;
 const HELLO_VER_LEGACY: u8 = 0;
-const HELLO_VER_PARAMS: u8 = 1;
+const HELLO_VER_REMOVED_PARAMS: u8 = 1;
+const HELLO_VER_CLIENT: u8 = 2;
 
 fn run<F: Future>(fut: F) -> F::Output {
   let (driver, _wake) = PlatDriver::new(&DriverCfg::new()).expect("native driver");
@@ -78,7 +79,7 @@ fn encode_initial(ver: u8, tag: u8) -> Vec<u8> {
 }
 
 #[test]
-fn gv4_47_legacy_hello_version_rejected_and_params_version_accepted() {
+fn gv8_01_legacy_and_v1_hello_rejected_and_client_v2_accepted() {
   run(async {
     let srv_ep = PlainEndpoint::bind(
       current_net_core(),
@@ -89,16 +90,19 @@ fn gv4_47_legacy_hello_version_rejected_and_params_version_accepted() {
     let srv_addr = srv_ep.local_addr().unwrap();
     let sock = UdpSock::bind(current_net_core(), loopback()).unwrap();
 
-    // Legacy version byte 0 must be rejected without tracking any connection.
+    // Legacy version byte 0 and removed v1 params byte must both be rejected.
     let _ = sock
       .send_to(encode_initial(HELLO_VER_LEGACY, 0x11), srv_addr)
+      .await;
+    let _ = sock
+      .send_to(encode_initial(HELLO_VER_REMOVED_PARAMS, 0x22), srv_addr)
       .await;
     sleep(Duration::from_millis(30)).await;
     assert_eq!(srv_ep.tracked_conn_cnt(), 0);
 
-    // Parameter-carrying version byte 1 must be accepted.
+    // Client-role version byte 2 must be accepted.
     let _ = sock
-      .send_to(encode_initial(HELLO_VER_PARAMS, 0x22), srv_addr)
+      .send_to(encode_initial(HELLO_VER_CLIENT, 0x33), srv_addr)
       .await;
     let _conn = srv_ep.accept().await.unwrap();
     assert_eq!(srv_ep.tracked_conn_cnt(), 1);

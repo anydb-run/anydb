@@ -104,7 +104,7 @@ pub use comb::{
 };
 pub use error::BufError;
 pub use local::{LocalBuf, LocalBufMut};
-pub use managed::{ManagedBuf, ManagedBufPool};
+pub use managed::{ManagedBuf, ManagedBufPool, check_pool_cfg};
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use pool::{__PoolHold, __PoolProbe};

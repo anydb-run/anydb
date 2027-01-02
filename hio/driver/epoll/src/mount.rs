@@ -19,10 +19,7 @@ use std::{
 };
 
 use hio_linux_sys::mount::{LinuxMountWatch, snapshot_mount_li};
-use hio_slab::{
-  GenSlab, ReadyKey,
-  wait::{WaitId, WaitSet},
-};
+use hio_slab::{BroadcastWatchTable, ReadyKey, wait::WaitId};
 use hio_trait::{
   IoError, IoResult, MountEvent, MountWatchDriver, TXT_FOREIGN_HANDLE, foreign_handle,
 };
@@ -37,29 +34,6 @@ use crate::epoll::{DriverInner, EpollDriver, MOUNT_UDATA, defer_mount_release};
 /// keep `epoll_wait` from ever sleeping.
 const MOUNT_INTEREST: u32 = (EPOLLPRI | EPOLLERR) as u32;
 
-/// One open mount watch waiting on the loop.
-struct MountSlot {
-  /// Whether the kernel reported a change since the last wait.
-  dirty: bool,
-  /// Waits parked on this slot.
-  ///
-  /// One watch may be awaited by several tasks at once, and even one task may
-  /// wait on it more than once. The set names every registration on its own,
-  /// so a cancelled wait removes exactly its own and an event wakes all the
-  /// survivors; a lone wait stays on the inline slot and allocates nothing.
-  wait: WaitSet,
-}
-
-impl MountSlot {
-  /// A slot that observed no notification yet.
-  const fn new() -> Self {
-    Self {
-      dirty: false,
-      wait: WaitSet::new(),
-    }
-  }
-}
-
 /// Per-driver table of the mount watches registered on the loop.
 ///
 /// Every interest carries the same [`MOUNT_UDATA`] user value, because a mount
@@ -67,8 +41,7 @@ impl MountSlot {
 /// report raises every open watch, and each of them diffs the table itself.
 /// The slot table therefore only tracks the waiters, not the kernel tokens.
 pub(crate) struct MountState {
-  /// Open slots, keyed by index and generation.
-  slab: GenSlab<MountSlot>,
+  table: BroadcastWatchTable,
 }
 
 impl MountState {
@@ -76,33 +49,23 @@ impl MountState {
   #[inline]
   pub(crate) const fn new() -> Self {
     Self {
-      slab: GenSlab::new(),
+      table: BroadcastWatchTable::new(),
     }
   }
 
   /// Reserves one slot and reports its generation-guarded key.
   fn alloc(&mut self) -> ReadyKey {
-    self.slab.insert(MountSlot::new())
-  }
-
-  /// Borrows the open slot named by `key`.
-  fn slot_mut(&mut self, key: ReadyKey) -> Option<&mut MountSlot> {
-    self.slab.get_mut(key)
+    self.table.alloc(false, 0)
   }
 
   /// Clears the pending notification of the open slot named by `key`.
   fn clear_dirty(&mut self, key: ReadyKey) {
-    if let Some(slot) = self.slot_mut(key) {
-      slot.dirty = false;
-    }
+    self.table.clear_dirty(key);
   }
 
   /// Records one namespace change and wakes every parked task.
   pub(crate) fn on_event(&mut self, out_waker_li: &mut Vec<Waker>) {
-    for (_, slot) in self.slab.iter_mut() {
-      slot.dirty = true;
-      slot.wait.drain(out_waker_li);
-    }
+    self.table.broadcast_dirty(false, out_waker_li);
   }
 
   /// Releases the slot named by `key`.
@@ -112,16 +75,14 @@ impl MountState {
   /// A slot that was already released is no longer in the table, so a repeated
   /// release is a no-op.
   pub(crate) fn remove(&mut self, key: ReadyKey, out_waker_li: &mut Vec<Waker>) {
-    if let Some(mut slot) = self.slab.remove(key) {
-      slot.wait.drain(out_waker_li);
-    }
+    let _ = self.table.remove(key, out_waker_li);
   }
 
   /// Removes the registration `id` of the open slot named by `key`.
   ///
   /// The waker leaves the slot so the caller drops it outside the loop borrow.
   fn cancel(&mut self, key: ReadyKey, id: WaitId) -> Option<Waker> {
-    self.slot_mut(key)?.wait.remove(id)
+    self.table.cancel(key, id)
   }
 }
 
@@ -213,20 +174,18 @@ async fn wait_change(driver: &EpollDriver, watch: &EpollMountWatch) -> IoResult<
   let res = poll_fn(|cx| {
     let (poll, stale) = {
       let mut inner = driver.inner().borrow_mut();
-      let Some(slot) = inner.mount.slot_mut(watch.slot) else {
-        return Poll::Ready(Err(IoError::closed()));
-      };
-      if slot.dirty {
-        // The event already landed, so the diff runs without a kernel wait.
-        slot.dirty = false;
-        return Poll::Ready(Ok(()));
+      match inner
+        .mount
+        .table
+        .take_dirty_or_park(watch.slot, guard.wait, cx.waker())
+      {
+        None => return Poll::Ready(Err(IoError::closed())),
+        Some(None) => return Poll::Ready(Ok(())),
+        Some(Some((id, stale))) => {
+          guard.wait = id;
+          (Poll::Pending, stale)
+        }
       }
-      // Refreshing this wait's own registration keeps an idle re-poll free of
-      // clones, and a changed waker leaves the old one for a drop after the
-      // loop borrow ends. Two waits never overwrite each other.
-      let (id, stale) = slot.wait.park(guard.wait, cx.waker());
-      guard.wait = id;
-      (Poll::Pending, stale)
     };
     drop(stale);
     poll

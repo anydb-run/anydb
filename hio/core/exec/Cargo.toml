@@ -106,24 +106,8 @@ name = "unit_exec"
 required-features = ["std", "test-support"]
 
 [[test]]
-name = "unit_group"
-required-features = ["std", "test-support"]
-
-[[test]]
-name = "unit_queue"
-required-features = ["std", "test-support"]
-
-[[test]]
 name = "unit_reclaim"
-required-features = ["std", "test-support"]
-
-[[test]]
-name = "unit_slab"
-required-features = ["std", "test-support"]
-
-[[test]]
-name = "unit_tls"
-required-features = ["std", "test-support"]
+required-features = ["std"]
 
 [[test]]
 name = "unit_waker"

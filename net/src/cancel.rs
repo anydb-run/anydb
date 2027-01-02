@@ -32,10 +32,7 @@ use hio_exec::{Either, select};
 use hio_sync::{AbortSource, AbortToken};
 use ihash::HashMap;
 
-use crate::{
-  Shutdown,
-  error::{Error, Result},
-};
+use crate::{Error, Result, Shutdown};
 
 /// Largest cancel secret supported across wire protocols.
 pub const MAX_CANCEL_SECRET_LEN: usize = 256;

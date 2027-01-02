@@ -1,6 +1,5 @@
 //! Tests for the four-state [`hio_queue::AwakeFlag`] wake primitive and [`hio_queue::WakeGate`].
 
-use core::mem::{align_of, size_of};
 use std::{
   io::ErrorKind,
   panic::{AssertUnwindSafe, catch_unwind},
@@ -11,18 +10,9 @@ use std::{
   thread,
 };
 
-use hio_queue::{AwakeFlag, CachePad, CoalescedWake, WakeGate};
+use hio_queue::{AwakeFlag, CoalescedWake, WakeGate};
 
 fn assert_send_sync<T: Send + Sync>() {}
-
-#[test]
-fn wake_state_gets_its_own_cache_line() {
-  // Senders bounce the state word across cores; it must never share a line
-  // with the loop fields around it.
-  assert_eq!(align_of::<AwakeFlag>(), align_of::<CachePad<u8>>());
-  // The closed bit is packed into the same padded byte as the awake state.
-  assert_eq!(size_of::<WakeGate>(), align_of::<AwakeFlag>());
-}
 
 #[test]
 fn awake_flag_turn() {

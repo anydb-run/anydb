@@ -15,7 +15,7 @@ use std::{
   env,
   ffi::OsStr,
   fs,
-  io::{self, Read},
+  io::{self, Read, Write},
   os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
   path::{Path, PathBuf},
   process,
@@ -298,4 +298,31 @@ fn suspend_and_resume_process() {
   assert_eq!(reaped, sleeper.pid as pid_t);
   assert!(WIFSIGNALED(kill_st));
   assert_eq!(WTERMSIG(kill_st), SIGKILL);
+}
+
+#[test]
+fn spawn_lifted_pipes_preserve_stdin_and_stdout() {
+  let (driver, _wake) = MacDriver::new(&DriverCfg::new()).expect("driver");
+  let opt = SpawnOpt::new()
+    .with_stdin(StdioMode::Pipe)
+    .with_stdout(StdioMode::Pipe)
+    .with_stderr(StdioMode::Null);
+  let child = driver
+    .proc_spawn(vp(Path::new("/bin/cat")), &opt, &[])
+    .expect("spawn cat");
+  let mut in_file = unsafe { File::from_raw_fd(child.stdin.expect("stdin pipe")) };
+  in_file.write_all(b"lifted-pipe-ok").expect("write stdin");
+  drop(in_file);
+
+  let mut out_file = unsafe { File::from_raw_fd(child.stdout.expect("stdout pipe")) };
+  let mut out = String::new();
+  out_file.read_to_string(&mut out).expect("read stdout");
+  assert_eq!(out, "lifted-pipe-ok");
+
+  let mut st = 0;
+  // SAFETY: reaping spawned child pid.
+  let waited = unsafe { waitpid(child.pid as pid_t, &raw mut st, 0) };
+  assert_eq!(waited, child.pid as pid_t);
+  assert!(WIFEXITED(st));
+  assert_eq!(WEXITSTATUS(st), 0);
 }

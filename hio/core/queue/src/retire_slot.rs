@@ -8,6 +8,7 @@
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{
+  mem::size_of,
   ptr,
   sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
 };
@@ -31,11 +32,11 @@ pub struct RetireSlot<T> {
   current: AtomicPtr<T>,
   /// Head of the retire list, released with the slot.
   retired: AtomicPtr<Retired<T>>,
-  /// Recycled node shells from the last [`Self::trim_retired`] call.
-  spare_node: AtomicPtr<Retired<T>>,
   /// Number of retired boxes still pinned by the retire list.
   retired_len: AtomicUsize,
 }
+
+const _: () = assert!(size_of::<RetireSlot<u64>>() == 3 * size_of::<usize>());
 
 // SAFETY: every pointer the slot owns came from `Box::into_raw`; sending the
 // slot to another thread therefore only requires `T: Send`, and sharing it
@@ -51,7 +52,6 @@ impl<T> RetireSlot<T> {
     Self {
       current: AtomicPtr::new(ptr::null_mut()),
       retired: AtomicPtr::new(ptr::null_mut()),
-      spare_node: AtomicPtr::new(ptr::null_mut()),
       retired_len: AtomicUsize::new(0),
     }
   }
@@ -61,7 +61,6 @@ impl<T> RetireSlot<T> {
     Self {
       current: AtomicPtr::new(Box::into_raw(value)),
       retired: AtomicPtr::new(ptr::null_mut()),
-      spare_node: AtomicPtr::new(ptr::null_mut()),
       retired_len: AtomicUsize::new(0),
     }
   }
@@ -132,8 +131,7 @@ impl<T> RetireSlot<T> {
   /// Releases every retired box and returns how many were freed.
   ///
   /// The caller must guarantee that no reader still holds a pointer loaded
-  /// before this call, exactly like [`Self::close`]. The node shells stay in an
-  /// internal pool, so later replacements allocate no list node at all.
+  /// before this call, exactly like [`Self::close`].
   pub fn trim_retired(&self) -> usize {
     let mut node = self.retired.swap(ptr::null_mut(), Ordering::AcqRel);
     let mut freed = 0;
@@ -145,7 +143,6 @@ impl<T> RetireSlot<T> {
       // SAFETY: the retired node owned exactly one box.
       drop(unsafe { Box::from_raw(value) });
       freed += 1;
-      self.recycle_node(Box::into_raw(boxed));
     }
     if freed != 0 {
       self.retired_len.fetch_sub(freed, Ordering::AcqRel);
@@ -153,82 +150,27 @@ impl<T> RetireSlot<T> {
     freed
   }
 
-  /// Pushes a node shell onto the spare pool for reuse by [`Self::retire`].
-  fn recycle_node(&self, node: *mut Retired<T>) {
-    let mut head = self.spare_node.load(Ordering::Relaxed);
-    loop {
-      // SAFETY: this call exclusively owns the shell until the exchange publishes it.
-      unsafe {
-        (*node).value = ptr::null_mut();
-        (*node).next = head;
-      }
-      match self
-        .spare_node
-        .compare_exchange_weak(head, node, Ordering::Release, Ordering::Relaxed)
-      {
-        Ok(_) => return,
-        Err(cur) => head = cur,
-      }
-    }
-  }
-
-  /// Takes one recycled node shell, or null when the pool is empty.
-  fn take_node(&self) -> *mut Retired<T> {
-    let mut head = self.spare_node.load(Ordering::Acquire);
-    while !head.is_null() {
-      // SAFETY: the pool owns the shell until the exchange removes it.
-      let next = unsafe { (*head).next };
-      match self
-        .spare_node
-        .compare_exchange_weak(head, next, Ordering::AcqRel, Ordering::Acquire)
-      {
-        Ok(_) => return head,
-        Err(cur) => head = cur,
-      }
-    }
-    ptr::null_mut()
-  }
-
   /// Pushes `value` onto the retire list.
   fn retire(&self, value: *mut T) {
-    let reused = self.take_node();
-    let node = if reused.is_null() {
-      Box::into_raw(Box::new(Retired {
-        value,
-        next: ptr::null_mut(),
-      }))
-    } else {
-      // SAFETY: `take_node` transferred exclusive ownership of one shell.
-      unsafe {
-        (*reused).value = value;
-        (*reused).next = ptr::null_mut();
-      }
-      reused
-    };
+    let node = Box::into_raw(Box::new(Retired {
+      value,
+      next: ptr::null_mut(),
+    }));
+    // Reserve the count before publishing the node so a concurrent `trim_retired`
+    // or `close` that unlinks it immediately can never underflow `retired_len`.
+    self.retired_len.fetch_add(1, Ordering::AcqRel);
     let mut head = self.retired.load(Ordering::Relaxed);
     loop {
-      // SAFETY: `node` is a fresh or recycled shell this call owns until the
+      // SAFETY: `node` is a fresh shell this call owns until the
       // compare-exchange publishes it.
       unsafe { (*node).next = head };
       match self
         .retired
         .compare_exchange_weak(head, node, Ordering::Release, Ordering::Relaxed)
       {
-        Ok(_) => {
-          self.retired_len.fetch_add(1, Ordering::AcqRel);
-          return;
-        }
+        Ok(_) => return,
         Err(cur) => head = cur,
       }
-    }
-  }
-
-  /// Frees a node shell chain.
-  fn free_node_chain(&mut self, mut node: *mut Retired<T>) {
-    while !node.is_null() {
-      // SAFETY: every node comes from `Box::into_raw` in `retire` or `recycle_node`.
-      let boxed = unsafe { Box::from_raw(node) };
-      node = boxed.next;
     }
   }
 }
@@ -248,7 +190,5 @@ impl<T> Drop for RetireSlot<T> {
       // SAFETY: the retired node owned exactly one box.
       drop(unsafe { Box::from_raw(boxed.value) });
     }
-    let spare = *self.spare_node.get_mut();
-    self.free_node_chain(spare);
   }
 }

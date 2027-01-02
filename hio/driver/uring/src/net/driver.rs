@@ -7,7 +7,7 @@ use std::{
   task::Poll,
 };
 
-use hio_buf::BufPool;
+use hio_buf::{BufPool, check_pool_cfg};
 #[cfg(feature = "udp")]
 use hio_posix::net::enable_dgram_ecn;
 #[cfg(feature = "udp")]
@@ -22,7 +22,7 @@ use hio_posix::{
 #[cfg(feature = "net")]
 use hio_trait::{
   Domain, ErrorKind, IoError, IoResult, NetDriver, NetStdDriver, ReclaimHook, SockCfg, SockType,
-  TXT_FOREIGN_SOCK, TXT_POOL_CFG,
+  TXT_FOREIGN_SOCK,
 };
 use libc::{AF_INET, AF_INET6, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM, socket};
 
@@ -374,9 +374,7 @@ impl NetDriver for UringDriver {
   }
 
   fn buf_pool_new(&self, buf_cap: u16, buf_len: u32) -> IoResult<Self::BufPool> {
-    if buf_cap == 0 || buf_len == 0 {
-      return Err(IoError::invalid_input(TXT_POOL_CFG));
-    }
+    check_pool_cfg(buf_cap, buf_len)?;
     let inner = Rc::new(UringBufPoolInner {
       pool: BufPool::new(),
       buf_cap,

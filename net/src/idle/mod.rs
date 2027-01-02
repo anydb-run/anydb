@@ -13,7 +13,7 @@ pub use table::IdleSlotHandle;
 
 use self::table::IdleSessionBridge;
 use crate::{
-  error::{Error, Result},
+  Error, Result,
   rt::{PlatDriver, try_current_net_core},
   server::{IdleParkReq, ResumedConn},
   stream::{from_hio_idle_tls, to_hio_idle_tls},

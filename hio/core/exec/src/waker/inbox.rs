@@ -725,8 +725,6 @@ pub mod __test_waker {
     inbox.0.state.fetch_sub(SENDER_UNIT, Ordering::Release);
   }
 
-  pub const __CLOSED_BIT: u64 = CLOSED_BIT;
-
   pub fn send_ticket(
     inbox: TestWakeInbox,
     epoch: u32,

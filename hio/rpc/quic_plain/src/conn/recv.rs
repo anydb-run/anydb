@@ -233,8 +233,20 @@ impl ConnState {
           self.close_with_kind(CloseKind::Closed, now, false);
           return;
         }
-        _ => {
-          ack_eliciting = true;
+        FrameRef::Crypto { .. }
+        | FrameRef::Owned(
+          Frame::Crypto { .. }
+          | Frame::CryptoRef { .. }
+          | Frame::NewToken { .. }
+          | Frame::NewConnectionId { .. }
+          | Frame::RetireConnectionId(_)
+          | Frame::PathChallenge(_)
+          | Frame::PathResponse(_)
+          | Frame::Stream { .. }
+          | Frame::StreamRef { .. },
+        ) => {
+          self.close_with_error(&Error::Protocol("illegal frame in 1-RTT packet"), now, true);
+          return;
         }
       }
     }

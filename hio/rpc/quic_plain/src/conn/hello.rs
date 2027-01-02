@@ -9,8 +9,6 @@ use super::PlainCfg;
 
 /// Minimal 1-byte marker sent in an Initial handshake packet.
 pub(crate) const HELLO_MAGIC: u8 = 0x50;
-/// Legacy role-unspecified hello format version carrying transport parameters.
-pub(crate) const HELLO_VER_PARAMS: u8 = 1;
 /// Hello format version carrying client-originated transport parameters.
 pub(crate) const HELLO_VER_CLIENT: u8 = 2;
 /// Hello format version carrying server-originated transport parameters.
@@ -31,16 +29,15 @@ pub(crate) fn encode_hello(cfg: &PlainCfg, is_server: bool) -> Vec<u8> {
   out
 }
 
-/// Decodes peer transport parameters and optional sender role (`Some(is_server)`)
+/// Decodes peer transport parameters and sender role (`is_server`)
 /// from an Initial hello payload.
-pub(crate) fn decode_hello(plain: &[u8]) -> Option<(TransportParam, Option<bool>)> {
+pub(crate) fn decode_hello(plain: &[u8]) -> Option<(TransportParam, bool)> {
   if plain.first().copied() != Some(HELLO_MAGIC) || plain.len() < 4 {
     return None;
   }
   let sender_is_server = match plain[1] {
-    HELLO_VER_PARAMS => None,
-    HELLO_VER_CLIENT => Some(false),
-    HELLO_VER_SERVER => Some(true),
+    HELLO_VER_CLIENT => false,
+    HELLO_VER_SERVER => true,
     _ => return None,
   };
   let len = u16::from_le_bytes([plain[2], plain[3]]) as usize;

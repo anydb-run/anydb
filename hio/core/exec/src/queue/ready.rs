@@ -118,20 +118,6 @@ impl<const CAP: usize> ReadyQueue<CAP> {
     }
   }
 
-  /// Removes the oldest task in strict FIFO order.
-  #[cfg(feature = "test-support")]
-  #[doc(hidden)]
-  pub fn pop_fifo(&mut self) -> Option<NonNull<TaskHdr>> {
-    pop_ring_fifo(
-      &mut self.ring,
-      &mut self.head,
-      &mut self.tail,
-      &mut self.overflow_head,
-      &mut self.overflow_tail,
-      &mut self.overflow_len,
-    )
-  }
-
   /// Removes the next task, preferring the LIFO slot within the streak cap.
   pub fn pop(&mut self) -> Option<NonNull<TaskHdr>> {
     let Self {

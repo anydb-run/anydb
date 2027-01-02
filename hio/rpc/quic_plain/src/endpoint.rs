@@ -230,7 +230,7 @@ impl<D: UdpDriver + 'static> EndpointInner<D> {
 
     // Never treat a server Initial reply as an inbound client handshake, even on
     // server-capable endpoints (`accept_enabled == true`).
-    if sender_is_server == Some(true) {
+    if sender_is_server {
       return;
     }
 

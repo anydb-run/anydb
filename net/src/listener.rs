@@ -6,7 +6,7 @@ use std::path::Path;
 use hio_conn::{ListenerCfg, NetListener as HioNetListener};
 use hio_net::{NetCore, ToSockAddr};
 
-use crate::{error::Result, rt::PlatDriver, stream::NetConn, tls::TlsAcceptorSlot};
+use crate::{Result, rt::PlatDriver, stream::NetConn, tls::TlsAcceptorSlot};
 
 /// Protocol-agnostic per-core TCP or Unix domain socket listener.
 pub struct NetListener {

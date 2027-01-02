@@ -26,8 +26,8 @@ pub use conn::{RpcConn, RpcStream};
 pub use ctx::{CallBudget, CallCtx};
 pub use error::{ERR_CANCELED, ERR_DEADLINE_EXCEEDED, ERR_OVERLOADED, RpcErr, RpcResult};
 pub use frame::{
-  FRAME_VER, MsgKind, RpcFrame, RpcFrameHead, read_rpc_frame, read_rpc_frame_head,
-  read_rpc_frame_limited, write_rpc_frame,
+  FRAME_VER, IncrementalFrameReader, MsgKind, RpcFrame, RpcFrameHead, read_rpc_frame,
+  read_rpc_frame_head, read_rpc_frame_limited, write_rpc_frame,
 };
 #[cfg(feature = "quic-plain")]
 pub use frame::{read_frame, read_frame_limited, write_frame};

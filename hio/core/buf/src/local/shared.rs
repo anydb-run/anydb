@@ -11,12 +11,9 @@ pub(super) const GROW_MIN: usize = 64;
 /// compile-time constant without runtime `ilog2` or dynamic layout overhead.
 const HEADLESS_ALIGN: usize = 1;
 
-/// Capacity that marks a detached header in its [`RcShared`] field.
-///
-/// A plain block reports its real payload capacity and a pooled block reports
-/// its size class, so this value identifies a header whose block lives in a
-/// separate exact-size allocation.
-const DETACHED_CAP: u32 = u32::MAX;
+/// Placeholder capacity stored on detached headers whose real capacity lives in
+/// [`DetachedShared::raw_cap`].
+const DETACHED_CAP: u32 = 0;
 
 /// Custom release callback installed by a pooled owner.
 type DropFn = unsafe fn(NonNull<RcShared>);
@@ -237,7 +234,7 @@ pub(super) fn unique_block(shared: NonNull<RcShared>) -> Option<(NonNull<u8>, us
       unsafe { shared.cast::<u8>().add(size_of::<RcShared>()) },
       head.cap as usize,
     )),
-    Some(_) if head.cap == DETACHED_CAP => {
+    Some(func) if ptr::fn_addr_eq(func, drop_detached as DropFn) => {
       // SAFETY: a detached header is the first field of a live `DetachedShared`.
       let detached = unsafe { &*shared.cast::<DetachedShared>().as_ptr() };
       Some((detached.base, detached.raw_cap))
@@ -266,11 +263,9 @@ pub(crate) unsafe fn from_custom_shared(
 pub(super) fn inc_ref(shared: NonNull<RcShared>) {
   // SAFETY: the caller owns one live handle, so the header is initialized.
   let head = unsafe { shared.as_ref() };
-  let next = head
-    .ref_cnt
-    .get()
-    .checked_add(1)
-    .expect("reference count overflows u32");
+  let Some(next) = head.ref_cnt.get().checked_add(1) else {
+    cap_overflow();
+  };
   head.ref_cnt.set(next);
 }
 

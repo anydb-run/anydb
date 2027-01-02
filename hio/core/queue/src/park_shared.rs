@@ -338,14 +338,7 @@ pub(crate) mod mac_impl;
 #[cfg(all(feature = "std", target_os = "linux", not(miri)))]
 pub(crate) mod linux_impl;
 
-#[cfg(all(
-  feature = "std",
-  any(
-    miri,
-    target_os = "macos",
-    not(any(target_os = "linux", target_os = "windows"))
-  )
-))]
+#[cfg(feature = "std")]
 pub(crate) mod fallback_impl;
 
 #[cfg(all(feature = "std", miri))]

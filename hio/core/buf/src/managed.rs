@@ -1,9 +1,11 @@
 //! Loop-owned managed buffer pool shared by every network backend.
 
-use alloc::rc::Rc;
+use alloc::rc::{Rc, Weak};
 use core::{cell::Cell, mem::MaybeUninit, ops::Deref};
 
-use hio_trait::{ErrorKind, IoBuf, IoBufMut, IoError, IoResult, SetLen, assert_size};
+use hio_trait::{
+  ErrorKind, IoBuf, IoBufMut, IoError, IoResult, ReclaimHook, SetLen, TXT_POOL_CFG, assert_size,
+};
 
 use crate::pool::{BufPool, PooledBuf, SizeClass};
 
@@ -45,7 +47,39 @@ pub struct ManagedBufPool {
   class: SizeClass,
 }
 
+/// Validates managed buffer pool dimensions `(buf_cap, buf_len)`.
+///
+/// # Errors
+///
+/// Returns [`ErrorKind::InvalidInput`] when either dimension is zero.
+#[inline]
+pub fn check_pool_cfg(buf_cap: u16, buf_len: u32) -> IoResult<()> {
+  if buf_cap == 0 || buf_len == 0 {
+    return Err(IoError::invalid_input(TXT_POOL_CFG));
+  }
+  Ok(())
+}
+
 impl ManagedBufPool {
+  /// Builds one [`ManagedBufPool`] and registers its reclaim hook via `register`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`ErrorKind::InvalidInput`] when `buf_cap` or `buf_len` is zero,
+  /// or when no size class can hold `buf_len`.
+  pub fn build_and_register(
+    buf_cap: u16,
+    buf_len: u32,
+    register: impl FnOnce(Weak<dyn ReclaimHook>),
+  ) -> IoResult<Self> {
+    let pool = BufPool::new();
+    let hook = pool.reclaim_weak();
+    let managed =
+      Self::try_new(pool, buf_cap, buf_len).map_err(|_| IoError::invalid_input(TXT_POOL_CFG))?;
+    register(hook);
+    Ok(managed)
+  }
+
   /// Validated constructor for one managed pool.
   ///
   /// # Errors

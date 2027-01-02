@@ -1,15 +1,5 @@
 use super::*;
-
-/// Returns `true` if `waker` is a no-op waker.
-///
-/// `core::task::Waker::noop()` promotes a `const` `RawWakerVTable` per CGU/crate,
-/// so `will_wake(Waker::noop())` returns `false` across crate boundaries;
-/// checking `waker.data().is_null()` identifies `Waker::noop()` reliably
-/// (all real executor and test wakers carry a non-null pointer).
-#[inline]
-fn is_noop_waker(waker: &Waker) -> bool {
-  waker.will_wake(Waker::noop()) || waker.data().is_null()
-}
+use crate::is_noop_waker;
 
 /// Future returned by [`yield_now`].
 ///

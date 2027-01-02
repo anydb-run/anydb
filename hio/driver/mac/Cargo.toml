@@ -41,7 +41,7 @@ watch = ["hio_posix/fs", "dep:hio_fsblock", "dep:hio_slab"]
 shm = ["hio_posix/shm"]
 proc = ["hio_posix/proc"]
 tty = ["hio_posix/tty"]
-signal = ["hio_posix/signal", "dep:parking_lot", "dep:hio_slab"]
+signal = ["hio_posix/signal", "dep:hio_slab"]
 
 [dependencies.hio_trait]
 path = "../../core/trait"
@@ -71,10 +71,6 @@ path = "../../core/buf"
 [target."cfg(target_os = \"macos\")".dependencies.ihash]
 path = "../../../alg/hash/ihash"
 version = "0.3.1"
-optional = true
-
-[target."cfg(target_os = \"macos\")".dependencies.parking_lot]
-version = "0.12.5"
 optional = true
 
 [target."cfg(target_os = \"macos\")".dependencies.hio_fsblock]

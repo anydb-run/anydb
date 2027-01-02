@@ -31,6 +31,7 @@ mod pad;
 #[cfg(feature = "std")]
 pub mod park;
 mod park_shared;
+mod permit_quota;
 mod raw;
 mod retire_slot;
 mod seg_mpmc;
@@ -50,10 +51,13 @@ mod shm_slab;
 #[cfg(feature = "shm")]
 mod shm_util;
 mod sleep_gate;
+mod spin_mutex;
 #[cfg(feature = "spin-stats")]
 pub mod spin_stat;
 mod spsc_ring;
 mod turn_ring;
+#[cfg(feature = "std")]
+mod worker_channel;
 
 /// Stable FNV-1a fingerprint of a list of `u32` layout words.
 ///
@@ -127,6 +131,7 @@ pub use pad::CachePad;
 #[cfg(feature = "std")]
 pub use park_shared::OsSharedPark;
 pub use park_shared::{ShmParkCtx, ShmParkTable};
+pub use permit_quota::{PermitQuota, PermitWaiter};
 pub use raw::{MultiConsumer, MultiProducer, RawQueue, RawSelectQueue};
 pub use retire_slot::RetireSlot;
 pub use seg_mpmc::MpmcSeg;
@@ -143,7 +148,10 @@ pub use shm_slab::{
   SHM_GEN_MAX, ShmHandle, ShmPagedSlab, ShmPlain, ShmSlabHdr, TAG_LIVE, TAG_RETIRED,
 };
 pub use sleep_gate::{STATE_ARMED, STATE_IDLE, STATE_PENDING, STATE_SIGNALED, SleepGate};
+pub use spin_mutex::{SpinMutex, SpinMutexGuard};
 pub use spsc_ring::{LazySpscRing, SpscRing};
+#[cfg(feature = "std")]
+pub use worker_channel::SpscWorkerChannel;
 
 #[cfg(all(feature = "test-support", feature = "std", feature = "shm"))]
 #[doc(hidden)]
@@ -234,9 +242,3 @@ mod deadline {
 
 #[cfg(feature = "std")]
 pub use deadline::deadline_after;
-
-#[cfg(all(feature = "test-support", feature = "std", target_os = "windows"))]
-#[doc(hidden)]
-pub mod __test_wait_time {
-  pub use crate::park_shared::wait_time::{INFINITE_MS, MAX_WAIT, deadline_of, remaining_ms};
-}

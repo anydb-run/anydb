@@ -24,10 +24,7 @@ use std::{
 };
 
 use hio_posix::err::retry_eintr;
-use hio_slab::{
-  GenSlab, ReadyKey,
-  wait::{WaitId, WaitSet},
-};
+use hio_slab::{BroadcastWatchTable, GenPoll, ReadyKey, wait::WaitId};
 use hio_trait::{
   ErrorKind, IoError, IoResult, MountEvent, MountEventKind, MountWatchDriver, PathOwned,
   TXT_FOREIGN_MOUNT, diff_mount_snapshot, foreign_handle, sort_mount_li,
@@ -104,81 +101,47 @@ fn snapshot_mount_li() -> IoResult<Vec<MountEvent>> {
   Ok(out_li)
 }
 
-struct MountSlot {
-  event_gen: u64,
-  err: Option<c_int>,
-  /// Parked waits, each named by a stable wait token.
-  ///
-  /// One shared watch handle may be awaited by several tasks at once; every
-  /// wait owns its own registration, so a cancellation removes exactly its
-  /// token and never the registration of a concurrent wait.
-  wait: WaitSet,
-}
-
 /// Shared `EVFILT_FS` registration state inside [`DriverInner`].
-///
-/// Slots are dense and keyed by a generation-guarded [`GenSlab`] handle, so an
-/// event that marks every active watch walks one vector and never touches a
-/// hash table. The public handle id is the packed key, which resolves back to
-/// its slot in O(1) and makes a late close of a released watch a no-op.
 pub(crate) struct MountState {
-  /// Live slots, keyed by the packed index and generation.
-  slot_li: GenSlab<MountSlot>,
+  table: BroadcastWatchTable,
   filter_armed: bool,
 }
 
 impl MountState {
   pub(crate) fn new() -> Self {
     Self {
-      slot_li: GenSlab::new(),
+      table: BroadcastWatchTable::new(),
       filter_armed: false,
     }
   }
 
   /// Allocates one live slot and returns its generation-guarded key.
   fn alloc_slot(&mut self) -> ReadyKey {
-    self.slot_li.insert(MountSlot {
-      event_gen: 0,
-      err: None,
-      wait: WaitSet::new(),
-    })
-  }
-
-  fn slot_mut(&mut self, key: ReadyKey) -> Option<&mut MountSlot> {
-    self.slot_li.get_mut(key)
+    self.table.alloc(false, 0)
   }
 
   /// Returns the current event generation of the slot named by `key`.
   fn event_gen(&self, key: ReadyKey) -> Option<u64> {
-    self.slot_li.get(key).map(|slot| slot.event_gen)
+    self.table.stamp(key)
   }
 
-  fn remove(&mut self, key: ReadyKey) -> Option<MountSlot> {
-    self.slot_li.remove(key)
+  fn remove(&mut self, key: ReadyKey, out_waker_li: &mut Vec<Waker>) {
+    let _ = self.table.remove(key, out_waker_li);
   }
 
   pub(crate) fn is_empty(&self) -> bool {
-    self.slot_li.is_empty()
-  }
-
-  fn mark_all(&mut self, err_code: Option<c_int>, out_waker_li: &mut Vec<Waker>) {
-    for (_, slot) in self.slot_li.iter_mut() {
-      if let Some(code) = err_code {
-        slot.err = Some(code);
-      } else {
-        slot.event_gen = slot.event_gen.wrapping_add(1);
-      }
-      slot.wait.drain(out_waker_li);
-    }
+    self.table.is_empty()
   }
 
   pub(crate) fn on_event(&mut self, ev: &kevent64_s, out_waker_li: &mut Vec<Waker>) {
     let err_code = ((ev.flags & EV_ERROR) != 0 && ev.data != 0).then_some(ev.data as c_int);
-    self.mark_all(err_code, out_waker_li);
+    self.table.broadcast_stamp_or_err(err_code, out_waker_li);
   }
 
   pub(crate) fn on_error(&mut self, ev: &kevent64_s, out_waker_li: &mut Vec<Waker>) {
-    self.mark_all(Some(ev.data as c_int), out_waker_li);
+    self
+      .table
+      .broadcast_stamp_or_err(Some(ev.data as c_int), out_waker_li);
   }
 }
 
@@ -210,11 +173,7 @@ impl MacMountWatch {
     let mut stale_li: Vec<Waker> = Vec::new();
     if let Ok(mut inner) = inner_rc.try_borrow_mut() {
       self.closed.set(true);
-      if let Some(mut slot) = inner.mount.remove(self.slot) {
-        // Every concurrent wait of this handle is released; the wakers leave
-        // the loop borrow before their destructors can run.
-        slot.wait.drain(&mut stale_li);
-      }
+      inner.mount.remove(self.slot, &mut stale_li);
       if inner.mount.is_empty() && inner.mount.filter_armed {
         inner.mount.filter_armed = false;
         kq_to_disarm = Some(inner.kq_fd);
@@ -258,9 +217,7 @@ pub(super) fn apply_close(
   slot: ReadyKey,
   out_waker_li: &mut Vec<Waker>,
 ) -> Option<RawFd> {
-  if let Some(mut released) = inner.mount.remove(slot) {
-    released.wait.drain(out_waker_li);
-  }
+  inner.mount.remove(slot, out_waker_li);
   let disarm = inner.mount.is_empty() && inner.mount.filter_armed;
   if disarm {
     inner.mount.filter_armed = false;
@@ -344,10 +301,8 @@ impl Drop for MountWaitGuard<'_> {
       return;
     }
     let mut stale_waker: Option<Waker> = None;
-    if let Ok(mut inner) = self.driver.inner().try_borrow_mut()
-      && let Some(slot) = inner.mount.slot_mut(self.slot)
-    {
-      stale_waker = slot.wait.remove(self.wait);
+    if let Ok(mut inner) = self.driver.inner().try_borrow_mut() {
+      stale_waker = inner.mount.table.cancel(self.slot, self.wait);
     }
     drop(stale_waker);
   }
@@ -371,22 +326,21 @@ async fn wait_change(driver: &MacDriver, watch: &MacMountWatch, observed_gen: u6
     }
     let (poll, stale_waker) = {
       let mut inner = driver.inner().borrow_mut();
-      let Some(slot) = inner.mount.slot_mut(watch.slot) else {
-        return Poll::Ready(Err(IoError::closed()));
-      };
-      if let Some(code) = slot.err.take() {
-        return Poll::Ready(Err(IoError::from(io::Error::from_raw_os_error(code))));
+      match inner
+        .mount
+        .table
+        .poll_gen_or_park(watch.slot, observed_gen, guard.wait, cx.waker())
+      {
+        None => return Poll::Ready(Err(IoError::closed())),
+        Some(GenPoll::Err(code)) => {
+          return Poll::Ready(Err(IoError::from(io::Error::from_raw_os_error(code))));
+        }
+        Some(GenPoll::Changed) => return Poll::Ready(Ok(())),
+        Some(GenPoll::Parked(id, stale)) => {
+          guard.wait = id;
+          (Poll::Pending, stale)
+        }
       }
-      if slot.event_gen != observed_gen {
-        // An event arrived since this scan started, so the caller diffs without a kernel wait.
-        return Poll::Ready(Ok(()));
-      }
-      // Refresh only this wait's registration; a changed waker leaves the old
-      // one for a drop after the driver borrow ends, and two concurrent waits
-      // never overwrite each other.
-      let (id, stale) = slot.wait.park(guard.wait, cx.waker());
-      guard.wait = id;
-      (Poll::Pending, stale)
     };
     drop(stale_waker);
     poll
@@ -421,8 +375,9 @@ impl MountWatchDriver for MacDriver {
         ext: [0, 0],
       };
       if let Err(err) = self.submit_change_sync(&[ev]) {
-        let removed = self.inner().borrow_mut().mount.remove(slot);
-        drop(removed);
+        let mut stale_li = Vec::new();
+        self.inner().borrow_mut().mount.remove(slot, &mut stale_li);
+        drop(stale_li);
         return Err(err);
       }
       self.inner().borrow_mut().mount.filter_armed = true;

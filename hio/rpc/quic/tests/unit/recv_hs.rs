@@ -5,9 +5,10 @@ use std::{
 
 use hio_quic::{
   conn::{Conn, PATH_CHALLENGE_TIMEOUT, PATH_REPLY_MAX, send::BURST},
-  frame::Frame,
+  frame::{Frame, FrameRef, decode_ref},
   packet::{self, PacketKind, SPACE_DATA, SPACE_HANDSHAKE, SPACE_INITIAL},
   recovery::SentPacket,
+  varint::Reader,
 };
 #[cfg(not(miri))]
 use hio_quic::{
@@ -154,54 +155,154 @@ fn peer_path_challenges_are_capped_by_the_transmit_burst() {
 }
 
 #[test]
-fn new_path_challenges_share_the_capped_reply_queue() {
+fn new_path_challenges_throttle_foreign_addrs_and_enforce_anti_amplification() {
   let now = Instant::now();
   let mut conn = established();
+  conn.anti.validated = true;
   install_data_key_set(&mut conn);
-  for index in 0..PATH_REPLY_MAX * 4 {
-    let from = SocketAddr::from(([127, 0, 0, 2], 4000 + index as u16));
+  let cand = SocketAddr::from(([127, 0, 0, 2], 4000));
+  let other = SocketAddr::from(([127, 0, 0, 3], 4001));
+
+  // Feed one 50-byte 1-RTT packet from unvalidated candidate `cand`.
+  let mut pkt = Vec::new();
+  let mut payload = Vec::new();
+  Frame::PathChallenge([1_u8; 8]).encode(&mut payload);
+  let pn = 1_u64;
+  let key_set = conn.key_li[SPACE_DATA].as_ref().expect("1-RTT keys");
+  let cfg = packet::EncodeCfg {
+    kind: PacketKind::Short,
+    dcid: &conn.local_cid,
+    scid: &[],
+    token: &[],
+    pn,
+    pn_len: 1,
+    pad_to: 50,
+  };
+  packet::encode(key_set, &cfg, &payload, &mut pkt).expect("encode 50B 1-RTT packet");
+  assert_eq!(pkt.len(), 50);
+
+  conn
+    .on_datagram(now, &pkt, cand)
+    .expect("candidate 1-RTT packet");
+  // Interleaved challenge from another unvalidated address must be throttled
+  // while `cand` is pending.
+  conn
+    .handle_frame(
+      now,
+      SPACE_DATA,
+      Frame::PathChallenge([2_u8; 8]),
+      other,
+      false,
+    )
+    .expect("throttled other challenge");
+  assert_eq!(conn.path.challenge.as_ref().map(|(a, ..)| *a), Some(cand));
+
+  // Transmit: bytes sent to `cand` must not exceed 3 * 50 = 150 (0 bytes sent).
+  let mut out = Vec::new();
+  let mut pool = Vec::new();
+  let _ = conn
+    .poll_transmit(now, &mut out, &mut pool)
+    .expect("transmit");
+  let sent_to_cand: usize = out
+    .iter()
+    .filter(|(a, _)| *a == cand)
+    .map(|(_, d)| d.len())
+    .sum();
+  assert!(
+    sent_to_cand <= 3 * pkt.len(),
+    "amplification exceeded 3x limit: sent {sent_to_cand} for {} recv",
+    pkt.len()
+  );
+  assert_eq!(sent_to_cand, 0);
+
+  // Once `cand` provides enough bytes (3 * recv >= 1200), a padded probe can emit.
+  conn.path.record_recv(cand, 400, now);
+  out.clear();
+  let _ = conn
+    .poll_transmit(now, &mut out, &mut pool)
+    .expect("transmit after budget");
+  let sent_to_cand_after: usize = out
+    .iter()
+    .filter(|(a, _)| *a == cand)
+    .map(|(_, d)| d.len())
+    .sum();
+  assert_eq!(sent_to_cand_after, packet::MIN_INITIAL_DATAGRAM);
+}
+
+#[test]
+fn path_reply_flood_never_starves_stream_and_ack_in_same_burst() {
+  let now = Instant::now();
+  let mut conn = established();
+  conn.anti.validated = true;
+  conn.peer_max_stream_bidi = 4;
+  conn.peer_param.initial_max_stream_data_bidi_remote = 1 << 20;
+  conn.send_max_data = 1 << 20;
+  install_data_key_set(&mut conn);
+
+  // Flood more than PATH_REPLY_MAX path challenges from the primary peer address.
+  for token in 0_u64..(PATH_REPLY_MAX as u64 * 2) {
     conn
       .handle_frame(
         now,
         SPACE_DATA,
-        Frame::PathChallenge([index as u8; 8]),
-        from,
+        Frame::PathChallenge(token.to_be_bytes()),
+        addr(),
         false,
       )
       .expect("path challenge");
   }
-  assert_eq!(conn.path_reply.len(), PATH_REPLY_MAX);
-
-  // The pending validation must name the address of a challenge that was
-  // actually queued, never an address whose frame the cap rejected.
-  let (pending, token, _) = conn.path.challenge.expect("a local challenge is pending");
-  assert!(
-    conn
-      .path_reply
-      .iter()
-      .any(|(target, frame)| *target == pending
-        && matches!(frame, Frame::PathChallenge(queued) if *queued == token)),
-    "the pending challenge must match a queued frame"
-  );
-  let response_cnt = conn
-    .path_reply
-    .iter()
-    .filter(|(_, frame)| matches!(frame, Frame::PathResponse(_)))
-    .count();
-  assert_eq!(response_cnt, PATH_REPLY_MAX / 2);
-  assert_eq!(conn.path_reply.len() - response_cnt, PATH_REPLY_MAX / 2);
+  // Queue a STREAM write and an immediate ACK at the same time.
+  let sid = conn.open_bidi().expect("open bidi");
+  conn
+    .write_stream(sid, b"must-not-starve")
+    .expect("write stream");
+  conn.ack_pending[SPACE_DATA] = true;
+  conn.ack_deadline = Some(now);
 
   let mut out = Vec::new();
   let mut pool = Vec::new();
-  conn
+  let _ = conn
     .poll_transmit(now, &mut out, &mut pool)
     .expect("transmit");
-  assert_eq!(out.len(), BURST);
-  assert_eq!(conn.path_reply.len(), PATH_REPLY_MAX - BURST);
+
+  let mut path_pkts = 0_usize;
+  let mut data_pkts = 0_usize;
+  for (_, mut dg) in out {
+    let mut scratch = dg.clone();
+    let meta = packet::parse(&scratch, 0, 0).expect("short header");
+    let key_set = conn.key_li[SPACE_DATA].as_ref().expect("key set");
+    let pn = packet::unprotect(key_set.remote_hp.as_ref(), &mut scratch, &meta, None).expect("hp");
+    let hlen = packet::payload_off(&meta, &scratch);
+    let plain = packet::decrypt(key_set.remote_pkt.as_ref(), &mut scratch, hlen, pn).expect("dec");
+    let mut rd = Reader::new(plain);
+    let mut saw_path = false;
+    let mut saw_stream_or_ack = false;
+    while !rd.is_empty() {
+      match decode_ref(&mut rd).expect("frame") {
+        FrameRef::Owned(Frame::PathResponse(_) | Frame::PathChallenge(_)) => {
+          saw_path = true;
+        }
+        FrameRef::Stream { .. } | FrameRef::Owned(Frame::Ack { .. }) => {
+          saw_stream_or_ack = true;
+        }
+        _ => {}
+      }
+    }
+    if saw_path {
+      path_pkts += 1;
+    }
+    if saw_stream_or_ack {
+      data_pkts += 1;
+    }
+    dg.clear();
+  }
   assert!(
-    out
-      .iter()
-      .all(|(_, datagram)| datagram.len() == packet::MIN_INITIAL_DATAGRAM)
+    path_pkts <= BURST / 2,
+    "path replies exceeded quota: {path_pkts}"
+  );
+  assert!(
+    data_pkts >= 1,
+    "STREAM/ACK frames were starved by path_reply flood"
   );
 }
 

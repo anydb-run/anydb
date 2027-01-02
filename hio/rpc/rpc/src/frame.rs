@@ -4,6 +4,7 @@
 //! relative remaining timeout budget (`timeout_ms`) and adds an optional
 //! idempotency key (`idem_key`) for safe retry deduplication.
 
+use core::mem;
 #[cfg(any(feature = "quic-plain", feature = "quic-mtls"))]
 use std::io::ErrorKind;
 
@@ -337,17 +338,19 @@ pub async fn write_frame<D: UdpDriver + 'static>(
 
 /// Reads only the RPC frame header into stack buffers (`0` heap allocations), validating
 /// version, kind, flags, and `payload_len <= max_payload_bytes`.
-pub async fn read_rpc_frame_head<S: RpcStream>(
-  stream: &mut S,
-  max_payload_bytes: usize,
-) -> RpcResult<Option<RpcFrameHead>> {
-  let mut head = [0_u8; FIXED_HEAD_LEN];
-  let n = stream.recv_chunk_into(&mut head[..1]).await?;
-  if n == 0 {
-    return Ok(None);
-  }
-  stream.recv_exact_into(&mut head[1..]).await?;
+struct ParsedFixedHead {
+  kind: MsgKind,
+  flags: u8,
+  err_code: u16,
+  service_id: u32,
+  method_id: u32,
+  payload_len: usize,
+}
 
+fn parse_fixed_head(
+  head: &[u8; FIXED_HEAD_LEN],
+  max_payload_bytes: usize,
+) -> RpcResult<ParsedFixedHead> {
   if head[0] != FRAME_VER {
     return Err(RpcErr::Codec(
       format!("unsupported rpc frame version {}", head[0]).into(),
@@ -369,68 +372,267 @@ pub async fn read_rpc_frame_head<S: RpcStream>(
   if payload_len > cap {
     return Err(RpcErr::Codec(Box::from("rpc payload exceeds limit")));
   }
+  Ok(ParsedFixedHead {
+    kind,
+    flags,
+    err_code,
+    service_id,
+    method_id,
+    payload_len,
+  })
+}
 
-  let opt_cnt = usize::from(flags & FLAG_TIMEOUT != 0)
-    + usize::from(flags & FLAG_HLC != 0)
-    + usize::from(flags & FLAG_IDEM != 0);
+const fn opt_head_len(flags: u8) -> usize {
+  let cnt = (flags & FLAG_TIMEOUT != 0) as usize
+    + (flags & FLAG_HLC != 0) as usize
+    + (flags & FLAG_IDEM != 0) as usize;
+  cnt * 8
+}
+
+fn parse_opt_head(flags: u8, extra: &[u8]) -> (Option<u64>, Option<u64>, Option<u64>) {
+  let mut pos = 0_usize;
   let mut timeout_ms = None;
   let mut hlc_ms = None;
   let mut idem_key = None;
-  if opt_cnt > 0 {
-    let mut extra = [0_u8; 24];
-    let total = opt_cnt * 8;
-    stream.recv_exact_into(&mut extra[..total]).await?;
-    let mut pos = 0_usize;
-    if flags & FLAG_TIMEOUT != 0 {
-      timeout_ms = Some(u64::from_le_bytes([
-        extra[pos],
-        extra[pos + 1],
-        extra[pos + 2],
-        extra[pos + 3],
-        extra[pos + 4],
-        extra[pos + 5],
-        extra[pos + 6],
-        extra[pos + 7],
-      ]));
-      pos += 8;
+  if flags & FLAG_TIMEOUT != 0 {
+    timeout_ms = Some(u64::from_le_bytes([
+      extra[pos],
+      extra[pos + 1],
+      extra[pos + 2],
+      extra[pos + 3],
+      extra[pos + 4],
+      extra[pos + 5],
+      extra[pos + 6],
+      extra[pos + 7],
+    ]));
+    pos += 8;
+  }
+  if flags & FLAG_HLC != 0 {
+    hlc_ms = Some(u64::from_le_bytes([
+      extra[pos],
+      extra[pos + 1],
+      extra[pos + 2],
+      extra[pos + 3],
+      extra[pos + 4],
+      extra[pos + 5],
+      extra[pos + 6],
+      extra[pos + 7],
+    ]));
+    pos += 8;
+  }
+  if flags & FLAG_IDEM != 0 {
+    idem_key = Some(u64::from_le_bytes([
+      extra[pos],
+      extra[pos + 1],
+      extra[pos + 2],
+      extra[pos + 3],
+      extra[pos + 4],
+      extra[pos + 5],
+      extra[pos + 6],
+      extra[pos + 7],
+    ]));
+  }
+  (timeout_ms, hlc_ms, idem_key)
+}
+
+impl ParsedFixedHead {
+  fn into_head(self, opt: &[u8]) -> RpcFrameHead {
+    let (timeout_ms, hlc_ms, idem_key) = parse_opt_head(self.flags, opt);
+    RpcFrameHead {
+      kind: self.kind,
+      service_id: self.service_id,
+      method_id: self.method_id,
+      err_code: self.err_code,
+      timeout_ms,
+      hlc_ms,
+      idem_key,
+      payload_len: self.payload_len,
     }
-    if flags & FLAG_HLC != 0 {
-      hlc_ms = Some(u64::from_le_bytes([
-        extra[pos],
-        extra[pos + 1],
-        extra[pos + 2],
-        extra[pos + 3],
-        extra[pos + 4],
-        extra[pos + 5],
-        extra[pos + 6],
-        extra[pos + 7],
-      ]));
-      pos += 8;
-    }
-    if flags & FLAG_IDEM != 0 {
-      idem_key = Some(u64::from_le_bytes([
-        extra[pos],
-        extra[pos + 1],
-        extra[pos + 2],
-        extra[pos + 3],
-        extra[pos + 4],
-        extra[pos + 5],
-        extra[pos + 6],
-        extra[pos + 7],
-      ]));
+  }
+}
+
+pub async fn read_rpc_frame_head<S: RpcStream>(
+  stream: &mut S,
+  max_payload_bytes: usize,
+) -> RpcResult<Option<RpcFrameHead>> {
+  let mut head = [0_u8; FIXED_HEAD_LEN];
+  let n = stream.recv_chunk_into(&mut head[..1]).await?;
+  if n == 0 {
+    return Ok(None);
+  }
+  stream.recv_exact_into(&mut head[1..]).await?;
+
+  let fixed = parse_fixed_head(&head, max_payload_bytes)?;
+  let opt_total = opt_head_len(fixed.flags);
+  let mut extra = [0_u8; 24];
+  if opt_total > 0 {
+    stream.recv_exact_into(&mut extra[..opt_total]).await?;
+  }
+  Ok(Some(fixed.into_head(&extra[..opt_total])))
+}
+
+enum FrameReadState {
+  FixedHead {
+    buf: [u8; FIXED_HEAD_LEN],
+    filled: usize,
+  },
+  OptHead {
+    fixed: ParsedFixedHead,
+    buf: [u8; 24],
+    total: usize,
+    filled: usize,
+  },
+  Payload {
+    head: RpcFrameHead,
+    buf: Vec<u8>,
+    filled: usize,
+  },
+}
+
+/// Cancel-safe incremental RPC frame reader for `select!` loops.
+///
+/// Every `.await` performs a single `recv_chunk_into` into internal buffers, so
+/// dropping an in-flight read future never discards partial header or payload
+/// bytes already pulled from the stream.
+pub struct IncrementalFrameReader {
+  state: FrameReadState,
+}
+
+impl Default for IncrementalFrameReader {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl IncrementalFrameReader {
+  /// Creates an empty incremental frame reader positioned at a frame boundary.
+  #[must_use]
+  #[inline]
+  pub fn new() -> Self {
+    Self {
+      state: FrameReadState::FixedHead {
+        buf: [0_u8; FIXED_HEAD_LEN],
+        filled: 0,
+      },
     }
   }
 
-  Ok(Some(RpcFrameHead {
-    kind,
-    service_id,
-    method_id,
-    err_code,
-    timeout_ms,
-    hlc_ms,
-    idem_key,
-    payload_len,
-  }))
+  /// Reads the next RPC frame, returning `Ok(None)` on clean EOF at a frame boundary.
+  pub async fn next_frame<S: RpcStream>(&mut self, stream: &mut S) -> RpcResult<Option<RpcFrame>> {
+    self.next_frame_limited(stream, MAX_PAYLOAD_LEN).await
+  }
+
+  /// Reads the next RPC frame while enforcing `max_payload_bytes`, cancel-safely.
+  pub async fn next_frame_limited<S: RpcStream>(
+    &mut self,
+    stream: &mut S,
+    max_payload_bytes: usize,
+  ) -> RpcResult<Option<RpcFrame>> {
+    let cap = max_payload_bytes.min(MAX_PAYLOAD_LEN);
+    loop {
+      match &mut self.state {
+        FrameReadState::FixedHead { buf, filled } => {
+          let n = stream.recv_chunk_into(&mut buf[*filled..]).await?;
+          if n == 0 {
+            return if *filled == 0 {
+              Ok(None)
+            } else {
+              Err(RpcErr::Closed)
+            };
+          }
+          *filled += n;
+          if *filled < FIXED_HEAD_LEN {
+            continue;
+          }
+          let fixed = parse_fixed_head(buf, cap)?;
+          let opt_total = opt_head_len(fixed.flags);
+          if opt_total > 0 {
+            self.state = FrameReadState::OptHead {
+              fixed,
+              buf: [0_u8; 24],
+              total: opt_total,
+              filled: 0,
+            };
+          } else {
+            let head = fixed.into_head(&[]);
+            if head.payload_len > 0 {
+              let payload_len = head.payload_len;
+              self.state = FrameReadState::Payload {
+                head,
+                buf: vec![0_u8; payload_len],
+                filled: 0,
+              };
+            } else {
+              self.state = FrameReadState::FixedHead {
+                buf: [0_u8; FIXED_HEAD_LEN],
+                filled: 0,
+              };
+              return Ok(Some(head.into_frame(Vec::new())));
+            }
+          }
+        }
+        FrameReadState::OptHead {
+          fixed,
+          buf,
+          total,
+          filled,
+        } => {
+          let n = stream.recv_chunk_into(&mut buf[*filled..*total]).await?;
+          if n == 0 {
+            return Err(RpcErr::Closed);
+          }
+          *filled += n;
+          if *filled < *total {
+            continue;
+          }
+          if fixed.payload_len > cap {
+            return Err(RpcErr::Codec(Box::from("rpc payload exceeds limit")));
+          }
+          let head = ParsedFixedHead {
+            kind: fixed.kind,
+            flags: fixed.flags,
+            err_code: fixed.err_code,
+            service_id: fixed.service_id,
+            method_id: fixed.method_id,
+            payload_len: fixed.payload_len,
+          }
+          .into_head(&buf[..*total]);
+          if head.payload_len > 0 {
+            let payload_len = head.payload_len;
+            self.state = FrameReadState::Payload {
+              head,
+              buf: vec![0_u8; payload_len],
+              filled: 0,
+            };
+          } else {
+            self.state = FrameReadState::FixedHead {
+              buf: [0_u8; FIXED_HEAD_LEN],
+              filled: 0,
+            };
+            return Ok(Some(head.into_frame(Vec::new())));
+          }
+        }
+        FrameReadState::Payload { head, buf, filled } => {
+          let n = stream.recv_chunk_into(&mut buf[*filled..]).await?;
+          if n == 0 {
+            return Err(RpcErr::Closed);
+          }
+          *filled += n;
+          if *filled < buf.len() {
+            continue;
+          }
+          let head = *head;
+          let payload = mem::take(buf);
+          self.state = FrameReadState::FixedHead {
+            buf: [0_u8; FIXED_HEAD_LEN],
+            filled: 0,
+          };
+          return Ok(Some(head.into_frame(payload)));
+        }
+      }
+    }
+  }
 }
 
 /// Reads the next RPC frame from any [`RpcStream`], rejecting payloads larger than `max_payload_bytes`.

@@ -11,7 +11,7 @@ use hio_quic::{
   crypto::{Side, initial_key_set},
   endpoint::flush::recycle_buf,
   error::{Error, code},
-  frame::{self, Frame},
+  frame::{self, Frame, FrameRef},
   packet::{self, SPACE_DATA, SPACE_HANDSHAKE, SPACE_INITIAL},
   stream::Stream,
   varint::Reader,
@@ -40,7 +40,7 @@ fn application_space_crypto_is_packed_after_the_handshake() {
   let mut decoded = Reader::new(&conn.frame_scratch);
   assert!(matches!(
     frame::decode_ref(&mut decoded).expect("decode"),
-    frame::FrameRef::Crypto { offset: 0, data } if data == b"ticket"
+    FrameRef::Crypto { offset: 0, data } if data == b"ticket"
   ));
 }
 
@@ -112,13 +112,13 @@ fn scratch_frames(conn: &Conn) -> Vec<Frame> {
 }
 
 /// Materializes a borrowed frame so tests can compare it with [`Frame`].
-fn owned(frame: frame::FrameRef<'_>) -> Frame {
+fn owned(frame: FrameRef<'_>) -> Frame {
   match frame {
-    frame::FrameRef::Crypto { offset, data } => Frame::Crypto {
+    FrameRef::Crypto { offset, data } => Frame::Crypto {
       offset,
       data: data.to_vec(),
     },
-    frame::FrameRef::Stream {
+    FrameRef::Stream {
       id,
       offset,
       fin,
@@ -129,7 +129,7 @@ fn owned(frame: frame::FrameRef<'_>) -> Frame {
       fin,
       data: data.to_vec(),
     },
-    frame::FrameRef::Owned(frame) => frame,
+    FrameRef::Owned(frame) => frame,
   }
 }
 
@@ -461,6 +461,9 @@ fn emit_path_to_candidate_address_does_not_pollute_main_recovery() {
   let now = Instant::now();
   let mut conn = data_conn(now);
   let alt: SocketAddr = "127.0.0.2:4433".parse().expect("alternate address");
+  conn
+    .path
+    .record_recv(alt, packet::MIN_INITIAL_DATAGRAM as u64, now);
   conn
     .path_reply
     .push_back((alt, Frame::PathChallenge([1_u8; 8])));

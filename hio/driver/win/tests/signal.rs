@@ -19,9 +19,9 @@ use std::{
   time::Duration,
 };
 
+use hio_queue::{SpinMutex as Mutex, SpinMutexGuard as MutexGuard};
 use hio_trait::{DriverCfg, IoDriver, IoError, SignalDriver, SignalKind, SignalSet};
 use hio_win::{WinDriver, simulate_ctrl_event};
-use parking_lot::{Mutex, MutexGuard};
 use windows_sys::Win32::System::Console::{
   CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
 };

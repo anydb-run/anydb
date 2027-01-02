@@ -11,7 +11,7 @@ use std::{cell::RefCell, os::fd::OwnedFd, rc::Rc};
 
 use hio_fsblock::{FsBlockHost, FsPool, op};
 use hio_linux_sys::block::{block_size_byte_fd, discard_range_fd, logical_sector_byte_fd};
-use hio_trait::{ErrorKind, IoError, IoResult};
+use hio_trait::IoResult;
 
 use crate::epoll::{DriverInner, EpollDriver};
 
@@ -59,9 +59,7 @@ impl EpollDriver {
   /// ioctl never runs on the event-loop thread; a regular file reports its
   /// `st_size`.
   pub async fn block_size_byte(&self, file: &EpollFile) -> IoResult<u64> {
-    let fd_rc = op::file_target(self, file.inner_block())?;
-    let pool = EpollDriver::fs_pool(self)?;
-    op::run_fd_blocking(pool, fd_rc, block_size_byte_fd).await
+    op::block_size_byte(self, file.inner_block(), block_size_byte_fd).await
   }
 
   /// Queries the logical sector size of `file` in bytes.
@@ -69,9 +67,7 @@ impl EpollDriver {
   /// A block device is queried with `BLKSSZGET` on the disk worker; a regular
   /// file reports the base page size.
   pub async fn logical_sector_byte(&self, file: &EpollFile) -> IoResult<u32> {
-    let fd_rc = op::file_target(self, file.inner_block())?;
-    let pool = EpollDriver::fs_pool(self)?;
-    op::run_fd_blocking(pool, fd_rc, logical_sector_byte_fd).await
+    op::logical_sector_byte(self, file.inner_block(), logical_sector_byte_fd).await
   }
 
   /// Discards `[offset, offset + len)` of `file`.
@@ -79,45 +75,12 @@ impl EpollDriver {
   /// `BLKDISCARD` on a block device and `fallocate` hole punching on a regular
   /// file both run on the disk worker, so neither syscall parks the loop.
   pub async fn discard_range(&self, file: &EpollFile, offset: u64, len: u64) -> IoResult<()> {
-    if len == 0 {
-      return Ok(());
-    }
-    if offset.checked_add(len).is_none() {
-      return Err(IoError::new(ErrorKind::InvalidInput));
-    }
-    let fd_rc = op::file_target(self, file.inner_block())?;
-    let pool = EpollDriver::fs_pool(self)?;
-    op::run_fd_blocking_unit(pool, fd_rc, move |fd| discard_range_fd(fd, offset, len)).await
+    op::discard_range(self, file.inner_block(), offset, len, discard_range_fd).await
   }
 }
 
 hio_fsblock::fs_driver_impl!(
   EpollDriver,
   EpollFile,
-  {
-    fn file_block_size_byte<'a>(
-      &'a self,
-      file: &'a Self::File,
-    ) -> impl Future<Output = IoResult<u64>> + use<'a> {
-      EpollDriver::block_size_byte(self, file)
-    }
-  },
-  {
-    fn file_logical_sector_byte<'a>(
-      &'a self,
-      file: &'a Self::File,
-    ) -> impl Future<Output = IoResult<u32>> + use<'a> {
-      EpollDriver::logical_sector_byte(self, file)
-    }
-  },
-  {
-    fn file_discard_range<'a>(
-      &'a self,
-      file: &'a Self::File,
-      offset: u64,
-      len: u64,
-    ) -> impl Future<Output = IoResult<()>> + use<'a> {
-      EpollDriver::discard_range(self, file, offset, len)
-    }
-  }
+  block = (block_size_byte_fd, logical_sector_byte_fd, discard_range_fd)
 );

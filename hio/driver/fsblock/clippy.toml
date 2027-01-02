@@ -9,6 +9,12 @@ disallowed-types = [
   "alloc::sync::Weak",
   "std::sync::Mutex",
   "std::sync::RwLock",
+  "parking_lot::Mutex",
+  "parking_lot::RwLock",
+  "parking_lot::Condvar",
+  "parking_lot::ReentrantMutex",
+  "parking_lot::RawMutex",
+  "parking_lot::RawRwLock",
 
   { path = "std::collections::HashMap", reason = "use ihash::HashMap instead" },
   { path = "std::collections::HashSet", reason = "use ihash::HashSet instead" },

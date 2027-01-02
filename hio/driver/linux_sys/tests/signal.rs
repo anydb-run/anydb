@@ -18,9 +18,9 @@ use hio_linux_sys::{
   eventfd::new_event_fd,
   signal::{LinuxSignal, LinuxSignalState},
 };
+use hio_queue::SpinMutex as Mutex;
 use hio_trait::{SignalKind, SignalSet};
 use libc::c_int;
-use parking_lot::Mutex;
 
 /// Serializes tests that raise process-wide signals.
 static TEST_LOCK: Mutex<()> = Mutex::new(());

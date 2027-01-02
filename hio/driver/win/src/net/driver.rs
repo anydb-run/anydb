@@ -9,10 +9,8 @@ use std::{
   rc::Rc,
 };
 
-use hio_buf::BufPool;
 use hio_trait::{
   Domain, IoError, IoResult, NetDriver, NetStdDriver, SockCfg, SockType, TXT_FOREIGN_SOCK,
-  TXT_POOL_CFG,
 };
 use windows_sys::Win32::{
   Foundation::HANDLE,
@@ -133,14 +131,7 @@ impl NetDriver for WinDriver {
   }
 
   fn buf_pool_new(&self, buf_cap: u16, buf_len: u32) -> IoResult<WinBufPool> {
-    let pool = BufPool::new();
-    // The hook points at the pool's shared state, which the managed pool keeps
-    // alive, so the driver needs no second `Rc<BufPool>` handle for the `Weak`.
-    let hook = pool.reclaim_weak();
-    let managed = WinBufPool::try_new(pool, buf_cap, buf_len)
-      .map_err(|_| IoError::invalid_input(TXT_POOL_CFG))?;
-    self.register_reclaim(hook);
-    Ok(managed)
+    WinBufPool::build_and_register(buf_cap, buf_len, |hook| self.register_reclaim(hook))
   }
 
   #[inline]

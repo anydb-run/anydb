@@ -17,7 +17,7 @@ fn trim_retired_releases_boxes_and_recycles_nodes() {
   assert_eq!(slot.trim_retired(), 0);
   assert!(!slot.load().is_null());
 
-  // Replacements after a trim reuse the recycled node shells.
+  // Replacements after a trim retire cleanly without reusing stale shells.
   for round in 9..=12_u64 {
     let fresh = slot.replace(Box::new(round));
     assert!(!fresh.is_null());
@@ -47,4 +47,58 @@ fn swap_out_retires_the_current_box_for_trim() {
   assert_eq!(slot.retired_len(), 1);
   assert_eq!(slot.trim_retired(), 1);
   assert_eq!(slot.retired_len(), 0);
+}
+
+#[test]
+fn concurrent_replace_and_trim_retired_never_underflow_or_corrupt() {
+  use core::sync::atomic::{AtomicUsize, Ordering};
+  use std::thread;
+
+  let slot = RetireSlot::new(Box::new(0_usize));
+  let replacer_cnt = if cfg!(miri) { 2_usize } else { 4_usize };
+  let trimmer_cnt = if cfg!(miri) { 1_usize } else { 2_usize };
+  let rounds = if cfg!(miri) { 32_usize } else { 10_000_usize };
+  let total_replaces = replacer_cnt * rounds;
+
+  let active_replacers = AtomicUsize::new(replacer_cnt);
+  let trimmed = AtomicUsize::new(0);
+
+  thread::scope(|scope| {
+    for tid in 0..replacer_cnt {
+      scope.spawn(|| {
+        for idx in 0..rounds {
+          let ptr = slot.replace(Box::new(tid * rounds + idx + 1));
+          assert!(!ptr.is_null());
+          let obs = slot.retired_len();
+          assert!(
+            obs <= total_replaces,
+            "retired_len underflowed or exceeded total replaces: {obs} > {total_replaces}"
+          );
+        }
+        active_replacers.fetch_sub(1, Ordering::AcqRel);
+      });
+    }
+    for _ in 0..trimmer_cnt {
+      scope.spawn(|| {
+        while active_replacers.load(Ordering::Acquire) > 0 {
+          let freed = slot.trim_retired();
+          trimmed.fetch_add(freed, Ordering::AcqRel);
+          let obs = slot.retired_len();
+          assert!(
+            obs <= total_replaces,
+            "retired_len underflowed during concurrent trim: {obs} > {total_replaces}"
+          );
+          thread::yield_now();
+        }
+        let tail = slot.trim_retired();
+        trimmed.fetch_add(tail, Ordering::AcqRel);
+      });
+    }
+  });
+  let leftover = slot.close();
+  assert_eq!(slot.retired_len(), 0);
+  assert_eq!(
+    trimmed.load(Ordering::Acquire) + leftover.len(),
+    total_replaces + 1
+  );
 }

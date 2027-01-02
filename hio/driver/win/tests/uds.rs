@@ -28,12 +28,12 @@ use std::{
   time::{Duration, Instant},
 };
 
+use hio_queue::{SpinMutex as Mutex, SpinMutexGuard as MutexGuard};
 use hio_trait::{
   Domain, DriverCfg, ErrorKind, IoDriver, NetDriver, PathView, RemoteWake, Shutdown, SockType,
   UdsDriver,
 };
 use hio_win::{WinDriver, WinWake};
-use parking_lot::{Mutex, MutexGuard};
 
 /// Wall-clock bound of one asynchronous step.
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);

@@ -18,7 +18,7 @@
 
 #![expect(
   clippy::disallowed_types,
-  reason = "the handler thread crosses to the loops through lock-free atomics only; the registration lock is a parking_lot mutex, which is not on the banned list"
+  reason = "the signal handler crosses to the loops through lock-free atomics only; rare registration transitions synchronize under hio_queue::SpinMutex"
 )]
 
 use core::convert::Infallible;
@@ -38,12 +38,12 @@ use hio_posix::{
   err::last_os_err,
   signal::{POSIX_SUPPORTED, kind_to_sig, sig_to_kind},
 };
+use hio_queue::{SpinMutex as Mutex, SpinMutexGuard as MutexGuard};
 use hio_slab::{ReadyKey, SignalPoll, SignalTable};
 use hio_trait::{
   ErrorKind, IoError, IoResult, SignalKind, SignalSet, TXT_FOREIGN_HANDLE, foreign_handle,
 };
 use libc::{c_int, c_void, sigaction, sigset_t};
-use parking_lot::{Mutex, MutexGuard};
 
 /// Largest number of loops that may watch signals at the same time.
 const MAX_WAKE_FD: usize = 128;
@@ -107,9 +107,8 @@ static REG_LOCK: Mutex<RegState> = Mutex::new(RegState::new());
 
 /// Locks the registration state.
 ///
-/// The guarded state is plain counters and dispositions, so a panic in another
-/// thread leaves nothing inconsistent behind, and `parking_lot` keeps the
-/// handler thread free of poison bookkeeping.
+/// The guarded state is plain counters and dispositions, so a spin lock
+/// avoids poison bookkeeping and cross-thread blocking on the rare transitions.
 fn reg_lock() -> MutexGuard<'static, RegState> {
   REG_LOCK.lock()
 }

@@ -409,3 +409,28 @@ fn send_done(conn: &Conn, id: u64) -> bool {
     .and_then(|stream| stream.send.as_ref())
     .is_none_or(SendSide::all_acked)
 }
+
+#[test]
+fn stream_frame_after_reset_does_not_rebuffer_and_enforces_final_size() {
+  let mut conn = established();
+  let id = conn.open_bidi().expect("open bidi");
+  conn.handle_reset(id, 1, 4096).expect("RESET_STREAM");
+
+  // Retransmitted STREAM bytes within final_size must be discarded without buffering.
+  conn
+    .handle_stream(id, 0, false, &[0xAB_u8; 4096])
+    .expect("retransmitted stream within final_size");
+  let recv = conn
+    .stream
+    .get(&id)
+    .and_then(|stream| stream.recv.as_ref())
+    .expect("recv half remains until application reads reset");
+  assert_eq!(recv.asm.readable(), 0);
+  assert_eq!(recv.asm.chunk_bytes, 0);
+
+  // Exceeding final_size must still raise FinalSize.
+  assert!(matches!(
+    conn.handle_stream(id, 4096, false, &[1_u8]),
+    Err(Error::FinalSize)
+  ));
+}

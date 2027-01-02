@@ -15,16 +15,19 @@
 //! [`FsBlockHost::alloc_span`] so the `F_PREALLOCATE` range covers whole pages
 //! even when the caller asked for a sub-page span.
 
+use std::{cell::RefCell, rc::Rc};
 #[cfg(feature = "tcp")]
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::{cell::RefCell, future::Future, rc::Rc};
+use std::{
+  future::Future,
+  os::fd::{AsRawFd, OwnedFd},
+};
 
 use hio_buf::io_align;
 use hio_fsblock::{FsBlockHost, FsPool, op};
 use hio_posix::fs::{block_size_byte_fd, discard_range_fd, logical_sector_byte_fd};
+use hio_trait::IoResult;
 #[cfg(feature = "tcp")]
 use hio_trait::SendFileDriver;
-use hio_trait::{ErrorKind, IoError, IoResult};
 
 use crate::{
   kqueue::{DriverInner, MacDriver},
@@ -83,9 +86,7 @@ impl MacDriver {
   /// so the ioctl never runs on the event-loop thread; a regular file reports
   /// its `st_size`.
   pub async fn block_size_byte(&self, file: &MacFile) -> IoResult<u64> {
-    let fd_rc = op::file_target(self, file.inner_block())?;
-    let pool = MacDriver::fs_pool(self)?;
-    op::run_fd_blocking(pool, fd_rc, block_size_byte_fd).await
+    op::block_size_byte(self, file.inner_block(), block_size_byte_fd).await
   }
 
   /// Queries the logical sector size of `file` in bytes.
@@ -93,9 +94,7 @@ impl MacDriver {
   /// A block device is queried with `DKIOCGETBLOCKSIZE` on the disk worker; a
   /// regular file reports the host page size.
   pub async fn logical_sector_byte(&self, file: &MacFile) -> IoResult<u32> {
-    let fd_rc = op::file_target(self, file.inner_block())?;
-    let pool = MacDriver::fs_pool(self)?;
-    op::run_fd_blocking(pool, fd_rc, logical_sector_byte_fd).await
+    op::logical_sector_byte(self, file.inner_block(), logical_sector_byte_fd).await
   }
 
   /// Discards `[offset, offset + len)` of `file`.
@@ -103,47 +102,14 @@ impl MacDriver {
   /// A regular file punches a hole through `F_PUNCHHOLE` on the disk worker,
   /// so the request never parks the event-loop thread.
   pub async fn discard_range(&self, file: &MacFile, offset: u64, len: u64) -> IoResult<()> {
-    if len == 0 {
-      return Ok(());
-    }
-    if offset.checked_add(len).is_none() {
-      return Err(IoError::new(ErrorKind::InvalidInput));
-    }
-    let fd_rc = op::file_target(self, file.inner_block())?;
-    let pool = MacDriver::fs_pool(self)?;
-    op::run_fd_blocking_unit(pool, fd_rc, move |fd| discard_range_fd(fd, offset, len)).await
+    op::discard_range(self, file.inner_block(), offset, len, discard_range_fd).await
   }
 }
 
 hio_fsblock::fs_driver_impl!(
   MacDriver,
   MacFile,
-  {
-    fn file_block_size_byte<'a>(
-      &'a self,
-      file: &'a Self::File,
-    ) -> impl Future<Output = IoResult<u64>> + use<'a> {
-      MacDriver::block_size_byte(self, file)
-    }
-  },
-  {
-    fn file_logical_sector_byte<'a>(
-      &'a self,
-      file: &'a Self::File,
-    ) -> impl Future<Output = IoResult<u32>> + use<'a> {
-      MacDriver::logical_sector_byte(self, file)
-    }
-  },
-  {
-    fn file_discard_range<'a>(
-      &'a self,
-      file: &'a Self::File,
-      offset: u64,
-      len: u64,
-    ) -> impl Future<Output = IoResult<()>> + use<'a> {
-      MacDriver::discard_range(self, file, offset, len)
-    }
-  }
+  block = (block_size_byte_fd, logical_sector_byte_fd, discard_range_fd)
 );
 
 #[cfg(feature = "tcp")]

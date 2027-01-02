@@ -1,8 +1,9 @@
 //! Streaming message body and response writer of one HTTP/3 connection.
 
-use core::{cell::Cell, mem};
+use core::{cell::Cell, mem, time::Duration};
 use std::rc::Rc;
 
+use hio_exec::timeout;
 use hio_quic::{QuicConn, QuicSendStream};
 
 use super::{H3Shared, RefGuard, decode_block, encode_field, skip_payload};
@@ -26,6 +27,8 @@ pub(super) struct BodyLimit {
   pub head: usize,
   /// Largest accepted trailer field count.
   pub field_cnt: usize,
+  /// Total time allowed to receive and QPACK-decode a trailer section.
+  pub head_timeout: Duration,
 }
 
 /// Frame state machine shared by request and response bodies.
@@ -182,8 +185,17 @@ impl BodyReader {
           if head.len > self.limit.head as u64 {
             return Err(Error::h3(code::H3_EXCESSIVE_LOAD, "trailer too large"));
           }
-          let block = self.reader.read_buf(head.len as usize).await?;
-          let field_li = decode_block(&self.shared, &block, self.stream_id).await?;
+          let field_li = match timeout(self.limit.head_timeout, async {
+            let block = self.reader.read_buf(head.len as usize).await?;
+            decode_block(&self.shared, &block, self.stream_id).await
+          })
+          .await
+          {
+            Ok(field_li) => field_li?,
+            Err(_) => {
+              return Err(Error::h3(code::H3_REQUEST_INCOMPLETE, "trailer timeout"));
+            }
+          };
           self.trailer_li = trailer_from_field(field_li, self.limit.field_cnt)?;
           self.trailer_seen = true;
         }

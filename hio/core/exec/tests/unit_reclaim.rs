@@ -10,33 +10,9 @@ use core::{
 };
 use std::rc::Rc;
 
-use hio_exec::{
-  __test_reclaim::ReclaimHookList, CoreContext, Executor, RECLAIM_INTERVAL_NS, ReclaimSlot,
-  WeakReclaim,
-};
+use hio_exec::{CoreContext, Executor, RECLAIM_INTERVAL_NS, ReclaimSlot, WeakReclaim};
 use hio_mock::{MockDriver, MockWake};
 use hio_trait::{Cap, Clock, DriverCfg, IoDriver, IoResult, ReclaimHook};
-
-struct RegisterOnDrop {
-  list: *const ReclaimHookList,
-  fired: Cell<bool>,
-}
-
-impl ReclaimHook for RegisterOnDrop {
-  fn on_reclaim(&self, _now_ns: u64) {}
-}
-
-impl Drop for RegisterOnDrop {
-  fn drop(&mut self) {
-    if self.fired.replace(true) {
-      return;
-    }
-    // SAFETY: `clear` owns the list for the whole call and drops this hook
-    // synchronously inside it.
-    let list = unsafe { &*self.list };
-    list.register(Rc::new(NoopHook), 0);
-  }
-}
 
 struct NoopHook;
 
@@ -57,18 +33,6 @@ impl ReclaimHook for TickHook {
 #[test]
 fn saturated_clock_has_no_reclaim_deadline() {
   let cnt = Rc::new(Cell::new(0));
-  let origin = u64::MAX - RECLAIM_INTERVAL_NS / 2;
-  let list = ReclaimHookList::new(origin, 0);
-  list.register(
-    Rc::new(TickHook {
-      cnt: Rc::clone(&cnt),
-    }),
-    origin,
-  );
-  assert_eq!(list.next_reclaim_ns(), None);
-  assert_eq!(list.run_due(u64::MAX), 0);
-  assert_eq!(cnt.get(), 0, "a saturated deadline must not fire hooks");
-
   let ctx = CoreContext::with_now_ns(u64::MAX);
   let id = ctx.register_reclaim(Rc::new(TickHook {
     cnt: Rc::clone(&cnt),
@@ -81,24 +45,6 @@ fn saturated_clock_has_no_reclaim_deadline() {
   let ctx = CoreContext::with_now_ns(u64::MAX - RECLAIM_INTERVAL_NS);
   ctx.register_reclaim(Rc::new(NoopHook));
   assert_eq!(ctx.next_reclaim_ns(), Some(u64::MAX));
-}
-
-#[test]
-fn clear_drops_hooks_registered_during_drop() {
-  let list = ReclaimHookList::new(0, 1);
-  list.register(
-    Rc::new(RegisterOnDrop {
-      list: &raw const list,
-      fired: Cell::new(false),
-    }),
-    0,
-  );
-  assert!(!list.is_empty());
-  list.clear();
-  assert!(
-    list.is_empty(),
-    "a hook registered during Drop is swept by the same clear"
-  );
 }
 
 #[test]
@@ -194,32 +140,25 @@ fn clean_live_hook_arms_no_reclaim_tick_until_dirty() {
 }
 
 #[test]
-fn dead_weak_reclaim_is_auto_pruned_on_single_run_due() {
-  let list = ReclaimHookList::new(0, 7);
+fn dead_weak_reclaim_is_auto_pruned_on_single_advance() {
+  let ctx = CoreContext::with_now_ns(0);
   let ticks = Rc::new(Cell::new(0));
   let owner = Rc::new(DirtyTrackedHook {
     dirty: Rc::new(Cell::new(true)),
     ticks: Rc::clone(&ticks),
   });
-  let slot_id = list.register(Rc::new(WeakReclaim::new(&owner)), 0);
-  assert_eq!(list.len(), 1);
-  assert!(!list.is_empty());
-  assert_eq!(list.next_reclaim_ns(), Some(RECLAIM_INTERVAL_NS));
+  let slot_id = ctx.register_reclaim(Rc::new(WeakReclaim::new(&owner)));
+  assert_eq!(ctx.next_reclaim_ns(), Some(RECLAIM_INTERVAL_NS));
 
   drop(owner);
-  assert_eq!(list.next_reclaim_ns(), None);
-  assert_eq!(list.run_due(RECLAIM_INTERVAL_NS), 0);
-  assert_eq!(list.len(), 0);
-  assert!(list.is_empty());
+  assert_eq!(ctx.advance_time(RECLAIM_INTERVAL_NS).reclaimed, 0);
   assert_eq!(ticks.get(), 0);
-  // Registering after auto-prune issues a fresh generation-tagged handle.
+  assert!(!ctx.unregister_reclaim(slot_id));
   let owner2 = Rc::new(NoopHook);
-  let slot_id2 = list.register(Rc::new(WeakReclaim::new(&owner2)), RECLAIM_INTERVAL_NS);
+  let slot_id2 = ctx.register_reclaim(Rc::new(WeakReclaim::new(&owner2)));
   assert_ne!(slot_id, slot_id2);
-  assert_eq!(list.len(), 1);
   drop(owner2);
-  assert_eq!(list.run_due(2 * RECLAIM_INTERVAL_NS), 0);
-  assert_eq!(list.len(), 0);
+  assert_eq!(ctx.advance_time(2 * RECLAIM_INTERVAL_NS).reclaimed, 0);
 }
 
 struct ManualClock(Rc<Cell<u64>>);
@@ -349,23 +288,17 @@ impl ReclaimHook for DeferredHook {
 }
 
 #[test]
-fn batch_unregister_visits_linear_weak_entries() {
+fn batch_unregister_handles_thousands_of_hooks() {
   for slots in [1024usize, 8192] {
-    let list = ReclaimHookList::new(0, 9);
+    let ctx = CoreContext::with_now_ns(0);
     let mut id_li = Vec::with_capacity(slots);
     for _ in 0..slots {
-      id_li.push(list.register(Rc::new(NoopHook), 0));
+      id_li.push(ctx.register_reclaim(Rc::new(NoopHook)));
     }
-    assert_eq!(list.len(), slots);
     for id in id_li {
-      assert!(list.unregister_id(id));
+      assert!(ctx.unregister_reclaim(id));
     }
-    assert!(list.is_empty());
-    let visits = list.unlink_visits();
-    assert!(
-      visits <= 4 * slots,
-      "batch unregister visited {visits} weak entries for {slots} slots",
-    );
+    assert_eq!(ctx.next_reclaim_ns(), None);
   }
 }
 

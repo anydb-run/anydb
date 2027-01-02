@@ -155,6 +155,38 @@ macro_rules! fs_ext_driver_impl {
 /// free of Linux or Darwin ioctls.
 #[macro_export]
 macro_rules! fs_driver_impl {
+  ($driver:ty, $file:ty, block = ($block_fn:path, $sector_fn:path, $discard_fn:path)) => {
+    $crate::fs_driver_impl!(
+      $driver,
+      $file,
+      {
+        fn file_block_size_byte<'a>(
+          &'a self,
+          file: &'a Self::File,
+        ) -> impl ::core::future::Future<Output = ::hio_trait::IoResult<u64>> + use<'a> {
+          $crate::op::block_size_byte(self, <$file>::inner_block(file), $block_fn)
+        }
+      },
+      {
+        fn file_logical_sector_byte<'a>(
+          &'a self,
+          file: &'a Self::File,
+        ) -> impl ::core::future::Future<Output = ::hio_trait::IoResult<u32>> + use<'a> {
+          $crate::op::logical_sector_byte(self, <$file>::inner_block(file), $sector_fn)
+        }
+      },
+      {
+        fn file_discard_range<'a>(
+          &'a self,
+          file: &'a Self::File,
+          offset: u64,
+          len: u64,
+        ) -> impl ::core::future::Future<Output = ::hio_trait::IoResult<()>> + use<'a> {
+          $crate::op::discard_range(self, <$file>::inner_block(file), offset, len, $discard_fn)
+        }
+      }
+    );
+  };
   ($driver:ty, $file:ty $(, { $($extra:tt)* })*) => {
     impl ::hio_trait::FsDriver for $driver {
       type File = $file;

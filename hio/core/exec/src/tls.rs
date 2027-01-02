@@ -169,7 +169,7 @@ fn take_next(cell: &Cell<u64>) -> u64 {
 ///
 /// The slot is initialized on first access by the core that owns it and never
 /// moves, so a firmware can place it in a static array indexed by core id.
-#[cfg(any(not(feature = "std"), feature = "test-support"))]
+#[cfg(not(feature = "std"))]
 pub struct BareCoreTlsSlot {
   /// State of the owning core, already initialized in static memory.
   state: ExecTlsState,
@@ -178,10 +178,10 @@ pub struct BareCoreTlsSlot {
 // SAFETY: the platform contract is that only the owning core ever reaches a
 // slot, and every field is single-thread state. Publishing the slot in a static
 // therefore never lets two cores share one `ExecTlsState`.
-#[cfg(any(not(feature = "std"), feature = "test-support"))]
+#[cfg(not(feature = "std"))]
 unsafe impl Sync for BareCoreTlsSlot {}
 
-#[cfg(any(not(feature = "std"), feature = "test-support"))]
+#[cfg(not(feature = "std"))]
 impl BareCoreTlsSlot {
   /// Creates the initialized state of one core in static memory.
   #[inline]
@@ -198,7 +198,7 @@ impl BareCoreTlsSlot {
   }
 }
 
-#[cfg(any(not(feature = "std"), feature = "test-support"))]
+#[cfg(not(feature = "std"))]
 impl Default for BareCoreTlsSlot {
   #[inline]
   fn default() -> Self {
@@ -265,7 +265,7 @@ std::thread_local! {
 }
 
 /// Callback that names the running bare core and hands out its TLS slot.
-#[cfg(any(not(feature = "std"), feature = "test-support"))]
+#[cfg(not(feature = "std"))]
 #[derive(Clone, Copy)]
 pub(crate) struct BareTlsHook {
   /// Returns the running core identifier.
@@ -302,7 +302,7 @@ pub fn register_bare_tls_hook(
 }
 
 /// Resolves the slot of the calling core from a registered hook or a fallback.
-#[cfg(any(not(feature = "std"), feature = "test-support"))]
+#[cfg(not(feature = "std"))]
 #[inline]
 fn resolve_slot(hook: Option<BareTlsHook>, fallback: *mut BareCoreTlsSlot) -> *mut BareCoreTlsSlot {
   match hook {
@@ -325,48 +325,4 @@ fn bare_slot() -> *mut BareCoreTlsSlot {
   // SAFETY: `RetireSlot::load` stays valid until the slot is closed or dropped,
   // and this static slot is never closed.
   resolve_slot(Some(unsafe { *hook }), fallback)
-}
-
-#[cfg(feature = "test-support")]
-#[doc(hidden)]
-pub mod __test_tls {
-  use super::{
-    BareCoreTlsSlot, BareTlsHook, current_owner_id, resolve_slot, try_current_owner_id, with_state,
-  };
-
-  pub fn slot_next_ctx_id(slot: &BareCoreTlsSlot) -> u32 {
-    slot.state().next_ctx_id()
-  }
-
-  pub fn slot_owner_id(slot: &BareCoreTlsSlot) -> u64 {
-    slot.state().owner_id()
-  }
-
-  pub fn slot_clear_cur_and_owner(slot: &BareCoreTlsSlot) {
-    slot.state().cur_task().set(None);
-    slot.state().owner_id.set(0);
-  }
-
-  pub type HookPair = (fn() -> usize, fn(usize) -> *mut BareCoreTlsSlot);
-
-  pub fn resolve(hook: Option<HookPair>, fallback: *mut BareCoreTlsSlot) -> *mut BareCoreTlsSlot {
-    resolve_slot(
-      hook.map(|(cur_core_id, slot_of)| BareTlsHook {
-        cur_core_id,
-        slot_of,
-      }),
-      fallback,
-    )
-  }
-
-  pub fn check_with_state() {
-    let id = with_state(|state| state.owner_id()).unwrap_or(0);
-    assert_ne!(id, 0);
-    assert_eq!(id, current_owner_id());
-    assert_eq!(try_current_owner_id(), Some(id));
-    let ctx = with_state(|state| state.next_ctx_id()).unwrap_or(0);
-    let next = with_state(|state| state.core_ctx().get()).flatten();
-    assert!(next.is_none());
-    assert!(ctx >= 1);
-  }
 }

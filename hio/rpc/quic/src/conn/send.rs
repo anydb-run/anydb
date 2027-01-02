@@ -2,22 +2,21 @@
 //! handshake bytes, control frames and stream data into datagrams, and records
 //! what may need replay under loss.
 
-use std::{collections::VecDeque, net::SocketAddr, time::Instant};
+use std::{net::SocketAddr, time::Instant};
 
-use hio_quic_core::{
-  batch::take_buf as take_pooled_buf,
-  ctrl::{CtrlFreshView, CtrlPackStep, CtrlStreamAccess},
+use hio_quic_core::ctrl::CtrlFreshView;
+
+pub(super) use super::send_pack::QuicStreams;
+pub use super::send_pack::{path_pad, take_buf};
+use super::{
+  Conn, State,
+  send_pack::{kind_of, pack_control},
 };
-use ihash::HashMap;
-
-use super::{Conn, State, Stream};
 use crate::{
   endpoint::recycle_buf,
   error::Error,
   frame::{self, Dir, Frame},
   packet::{self, EncodeCfg, PacketKind, SPACE_DATA, SPACE_HANDSHAKE, SPACE_INITIAL},
-  recovery::SentPacket,
-  varint,
 };
 
 /// Worst-case CRYPTO frame header before the payload.
@@ -32,117 +31,16 @@ pub const BURST: usize = 8;
 /// A frame smaller than this always fits the reservation arithmetic.
 const MIN_ROOM: usize = 32;
 
-/// Worst-case wire length of a STREAM_DATA_BLOCKED frame.
-const STREAM_DATA_BLOCKED_LEN: usize = 1 + 8 + 8;
-
-/// Worst-case wire length of a DATA_BLOCKED frame.
-const DATA_BLOCKED_LEN: usize = 1 + 8;
-
 /// Metadata of one encoded datagram passed to [`Conn::record_sent`].
-struct SentMeta {
+pub(super) struct SentMeta {
   /// Packet number space.
-  space: usize,
+  pub(super) space: usize,
   /// Packet number.
-  pn: u64,
+  pub(super) pn: u64,
   /// Wire size in bytes.
-  size: u64,
+  pub(super) size: u64,
   /// Whether any encoded frame requires an acknowledgement.
-  ack_eliciting: bool,
-}
-
-/// Adapter forwarding [`CtrlStreamAccess`] operations onto `Conn::stream`.
-pub(super) struct QuicStreams<'a>(pub(super) &'a mut HashMap<u64, Stream>);
-
-impl CtrlStreamAccess for QuicStreams<'_> {
-  #[inline]
-  fn pending_max_stream_data(&self, id: u64) -> Option<u64> {
-    self
-      .0
-      .get(&id)
-      .filter(|st| {
-        st.recv
-          .as_ref()
-          .is_some_and(|recv| !recv.stop_sent && recv.reset.is_none())
-      })
-      .and_then(|st| st.pending_max_stream_data)
-  }
-
-  #[inline]
-  fn set_pending_max_stream_data(&mut self, id: u64, max: u64) -> bool {
-    let Some(st) = self.0.get_mut(&id) else {
-      return false;
-    };
-    match st.pending_max_stream_data {
-      Some(old) if old >= max => false,
-      Some(_) => {
-        st.pending_max_stream_data = Some(max);
-        false
-      }
-      None => {
-        st.pending_max_stream_data = Some(max);
-        true
-      }
-    }
-  }
-
-  #[inline]
-  fn clear_pending_max_stream_data(&mut self, id: u64) {
-    if let Some(st) = self.0.get_mut(&id) {
-      st.pending_max_stream_data = None;
-    }
-  }
-
-  #[inline]
-  fn pending_stream_blocked(&self, id: u64) -> Option<u64> {
-    self
-      .0
-      .get(&id)
-      .filter(|st| st.send.as_ref().is_some_and(|send| send.reset.is_none()))
-      .and_then(|st| st.pending_stream_blocked)
-  }
-
-  #[inline]
-  fn set_pending_stream_blocked(&mut self, id: u64, limit: u64) -> bool {
-    self
-      .0
-      .get_mut(&id)
-      .is_some_and(|st| st.pending_stream_blocked.replace(limit).is_none())
-  }
-
-  #[inline]
-  fn clear_pending_stream_blocked(&mut self, id: u64) {
-    if let Some(st) = self.0.get_mut(&id) {
-      st.pending_stream_blocked = None;
-    }
-  }
-
-  #[inline]
-  fn reset_done_or_missing(&self, id: u64) -> bool {
-    self
-      .0
-      .get(&id)
-      .and_then(|st| st.send.as_ref())
-      .is_none_or(|send| send.reset_acked)
-  }
-
-  #[inline]
-  fn mark_reset_queued(&mut self, id: u64) -> bool {
-    let Some(st) = self.0.get_mut(&id) else {
-      return false;
-    };
-    if st.ctrl_reset_queued {
-      return false;
-    }
-    st.ctrl_reset_queued = true;
-    true
-  }
-
-  #[inline]
-  fn clear_reset_queued(&mut self, id: u64) {
-    if let Some(st) = self.0.get_mut(&id) {
-      st.ctrl_reset_queued = false;
-    }
-  }
+  pub(super) ack_eliciting: bool,
 }
 
 impl CtrlFreshView for Conn {
@@ -235,19 +133,35 @@ impl Conn {
     }
     let mut more = false;
     let mut ctrl_over_cwnd_left = 1_usize;
+    let mut path_sent = 0_usize;
+    let mut path_checked = 0_usize;
+    let path_q_len = self.path_reply.len();
     for _ in 0..BURST {
       more = false;
-      if let Some((addr, frame)) = self.path_reply.pop_front() {
-        if self.emit_path(now, addr, &frame, out, pool)? {
-          more = true;
+      let space = self.choose_space(now);
+      let path_cap = if space.is_some() {
+        PATH_REPLY_BURST_CAP
+      } else {
+        BURST
+      };
+      if path_sent < path_cap && path_checked < path_q_len {
+        while path_checked < path_q_len {
+          path_checked += 1;
+          let Some((addr, frame)) = self.path_reply.pop_front() else {
+            break;
+          };
+          if self.emit_path(now, addr, &frame, out, pool)? {
+            path_sent += 1;
+            more = true;
+            break;
+          }
+          self.path_reply.push_back((addr, frame));
+        }
+        if more {
           continue;
         }
-        // A budget-limited path frame stays queued; the timer retries it once
-        // the socket's window opens or the anti-amplification budget grows.
-        self.path_reply.push_front((addr, frame));
-        break;
       }
-      let Some(space) = self.choose_space(now) else {
+      let Some(space) = space else {
         break;
       };
       if !self.emit(now, space, out, pool, &mut ctrl_over_cwnd_left)? {
@@ -268,17 +182,41 @@ impl Conn {
         .find(|space| self.key_li[*space].is_some());
     }
     for space in [SPACE_INITIAL, SPACE_HANDSHAKE] {
-      if self.key_li[space].is_some() && (self.ack_pending[space] || self.has_send_work(now, space))
+      if self.key_li[space].is_some()
+        && (self.ack_pending[space] || self.has_space_work(now, space))
       {
         return Some(space);
       }
     }
     let ack_due =
       self.ack_pending[SPACE_DATA] && self.ack_deadline.is_some_and(|deadline| deadline <= now);
-    if self.key_li[SPACE_DATA].is_some() && (ack_due || self.has_send_work(now, SPACE_DATA)) {
+    if self.key_li[SPACE_DATA].is_some() && (ack_due || self.has_space_work(now, SPACE_DATA)) {
       return Some(SPACE_DATA);
     }
     None
+  }
+
+  /// Anti-amplification send budget for `addr` (main path vs unvalidated candidate path).
+  #[inline]
+  fn path_budget(&self, addr: SocketAddr) -> u64 {
+    if addr == self.peer_addr {
+      self.anti.budget()
+    } else {
+      self.path.budget_for(addr)
+    }
+  }
+
+  /// Whether at least one queued path-validation frame can fit its target path's budget.
+  pub(super) fn has_affordable_path_reply(&self) -> bool {
+    let Some(key_set) = self.key_li[SPACE_DATA].as_ref() else {
+      return false;
+    };
+    let min_floor = key_set.tag_len() + 32;
+    self.path_reply.iter().any(|(addr, frame)| {
+      let pad_to = path_pad(frame);
+      let floor = if pad_to > 0 { pad_to } else { min_floor };
+      self.path_budget(*addr) >= floor as u64
+    })
   }
 
   /// Sends one path-validation frame to `addr` in its own datagram.
@@ -301,7 +239,7 @@ impl Conn {
     let pn = self.next_pn[SPACE_DATA];
     let pn_len = packet::pn_len(pn, self.recovery.space[SPACE_DATA].largest_acked);
     let pad_to = path_pad(frame);
-    let budget = self.anti.budget();
+    let budget = self.path_budget(addr);
     let cfg = EncodeCfg {
       kind: PacketKind::Short,
       dcid: &self.peer_cid,
@@ -346,7 +284,11 @@ impl Conn {
     );
     self.stat.sent_byte += datagram.len() as u64;
     self.stat.datagram_sent += 1;
-    self.anti.sent += datagram.len() as u64;
+    if addr == self.peer_addr {
+      self.anti.sent += datagram.len() as u64;
+    } else {
+      self.path.record_sent(addr, datagram.len() as u64);
+    }
     out.push((addr, datagram));
     Ok(true)
   }
@@ -581,189 +523,5 @@ impl Conn {
     if frame.retransmittable() {
       record.push(frame);
     }
-  }
-
-  /// Packs priority-ordered control frames from the control queue in O(1) per
-  /// frame, stopping at the first frame that does not fit.
-  fn pack_ctrl_frames(&mut self, cap: usize, record: &mut Vec<Frame>, ack_eliciting: &mut bool) {
-    self.ctrl.pack(&mut QuicStreams(&mut self.stream), |frame| {
-      let start = self.frame_scratch.len();
-      frame.encode(&mut self.frame_scratch);
-      if self.frame_scratch.len() > cap {
-        self.frame_scratch.truncate(start);
-        return CtrlPackStep::Deferred;
-      }
-      *ack_eliciting |= frame.ack_eliciting();
-      if frame.retransmittable() {
-        record.push(frame.clone());
-      }
-      CtrlPackStep::Packed
-    });
-  }
-
-  /// Fills the remaining payload with new stream bytes.
-  ///
-  /// Streams come from the connection's send-ready queue, so the cost tracks
-  /// the streams that actually have work rather than the whole stream table.
-  /// Bytes are encoded straight from each send buffer and only a
-  /// [`Frame::StreamRef`] is recorded for loss recovery.
-  pub fn pack_stream(&mut self, cap: usize, record: &mut Vec<Frame>, ack_eliciting: &mut bool) {
-    let conn_max = self.send_max_data;
-    let mut conn_avail = conn_max.saturating_sub(self.send_data);
-    // One frame per stream per datagram keeps a single large stream from
-    // monopolizing the payload when others are also ready.
-    let rounds = self.send_ready.len();
-    for _ in 0..rounds {
-      let Some(id) = self.send_ready.pop_front() else {
-        break;
-      };
-      let Some(stream) = self.stream.get_mut(&id) else {
-        continue;
-      };
-      let Some(send) = stream.send.as_mut() else {
-        continue;
-      };
-      send.queued = false;
-      if send.stop_sending.is_some() || send.reset.is_some() || !send.has_new() {
-        continue;
-      }
-      let start = send.sent_off;
-      let stream_avail = send.max_data.saturating_sub(start);
-      let avail = stream_avail.min(conn_avail);
-      // A FIN carries no data and therefore needs no flow-control credit.
-      let fin_only =
-        avail == 0 && send.pending() == 0 && send.fin_off == Some(start) && !send.fin_sent;
-      let room = cap.saturating_sub(self.frame_scratch.len());
-      if avail == 0 && !fin_only {
-        if send.pending() > 0 {
-          // A block is reported only for the limit that actually stopped the
-          // stream: a full connection window must not masquerade as a stream
-          // window and vice versa.
-          if stream_avail == 0 && room >= STREAM_DATA_BLOCKED_LEN {
-            let limit = send.max_data;
-            if send.blocked_at != Some(limit) {
-              send.blocked_at = Some(limit);
-              Frame::StreamDataBlocked { id, limit }.encode(&mut self.frame_scratch);
-              *ack_eliciting = true;
-            }
-          }
-          if conn_avail == 0
-            && self.send_blocked_at != Some(conn_max)
-            && cap.saturating_sub(self.frame_scratch.len()) >= DATA_BLOCKED_LEN
-          {
-            // Report the connection-level block once per granted limit; a
-            // repeated DATA_BLOCKED in every packet would turn a stalled
-            // transfer into a packet storm.
-            self.send_blocked_at = Some(conn_max);
-            Frame::DataBlocked(conn_max).encode(&mut self.frame_scratch);
-            *ack_eliciting = true;
-          }
-        }
-        continue;
-      }
-      // STREAM type, stream id, optional offset and a length that never needs
-      // more than eight bytes.
-      let header = 1 + varint::len(stream.id) + varint::len(start) + 8;
-      if room <= header {
-        // The datagram is full; keep the stream queued for the next one.
-        send.queued = true;
-        self.send_ready.push_back(id);
-        break;
-      }
-      let max_len = (room - header).min(avail as usize);
-      let Some((offset, len, fin)) = send.take(max_len) else {
-        continue;
-      };
-      let skip = (offset - send.base) as usize;
-      frame::encode_stream(
-        &mut self.frame_scratch,
-        stream.id,
-        offset,
-        fin,
-        &send.buf[skip..skip + len],
-      );
-      conn_avail -= len as u64;
-      self.send_data += len as u64;
-      *ack_eliciting = true;
-      record.push(Frame::StreamRef {
-        id: stream.id,
-        offset,
-        len: len as u64,
-        fin,
-      });
-      if send.has_new() {
-        send.queued = true;
-        self.send_ready.push_back(id);
-      }
-    }
-  }
-
-  /// Records the sent packet for loss detection and congestion accounting.
-  fn record_sent(&mut self, now: Instant, meta: SentMeta, frame_li: Vec<Frame>) {
-    // A packet that neither elicits an acknowledgement nor carries replayable
-    // frames (an acknowledgement-only or off-path packet) needs no loss
-    // bookkeeping and must not linger in the flight table.
-    if !meta.ack_eliciting && frame_li.is_empty() {
-      return;
-    }
-    self.recovery.on_sent(
-      now,
-      meta.space,
-      SentPacket {
-        pn: meta.pn,
-        time: now,
-        size: meta.size,
-        ack_eliciting: meta.ack_eliciting,
-        in_flight: meta.ack_eliciting,
-        frame_li,
-      },
-    );
-  }
-}
-
-/// Takes a cleared buffer of at least `cap` bytes from the datagram pool.
-pub fn take_buf(pool: &mut Vec<Vec<u8>>, cap: usize) -> Vec<u8> {
-  take_pooled_buf(pool, cap)
-}
-
-/// Padding a path-validation datagram must carry (RFC 9000 §8.2.1).
-pub fn path_pad(frame: &Frame) -> usize {
-  if matches!(frame, Frame::PathChallenge(_) | Frame::PathResponse(_)) {
-    packet::MIN_INITIAL_DATAGRAM
-  } else {
-    0
-  }
-}
-
-/// Moves queued control or replay frames into the payload, stopping at the
-/// first that does not fit.
-fn pack_control(
-  queued: &mut VecDeque<Frame>,
-  cap: usize,
-  scratch: &mut Vec<u8>,
-  record: &mut Vec<Frame>,
-  ack_eliciting: &mut bool,
-) {
-  while let Some(frame) = queued.pop_front() {
-    let start = scratch.len();
-    frame.encode(scratch);
-    if scratch.len() > cap {
-      scratch.truncate(start);
-      queued.push_front(frame);
-      break;
-    }
-    *ack_eliciting |= frame.ack_eliciting();
-    if frame.retransmittable() {
-      record.push(frame);
-    }
-  }
-}
-
-/// Packet kind used to reach `space`.
-fn kind_of(space: usize) -> PacketKind {
-  match space {
-    SPACE_INITIAL => PacketKind::Initial,
-    SPACE_HANDSHAKE => PacketKind::Handshake,
-    _ => PacketKind::Short,
   }
 }

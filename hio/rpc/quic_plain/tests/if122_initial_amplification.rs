@@ -30,7 +30,7 @@ use hio_udp::UdpSock;
 use hio_win::WinDriver as PlatDriver;
 
 const HELLO_MAGIC: u8 = 0x50;
-const HELLO_VER_PARAMS: u8 = 1;
+const HELLO_VER_REMOVED_PARAMS: u8 = 1;
 const HELLO_VER_CLIENT: u8 = 2;
 const HELLO_VER_SERVER: u8 = 3;
 
@@ -445,20 +445,26 @@ fn if122_unsolicited_initial_role_and_accept_guards() {
     .unwrap();
     let sock = UdpSock::bind(core, loopback()).unwrap();
 
-    // Server-capable endpoint must ignore unsolicited server-role Initials.
+    // Server-capable endpoint must ignore unsolicited server-role and removed v1 Initials.
     let _ = sock
       .send_to(
         encode_initial(HELLO_VER_SERVER, 0x33),
         srv_ep.local_addr().unwrap(),
       )
       .await;
-    // Client-only endpoint must ignore inbound client or legacy Initials.
+    let _ = sock
+      .send_to(
+        encode_initial(HELLO_VER_REMOVED_PARAMS, 0x34),
+        srv_ep.local_addr().unwrap(),
+      )
+      .await;
+    // Client-only endpoint must ignore inbound client or removed v1 Initials.
     let cli_addr = cli_ep.local_addr().unwrap();
     let _ = sock
       .send_to(encode_initial(HELLO_VER_CLIENT, 0x44), cli_addr)
       .await;
     let _ = sock
-      .send_to(encode_initial(HELLO_VER_PARAMS, 0x55), cli_addr)
+      .send_to(encode_initial(HELLO_VER_REMOVED_PARAMS, 0x55), cli_addr)
       .await;
 
     sleep(Duration::from_millis(30)).await;

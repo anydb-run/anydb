@@ -18,7 +18,7 @@
   reason = "this module owns the one blocking worker that absorbs redirector timeouts"
 )]
 
-use core::{any::Any, mem, sync::atomic::Ordering, task::Waker};
+use core::{any::Any, mem, task::Waker};
 #[cfg(feature = "fs")]
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::{
@@ -30,7 +30,6 @@ use std::{
   time::{Duration, Instant},
 };
 
-use hio_queue::{RawQueue, SpscSeg};
 use hio_trait::{AuxDrain, IoDriver, IoError, IoResult};
 #[cfg(feature = "fs")]
 use windows_sys::Win32::Foundation::HANDLE;
@@ -414,10 +413,8 @@ impl WinDriver {
 /// itself is created on the first job that really has to leave the loop, so an
 /// inline open or a loop that only submits inline work never starts one.
 pub(crate) struct Offload {
-  /// Jobs the loop hands to the worker.
-  job_pipe: Option<Arc<JobPipe>>,
-  /// Outcomes the worker reports back to the loop.
-  done_rx: Arc<SpscSeg<OffloadDone>>,
+  /// Bidirectional SPSC job and completion channel shared with the worker.
+  pipe: Arc<JobPipe>,
   /// Slots and payloads owned by the loop.
   state: RefCell<OffloadState>,
   /// Worker thread, created on demand and joined when the loop shuts down.
@@ -430,8 +427,7 @@ impl Offload {
   /// Creates the loop-side handle without starting the worker.
   pub(crate) fn new(wake: WinWake) -> Rc<Self> {
     Rc::new(Self {
-      job_pipe: Some(Arc::new(JobPipe::new())),
-      done_rx: Arc::new(SpscSeg::<OffloadDone>::new()),
+      pipe: Arc::new(JobPipe::new()),
       state: RefCell::new(OffloadState::new()),
       worker: RefCell::new(None),
       wake,
@@ -444,11 +440,10 @@ impl Offload {
     if worker.is_some() {
       return Ok(());
     }
-    let Some(pipe) = self.job_pipe.as_ref() else {
+    if self.pipe.is_closed() {
       return Err(offload_stopped());
-    };
-    let job_pipe = Arc::clone(pipe);
-    let done_tx = Arc::clone(&self.done_rx);
+    }
+    let job_pipe = Arc::clone(&self.pipe);
     let wake = self.wake.clone();
     let spawned = thread::Builder::new()
       .name("hio-win-fs".into())
@@ -457,7 +452,7 @@ impl Offload {
         // execution speed for power, or a process that opted into EcoQoS, gets
         // a worker off the performance cores.
         let _ = apply_worker_qos();
-        worker_loop(&job_pipe, &done_tx, &wake);
+        worker_loop(&job_pipe, &wake);
       })?;
     *worker = Some(spawned);
     Ok(())
@@ -541,14 +536,12 @@ impl Offload {
   /// Sends one job to the worker, starting it when this is the first job.
   #[inline]
   fn send(&self, job: OffloadJob) -> IoResult<()> {
-    let Some(pipe) = self.job_pipe.as_ref() else {
-      return Err(offload_stopped());
-    };
-    if pipe.closed.load(Ordering::Acquire) {
+    if self.pipe.is_closed() {
       return Err(offload_stopped());
     }
     self.ensure_worker()?;
-    pipe.push(job);
+    // SAFETY: the loop thread is the single producer of `pipe`.
+    unsafe { self.pipe.push_sub(job) };
     Ok(())
   }
 
@@ -572,7 +565,7 @@ impl Offload {
   #[cfg(feature = "test-support")]
   #[inline]
   pub(crate) fn wake_cnt(&self) -> usize {
-    self.job_pipe.as_ref().map_or(0, |pipe| pipe.wake_cnt())
+    self.pipe.wake_cnt()
   }
 }
 
@@ -580,9 +573,7 @@ impl Drop for Offload {
   fn drop(&mut self) {
     // Closing the job pipe wakes the worker and stops it from starting a job
     // that is still queued, so teardown runs no work nobody waits for.
-    if let Some(pipe) = self.job_pipe.take() {
-      pipe.close();
-    }
+    self.pipe.close();
     let Some(worker) = self.worker.get_mut().take() else {
       // No worker ever started, so no call is in flight.
       return;
@@ -638,16 +629,14 @@ impl AuxDrain for Offload {
     // already grew.
     let mut done_cnt = 0;
     loop {
-      if let Some(pipe) = self.job_pipe.as_ref() {
-        pipe.clear_wake();
-      }
+      self.pipe.clear_wake();
       let (mut release_li, mut waker_li, harvested) = {
         let mut state = self.state.borrow_mut();
         let mut release_li = mem::take(&mut state.release_buf);
         let mut waker_li = mem::take(&mut state.waker_buf);
         let mut harvested = 0;
-        // SAFETY: `Offload::drain_done` is the sole consumer of `done_rx`.
-        while let Some(done) = unsafe { self.done_rx.try_pop() } {
+        // SAFETY: `Offload::drain` is the sole consumer of `pipe` completions.
+        while let Some(done) = unsafe { self.pipe.try_pop_done() } {
           harvested +=
             usize::from(state.complete(done.id, done.outcome, &mut waker_li, &mut release_li));
         }
@@ -672,7 +661,7 @@ impl AuxDrain for Offload {
       drop(state);
       // A completion that raced with this pass claimed the pending wake, so the
       // next pass harvests it before the loop returns to sleep.
-      if !self.job_pipe.as_ref().is_some_and(|pipe| pipe.take_wake()) {
+      if !self.pipe.take_wake() {
         break;
       }
     }

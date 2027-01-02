@@ -5,13 +5,20 @@
 //! child nor the spawn attribute list may allocate. These helpers do that work
 //! on the calling thread and deliver the standard termination signals.
 
-use std::{env, ffi::CString, os::unix::ffi::OsStrExt};
+use std::{
+  env,
+  ffi::CString,
+  os::{
+    fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    unix::ffi::OsStrExt,
+  },
+};
 
 use hio_trait::{IoResult, PathView, ProcSignal, TXT_ENV_KEY};
 use ihash::{HashMap, HashMapExt};
-use libc::{SIGCONT, SIGINT, SIGKILL, SIGSTOP, SIGTERM, kill, pid_t};
+use libc::{F_DUPFD_CLOEXEC, SIGCONT, SIGINT, SIGKILL, SIGSTOP, SIGTERM, fcntl, kill, pid_t};
 
-use crate::err::{invalid_input, last_os_err};
+use crate::err::{invalid_input, last_os_err, retry_eintr};
 
 /// Message returned for a rejected environment value.
 const TXT_ENV_VAL: &str = "environment value contains an interior NUL byte";
@@ -109,6 +116,23 @@ pub fn build_envp(env_li: &[(PathView<'_>, PathView<'_>)]) -> IoResult<Vec<CStri
     }
   }
   Ok(envp_li)
+}
+
+/// Moves `fd` at or above `min_fd` so no later `dup2` can clobber it.
+///
+/// # Errors
+/// Returns the `fcntl` failure if duplicating `fd` above `min_fd` fails.
+pub fn lift_fd(fd: OwnedFd, min_fd: RawFd) -> IoResult<OwnedFd> {
+  if fd.as_raw_fd() >= min_fd {
+    return Ok(fd);
+  }
+  let raw = retry_eintr(|| {
+    // SAFETY: `fd` is live and `min_fd` is a valid lower bound.
+    unsafe { fcntl(fd.as_raw_fd(), F_DUPFD_CLOEXEC, min_fd) }
+  })?;
+  // SAFETY: the successful call returned one fresh descriptor owned here; the
+  // original `fd` closes when it drops at the end of this call.
+  Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
 /// Delivers one standard termination signal to `pid`.

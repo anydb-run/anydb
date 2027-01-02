@@ -7,7 +7,11 @@
 //! the value is rejected as `Short` on every pointer width and the cast cannot
 //! truncate.
 
-use hio_quic::{CoreError as Error, frame, packet, transport::TransportParam, varint::Reader};
+use hio_quic::{
+  CoreError as Error, frame, packet,
+  transport::TransportParam,
+  varint::{self, Reader},
+};
 
 /// `2^32 + 1` encoded as an eight-byte variable-length integer.
 const HUGE: [u8; 8] = [0xc0, 0, 0, 0, 1, 0, 0, 1];
@@ -86,4 +90,26 @@ fn version_negotiation_token_offset_is_absolute() {
   assert_eq!(meta.token_off, 4);
   meta.rebase(4);
   assert_eq!(meta.token_off, 0);
+}
+
+#[test]
+fn varint_put_width_boundary_roundtrip() {
+  for val in [
+    0_u64,
+    63,
+    64,
+    16_383,
+    16_384,
+    1_u64 << 28,
+    (1_u64 << 30) - 1,
+    1_u64 << 30,
+    varint::MAX,
+  ] {
+    let mut out = Vec::new();
+    varint::put(&mut out, val);
+    assert_eq!(out.len(), varint::len(val));
+    let mut rd = Reader::new(&out);
+    assert_eq!(rd.var().expect("decode varint"), val);
+    assert!(rd.is_empty());
+  }
 }

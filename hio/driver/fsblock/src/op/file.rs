@@ -18,9 +18,9 @@ use hio_posix::{
   guard::{check_raw_fd, set_cloexec},
 };
 use hio_trait::{
-  Advise, BufRawGuard, BufResult, FileStat, IoBuf, IoBufMut, IoError, IoResult, IoVecBuf,
-  IoVecBufMut, OpenOpt, PathView, SyncMode, TXT_FILE_CLOSED, TXT_FOREIGN_FILE, VecMutRawGuard,
-  VecRawGuard,
+  Advise, BufRawGuard, BufResult, ErrorKind, FileStat, IoBuf, IoBufMut, IoError, IoResult,
+  IoVecBuf, IoVecBufMut, OpenOpt, PathView, SyncMode, TXT_FILE_CLOSED, TXT_FOREIGN_FILE,
+  VecMutRawGuard, VecRawGuard,
 };
 use libc::{F_RDLCK, F_UNLCK, F_WRLCK, c_int, c_short, fstat, ftruncate, off_t};
 
@@ -602,4 +602,45 @@ where
     let pool = host.fs_pool()?;
     run_fd_blocking_unit(pool, fd_rc, move |fd| unlock_fd(fd, &fl)).await
   }
+}
+
+/// Queries the usable byte capacity of `file` on the disk worker via `f`.
+pub async fn block_size_byte<H: FsBlockHost>(
+  host: &H,
+  file: &BlockFile<H::Owner>,
+  f: fn(RawFd) -> IoResult<u64>,
+) -> IoResult<u64> {
+  let fd_rc = file_target(host, file)?;
+  let pool = host.fs_pool()?;
+  run_fd_blocking(pool, fd_rc, f).await
+}
+
+/// Queries the logical sector size of `file` on the disk worker via `f`.
+pub async fn logical_sector_byte<H: FsBlockHost>(
+  host: &H,
+  file: &BlockFile<H::Owner>,
+  f: fn(RawFd) -> IoResult<u32>,
+) -> IoResult<u32> {
+  let fd_rc = file_target(host, file)?;
+  let pool = host.fs_pool()?;
+  run_fd_blocking(pool, fd_rc, f).await
+}
+
+/// Discards `[offset, offset + len)` of `file` on the disk worker via `f`.
+pub async fn discard_range<H: FsBlockHost>(
+  host: &H,
+  file: &BlockFile<H::Owner>,
+  offset: u64,
+  len: u64,
+  f: fn(RawFd, u64, u64) -> IoResult<()>,
+) -> IoResult<()> {
+  if len == 0 {
+    return Ok(());
+  }
+  if offset.checked_add(len).is_none() {
+    return Err(IoError::new(ErrorKind::InvalidInput));
+  }
+  let fd_rc = file_target(host, file)?;
+  let pool = host.fs_pool()?;
+  run_fd_blocking_unit(pool, fd_rc, move |fd| f(fd, offset, len)).await
 }

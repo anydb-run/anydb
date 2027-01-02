@@ -11,12 +11,10 @@ use hio_exec::WorkerInit;
 #[cfg(target_os = "linux")]
 use hio_linux::tune::{
   bind_local_numa_node, cgroup_cpu_quota as linux_cgroup_cpu_quota, confine_eff_cpu, eff_cpu_li,
-  low_power as linux_low_power, probe_eff_cpu_li,
+  low_power as linux_low_power, pin_current_with_mem, probe_eff_cpu_li,
 };
 #[cfg(target_os = "linux")]
 use hio_linux::{LinuxBackend, LinuxDriver};
-#[cfg(target_os = "linux")]
-use hio_linux_sys::topo::pin_current_with_mem;
 #[cfg(target_os = "macos")]
 use hio_mac::{MacDriver, background_worker_init, probe_low_power, probe_page_byte};
 #[cfg(target_os = "windows")]

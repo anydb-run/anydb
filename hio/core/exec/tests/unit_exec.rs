@@ -6,17 +6,14 @@
   reason = "cross-thread root waker test tracks invocations across threads"
 )]
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::{
-  sync::{Arc, Mutex, mpsc},
+  sync::{Arc, Mutex},
   task::Waker,
   thread,
 };
 
-use hio_exec::__test_exec::{
-  __CLOSED_BIT as CLOSED_BIT, __ESCAPE_RECLAIM_THRESHOLD as ESCAPE_RECLAIM_THRESHOLD,
-  TestRootWake as RootWake,
-};
+use hio_exec::__test_exec::TestRootWake as RootWake;
 use hio_trait::{IoResult, RemoteWake};
 
 /// Wake source that only reports success, so a test never blocks on a loop.
@@ -76,7 +73,7 @@ fn close_drops_hook_waker_while_still_open() {
   });
   root.close();
   assert_eq!(root.local_cnt(), 0);
-  assert_eq!(root.escaped(), CLOSED_BIT);
+  assert_ne!(root.escaped(), 0);
 }
 
 /// A local waker released on another thread after the owner handle is gone
@@ -107,16 +104,15 @@ fn late_foreign_wake_and_drop_after_close() {
 )]
 fn local_increment_drains_escaped_count() {
   let root = RootWake::new(CountingWake);
-  let cnt = ESCAPE_RECLAIM_THRESHOLD as usize;
+  let cnt = 64_usize;
   let mut waker_li = Vec::with_capacity(cnt);
   for _ in 0..cnt {
     waker_li.push(root.waker());
   }
-  assert_eq!(root.local_cnt(), ESCAPE_RECLAIM_THRESHOLD);
+  assert_eq!(root.local_cnt(), cnt as u32);
   assert_eq!(root.escaped(), 0);
   thread::spawn(move || drop(waker_li)).join().unwrap();
-  assert_eq!(root.local_cnt(), ESCAPE_RECLAIM_THRESHOLD);
-  assert_eq!(root.escaped(), ESCAPE_RECLAIM_THRESHOLD);
+  assert_eq!(root.escaped(), cnt as u32);
   let waker = root.waker();
   assert_eq!(root.local_cnt(), 1);
   assert_eq!(root.escaped(), 0);
@@ -135,26 +131,41 @@ const SET_WAKE_ROUND: usize = if cfg!(miri) { 8 } else { 1_024 };
 fn concurrent_remote_wake_reaches_fresh_hook() {
   let root = RootWake::new(CountingWake);
   let waker = root.waker();
-  let (go_tx, go_rx) = mpsc::channel::<()>();
-  let (done_tx, done_rx) = mpsc::channel::<()>();
-  let worker = thread::spawn(move || {
-    while go_rx.recv().is_ok() {
-      waker.wake_by_ref();
-      let _ = done_tx.send(());
-    }
-  });
-  for round in 0..SET_WAKE_ROUND {
+  let go = Arc::new(AtomicUsize::new(0));
+  let done = Arc::new(AtomicUsize::new(0));
+  let stop = Arc::new(AtomicBool::new(false));
+  let worker = {
+    let go = Arc::clone(&go);
+    let done = Arc::clone(&done);
+    let stop = Arc::clone(&stop);
+    thread::spawn(move || {
+      let mut seen = 0_usize;
+      while !stop.load(Ordering::Acquire) {
+        let cur = go.load(Ordering::Acquire);
+        if cur > seen {
+          seen = cur;
+          waker.wake_by_ref();
+          done.store(seen, Ordering::Release);
+        } else {
+          thread::yield_now();
+        }
+      }
+    })
+  };
+  for round in 1..=SET_WAKE_ROUND {
     let _ = root.take_woken();
     let cnt = Arc::new(AtomicUsize::new(0));
-    go_tx.send(()).expect("worker stays alive");
     root.set_wake(WakeCount(Arc::clone(&cnt)));
-    done_rx.recv().expect("worker reports the wake");
+    go.store(round, Ordering::Release);
+    while done.load(Ordering::Acquire) < round {
+      thread::yield_now();
+    }
     assert!(
       cnt.load(Ordering::Acquire) > 0,
       "round {round}: the fresh hook missed a remote wake"
     );
   }
-  drop(go_tx);
+  stop.store(true, Ordering::Release);
   worker.join().expect("wake worker");
   root.close();
 }

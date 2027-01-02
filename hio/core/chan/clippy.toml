@@ -1,5 +1,8 @@
 # Cross-core synchronization and atomics are required for channel wait registries and shared kernels.
-# Standard HashMap, HashSet and RandomState/DefaultHasher remain forbidden.
+# Exempted exception (audited cross-core boundaries only):
+# - `parking_lot::Mutex` in `sel_state/mod.rs`, `wait_multi.rs`, and `wg/mutex.rs`
+#   for multi-core wait-queue / WaitGroup registration slow paths.
+# Standard HashMap, HashSet, RandomState/DefaultHasher, std locks and all other `parking_lot` types remain forbidden.
 disallowed-types = [
   { path = "std::collections::HashMap", reason = "use ihash::HashMap instead" },
   { path = "std::collections::HashSet", reason = "use ihash::HashSet instead" },
@@ -8,7 +11,12 @@ disallowed-types = [
   { path = "std::collections::hash_map::DefaultHasher", reason = "use ihash::IHasher instead" },
   { path = "std::hash::DefaultHasher", reason = "use ihash::IHasher instead" },
   "std::sync::Mutex",
-  "std::sync::RwLock"
+  "std::sync::RwLock",
+  "parking_lot::RwLock",
+  "parking_lot::Condvar",
+  "parking_lot::ReentrantMutex",
+  "parking_lot::RawMutex",
+  "parking_lot::RawRwLock"
 ]
 
 # Runtime-facing code must not create threads or processes behind the

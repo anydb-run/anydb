@@ -94,10 +94,3 @@ pub use sched::{
 pub(crate) use sched::{spawn_blocking_current, spawn_blocking_current_cancellable};
 pub use spawn::CoreGuard;
 pub use yield_fut::YieldNow;
-
-#[cfg(feature = "test-support")]
-#[doc(hidden)]
-pub mod __test_queue {
-  pub use super::{L1_RING_CAP, ready::LIFO_STREAK_MAX};
-  pub use crate::queue::ready::ReadyQueue;
-}

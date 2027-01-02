@@ -3,6 +3,65 @@
 use super::*;
 use crate::dcid::fill_random;
 
+impl PathValidationState {
+  /// Returns `true` while an unexpired challenge is active for another address.
+  #[inline]
+  pub(super) fn has_active_other(&self, addr: SocketAddr, now: Instant) -> bool {
+    self
+      .challenge
+      .as_ref()
+      .is_some_and(|(pending, _, sent_at)| {
+        *pending != addr && now.saturating_duration_since(*sent_at) < PATH_CHALLENGE_TIMEOUT
+      })
+  }
+
+  /// Returns `true` if `addr` may initiate or continue path validation at `now`.
+  #[inline]
+  pub(super) fn accepts(&self, addr: SocketAddr, now: Instant) -> bool {
+    !self.has_active_other(addr, now)
+  }
+
+  /// Records bytes received from unvalidated candidate `addr` for 3x anti-amplification.
+  pub fn record_recv(&mut self, addr: SocketAddr, bytes: u64, now: Instant) {
+    if let Some((cand_addr, anti)) = &mut self.candidate
+      && *cand_addr == addr
+    {
+      anti.recv = anti.recv.saturating_add(bytes);
+      return;
+    }
+    if self.has_active_other(addr, now) {
+      return;
+    }
+    self.candidate = Some((
+      addr,
+      AntiAmp {
+        recv: bytes,
+        sent: 0,
+        validated: false,
+      },
+    ));
+  }
+
+  /// Remaining anti-amplification send budget for unvalidated candidate `addr`.
+  #[inline]
+  pub(super) fn budget_for(&self, addr: SocketAddr) -> u64 {
+    match self.candidate {
+      Some((cand_addr, anti)) if cand_addr == addr => anti.budget(),
+      _ => 0,
+    }
+  }
+
+  /// Records bytes sent to unvalidated candidate `addr`.
+  #[inline]
+  pub(super) fn record_sent(&mut self, addr: SocketAddr, bytes: u64) {
+    if let Some((cand_addr, anti)) = &mut self.candidate
+      && *cand_addr == addr
+    {
+      anti.sent = anti.sent.saturating_add(bytes);
+    }
+  }
+}
+
 impl Conn {
   /// Resets recovery for a new path and replays its in-flight frames.
   ///
@@ -27,6 +86,7 @@ impl Conn {
     self.anti.validated = true;
     self.stat.validated = true;
     self.path.challenge = None;
+    self.path.candidate = None;
     self.stat.path_validated += 1;
     // RFC 9000 §9.4: a validated new path starts with fresh congestion and RTT
     // state, because the old path's measurements say nothing about it. Frames
@@ -53,13 +113,25 @@ impl Conn {
   }
 
   /// Queues a path-validation frame unless the reply queue already holds
-  /// [`PATH_REPLY_MAX`] entries.
+  /// [`PATH_REPLY_MAX`] entries or an identical response/challenge is pending.
   ///
   /// Dropping the newest frame under overload keeps the queue bounded: a lost
   /// PATH_RESPONSE only makes the peer retry with a fresh token, and a dropped
   /// local challenge leaves that address unvalidated until the peer challenges
   /// again.
   pub(super) fn queue_path(&mut self, addr: SocketAddr, frame: Frame) -> bool {
+    let dup =
+      self
+        .path_reply
+        .iter()
+        .any(|(queued_addr, queued_frame)| match (&frame, queued_frame) {
+          (Frame::PathResponse(a), Frame::PathResponse(b)) => *queued_addr == addr && a == b,
+          (Frame::PathChallenge(_), Frame::PathChallenge(_)) => *queued_addr == addr,
+          _ => false,
+        });
+    if dup {
+      return true;
+    }
     if self.path_reply.len() >= PATH_REPLY_MAX {
       return false;
     }
@@ -72,10 +144,15 @@ impl Conn {
     if addr == self.peer_addr {
       return Ok(());
     }
-    if let Some((pending, ..)) = &self.path.challenge
-      && *pending == addr
-    {
-      return Ok(());
+    if let Some((pending, _, sent_at)) = &self.path.challenge {
+      if *pending == addr {
+        return Ok(());
+      }
+      if now.saturating_duration_since(*sent_at) < PATH_CHALLENGE_TIMEOUT {
+        // Keep the active challenge slot intact until its timeout expires so
+        // interleaved packets from other unvalidated addresses cannot thrash it.
+        return Ok(());
+      }
     }
     let mut token = [0_u8; 8];
     fill_random(&mut token)?;

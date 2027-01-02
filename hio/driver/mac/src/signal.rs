@@ -25,6 +25,7 @@ use hio_posix::{
   err::last_os_err,
   signal::{POSIX_SUPPORTED, kind_to_sig, sig_to_kind},
 };
+use hio_queue::SpinMutex as Mutex;
 use hio_slab::{ReadyKey, SignalPoll, SignalTable};
 use hio_trait::{
   IoError, IoResult, SignalDriver, SignalKind, SignalSet, TXT_FOREIGN_SIGNAL, TXT_SIGNAL_EMPTY_SET,
@@ -33,7 +34,6 @@ use hio_trait::{
 use libc::{
   EV_ADD, EV_CLEAR, EV_DELETE, EV_ERROR, EVFILT_SIGNAL, SIG_IGN, c_int, kevent64_s, sigaction,
 };
-use parking_lot::Mutex;
 
 use crate::kqueue::{
   DriverInner, EMPTY_EVENT, EVENT_BATCH_CAP, MacDriver, defer_signal_release, submit_change_li,

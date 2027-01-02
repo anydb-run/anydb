@@ -11,7 +11,7 @@ use hio_trait::UdpDriver;
 use hio_udp::{BATCH_CAP, UdpError};
 
 use super::Endpoint;
-use crate::error::{Error, Result};
+use crate::error::Result;
 
 /// Datagrams flushed in one system call.
 const FLUSH_CAP: usize = BATCH_CAP;
@@ -70,9 +70,7 @@ impl<D: UdpDriver> Endpoint<D> {
     let mut inner = self.inner.borrow_mut();
     drop_pending(&mut inner.pool, pending, addr);
     if is_message_too_long(&err) {
-      if inner.shrink_peer(addr, rejected, now) {
-        return Err(Error::Closed);
-      }
+      let _ = inner.shrink_peer(addr, rejected, now);
       return Ok(());
     }
     // A permanent error means the path to this peer is gone. Drain only its

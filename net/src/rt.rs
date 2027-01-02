@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use hio_net::NetCore;
 
-use crate::error::{Error, Result};
+use crate::{Error, Result};
 
 #[cfg(target_os = "linux")]
 pub(crate) type PlatDriver = hio_linux::LinuxDriver;

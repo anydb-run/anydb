@@ -102,10 +102,6 @@ required-features = ["std", "test-support"]
 name = "unit_shm_ring_hdr"
 required-features = ["std", "shm", "test-support"]
 
-[[test]]
-name = "unit_wait_time"
-required-features = ["std", "test-support"]
-
 [[example]]
 name = "shm_ring"
 required-features = ["shm"]

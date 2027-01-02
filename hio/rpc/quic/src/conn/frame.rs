@@ -9,7 +9,7 @@ use super::{
   *,
 };
 use crate::{
-  frame::{self, AckRange},
+  frame::{self, AckRange, FrameRef},
   varint::Reader,
 };
 
@@ -94,12 +94,12 @@ impl Conn {
     &mut self,
     now: Instant,
     space: usize,
-    frame: frame::FrameRef<'_>,
+    frame: FrameRef<'_>,
     from: SocketAddr,
     out_of_order: bool,
   ) -> Result<bool> {
     match frame {
-      frame::FrameRef::Crypto { offset, data } => {
+      FrameRef::Crypto { offset, data } => {
         if matches!(self.state, State::Closing) {
           self.reply_close(now);
           return Ok(false);
@@ -108,7 +108,7 @@ impl Conn {
         self.handle_crypto(now, space, offset, data)?;
         Ok(true)
       }
-      frame::FrameRef::Stream {
+      FrameRef::Stream {
         id,
         offset,
         fin,
@@ -125,9 +125,7 @@ impl Conn {
         self.handle_stream(id, offset, fin, data)?;
         Ok(true)
       }
-      frame::FrameRef::Owned(frame) => {
-        self.handle_frame_in_pkt(now, space, frame, from, out_of_order)
-      }
+      FrameRef::Owned(frame) => self.handle_frame_in_pkt(now, space, frame, from, out_of_order),
     }
   }
 
@@ -252,8 +250,10 @@ impl Conn {
       }
       Frame::RetireConnectionId(_) => {}
       Frame::PathChallenge(data) => {
-        self.queue_path(from, Frame::PathResponse(data));
-        self.start_path_challenge(from, now)?;
+        if from == self.peer_addr || self.path.accepts(from, now) {
+          self.queue_path(from, Frame::PathResponse(data));
+          self.start_path_challenge(from, now)?;
+        }
       }
       Frame::PathResponse(data) => self.on_path_response(from, &data, now),
       Frame::ConnectionClose {
@@ -465,7 +465,7 @@ impl Conn {
       if end > recv.max_data {
         return Err(Error::FlowControl);
       }
-      if recv.stop_sent {
+      if recv.stop_sent || recv.reset.is_some() {
         // The bytes are discarded, so they never occupy receive memory; return
         // the connection-level credit the peer already spent on them.
         if let Some(known) = recv.asm.final_size {
@@ -478,7 +478,11 @@ impl Conn {
           }
           recv.asm.final_size = Some(end);
         }
-        let new = end.saturating_sub(recv.recv_hi);
+        let new = if recv.reset.is_some() {
+          0
+        } else {
+          end.saturating_sub(recv.recv_hi)
+        };
         if new > 0 {
           // Discarded bytes still consumed the peer's connection window until
           // they are read, so charge them before returning the credit below.
@@ -488,7 +492,7 @@ impl Conn {
           }
           recv.recv_hi = end;
         }
-        (Some(new), recv.asm.final_size.is_some())
+        ((new > 0).then_some(new), recv.asm.final_size.is_some())
       } else {
         let old_hi = recv.recv_hi;
         if end > old_hi {

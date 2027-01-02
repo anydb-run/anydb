@@ -14,6 +14,7 @@
 
 use std::{fs, path::Path};
 
+pub use hio_linux_sys::topo::pin_current_with_mem;
 use hio_linux_sys::topo::{self, confine_current, probe_cpu_li, read_trim};
 use hio_trait::{CoreKind, CpuInfo};
 

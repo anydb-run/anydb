@@ -10,7 +10,10 @@
 
 #[cfg(miri)]
 use core::sync::atomic::fence;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use core::{
+  mem::{align_of, size_of},
+  sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+};
 
 use crate::{backoff::Backoff, barrier::park_fence, pad::CachePad};
 
@@ -250,6 +253,11 @@ impl AwakeFlag {
 pub struct WakeGate {
   awake: AwakeFlag,
 }
+
+const _: () = {
+  assert!(align_of::<AwakeFlag>() == align_of::<CachePad<u8>>());
+  assert!(size_of::<WakeGate>() == align_of::<AwakeFlag>());
+};
 
 impl Default for WakeGate {
   #[inline]

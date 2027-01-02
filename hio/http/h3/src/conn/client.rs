@@ -100,6 +100,7 @@ impl H3ClientConn {
           body: self.cfg.max_body_len,
           head: self.cfg.max_head_len,
           field_cnt: self.cfg.max_header_cnt,
+          head_timeout: self.cfg.head_timeout,
         },
         bodyless,
         self.shared.clone(),
@@ -184,7 +185,7 @@ impl H3ResponseReader {
   async fn read_head(&mut self) -> Result<(u16, Vec<HeaderField>)> {
     match timeout(self.head_timeout, self.recv_head_inner()).await {
       Ok(res) => res,
-      Err(_) => Err(Error::h3(code::H3_INTERNAL_ERROR, "head timeout")),
+      Err(_) => Err(Error::h3(code::H3_REQUEST_INCOMPLETE, "head timeout")),
     }
   }
 

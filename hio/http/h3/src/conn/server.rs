@@ -327,6 +327,7 @@ async fn head_task(conn: QuicConn, shared: Rc<H3Shared>, cfg: H3ConnCfg, stream:
               body: cfg.max_body_len,
               head: cfg.max_head_len,
               field_cnt: cfg.max_header_cnt,
+              head_timeout: cfg.head_timeout,
             },
             shared.clone(),
           ),
@@ -407,7 +408,7 @@ async fn read_request(
   .await;
   match head {
     Ok(head) => Ok((head?, reader)),
-    Err(_) => Err(Error::h3(code::H3_INTERNAL_ERROR, "head timeout")),
+    Err(_) => Err(Error::h3(code::H3_REQUEST_INCOMPLETE, "head timeout")),
   }
 }
 

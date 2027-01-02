@@ -30,13 +30,13 @@ use std::{
 };
 
 use hio_buf::IoPair;
+use hio_queue::{SpinMutex as Mutex, SpinMutexGuard as MutexGuard};
 use hio_trait::{
   Domain, DriverCfg, ErrorKind, IoBuf, IoBufMut, IoDriver, IoResult, IoSliceMutRaw, IoSliceRaw,
   NetDriver, NetExtDriver, RemoteWake, SetLen, SockCfg, SockType, UdpBatch, UdpBatchMut, UdpDriver,
   UdpPktMeta,
 };
 use hio_win::{WinDriver, WinWake};
-use parking_lot::{Mutex, MutexGuard};
 
 /// Socket handle of the Windows driver.
 type Sock = <WinDriver as NetDriver>::Sock;

@@ -20,7 +20,7 @@ use std::{
 use hio_posix::{
   err::last_os_err,
   guard::set_cloexec,
-  proc::{build_envp, proc_kill},
+  proc::{build_envp, lift_fd, proc_kill},
 };
 use hio_trait::{
   IoError, IoResult, PathView, ProcSignal, ProcSpawnDriver, SpawnOpt, SpawnedProc, StdioMode,
@@ -143,6 +143,7 @@ fn wire_stdio(
   target_fd: c_int,
   mode: StdioMode,
   is_input: bool,
+  min_fd: RawFd,
   child_keep_li: &mut Vec<OwnedFd>,
 ) -> IoResult<Option<OwnedFd>> {
   match mode {
@@ -175,19 +176,14 @@ fn wire_stdio(
     StdioMode::Pipe => {
       let (rd, wr) = make_cloexec_pipe()?;
       let (parent_end, child_end) = if is_input { (wr, rd) } else { (rd, wr) };
+      let parent_end = lift_fd(parent_end, min_fd)?;
+      let child_end = lift_fd(child_end, min_fd)?;
       let child_raw = child_end.as_raw_fd();
-      if child_raw == target_fd {
-        // SAFETY: `file_action` is initialized and `child_raw` equals target fd.
-        let rc =
-          unsafe { posix_spawn_file_actions_addinherit_np(file_action.as_mut_ptr(), target_fd) };
-        check_spawn_rc(rc)?;
-      } else {
-        // SAFETY: `file_action` is initialized and `child_raw` remains open through `posix_spawnp`.
-        let rc = unsafe {
-          posix_spawn_file_actions_adddup2(file_action.as_mut_ptr(), child_raw, target_fd)
-        };
-        check_spawn_rc(rc)?;
-      }
+      // SAFETY: `file_action` is initialized and `child_raw` (>= `min_fd` > 2) remains
+      // open through `posix_spawnp` without colliding with stdio or inherited descriptors.
+      let rc =
+        unsafe { posix_spawn_file_actions_adddup2(file_action.as_mut_ptr(), child_raw, target_fd) };
+      check_spawn_rc(rc)?;
       child_keep_li.push(child_end);
       Ok(Some(parent_end))
     }
@@ -218,10 +214,36 @@ impl ProcSpawnDriver for MacDriver {
     };
     check_spawn_rc(flag_rc)?;
 
+    let min_fd = inherit_li
+      .iter()
+      .copied()
+      .fold(2, RawFd::max)
+      .saturating_add(1);
     let mut child_keep_li = Vec::new();
-    let stdin_pipe = wire_stdio(&mut file_action, 0, opt.stdin, true, &mut child_keep_li)?;
-    let stdout_pipe = wire_stdio(&mut file_action, 1, opt.stdout, false, &mut child_keep_li)?;
-    let stderr_pipe = wire_stdio(&mut file_action, 2, opt.stderr, false, &mut child_keep_li)?;
+    let stdin_pipe = wire_stdio(
+      &mut file_action,
+      0,
+      opt.stdin,
+      true,
+      min_fd,
+      &mut child_keep_li,
+    )?;
+    let stdout_pipe = wire_stdio(
+      &mut file_action,
+      1,
+      opt.stdout,
+      false,
+      min_fd,
+      &mut child_keep_li,
+    )?;
+    let stderr_pipe = wire_stdio(
+      &mut file_action,
+      2,
+      opt.stderr,
+      false,
+      min_fd,
+      &mut child_keep_li,
+    )?;
 
     for &fd in inherit_li {
       if fd < 0 {

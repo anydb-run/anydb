@@ -29,7 +29,7 @@ fs = ["hio_posix/fs"]
 ktls = []
 proc = ["hio_posix/proc"]
 shm = ["hio_posix/shm"]
-signal = ["hio_posix/signal", "dep:hio_slab", "dep:parking_lot"]
+signal = ["hio_posix/signal", "dep:hio_slab", "dep:hio_queue"]
 watch = ["dep:ihash", "dep:hio_slab"]
 
 [lints]
@@ -53,8 +53,9 @@ version = "0.2.2"
 path = "../../core/trait"
 features = ["std"]
 
-[target."cfg(target_os = \"linux\")".dependencies.parking_lot]
-version = "0.12.5"
+[target."cfg(target_os = \"linux\")".dependencies.hio_queue]
+version = "0.2.2"
+path = "../../core/queue"
 optional = true
 
 [target."cfg(target_os = \"linux\")".dependencies.hio_posix]

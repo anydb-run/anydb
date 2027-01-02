@@ -10,7 +10,7 @@ use hio_conn::{TlsAcceptorSlot as HioTlsAcceptorSlot, TlsSource, TlsSourceTable}
 use hio_signal::SignalError;
 
 use crate::{
-  error::{Error, Result},
+  Error, Result,
   rt::{try_current_driver, try_current_net_core},
 };
 

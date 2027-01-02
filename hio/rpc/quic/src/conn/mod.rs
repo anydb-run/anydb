@@ -12,6 +12,7 @@ pub mod handshake;
 pub mod path;
 pub mod recv;
 pub mod send;
+mod send_pack;
 pub mod stream;
 
 use std::{
@@ -114,6 +115,10 @@ const STOP_CACHE_MAX: usize = 256;
 /// poll always drains a queue that input filled at any rate.
 pub const PATH_REPLY_MAX: usize = BURST;
 
+/// Maximum path-validation frames emitted per `poll_transmit` burst when
+/// main-path frames are also pending, preventing path-challenge starvation.
+pub const PATH_REPLY_BURST_CAP: usize = BURST / 2;
+
 pub use hio_quic_core::ack::MAX_ACK_RANGES;
 
 /// Pending path validation.
@@ -121,6 +126,8 @@ pub use hio_quic_core::ack::MAX_ACK_RANGES;
 pub struct PathValidationState {
   /// Challenge sent to a new address and awaiting a response.
   pub challenge: Option<PathChallenge>,
+  /// Per-path anti-amplification budget for the active unvalidated candidate address.
+  pub candidate: Option<(SocketAddr, AntiAmp)>,
 }
 
 /// Reason a connection is shutting down.

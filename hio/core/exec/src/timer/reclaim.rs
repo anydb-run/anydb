@@ -177,9 +177,6 @@ struct WeakSlotStore<H: ?Sized> {
   drain_depth: Cell<usize>,
   /// Whether a removal during a snapshot still owes a compaction pass.
   compact_pending: Cell<bool>,
-  /// Weak entries inspected by the compaction passes, for visit-budget tests.
-  #[cfg(feature = "test-support")]
-  unlink_visits: Cell<usize>,
 }
 
 impl<H: ?Sized> WeakSlotStore<H> {
@@ -191,8 +188,6 @@ impl<H: ?Sized> WeakSlotStore<H> {
       live_cnt: Cell::new(0),
       drain_depth: Cell::new(0),
       compact_pending: Cell::new(false),
-      #[cfg(feature = "test-support")]
-      unlink_visits: Cell::new(0),
     }
   }
 
@@ -240,28 +235,12 @@ impl<H: ?Sized> WeakSlotStore<H> {
     if live_cnt != 0 && hook_li.len() <= live_cnt.saturating_mul(2) {
       return;
     }
-    #[cfg(feature = "test-support")]
-    self
-      .unlink_visits
-      .set(self.unlink_visits.get() + hook_li.len());
     hook_li.reclaim_idle();
   }
 
   #[inline]
   fn is_empty(&self) -> bool {
     self.live_cnt.get() == 0
-  }
-
-  #[cfg(feature = "test-support")]
-  #[inline]
-  fn len(&self) -> usize {
-    self.slot_tbl.borrow().len()
-  }
-
-  #[cfg(feature = "test-support")]
-  #[inline]
-  fn unlink_visits(&self) -> usize {
-    self.unlink_visits.get()
   }
 
   /// Visits every still-live registered hook via [`WeakHookList::take_live`],
@@ -447,44 +426,6 @@ impl ReclaimHookList {
     self.store.remove(key)
   }
 
-  /// Number of hook slots currently held in the registry.
-  #[cfg(feature = "test-support")]
-  #[inline]
-  pub fn len(&self) -> usize {
-    self.store.len()
-  }
-
-  /// Removes the hook named by `id`, reporting whether one was armed.
-  ///
-  /// Test-only entry point that unlinks a hook without entering a context.
-  ///
-  /// # Panics
-  ///
-  /// Panics when `id` belongs to another list.
-  #[cfg(feature = "test-support")]
-  #[track_caller]
-  pub fn unregister_id(&self, id: ReclaimId) -> bool {
-    assert_eq!(
-      id.ctx_id, self.ctx_id,
-      "reclaim id belongs to another hook list",
-    );
-    self.unregister(id.key)
-  }
-
-  /// Weak entries inspected by the compaction passes so far.
-  #[cfg(feature = "test-support")]
-  #[inline]
-  pub fn unlink_visits(&self) -> usize {
-    self.store.unlink_visits()
-  }
-
-  /// Whether no reclaim hooks are registered.
-  #[cfg(feature = "test-support")]
-  #[inline]
-  pub fn is_empty(&self) -> bool {
-    self.store.is_empty()
-  }
-
   /// Cached-path alias for [`Self::has_active`].
   #[inline]
   pub(crate) fn has_active_cached(&self) -> bool {
@@ -592,10 +533,4 @@ impl<T: ReclaimHook + ?Sized> ReclaimHook for WeakReclaim<T> {
   fn is_alive(&self) -> bool {
     WeakReclaim::is_alive(self)
   }
-}
-
-#[cfg(feature = "test-support")]
-#[doc(hidden)]
-pub mod __test_reclaim {
-  pub use super::ReclaimHookList;
 }

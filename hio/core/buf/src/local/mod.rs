@@ -39,7 +39,9 @@ mod shared;
 mod write;
 
 pub(crate) use shared::{RcShared, from_custom_shared};
-use shared::{alloc_shared, dec_ref, detached_shared, inc_ref, span_resolve, unique_block};
+use shared::{
+  alloc_shared, cap_overflow, dec_ref, detached_shared, inc_ref, span_resolve, unique_block,
+};
 use write::Backing;
 pub use write::LocalBufMut;
 
@@ -105,35 +107,51 @@ impl LocalBuf {
 
   /// Builds a buffer from a short payload, or copies it into a shared block.
   ///
-  /// # Panics
-  /// Panics when the payload is larger than the addressable shared capacity.
-  pub fn copy_from_slice(src: &[u8]) -> Self {
+  /// # Errors
+  /// Returns [`BufError::CapOverflow`] when the payload exceeds the addressable
+  /// shared capacity (`u32::MAX`).
+  pub fn try_copy_from_slice(src: &[u8]) -> Result<Self, BufError> {
     if src.len() <= Self::INLINE_CAP {
       let mut data = [0u8; Self::INLINE_CAP];
       data[..src.len()].copy_from_slice(src);
-      Self {
+      Ok(Self {
         repr: LocalRepr::Inline {
           len: src.len() as u8,
           data,
         },
         _not_send: PhantomData,
-      }
+      })
     } else {
-      Self::copy_into_shared(src)
+      Self::try_copy_into_shared(src)
+    }
+  }
+
+  /// Builds a buffer from a short payload, or copies it into a shared block.
+  ///
+  /// # Aborts
+  /// Aborts the process when the payload exceeds the addressable shared capacity.
+  pub fn copy_from_slice(src: &[u8]) -> Self {
+    match Self::try_copy_from_slice(src) {
+      Ok(buf) => buf,
+      Err(_) => cap_overflow(),
     }
   }
 
   /// Takes ownership of a vector, storing short payloads inline.
   ///
-  /// A payload larger than [`Self::INLINE_CAP`] adopts the vector's heap allocation
-  /// without copying, so [`LocalBuf::try_into_mut`] recovers a writable buffer
-  /// that still owns the same address. An inline-sized, empty or oversized
-  /// vector is copied instead, and the vector releases its own allocation.
-  pub fn from_vec(mut src: Vec<u8>) -> Self {
+  /// A payload larger than [`Self::INLINE_CAP`] adopts the vector's heap
+  /// allocation without copying when its capacity fits `u32`, so
+  /// [`LocalBuf::try_into_mut`] recovers a writable buffer that still owns the
+  /// same address. An inline-sized, empty, or over-capacity vector is copied
+  /// instead (failing with [`BufError::CapOverflow`] if `src.len() > u32::MAX`).
+  ///
+  /// # Errors
+  /// Returns [`BufError::CapOverflow`] when `src.len()` exceeds `u32::MAX`.
+  pub fn try_from_vec(mut src: Vec<u8>) -> Result<Self, BufError> {
     let len = src.len();
     let cap = src.capacity();
     if len <= Self::INLINE_CAP || cap == 0 || cap > u32::MAX as usize {
-      return Self::copy_from_slice(&src);
+      return Self::try_copy_from_slice(&src);
     }
     let base = src.as_mut_ptr();
     // The adopted block now belongs to the returned value; dropping the vector
@@ -144,17 +162,41 @@ impl LocalBuf {
     // The adopted block keeps the vector's align-one layout, so its release
     // reproduces the exact layout the allocator handed out.
     let shared = detached_shared(base, cap);
-    Self::shared(base, len, shared)
+    Ok(Self::shared(base, len, shared))
+  }
+
+  /// Takes ownership of a vector, storing short payloads inline.
+  ///
+  /// A payload larger than [`Self::INLINE_CAP`] adopts the vector's heap allocation
+  /// without copying, so [`LocalBuf::try_into_mut`] recovers a writable buffer
+  /// that still owns the same address. An inline-sized, empty or oversized
+  /// vector is copied instead, and the vector releases its own allocation.
+  ///
+  /// # Aborts
+  /// Aborts the process when `src.len()` exceeds `u32::MAX`.
+  pub fn from_vec(src: Vec<u8>) -> Self {
+    match Self::try_from_vec(src) {
+      Ok(buf) => buf,
+      Err(_) => cap_overflow(),
+    }
   }
 
   /// Builds a shared block from `src`, which must be non-empty.
-  fn copy_into_shared(src: &[u8]) -> Self {
+  fn try_copy_into_shared(src: &[u8]) -> Result<Self, BufError> {
     debug_assert!(!src.is_empty(), "a shared block requires a payload");
-    let (shared, data) = alloc_shared(src.len()).expect("shared capacity overflows");
+    let (shared, data) = alloc_shared(src.len())?;
     // SAFETY: the fresh block holds `src.len()` writable bytes at `data`, and a
     // zero length touches no byte.
     unsafe { copy_nonoverlapping(src.as_ptr(), data.as_ptr(), src.len()) };
-    Self::shared(data, src.len(), shared)
+    Ok(Self::shared(data, src.len(), shared))
+  }
+
+  /// Builds a shared block from `src`, aborting on capacity overflow.
+  fn copy_into_shared(src: &[u8]) -> Self {
+    match Self::try_copy_into_shared(src) {
+      Ok(buf) => buf,
+      Err(_) => cap_overflow(),
+    }
   }
 
   /// Builds a value viewing `len` bytes at `ptr` inside `shared`.

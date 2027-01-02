@@ -13,6 +13,7 @@ use core::{
 use std::time::Instant;
 
 use crate::{
+  is_noop_waker,
   task::{FLAG_YIELD_FIFO, current_polled_task, slot_flag_get, slot_flag_set},
   tls,
   waker::local_waker_hdr,
@@ -274,17 +275,6 @@ fn preempt_need(st: &PreemptState) -> bool {
 #[inline]
 pub fn need_preempt() -> bool {
   tls::with_state(|state| preempt_need(state.preempt())).unwrap_or(false)
-}
-
-/// Returns `true` if `waker` is a no-op waker.
-///
-/// `core::task::Waker::noop()` promotes a `const` `RawWakerVTable` per CGU/crate,
-/// so `will_wake(Waker::noop())` returns `false` across crate boundaries;
-/// checking `waker.data().is_null()` identifies `Waker::noop()` reliably
-/// (all real executor and test wakers carry a non-null pointer).
-#[inline]
-fn is_noop_waker(waker: &Waker) -> bool {
-  waker.will_wake(Waker::noop()) || waker.data().is_null()
 }
 
 /// Cooperatively yields back to the core scheduler only when the active time

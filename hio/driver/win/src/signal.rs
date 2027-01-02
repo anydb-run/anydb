@@ -21,12 +21,12 @@ use std::{
   thread,
 };
 
+use hio_queue::SpinMutex as Mutex;
 use hio_slab::{ReadyKey, SignalPoll, SignalTable};
 use hio_trait::{
   IoError, IoResult, RemoteWake, SignalDriver, SignalKind, SignalSet, TXT_FOREIGN_SIGNAL,
   TXT_SIGNAL_EMPTY_SET, TXT_SIGNAL_UNSUPPORTED, foreign_handle,
 };
-use parking_lot::Mutex;
 use windows_sys::{
   Win32::{
     Foundation::ERROR_GEN_FAILURE,

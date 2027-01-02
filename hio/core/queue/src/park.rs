@@ -1,58 +1,97 @@
 //! Process-local zero-allocation atomic `AtomicU32` futex park/wake primitives.
 
 use core::{
-  sync::atomic::{AtomicU32, Ordering},
+  sync::atomic::{AtomicBool, AtomicU32, Ordering},
   time::Duration,
 };
+use std::sync::OnceLock;
 
 #[cfg(any(
   all(target_os = "macos", not(miri)),
   all(target_os = "linux", not(miri))
 ))]
 use hio_trait::SyncScope;
-#[cfg(any(
-  miri,
-  all(target_os = "macos", not(miri)),
-  all(target_os = "linux", not(miri)),
-  all(target_os = "windows", not(miri)),
-))]
 use hio_trait::WaitOutcome;
 
-#[cfg(all(
-  not(miri),
-  not(any(target_os = "macos", target_os = "linux", target_os = "windows"))
-))]
+#[cfg(not(miri))]
 use crate::park_shared::fallback_impl;
 #[cfg(all(target_os = "linux", not(miri)))]
 use crate::park_shared::linux_impl;
+#[cfg(all(target_os = "macos", not(miri)))]
+use crate::park_shared::mac_impl;
 #[cfg(miri)]
 use crate::park_shared::miri_impl;
 #[cfg(all(target_os = "windows", not(miri)))]
 use crate::park_shared::win_impl;
-#[cfg(all(target_os = "macos", not(miri)))]
-use crate::park_shared::{fallback_impl, mac_impl};
 use crate::{barrier, pad::CachePad};
+
+/// Startup capability probe for the native park/wake syscall.
+static NATIVE_PARK_OK: OnceLock<bool> = OnceLock::new();
+/// Runtime latch tripped if a native park call fails unexpectedly (e.g. seccomp).
+static FORCE_FALLBACK: AtomicBool = AtomicBool::new(false);
+
+fn probe_native() -> bool {
+  #[cfg(miri)]
+  {
+    false
+  }
+  #[cfg(all(target_os = "linux", not(miri)))]
+  {
+    let probe = AtomicU32::new(0);
+    linux_impl::wait_u32(SyncScope::ProcessLocal, &probe, 1, None).is_ok()
+  }
+  #[cfg(all(target_os = "macos", not(miri)))]
+  {
+    let Some(api) = mac_impl::api() else {
+      return false;
+    };
+    let probe = AtomicU32::new(0);
+    api
+      .wait_u32(SyncScope::ProcessLocal, &probe, 1, None)
+      .is_ok()
+  }
+  #[cfg(all(target_os = "windows", not(miri)))]
+  {
+    let probe = AtomicU32::new(0);
+    win_impl::wait_local_u32(&probe, 1, None).is_ok()
+  }
+  #[cfg(all(
+    not(miri),
+    not(target_os = "macos"),
+    not(target_os = "linux"),
+    not(target_os = "windows"),
+  ))]
+  {
+    false
+  }
+}
+
+#[inline]
+fn use_native() -> bool {
+  !FORCE_FALLBACK.load(Ordering::Acquire) && *NATIVE_PARK_OK.get_or_init(probe_native)
+}
+
+#[cfg(not(miri))]
+#[cold]
+#[inline(never)]
+fn wait_fallback(atom: &AtomicU32, expected: u32, timeout: Option<Duration>) -> WaitOutcome {
+  FORCE_FALLBACK.store(true, Ordering::Release);
+  match fallback_impl::wait_u32(atom, expected, timeout) {
+    Ok(outcome) => outcome,
+    Err(_) => WaitOutcome::Woken,
+  }
+}
 
 /// Blocks the current thread if `*atom == expected` until woken or spuriously released.
 ///
-/// # Panics
-///
-/// Panics if the underlying park primitive fails, e.g. when a seccomp policy
-/// blocks `futex` or the OS wait call returns an unexpected error. Such a
-/// failure breaks the environment contract and is not recoverable here; the
-/// normal path never reports an error.
+/// Falls back to the bounded bucket parker if the OS futex/wait-on-address
+/// primitive is unavailable or blocked (e.g. `ENOSYS`/`EPERM` under seccomp).
 #[inline]
 pub fn wait(atom: &AtomicU32, expected: u32) {
   let _ = wait_inner(atom, expected, None);
 }
 
 /// Blocks if `*atom == expected` until woken or `dur` elapses; returns `false` on timeout.
-///
-/// # Panics
-///
-/// Panics if the underlying park primitive fails, e.g. when a seccomp policy
-/// blocks `futex` or the OS wait call returns an unexpected error. A failure is
-/// never reported as a wake or a timeout.
 #[inline]
 pub fn wait_timeout(atom: &AtomicU32, expected: u32, dur: Duration) -> bool {
   if dur.is_zero() {
@@ -65,26 +104,38 @@ pub fn wait_timeout(atom: &AtomicU32, expected: u32, dur: Duration) -> bool {
 fn wait_inner(atom: &AtomicU32, expected: u32, timeout: Option<Duration>) -> WaitOutcome {
   #[cfg(miri)]
   {
-    miri_impl::wait_u32(atom, expected, timeout).expect("park wait failed")
+    match miri_impl::wait_u32(atom, expected, timeout) {
+      Ok(outcome) => outcome,
+      Err(_) => WaitOutcome::Woken,
+    }
   }
   #[cfg(all(target_os = "macos", not(miri)))]
   {
-    if let Some(api) = mac_impl::api() {
-      api
-        .wait_u32(SyncScope::ProcessLocal, atom, expected, timeout)
-        .expect("park wait failed")
-    } else {
-      fallback_impl::wait_u32(atom, expected, timeout).expect("park wait failed")
+    if use_native()
+      && let Some(api) = mac_impl::api()
+      && let Ok(outcome) = api.wait_u32(SyncScope::ProcessLocal, atom, expected, timeout)
+    {
+      return outcome;
     }
+    wait_fallback(atom, expected, timeout)
   }
   #[cfg(all(target_os = "linux", not(miri)))]
   {
-    linux_impl::wait_u32(SyncScope::ProcessLocal, atom, expected, timeout)
-      .expect("park wait failed")
+    if use_native()
+      && let Ok(outcome) = linux_impl::wait_u32(SyncScope::ProcessLocal, atom, expected, timeout)
+    {
+      return outcome;
+    }
+    wait_fallback(atom, expected, timeout)
   }
   #[cfg(all(target_os = "windows", not(miri)))]
   {
-    win_impl::wait_local_u32(atom, expected, timeout).expect("park wait failed")
+    if use_native()
+      && let Ok(outcome) = win_impl::wait_local_u32(atom, expected, timeout)
+    {
+      return outcome;
+    }
+    wait_fallback(atom, expected, timeout)
   }
   #[cfg(all(
     not(miri),
@@ -93,7 +144,7 @@ fn wait_inner(atom: &AtomicU32, expected: u32, timeout: Option<Duration>) -> Wai
     not(target_os = "windows"),
   ))]
   {
-    fallback_impl::wait_u32(atom, expected, timeout).expect("park wait failed")
+    wait_fallback(atom, expected, timeout)
   }
 }
 
@@ -109,19 +160,32 @@ pub fn wake_one(atom: &AtomicU32) {
   }
   #[cfg(all(target_os = "macos", not(miri)))]
   {
-    if let Some(api) = mac_impl::api() {
+    if use_native()
+      && let Some(api) = mac_impl::api()
+    {
       let _ = api.wake_one(SyncScope::ProcessLocal, atom);
-    } else {
+    }
+    if !use_native() {
       let _ = fallback_impl::wake_one(atom);
     }
   }
   #[cfg(all(target_os = "linux", not(miri)))]
   {
-    let _ = linux_impl::wake_one(SyncScope::ProcessLocal, atom);
+    if use_native() {
+      let _ = linux_impl::wake_one(SyncScope::ProcessLocal, atom);
+    }
+    if !use_native() {
+      let _ = fallback_impl::wake_one(atom);
+    }
   }
   #[cfg(all(target_os = "windows", not(miri)))]
   {
-    win_impl::wake_local(atom, false);
+    if use_native() {
+      win_impl::wake_local(atom, false);
+    }
+    if !use_native() {
+      let _ = fallback_impl::wake_one(atom);
+    }
   }
   #[cfg(all(
     not(miri),
@@ -143,19 +207,32 @@ pub fn wake_all(atom: &AtomicU32) {
   }
   #[cfg(all(target_os = "macos", not(miri)))]
   {
-    if let Some(api) = mac_impl::api() {
+    if use_native()
+      && let Some(api) = mac_impl::api()
+    {
       let _ = api.wake_all(SyncScope::ProcessLocal, atom);
-    } else {
+    }
+    if !use_native() {
       let _ = fallback_impl::wake_all(atom);
     }
   }
   #[cfg(all(target_os = "linux", not(miri)))]
   {
-    let _ = linux_impl::wake_all(SyncScope::ProcessLocal, atom);
+    if use_native() {
+      let _ = linux_impl::wake_all(SyncScope::ProcessLocal, atom);
+    }
+    if !use_native() {
+      let _ = fallback_impl::wake_all(atom);
+    }
   }
   #[cfg(all(target_os = "windows", not(miri)))]
   {
-    win_impl::wake_local(atom, true);
+    if use_native() {
+      win_impl::wake_local(atom, true);
+    }
+    if !use_native() {
+      let _ = fallback_impl::wake_all(atom);
+    }
   }
   #[cfg(all(
     not(miri),

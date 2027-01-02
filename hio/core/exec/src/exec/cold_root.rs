@@ -427,11 +427,8 @@ pub mod __test_exec {
 
   use hio_trait::RemoteWake;
 
-  use super::{CLOSED_BIT, ESCAPE_RECLAIM_THRESHOLD, RootWake};
+  use super::RootWake;
   use crate::task::current_owner_id;
-
-  pub const __CLOSED_BIT: u32 = CLOSED_BIT;
-  pub const __ESCAPE_RECLAIM_THRESHOLD: u32 = ESCAPE_RECLAIM_THRESHOLD;
 
   pub struct TestRootWake(RootWake);
 

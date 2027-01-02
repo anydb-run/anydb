@@ -213,6 +213,9 @@ impl Conn {
   ) -> Result<()> {
     let header_len = packet::payload_off(meta, &self.scratch);
     let (out_of_order, new_largest) = self.on_packet_header(now, space, pn);
+    if self.established && space == SPACE_DATA && from != self.peer_addr {
+      self.path.record_recv(from, meta.end as u64, now);
+    }
     // Move the plaintext buffer out of `self` while the borrowed frames point
     // into it; this lets the frame handlers mutate the connection without
     // tripping the borrow checker and keeps STREAM payload zero-copy.
@@ -420,6 +423,11 @@ impl Conn {
   /// Whether `space` has any reason to emit a packet whose payload is not an
   /// acknowledgement alone.
   pub fn has_send_work(&self, now: Instant, space: usize) -> bool {
+    self.has_space_work(now, space) || (space == SPACE_DATA && self.has_affordable_path_reply())
+  }
+
+  /// Whether `space` has non-path frames or an expired ACK ready to send.
+  pub(super) fn has_space_work(&self, now: Instant, space: usize) -> bool {
     match space {
       SPACE_INITIAL | SPACE_HANDSHAKE => {
         self.crypto_sent[space] < self.crypto_send[space].len() as u64
@@ -430,7 +438,6 @@ impl Conn {
       _ => {
         self.crypto_sent[SPACE_DATA] < self.crypto_send[SPACE_DATA].len() as u64
           || !self.ctrl.is_empty()
-          || !self.path_reply.is_empty()
           || !self.retry_li[SPACE_DATA].is_empty()
           || !self.probe_li[SPACE_DATA].is_empty()
           || !self.send_ready.is_empty()

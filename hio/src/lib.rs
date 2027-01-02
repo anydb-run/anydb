@@ -238,6 +238,7 @@ pub mod salt {
 /// A runtime owner that maps a protocol id back to a single-core object needs
 /// the same dense index plus free list the kernel uses, so the tables are
 /// re-exported instead of copied into every consumer.
+#[cfg(feature = "slab")]
 pub mod slab {
   pub use hio_slab::{
     DeferOwner, DeferQueue, DrainGuard, GenKey, GenSlab, IntrusiveList, LinkNode, LinkTarget,

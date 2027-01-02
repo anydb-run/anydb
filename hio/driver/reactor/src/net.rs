@@ -24,7 +24,7 @@ use std::{
   task::Poll,
 };
 
-use hio_buf::{BufPool, ManagedBufPool};
+use hio_buf::ManagedBufPool;
 #[cfg(any(feature = "tcp", feature = "uds"))]
 use hio_posix::err::{retry_eintr_io, would_block};
 #[cfg(feature = "udp")]
@@ -41,9 +41,7 @@ use hio_posix::{
 };
 #[cfg(any(feature = "tcp", feature = "uds"))]
 use hio_trait::{BufResult, IoBuf, IoBufMut, Shutdown};
-use hio_trait::{
-  Domain, ErrorKind, IoError, IoResult, SockCfg, SockType, TXT_FOREIGN_SOCK, TXT_POOL_CFG,
-};
+use hio_trait::{Domain, ErrorKind, IoError, IoResult, SockCfg, SockType, TXT_FOREIGN_SOCK};
 use libc::{AF_INET, AF_INET6, SOCK_DGRAM, SOCK_STREAM, socket};
 #[cfg(any(feature = "tcp", feature = "uds"))]
 use libc::{SHUT_RD, SHUT_RDWR, SHUT_WR, c_int, listen, recv, send, shutdown};
@@ -464,14 +462,9 @@ pub fn buf_pool_new<H: ReactorHost>(
   buf_cap: u16,
   buf_len: u32,
 ) -> IoResult<ManagedBufPool> {
-  let pool = BufPool::new();
-  // The hook points at the pool's shared state, which the managed pool keeps
-  // alive, so the driver needs no second `Rc<BufPool>` handle for the `Weak`.
-  let hook = pool.reclaim_weak();
-  let managed = ManagedBufPool::try_new(pool, buf_cap, buf_len)
-    .map_err(|_| IoError::invalid_input(TXT_POOL_CFG))?;
-  H::add_reclaim(&mut driver.inner_rc().borrow_mut(), hook);
-  Ok(managed)
+  ManagedBufPool::build_and_register(buf_cap, buf_len, |hook| {
+    H::add_reclaim(&mut driver.inner_rc().borrow_mut(), hook);
+  })
 }
 
 /// Closes `sock` synchronously on the thread of its loop.

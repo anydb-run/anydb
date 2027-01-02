@@ -540,3 +540,32 @@ fn shared_cap_recovers_a_unique_block() {
   back.put_slice(b"def");
   assert_eq!(back.as_slice(), b"abcdef");
 }
+
+#[test]
+fn try_copy_from_slice_and_try_from_vec_preserve_semantics() {
+  let empty = LocalBuf::try_copy_from_slice(b"").expect("empty slice");
+  assert!(empty.is_empty());
+
+  let inline = LocalBuf::try_copy_from_slice(b"short-inline").expect("inline slice");
+  assert_eq!(inline.as_slice(), b"short-inline");
+  assert!(inline.try_into_mut().is_err());
+
+  let shared_src = vec![0x5A_u8; 128];
+  let shared = LocalBuf::try_copy_from_slice(&shared_src).expect("shared slice");
+  assert_eq!(shared.as_slice(), shared_src.as_slice());
+  let mut recovered = shared.try_into_mut().expect("unique shared block");
+  recovered.put_slice(b"tail");
+  assert_eq!(recovered.len(), 132);
+
+  let inline_vec = LocalBuf::try_from_vec(b"tiny".to_vec()).expect("inline vec");
+  assert_eq!(inline_vec.as_slice(), b"tiny");
+
+  let mut raw_vec = Vec::with_capacity(256);
+  raw_vec.extend_from_slice(&[0xA5_u8; 64]);
+  let ptr_before = raw_vec.as_ptr();
+  let adopted = LocalBuf::try_from_vec(raw_vec).expect("adopted vec");
+  assert_eq!(adopted.as_ptr(), ptr_before);
+  let recovered = adopted.try_into_mut().expect("unique detached vec");
+  assert_eq!(recovered.as_ptr(), ptr_before);
+  assert_eq!(recovered.cap(), 256);
+}

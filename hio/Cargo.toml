@@ -28,6 +28,7 @@ name = "hio"
 [features]
 default = ["macro", "uring"]
 macro = ["dep:hio_macro"]
+slab = ["dep:hio_slab"]
 mock = ["dep:hio_mock"]
 ctrl = ["dep:hio_ctrl"]
 sync = ["dep:hio_sync"]
@@ -166,6 +167,7 @@ full = [
   "macro",
   "ctrl",
   "sync",
+  "slab",
   "mesh",
   "chan",
   "http",
@@ -199,6 +201,7 @@ full = [
 version = "0.2.2"
 path = "core/slab"
 default-features = false
+optional = true
 
 [dependencies.hio_macro]
 path = "core/macro"
@@ -219,10 +222,6 @@ version = "0.2.0"
 path = "net/uds"
 optional = true
 version = "0.2.0"
-
-[target."cfg(target_os = \"linux\")".dependencies.hio_linux_sys]
-version = "0.2.3"
-path = "driver/linux_sys"
 
 [target."cfg(target_os = \"linux\")".dependencies.hio_linux]
 path = "driver/linux"
@@ -475,6 +474,11 @@ version = "0.1.0"
 [dev-dependencies.hio_test_http]
 path = "http/test/test_http"
 version = "0.1.0"
+
+[dev-dependencies.hio_slab]
+path = "core/slab"
+version = "0.2.2"
+default-features = false
 
 [[bench]]
 name = "audit_atomic"

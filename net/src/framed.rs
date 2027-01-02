@@ -16,7 +16,7 @@ use hio_tcp::TcpStream;
 use hio_trait::{AsyncReadRent, AsyncWriteRentVec};
 
 use crate::{
-  error::Result,
+  Result,
   rt::{PlatDriver, try_current_net_core},
   stream::{IdleTls, from_hio_idle_tls, to_hio_idle_tls},
 };
