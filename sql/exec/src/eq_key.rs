@@ -94,9 +94,15 @@ impl EqKeyBuf for SmallVec<[u8; 64]> {
 }
 
 /// Appends one `[u32 len LE][exact payload][u8 is_null]` segment directly
-/// into `out`, failing explicitly if the payload length cannot fit in `u32`.
+/// into `out`, failing explicitly if the payload length cannot fit in `u32`
+/// or a non-null datum cannot be canonically encoded.
 #[inline]
 pub(crate) fn append_eq_key_datum(value: Datum<'_>, out: &mut impl EqKeyBuf) -> Result<()> {
+  if value.is_null() {
+    out.push_slice(&0_u32.to_le_bytes());
+    out.push_byte(1);
+    return Ok(());
+  }
   let len_pos = out.key_len();
   out.push_slice(&0_u32.to_le_bytes());
   let payload_start = out.key_len();
@@ -110,7 +116,7 @@ pub(crate) fn append_eq_key_datum(value: Datum<'_>, out: &mut impl EqKeyBuf) -> 
     return Err(Error::Invalid("equality key segment exceeds u32 length"));
   };
   out.write_len_at(len_pos, len);
-  out.push_byte(u8::from(value.is_null()));
+  out.push_byte(0);
   Ok(())
 }
 

@@ -288,7 +288,7 @@ fn canceled_sequential_part_reader_does_not_touch_later_runs() -> TestResult {
 }
 
 #[test]
-fn corrupted_filter_checksum_falls_back_to_scan() -> TestResult {
+fn corrupted_filter_checksum_rejects_with_corrupt_spill() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(Box::pin(async {
     let mut ctx =
@@ -306,7 +306,7 @@ fn corrupted_filter_checksum_falls_back_to_scan() -> TestResult {
         &mut ctx,
       )
       .await?;
-    // Flip the filter CRC in the run header; the row frame keeps its own CRC.
+    // Flip the filter CRC in the run header; reading with a probe must fail closed.
     let mut raw = manager
       .device()
       .ok_or("busy device")?
@@ -325,18 +325,14 @@ fn corrupted_filter_checksum_falls_back_to_scan() -> TestResult {
       ty: SqlType::Int8,
     };
     let col_ty = vec![SqlType::Int8, SqlType::Text];
-    let chunk = manager
+    let err = manager
       .read_run(id, &col_ty, Some(&absent), &mut ctx)
-      .await?
-      .ok_or("a corrupt filter must degrade to a full scan")?;
-    let actual: Vec<Vec<OwnedDatum>> = chunk.row_iter().collect();
-    assert_eq!(
-      actual,
-      vec![
-        vec![OwnedDatum::Int8(1), OwnedDatum::Text("a".into())],
-        vec![OwnedDatum::Int8(2), OwnedDatum::Text("b".into())],
-      ]
-    );
+      .await
+      .expect_err("a corrupt filter must fail closed with CorruptSpill");
+    assert!(matches!(
+      err,
+      Error::CorruptSpill("run filter checksum mismatch")
+    ));
     Ok::<(), Box<dyn error::Error>>(())
   }))?;
   Ok(())

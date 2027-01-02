@@ -16,6 +16,7 @@ mod r6s5_batch_test {
     get_round_cnt: u64,
     lock_round_cnt: u64,
     latest_round_cnt: u64,
+    versioned_read_cnt: u64,
     max_batch_key_cnt: usize,
     max_batch_key_byte: usize,
   }
@@ -173,6 +174,9 @@ mod r6s5_batch_test {
       read_ts: Option<HlcTs>,
       deadline: Option<DeadlineMs>,
     ) -> impl Future<Output = KvResult<Option<VersionedVal>>> {
+      let mut stat = self.stat.borrow_mut();
+      stat.versioned_read_cnt = stat.versioned_read_cnt.saturating_add(1);
+      drop(stat);
       self.inner.get_versioned(key, read_ts, deadline)
     }
 
@@ -326,13 +330,23 @@ mod r6s5_batch_test {
       for pessimistic in [false, true] {
         for (rows, rounds) in [(1, 0), (2, 1), (1024, 8), (10_000, 79)] {
           let stat = run_probe_case(rows, pessimistic).await?;
-          // A pessimistic probe locks, reads latest, then checks the snapshot for conflicts.
+          // Optimistic probes read the transaction snapshot in batches; pessimistic
+          // probes lock and read latest in batches, then check key versions directly.
+          let snapshot_reads = if pessimistic { 0 } else { rounds };
           let locked = if pessimistic { rounds } else { 0 };
-          assert_eq!(stat.get_round_cnt, rounds, "snapshot reads for {rows} rows");
+          assert_eq!(
+            stat.get_round_cnt, snapshot_reads,
+            "snapshot reads for {rows} rows"
+          );
           assert_eq!(stat.lock_round_cnt, locked, "lock calls for {rows} rows");
           assert_eq!(
             stat.latest_round_cnt, locked,
             "latest reads for {rows} rows"
+          );
+          assert_eq!(
+            stat.versioned_read_cnt > 0,
+            pessimistic && rounds > 0,
+            "versioned conflict checks for {rows} rows"
           );
           assert!(stat.max_batch_key_cnt <= 128 * 3);
         }
