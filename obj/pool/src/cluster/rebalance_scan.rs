@@ -5,7 +5,7 @@ use anydb_spi_obj::{
   RangeSpec, ReadPageReq,
 };
 use anydb_spi_type::PoolId;
-use ihash::HashMap;
+use ihash::{HashMap, HashMapExt};
 
 use crate::{
   catalog::{EntryKind, PersistedObjEntry, obj_entry_key, obj_pool_idx_prefix},

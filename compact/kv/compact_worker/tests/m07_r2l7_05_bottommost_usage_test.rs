@@ -35,7 +35,7 @@ use hio::{
   time::{sleep, timeout},
 };
 
-pub(super) trait ErrCtx<T> {
+pub(crate) trait ErrCtx<T> {
   fn ctx(self, what: &str) -> Result<T, String>;
 }
 

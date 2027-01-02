@@ -4,8 +4,8 @@ use core::cell::Cell;
 use std::rc::Rc;
 
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, CodecKind, DeleteCond, DeleteMatch, FenceReq, MAX_SMALL_OBJ_BYTE, ObjErr,
-  ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
+  Checksum, ChecksumAlg, CodecKind, DeleteCond, DeleteMatch, FenceReq, ObjErr, ObjKey, ObjMeta,
+  ObjResult, ObjStore, PutCond,
 };
 use anydb_spi_type::Epoch;
 use hio_exec::now_instant;
@@ -26,7 +26,7 @@ use crate::{
     CasCommitInput, ChunkWriteOut, ChunkWriteOwnedReq, ChunkWriteReq, PreparedCasWrite, PutEcOpts,
   },
   types::{
-    ChunkMeta, MAX_INLINE_ITEM_BYTES, PoolCodec, WriteDurabilityPlan, chunk_limit_for_profile,
+    ChunkMeta, MAX_INLINE_ITEM_BYTES, WriteDurabilityPlan, chunk_limit_for_profile,
     drive_fault_domain, validate_cluster_fault_domain, verify_confirmed_fault_domain_budget,
   },
 };

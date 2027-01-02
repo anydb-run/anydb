@@ -300,7 +300,10 @@ async fn read_region_epoch_from_disk(driver: &FaultFsDriver, path: &str) -> u64 
   let f = driver
     .file_open(
       PathView::new(path.as_bytes()),
-      DriverOpenOpt::new().read(true),
+      DriverOpenOpt {
+        read: true,
+        ..DriverOpenOpt::new()
+      },
     )
     .await
     .expect("open region");
@@ -370,12 +373,15 @@ fn gv6_20_flush_cancel_does_not_requeue_failed_entries() {
     IoGate::set_permits(&driver.write_gate, None);
     let stats = cache.stats();
     assert_eq!(stats.write_failed, 1);
-    assert_eq!(stats.queued_writes, 0);
+    assert_eq!(stats.write_queued, 2);
 
     // Must converge immediately without re-trying k_bad or livelocking.
     let second = cache.try_drain_writes().await.expect("subsequent drain");
     assert_eq!(second, 0);
-    assert_eq!(cache.stats().write_failed, 1);
+    let after = cache.stats();
+    assert_eq!(after.write_failed, 1);
+    assert_eq!(after.write_queued, 2);
+    assert_eq!(after.write_flushed, 1);
     assert!(
       cache
         .get_cached_bytes(k_ok, CacheHint::Normal)
@@ -432,7 +438,15 @@ fn gv6_20_closed_sink_cancel_keeps_fifo_empty() {
 
     IoGate::set_permits(&driver.write_gate, None);
     let stats = cache.stats();
-    assert_eq!(stats.queued_writes, 0);
+    assert_eq!(stats.write_queued, 1);
+    assert_eq!(stats.write_flushed, 0);
+    assert_eq!(
+      cache
+        .try_drain_writes()
+        .await
+        .expect("drain after closed cancel"),
+      0
+    );
   }));
 }
 
@@ -479,7 +493,11 @@ async fn truncate_region_file(driver: &FaultFsDriver, path: &str, new_len: u64) 
   let f = driver
     .file_open(
       PathView::new(path.as_bytes()),
-      DriverOpenOpt::new().read(true).write(true),
+      DriverOpenOpt {
+        read: true,
+        write: true,
+        ..DriverOpenOpt::new()
+      },
     )
     .await
     .expect("open region for resize");
@@ -527,7 +545,7 @@ fn gv6_22_size_replace_rename_failure_quarantines_and_recovers() {
     assert!(
       entries
         .iter()
-        .all(|e| !String::from_utf8_lossy(&e.name).ends_with(".tmp")),
+        .all(|e| !e.name.as_bytes().ends_with(b".tmp")),
       "stale .tmp file must be cleaned up on commit_tmp_region failure"
     );
 
@@ -617,7 +635,7 @@ fn gv6_22_size_replace_cancel_cleans_tmp_and_recovers() {
     assert!(
       entries
         .iter()
-        .all(|e| !String::from_utf8_lossy(&e.name).ends_with(".tmp")),
+        .all(|e| !e.name.as_bytes().ends_with(b".tmp")),
       "cancelled .tmp file must be unlinked on next reclaim"
     );
     assert_eq!(

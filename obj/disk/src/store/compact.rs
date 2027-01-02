@@ -165,17 +165,19 @@ async fn bg_compact_loop<V: VolStore + 'static>(
       if !store.manifest_stale.get() && !store.catalog.borrow().lsm.needs_compaction() {
         break;
       }
-      let _permit = store
-        .io_sched
-        .acquire(
-          IoClass::BACKGROUND,
-          IoOpKind::Write,
-          L1_TARGET_BYTES as usize,
-        )
-        .await;
-      let res = store
-        .compact_catalog_step_inner(L1_TARGET_BYTES, Some(&state.stopped))
-        .await;
+      let res = {
+        let _permit = store
+          .io_sched
+          .acquire(
+            IoClass::BACKGROUND,
+            IoOpKind::Write,
+            L1_TARGET_BYTES as usize,
+          )
+          .await;
+        store
+          .compact_catalog_step_inner(L1_TARGET_BYTES, Some(&state.stopped))
+          .await
+      };
       let keep_going = match res {
         Ok(true) => {
           *state.last_err.borrow_mut() = None;

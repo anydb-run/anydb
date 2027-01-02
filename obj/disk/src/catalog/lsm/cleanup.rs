@@ -2,7 +2,7 @@
 
 use std::{
   io::{Error as StdIoError, ErrorKind},
-  path::Path,
+  path::{Path, PathBuf},
 };
 
 use anydb_spi_obj::ObjResult;

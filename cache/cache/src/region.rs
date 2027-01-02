@@ -17,8 +17,7 @@ use hio_trait::FsExtDriver;
 use crate::{
   CacheBytes,
   format::{
-    BATCH_HDR_LEN, BATCH_TAIL_LEN, ENTRY_HDR_LEN, EntryHdr, EntryVerify, MAX_KEY_LEN,
-    verify_entry_frame,
+    BATCH_HDR_LEN, BATCH_TAIL_LEN, ENTRY_HDR_LEN, EntryVerify, MAX_KEY_LEN, verify_entry_frame,
   },
   key::BLOCK_KEY_LEN,
 };
