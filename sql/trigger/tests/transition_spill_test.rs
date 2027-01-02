@@ -601,3 +601,43 @@ fn tcf2_rejects_oom_bounds_with_zero_or_inflated_col_cnt() {
     .expect_err("inflated ragged row count must fail before allocation");
   assert_eq!(err.sqlstate(), "XX000");
 }
+
+#[test]
+fn gv9_09_rejects_all_null_columnar_and_ragged_oom_amplification() {
+  use tier_codec::{DefaultCodecPolicy, TierProfile, pack_crc_frame};
+
+  let policy = DefaultCodecPolicy::new();
+
+  // 1. All-NULL columnar matrix: row_cnt = 64, col_cnt = 6_000_000 passes byte-size
+  //    min_total (54 MB < 64 MiB) but would allocate > 9 GiB of OwnedDatum::Null slots.
+  let row_cnt: u32 = 64;
+  let col_cnt: u32 = 6_000_000;
+  let mut col_body = Vec::with_capacity(9 + (col_cnt as usize) * 9);
+  col_body.extend_from_slice(&row_cnt.to_le_bytes());
+  col_body.push(1);
+  col_body.extend_from_slice(&col_cnt.to_le_bytes());
+  for _ in 0..col_cnt {
+    col_body.extend_from_slice(&[0xFF_u8; 8]);
+    col_body.push(0); // COL_MODE_ALL_NULL
+  }
+  let col_frame = pack_crc_frame(b"TCF2", TierProfile::Hot, &col_body, &policy, crc32c)
+    .expect("pack compressed all-null matrix");
+  let err = TransitionBuffer::decode_segment_raw(&col_frame)
+    .expect_err("all-null wide columnar frame must fail decoded slot budget");
+  assert_eq!(err.sqlstate(), "XX000");
+
+  // 2. All-NULL ragged row bitmap amplification: 1 row with width = 3_000_000 all-NULL
+  //    (bitmap = 375 KB < 64 MiB) would allocate > 72 MiB of OwnedDatum::Null slots.
+  let width: u32 = 3_000_000;
+  let bitmap_len = (width as usize).div_ceil(8);
+  let mut rag_body = Vec::with_capacity(9 + bitmap_len);
+  rag_body.extend_from_slice(&1_u32.to_le_bytes());
+  rag_body.push(0); // SEG_FLAG_RAGGED
+  rag_body.extend_from_slice(&width.to_le_bytes());
+  rag_body.resize(rag_body.len() + bitmap_len, 0xFF);
+  let rag_frame = pack_crc_frame(b"TCF2", TierProfile::Hot, &rag_body, &policy, crc32c)
+    .expect("pack compressed all-null ragged row");
+  let err = TransitionBuffer::decode_segment_raw(&rag_frame)
+    .expect_err("all-null wide ragged frame must fail decoded slot budget");
+  assert_eq!(err.sqlstate(), "XX000");
+}

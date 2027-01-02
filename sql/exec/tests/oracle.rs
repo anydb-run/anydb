@@ -22,3 +22,6 @@ mod semantics;
 
 #[path = "oracle/sequence.rs"]
 mod sequence;
+
+#[path = "oracle/gv9_10_sequence_key.rs"]
+mod gv9_10_sequence_key;

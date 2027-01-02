@@ -31,6 +31,7 @@ anydb_expr.workspace = true
 anydb_spi_plugin.workspace = true
 anydb_spi_tenant.workspace = true
 anydb_spi_type.workspace = true
+anyframe.workspace = true
 anydb_index = { workspace = true, features = ["expr-index"] }
 anydb_sql_ir.workspace = true
 anydb_sql_dialect.workspace = true

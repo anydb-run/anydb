@@ -7,6 +7,7 @@
 use core::{hash::Hash, num::NonZeroUsize, slice};
 use std::borrow::Cow;
 
+use anydb_alg_base::common_prefix::common_prefix_len;
 use anydb_base::{DatabaseId, Datum, OrgId, OwnedDatum};
 use anydb_catalog::{SYS_STATS, table_prefix_with};
 use anydb_index::IndexSpec;

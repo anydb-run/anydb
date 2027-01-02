@@ -415,10 +415,6 @@ fn shrink_reservoir<T>(
   Ok(())
 }
 
-fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
-  a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
-}
-
 fn key_prefix_u64(key: &[u8], prefix: usize) -> u64 {
   let mut buf = [0_u8; 8];
   let tail = key.get(prefix..).unwrap_or(&[]);

@@ -2,6 +2,7 @@
 
 use anydb_base::{ColId, TableId};
 use anydb_catalog::Error as CatalogError;
+use anydb_spi_type::KeyspaceId;
 use anydb_trigger::{Enable, EventSet, Level, Timing, TransitionName, TriggerMeta};
 
 fn trigger() -> TriggerMeta {
@@ -92,9 +93,9 @@ fn trigger_meta_rejects_bad_input() {
     Err(CatalogError::CorruptValue)
   ));
 
-  // Bad incompat_flags with recomputed header CRC fails closed.
+  // Bad incompat_flags (bytes 10..12 in AnyFrame v1) with recomputed header CRC fails closed.
   let mut bad_incompat = raw.clone();
-  bad_incompat[8..10].copy_from_slice(&1_u16.to_le_bytes());
+  bad_incompat[10..12].copy_from_slice(&(1_u16 << 7).to_le_bytes());
   recompute_tgm3_crc(&mut bad_incompat);
   assert!(matches!(
     TriggerMeta::decode(&bad_incompat),
@@ -117,6 +118,26 @@ fn trigger_meta_rejects_bad_input() {
   recompute_tgm3_crc(&mut too_many_cols);
   assert!(matches!(
     TriggerMeta::decode(&too_many_cols),
+    Err(CatalogError::CorruptValue)
+  ));
+}
+
+#[test]
+fn gv10_16_trigger_meta_aad_rejects_table_and_keyspace_swap() {
+  let meta = trigger();
+  let ks1 = KeyspaceId::new(11).expect("ks1");
+  let ks2 = KeyspaceId::new(22).expect("ks2");
+  let raw = meta.encode_for(ks1, 100).expect("encode_for");
+  assert_eq!(
+    TriggerMeta::decode_for(&raw, ks1, 100).expect("decode_for"),
+    meta
+  );
+  assert!(matches!(
+    TriggerMeta::decode_for(&raw, ks1, 200),
+    Err(CatalogError::CorruptValue)
+  ));
+  assert!(matches!(
+    TriggerMeta::decode_for(&raw, ks2, 100),
     Err(CatalogError::CorruptValue)
   ));
 }

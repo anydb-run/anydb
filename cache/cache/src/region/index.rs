@@ -108,6 +108,7 @@ pub(super) struct RegionMeta<D: FsExtDriver> {
   pub(super) recover_quarantined: bool,
   pub(super) pending_tmp_cleanup: bool,
   pub(super) tail_index_written: bool,
+  pub(super) tail_index_dirty: bool,
   pub(super) hot_keys: Vec<KeyHash>,
 }
 
@@ -124,6 +125,7 @@ impl<D: FsExtDriver> RegionMeta<D> {
       recover_quarantined: false,
       pending_tmp_cleanup: false,
       tail_index_written: false,
+      tail_index_dirty: false,
       hot_keys: Vec::new(),
     }
   }
@@ -493,6 +495,7 @@ impl<D: FsExtDriver> CacheState<D> {
         self.region_li[prev_rid].live_bytes.saturating_sub(prev_len);
       self.region_li[prev_rid].live_entries =
         self.region_li[prev_rid].live_entries.saturating_sub(1);
+      self.region_li[prev_rid].tail_index_dirty = true;
       self.total_live_bytes = self.total_live_bytes.saturating_sub(prev_len);
       self.total_live_entries = self.total_live_entries.saturating_sub(1);
     }
@@ -500,6 +503,7 @@ impl<D: FsExtDriver> CacheState<D> {
     let flen = u64::from(new_slot.frame_len());
     self.region_li[rid].live_bytes = self.region_li[rid].live_bytes.saturating_add(flen);
     self.region_li[rid].live_entries = self.region_li[rid].live_entries.saturating_add(1);
+    self.region_li[rid].tail_index_dirty = true;
     self.total_live_bytes = self.total_live_bytes.saturating_add(flen);
     self.total_live_entries = self.total_live_entries.saturating_add(1);
   }
@@ -513,6 +517,7 @@ impl<D: FsExtDriver> CacheState<D> {
       let flen = u64::from(removed.frame_len());
       self.region_li[rid].live_bytes = self.region_li[rid].live_bytes.saturating_sub(flen);
       self.region_li[rid].live_entries = self.region_li[rid].live_entries.saturating_sub(1);
+      self.region_li[rid].tail_index_dirty = true;
       self.total_live_bytes = self.total_live_bytes.saturating_sub(flen);
       self.total_live_entries = self.total_live_entries.saturating_sub(1);
       true

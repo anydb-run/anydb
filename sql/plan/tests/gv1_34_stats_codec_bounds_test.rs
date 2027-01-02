@@ -8,10 +8,11 @@ use anydb_plan::{
   Error as PlanError,
   opt::stat::numeric_frequencies,
   stats::{
-    AnalyzeColumnResp, AnalyzeResp, Distribution, NdvSketch, TableSample, decode_analyze_resp,
-    try_encode_sample,
+    AnalyzeColumnResp, AnalyzeResp, Distribution, MAGIC, NdvSketch, TableSample,
+    decode_analyze_resp, try_encode_sample,
   },
 };
+use anyframe::{ANYFRAME_HDR_LEN, FrameSpec, encode_frame};
 use equi_depth::Histogram;
 use sampled_ndv::Sketch;
 
@@ -118,9 +119,8 @@ fn gv1_34_icode_wire_is_deterministic_and_rejects_legacy_version() -> TestResult
   assert_eq!(first, second);
   assert_eq!(decode_analyze_resp(&first)?, resp);
 
-  for version in 1..=6 {
-    let mut legacy = first.clone();
-    legacy[4] = version;
+  for version in 1_u16..=6 {
+    let legacy = encode_frame(FrameSpec::raw(*MAGIC, version), &first[ANYFRAME_HDR_LEN..])?;
     assert!(matches!(
       decode_analyze_resp(&legacy),
       Err(PlanError::InvalidPlan("unsupported SYS_STATS format"))

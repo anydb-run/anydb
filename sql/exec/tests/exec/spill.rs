@@ -80,6 +80,10 @@ impl SpillDevice for LogDevice {
     self.inner.read(id).await
   }
 
+  async fn run_len(&self, id: u64) -> anydb_exec::Result<usize> {
+    self.inner.run_len(id).await
+  }
+
   fn read_range(
     &self,
     id: u64,
@@ -602,6 +606,98 @@ fn fd2_41_pspr_v3_container_rejects_v2_header_and_corrupt_block() -> TestResult 
       Ok(_) => return Err("corrupt v3 block checksum must fail".into()),
     };
     assert!(matches!(block_err, Error::Frame(_)));
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn gv10_10_rejects_inflated_filter_len_block_cnt_and_mismatched_run_len() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(Box::pin(async {
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
+    let mut manager = SpillManager::new(MemSpillDevice::new(), 1 << 20);
+    let data = chunk(&[(10, "alpha"), (20, "beta")])?;
+    let id = manager
+      .write_run(
+        0,
+        &data,
+        RunFilterKind::Hash {
+          key_col: 0,
+          ty: SqlType::Int8,
+        },
+        &mut ctx,
+      )
+      .await?;
+    let saved = manager
+      .device()
+      .ok_or("busy device")?
+      .raw(id)
+      .ok_or("missing run")?
+      .to_vec();
+    let col_ty = vec![SqlType::Int8, SqlType::Text];
+    let probe = RunProbe::Hash {
+      key: OwnedDatum::Int8(10),
+      ty: SqlType::Int8,
+    };
+
+    // 1. Inflated filter_len = u32::MAX must fail before read_range preallocation.
+    let mut bad_filter_len = saved.clone();
+    bad_filter_len[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+    manager
+      .device_mut()
+      .ok_or("busy device")?
+      .overwrite(id, bad_filter_len);
+    let err = match manager.read_run(id, &col_ty, Some(&probe), &mut ctx).await {
+      Err(err) => err,
+      Ok(_) => return Err("inflated filter_len must be rejected".into()),
+    };
+    assert!(matches!(err, Error::CorruptSpill(_)));
+
+    // 2. Inflated row_cnt + block_cnt must fail before index Vec::with_capacity.
+    let mut bad_blocks = saved.clone();
+    let huge_rows = u32::MAX;
+    let huge_blocks = huge_rows.div_ceil(1024);
+    bad_blocks[16..20].copy_from_slice(&huge_rows.to_le_bytes());
+    bad_blocks[20..24].copy_from_slice(&huge_blocks.to_le_bytes());
+    manager
+      .device_mut()
+      .ok_or("busy device")?
+      .overwrite(id, bad_blocks);
+    let err = match manager.read_run(id, &col_ty, None, &mut ctx).await {
+      Err(err) => err,
+      Ok(_) => return Err("inflated block_cnt must be rejected".into()),
+    };
+    assert!(matches!(err, Error::CorruptSpill(_)));
+
+    // 3. Trailing unindexed byte at end of run must be rejected.
+    let mut trailing = saved.clone();
+    trailing.push(0xAA);
+    manager
+      .device_mut()
+      .ok_or("busy device")?
+      .overwrite(id, trailing);
+    let err = match manager.read_run(id, &col_ty, None, &mut ctx).await {
+      Err(err) => err,
+      Ok(_) => return Err("trailing run bytes must be rejected".into()),
+    };
+    assert!(matches!(err, Error::CorruptSpill(_)));
+
+    // 4. Inflated block_len in index table must be rejected on open before load_block.
+    let filter_len = u32::from_le_bytes(saved[12..16].try_into()?) as usize;
+    let index_off = 24 + filter_len;
+    let mut bad_block_len = saved;
+    bad_block_len[index_off..index_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    manager
+      .device_mut()
+      .ok_or("busy device")?
+      .overwrite(id, bad_block_len);
+    let err = match manager.read_run(id, &col_ty, None, &mut ctx).await {
+      Err(err) => err,
+      Ok(_) => return Err("inflated block_len must be rejected".into()),
+    };
+    assert!(matches!(err, Error::CorruptSpill(_)));
     Ok::<(), Box<dyn error::Error>>(())
   }))?;
   Ok(())

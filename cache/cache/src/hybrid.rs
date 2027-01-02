@@ -19,7 +19,7 @@ use s3fifo::S3Fifo;
 use crate::{
   key::BlockKey,
   policy::{AdmissionPicker, AlwaysAdmit, CacheHint, Throttle, WritePolicy},
-  region::{DiskCacheErr, DiskCacheResult, RegionCache},
+  region::{DiskCacheErr, DiskCacheResult, RecoverMode, RegionCache},
 };
 
 mod flight;
@@ -129,15 +129,24 @@ impl<D: FsExtDriver, A: AdmissionPicker> HybridCache<D, A> {
     self.inner.sink.drain_to_watermark().await
   }
 
-  /// Flushes all pending/in-flight writes, disk staging buffers, and region handles for clean shutdown.
+  /// Flushes all pending/in-flight writes, disk staging buffers, seals `ACIX` tail indices, and releases region handles for clean shutdown.
   pub async fn close(&self) -> DiskCacheResult<()> {
     let sink_res = self.inner.sink.close().await;
-    let close_res = if sink_res.is_ok() {
+    let seal_res = if sink_res.is_ok()
+      && !self.disk().is_all_quarantined()
+      && self.disk().recover_mode() != RecoverMode::None
+    {
+      self.disk().flush_and_seal_tail_index().await
+    } else {
+      Ok(())
+    };
+    let close_res = if sink_res.is_ok() && seal_res.is_ok() {
       self.disk().close_handles().await
     } else {
       self.disk().close_handles_only().await
     };
     sink_res?;
+    seal_res?;
     close_res
   }
 

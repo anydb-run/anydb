@@ -1,4 +1,5 @@
-use crc32c_simd::crc32c;
+use anydb_spi_type::{KeyspaceId, RowKeyAad, row_frame_crc32};
+use anyframe::{FrameSpec, decode_frame, encode_frame};
 
 use super::*;
 
@@ -6,22 +7,49 @@ use super::*;
 pub(super) const TRIGGER_META_MAGIC: &[u8; 4] = b"TGM3";
 /// Monotonic format version of `TGM3` trigger metadata payloads.
 pub(super) const TRIGGER_META_FORMAT_VER: u16 = 3;
-/// Fixed 24-byte `AnyFrame`-aligned header width.
-pub(super) const TRIGGER_META_HDR_LEN: usize = 24;
-const TRIGGER_HDR_CRC_POS: usize = 20;
+const AAD_TAG_LEN: usize = 4;
+const MAX_TRIGGER_META_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum update columns accepted for a single trigger definition.
 pub(super) const MAX_TRIGGER_COLS: usize = 1_024;
 /// Maximum static trigger function arguments accepted for a single trigger definition.
 pub(super) const MAX_TRIGGER_ARGS: usize = 256;
 
+fn trigger_aad_crc(
+  payload: &[u8],
+  tag_pos: usize,
+  keyspace_id: KeyspaceId,
+  table_id: u64,
+  oid: u64,
+) -> anydb_catalog::Result<u32> {
+  let mut aad_key = [0_u8; 16];
+  aad_key[..8].copy_from_slice(&table_id.to_le_bytes());
+  aad_key[8..].copy_from_slice(&oid.to_le_bytes());
+  row_frame_crc32(payload, tag_pos, RowKeyAad::new(keyspace_id, &aad_key))
+    .map_err(|_| CatalogError::CorruptValue)
+}
+
 impl TriggerMeta {
   /// Encodes one trigger descriptor into its canonical `TGM3` catalog payload
-  /// with a 24-byte CRC32C-protected header (`magic | ver | compat | incompat | rsv | len | body_crc | hdr_crc`).
+  /// framed with `AnyFrame v1` and bound to `(KeyspaceId::DEFAULT, 0, self.oid)` AAD.
   ///
   /// # Errors
   ///
   /// Returns the catalog wire failure of a value above the length bound.
   pub fn encode(&self) -> anydb_catalog::Result<Vec<u8>> {
+    self.encode_for(KeyspaceId::DEFAULT, 0)
+  }
+
+  /// Encodes one trigger descriptor into `TGM3` framed with `AnyFrame v1`
+  /// and bound to `(keyspace_id, table_id, self.oid)` AAD.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`CatalogError::CorruptValue`] if a value exceeds the wire bound.
+  pub fn encode_for(
+    &self,
+    keyspace_id: KeyspaceId,
+    table_id: u64,
+  ) -> anydb_catalog::Result<Vec<u8>> {
     let mut w = Writer::with_capacity(64);
     w.u64(self.oid);
     w.text(self.name.as_str())?;
@@ -62,19 +90,16 @@ impl TriggerMeta {
       }
       None => w.u8(0),
     }
-    let body = w.buf;
-    let body_len = u32::try_from(body.len()).map_err(|_| CatalogError::CorruptValue)?;
-    let body_crc = crc32c(&body);
-    let mut out = Vec::with_capacity(TRIGGER_META_HDR_LEN + body.len());
-    out.resize(TRIGGER_META_HDR_LEN, 0);
-    out[..4].copy_from_slice(TRIGGER_META_MAGIC);
-    out[4..6].copy_from_slice(&TRIGGER_META_FORMAT_VER.to_le_bytes());
-    out[12..16].copy_from_slice(&body_len.to_le_bytes());
-    out[16..20].copy_from_slice(&body_crc.to_le_bytes());
-    let hdr_crc = crc32c(&out[..TRIGGER_HDR_CRC_POS]);
-    out[TRIGGER_HDR_CRC_POS..TRIGGER_META_HDR_LEN].copy_from_slice(&hdr_crc.to_le_bytes());
-    out.extend_from_slice(&body);
-    Ok(out)
+    let mut payload = w.buf;
+    let tag_pos = payload.len();
+    payload.resize(tag_pos.saturating_add(AAD_TAG_LEN), 0);
+    let aad_crc = trigger_aad_crc(&payload, tag_pos, keyspace_id, table_id, self.oid)?;
+    payload[tag_pos..].copy_from_slice(&aad_crc.to_le_bytes());
+    encode_frame(
+      FrameSpec::raw(*TRIGGER_META_MAGIC, TRIGGER_META_FORMAT_VER),
+      &payload,
+    )
+    .map_err(|_| CatalogError::CorruptValue)
   }
 
   /// Decodes one `TGM3` catalog payload written by [`Self::encode`].
@@ -84,37 +109,54 @@ impl TriggerMeta {
   /// Returns [`CatalogError::CorruptValue`] for a bad header, CRC mismatch,
   /// unknown `incompat_flags`, invalid enum tag, truncated field, or trailing bytes.
   pub fn decode(raw: &[u8]) -> anydb_catalog::Result<Self> {
-    if !raw.starts_with(TRIGGER_META_MAGIC.as_slice()) {
-      return Err(CatalogError::CorruptValue);
-    }
-    let hdr = raw
-      .get(..TRIGGER_META_HDR_LEN)
-      .ok_or(CatalogError::CorruptValue)?;
-    let stored_hdr_crc = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
-    if crc32c(&hdr[..TRIGGER_HDR_CRC_POS]) != stored_hdr_crc {
-      return Err(CatalogError::CorruptValue);
-    }
-    let ver = u16::from_le_bytes([hdr[4], hdr[5]]);
-    let incompat_flags = u16::from_le_bytes([hdr[8], hdr[9]]);
-    let reserved = u16::from_le_bytes([hdr[10], hdr[11]]);
-    if ver != TRIGGER_META_FORMAT_VER || incompat_flags != 0 || reserved != 0 {
-      return Err(CatalogError::CorruptValue);
-    }
-    let body_len = usize::try_from(u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]))
+    Self::decode_inner(raw, KeyspaceId::DEFAULT, 0)
+  }
+
+  /// Decodes one `TGM3` catalog payload written by [`Self::encode_for`],
+  /// rejecting frames moved across `(keyspace_id, expected_table_id)`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`CatalogError::CorruptValue`] on frame, AAD, or field corruption.
+  pub fn decode_for(
+    raw: &[u8],
+    keyspace_id: KeyspaceId,
+    expected_table_id: u64,
+  ) -> anydb_catalog::Result<Self> {
+    Self::decode_inner(raw, keyspace_id, expected_table_id)
+  }
+
+  fn decode_inner(
+    raw: &[u8],
+    keyspace_id: KeyspaceId,
+    expected_table_id: u64,
+  ) -> anydb_catalog::Result<Self> {
+    let frame = decode_frame(raw, Some(*TRIGGER_META_MAGIC), 0, MAX_TRIGGER_META_BYTES)
       .map_err(|_| CatalogError::CorruptValue)?;
-    let body_end = TRIGGER_META_HDR_LEN
-      .checked_add(body_len)
+    if frame.hdr.format_ver != TRIGGER_META_FORMAT_VER {
+      return Err(CatalogError::CorruptValue);
+    }
+    let tag_pos = frame
+      .payload
+      .len()
+      .checked_sub(AAD_TAG_LEN)
       .ok_or(CatalogError::CorruptValue)?;
-    if raw.len() != body_end {
-      return Err(CatalogError::CorruptValue);
-    }
-    let body = &raw[TRIGGER_META_HDR_LEN..body_end];
-    let stored_body_crc = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
-    if crc32c(body) != stored_body_crc {
-      return Err(CatalogError::CorruptValue);
-    }
+    let (body, tag_bytes) = frame
+      .payload
+      .split_at_checked(tag_pos)
+      .ok_or(CatalogError::CorruptValue)?;
+    let stored_aad_crc = u32::from_le_bytes(
+      tag_bytes
+        .try_into()
+        .map_err(|_| CatalogError::CorruptValue)?,
+    );
     let mut r = Reader::new(body);
     let oid = r.u64()?;
+    let actual_aad_crc =
+      trigger_aad_crc(frame.payload, tag_pos, keyspace_id, expected_table_id, oid)?;
+    if actual_aad_crc != stored_aad_crc {
+      return Err(CatalogError::CorruptValue);
+    }
     let name = r.text()?;
     let timing = match r.u8()? {
       0 => Timing::Before,

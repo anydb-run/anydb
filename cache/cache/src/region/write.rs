@@ -439,6 +439,7 @@ impl<D: FsExtDriver> RegionCache<D> {
       let meta = &mut state.region_li[ctx.active_id];
       let had = meta.tail_index_written;
       meta.tail_index_written = false;
+      meta.tail_index_dirty = true;
       had
     };
     if had_tail_idx {
@@ -696,6 +697,7 @@ impl<D: FsExtDriver> RegionCache<D> {
       let meta = &mut state.region_li[ctx.active_id];
       let had = meta.tail_index_written;
       meta.tail_index_written = false;
+      meta.tail_index_dirty = true;
       had
     };
     if had_tail_idx {

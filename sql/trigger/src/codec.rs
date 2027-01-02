@@ -98,9 +98,10 @@ pub(crate) fn decode_segment(raw: &[u8]) -> Result<Vec<RowImage>, EngineError> {
       {
         return Err(corrupt());
       }
+      let mut rem_mem_budget = DEFAULT_MAX_FRAME_RAW_BYTES;
       let mut rows = Vec::with_capacity(count.min(ROW_HINT_MAX));
       for _ in 0..count {
-        rows.push(decode_row(&body, &mut offset)?);
+        rows.push(decode_row(&body, &mut offset, &mut rem_mem_budget)?);
       }
       rows
     }
@@ -222,6 +223,17 @@ fn decode_columnar_body(
   if min_total > remaining {
     return Err(corrupt());
   }
+  let cell_cnt = row_cnt.checked_mul(col_cnt).ok_or_else(corrupt)?;
+  let slot_bytes = cell_cnt
+    .checked_mul(size_of::<OwnedDatum>())
+    .ok_or_else(corrupt)?;
+  let row_bytes = row_cnt
+    .checked_mul(size_of::<RowImage>())
+    .ok_or_else(corrupt)?;
+  let decoded_mem = slot_bytes.checked_add(row_bytes).ok_or_else(corrupt)?;
+  if decoded_mem > DEFAULT_MAX_FRAME_RAW_BYTES {
+    return Err(corrupt());
+  }
   let mut rows: Vec<Vec<OwnedDatum>> = Vec::with_capacity(row_cnt);
   for _ in 0..row_cnt {
     rows.push(vec![OwnedDatum::Null; col_cnt]);
@@ -335,8 +347,12 @@ pub(crate) fn decode_after_segment(raw: &[u8]) -> Result<Vec<AfterEvent>, Engine
   let mut offset = 0usize;
   let count = take_u32(raw_body, &mut offset)? as usize;
   let remaining = raw_body.len().saturating_sub(offset);
+  let mut rem_mem_budget = DEFAULT_MAX_FRAME_RAW_BYTES;
   let mut item_li = Vec::with_capacity(count.min(remaining).min(ROW_HINT_MAX));
   for _ in 0..count {
+    rem_mem_budget = rem_mem_budget
+      .checked_sub(size_of::<AfterEvent>())
+      .ok_or_else(corrupt)?;
     let flags = take_u8(raw_body, &mut offset)?;
     if flags & 0xF0 != 0 {
       return Err(corrupt());
@@ -354,12 +370,12 @@ pub(crate) fn decode_after_segment(raw: &[u8]) -> Result<Vec<AfterEvent>, Engine
     let queue_scope = take_u32(raw_body, &mut offset)?;
     let target_col_li_idx = take_u32(raw_body, &mut offset)?;
     let old = if has_old {
-      Some(decode_row(raw_body, &mut offset)?)
+      Some(decode_row(raw_body, &mut offset, &mut rem_mem_budget)?)
     } else {
       None
     };
     let new = if has_new {
-      Some(decode_row(raw_body, &mut offset)?)
+      Some(decode_row(raw_body, &mut offset, &mut rem_mem_budget)?)
     } else {
       None
     };
@@ -396,13 +412,24 @@ fn encode_row(row: &RowImage, out: &mut Vec<u8>) -> Result<(), EngineError> {
   Ok(())
 }
 
-fn decode_row(raw: &[u8], offset: &mut usize) -> Result<RowImage, EngineError> {
+fn decode_row(
+  raw: &[u8],
+  offset: &mut usize,
+  rem_mem_budget: &mut usize,
+) -> Result<RowImage, EngineError> {
   let width = take_u32(raw, offset)? as usize;
   let bitmap_len = width.div_ceil(8);
   let bm_end = offset.checked_add(bitmap_len).ok_or_else(corrupt)?;
   let bitmap = raw.get(*offset..bm_end).ok_or_else(corrupt)?;
   validate_bitmap_padding(bitmap, width)?;
   *offset = bm_end;
+  let slot_bytes = width
+    .checked_mul(size_of::<OwnedDatum>())
+    .ok_or_else(corrupt)?;
+  let row_bytes = size_of::<RowImage>()
+    .checked_add(slot_bytes)
+    .ok_or_else(corrupt)?;
+  *rem_mem_budget = rem_mem_budget.checked_sub(row_bytes).ok_or_else(corrupt)?;
   let remaining = raw.len().saturating_sub(*offset);
   let mut val_li = Vec::with_capacity(
     width

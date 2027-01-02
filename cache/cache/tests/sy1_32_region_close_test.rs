@@ -286,7 +286,8 @@ fn sy1_32_hybrid_close_releases_all_region_handles_idempotently_and_reopens_stri
 
     cache.close().await.map_err(|e| format!("close: {e}"))?;
     assert_eq!(cache_clone.disk().open_handle_cnt(), 0);
-    assert_eq!(driver.close_cnt.get(), 4);
+    // 4 `.acix.tmp` tail-index seals + 4 `.acache` region closes.
+    assert_eq!(driver.close_cnt.get(), 8);
 
     // Calling close / close_handles again is idempotent and issues zero extra closes.
     cache_clone
@@ -298,7 +299,7 @@ fn sy1_32_hybrid_close_releases_all_region_handles_idempotently_and_reopens_stri
       .close_handles()
       .await
       .map_err(|e| format!("close_handles idempotent: {e}"))?;
-    assert_eq!(driver.close_cnt.get(), 4);
+    assert_eq!(driver.close_cnt.get(), 8);
     drop(cache_clone);
     drop(cache);
 

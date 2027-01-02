@@ -55,6 +55,14 @@ impl SpillDevice for MemSpillDevice {
       .ok_or(Error::CorruptSpill("run is missing"))
   }
 
+  async fn run_len(&self, id: u64) -> Result<usize> {
+    self
+      .run
+      .get(&id)
+      .map(Vec::len)
+      .ok_or(Error::CorruptSpill("run is missing"))
+  }
+
   fn read_range(
     &self,
     id: u64,

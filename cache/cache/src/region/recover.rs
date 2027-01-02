@@ -575,6 +575,7 @@ pub(super) async fn recover_state<D: FsExtDriver>(
           state.region_li[id].write_off = decoded.write_off;
           state.region_li[id].last_batch_crc = decoded.last_batch_crc;
           state.region_li[id].tail_index_written = true;
+          state.region_li[id].tail_index_dirty = false;
           state.active_id = id;
           continue;
         }
@@ -585,6 +586,7 @@ pub(super) async fn recover_state<D: FsExtDriver>(
         }
         TailIndexLoad::Corrupt => {
           saw_unsealed_earlier = true;
+          state.region_li[id].tail_index_dirty = true;
           if let Err(err) = unlink_if_exists(driver, &tail_index_path(&cfg.root, id)).await {
             drop(file);
             close_open_region_li(&mut state.region_li).await;
@@ -593,6 +595,7 @@ pub(super) async fn recover_state<D: FsExtDriver>(
         }
         TailIndexLoad::Missing => {
           saw_unsealed_earlier = true;
+          state.region_li[id].tail_index_dirty = true;
         }
         TailIndexLoad::Valid(_) => {}
       }
@@ -611,11 +614,22 @@ pub(super) async fn recover_state<D: FsExtDriver>(
       };
       if let TailIndexLoad::Valid(decoded) = tail_load {
         if out.end_off != decoded.write_off || out.last_batch_crc != decoded.last_batch_crc {
-          drop(file);
-          close_open_region_li(&mut state.region_li).await;
-          return Err(DiskCacheErr::Corrupt);
+          if cfg.recover_mode == RecoverMode::Strict {
+            drop(file);
+            close_open_region_li(&mut state.region_li).await;
+            return Err(DiskCacheErr::Corrupt);
+          }
+          if let Err(err) = unlink_if_exists(driver, &tail_index_path(&cfg.root, id)).await {
+            drop(file);
+            close_open_region_li(&mut state.region_li).await;
+            return Err(err);
+          }
+          state.region_li[id].tail_index_written = false;
+          state.region_li[id].tail_index_dirty = true;
+        } else {
+          state.region_li[id].tail_index_written = true;
+          state.region_li[id].tail_index_dirty = false;
         }
-        state.region_li[id].tail_index_written = true;
       }
       state.last_recover_peak_bytes = state.last_recover_peak_bytes.max(out.peak_bytes);
       state.region_li[id].write_off = out.end_off;

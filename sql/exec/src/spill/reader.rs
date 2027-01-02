@@ -15,6 +15,19 @@ async fn fetch_range<D: SpillDevice, E: SqlDialect, P: SysViewHostSpi, B: ExecBa
   result?
 }
 
+/// Reads the physical byte length of `id` while restoring the device on cancellation.
+async fn fetch_run_len<D: SpillDevice, E: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
+  core: &RefCell<SpillCore<D>>,
+  id: u64,
+  ctx: &mut ExecContext<E, P, B>,
+) -> Result<usize> {
+  ctx.checkpoint().await?;
+  let mut guard = DeviceGuard::take(core)?;
+  let result = ctx.race(guard.device_mut()?.run_len(id)).await;
+  drop(guard);
+  result?
+}
+
 /// Streaming block reader of one sealed run.
 ///
 /// The reader holds only the run metadata and one decompressed columnar block,
@@ -50,6 +63,10 @@ impl<D: SpillDevice + 'static> SpillRunReader<D> {
     probe: Option<&RunProbe>,
     ctx: &mut ExecContext<E, P, B>,
   ) -> Result<Option<Self>> {
+    let run_len = fetch_run_len(&core, id, ctx).await?;
+    if run_len < RUN_HEADER_LEN {
+      return Err(Error::CorruptSpill("run header is truncated"));
+    }
     let header = fetch_range(&core, id, 0, RUN_HEADER_LEN, ctx).await?;
     if header.get(..4) != Some(RUN_MAGIC.as_slice()) || header.get(4).copied() != Some(RUN_VERSION)
     {
@@ -84,6 +101,12 @@ impl<D: SpillDevice + 'static> SpillRunReader<D> {
         "unfiltered run carries filter metadata",
       ));
     }
+    if filter_len > MAX_SPILL_FILTER_BYTES {
+      return Err(Error::CorruptSpill("run filter exceeds maximum size"));
+    }
+    if block_cnt > MAX_SPILL_BLOCK_CNT {
+      return Err(Error::CorruptSpill("run block count exceeds maximum"));
+    }
     let expected_blocks = row_cnt.div_ceil(SPILL_BLOCK_ROW_CNT.max(1));
     if block_cnt != expected_blocks {
       return Err(Error::CorruptSpill(
@@ -94,6 +117,15 @@ impl<D: SpillDevice + 'static> SpillRunReader<D> {
     let index_off = filter_off
       .checked_add(filter_len)
       .ok_or(Error::CorruptSpill("run filter overflows"))?;
+    let index_byte = block_cnt
+      .checked_mul(size_of::<u32>())
+      .ok_or(Error::CorruptSpill("run index overflows"))?;
+    let block_off = index_off
+      .checked_add(index_byte)
+      .ok_or(Error::CorruptSpill("run index overflows"))?;
+    if block_off > run_len {
+      return Err(Error::CorruptSpill("run header exceeds file length"));
+    }
     if has_filter && let Some(probe) = probe {
       let filter = fetch_range(&core, id, filter_off, filter_len, ctx).await?;
       if crc32c(&filter) != filter_crc {
@@ -103,23 +135,36 @@ impl<D: SpillDevice + 'static> SpillRunReader<D> {
         return Ok(None);
       }
     }
-    let index_byte = block_cnt
-      .checked_mul(size_of::<u32>())
-      .ok_or(Error::CorruptSpill("run index overflows"))?;
     let index_raw = fetch_range(&core, id, index_off, index_byte, ctx).await?;
+    let max_block_bytes = DEFAULT_MAX_FRAME_RAW_BYTES
+      .saturating_mul(col_ty.len().max(1))
+      .min(MAX_SPILL_READ_PREALLOC as usize)
+      .saturating_add(MAX_SPILL_BLOCK_SLACK);
     let mut block_len_li = Vec::with_capacity(block_cnt);
+    let mut total_block_bytes = 0usize;
     for chunk in index_raw.as_chunks::<4>().0 {
-      block_len_li.push(u32::from_le_bytes(*chunk));
+      let len_u32 = u32::from_le_bytes(*chunk);
+      let len = usize::try_from(len_u32).map_err(|_| Error::CorruptSpill("run block overflows"))?;
+      if len > max_block_bytes {
+        return Err(Error::CorruptSpill("run block exceeds maximum size"));
+      }
+      total_block_bytes = total_block_bytes
+        .checked_add(len)
+        .ok_or(Error::CorruptSpill("run block lengths overflow"))?;
+      block_len_li.push(len_u32);
     }
     if block_len_li.len() != block_cnt {
       return Err(Error::CorruptSpill("run index is truncated"));
+    }
+    if block_off.checked_add(total_block_bytes) != Some(run_len) {
+      return Err(Error::CorruptSpill("run length does not match block index"));
     }
     Ok(Some(Self {
       core,
       id,
       col_ty: col_ty.to_vec(),
       row_cnt,
-      block_off: index_off.saturating_add(index_byte),
+      block_off,
       block_len_li,
       block_idx: 0,
       block_chunk: None,

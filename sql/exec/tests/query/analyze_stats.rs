@@ -12,6 +12,7 @@ use anydb_plan::{
   opt::AnalyzePlan,
   stats::{AnalyzeColumnResp, AnalyzeResp, NdvSketch, decode_analyze_resp, try_encode_sample},
 };
+use crc32c_simd::crc32c;
 use equi_depth::Histogram;
 use ihash::hash64;
 use sampled_ndv::Sketch;
@@ -242,6 +243,8 @@ fn old_formats_are_rejected() -> TestResult {
   let mut raw = try_encode_sample(1, 0, &[])?;
   for version in 1_u16..=7 {
     raw[4..6].copy_from_slice(&version.to_le_bytes());
+    let hdr_crc = crc32c(&raw[..20]);
+    raw[20..24].copy_from_slice(&hdr_crc.to_le_bytes());
     assert!(matches!(
       decode_analyze_resp(&raw),
       Err(anydb_plan::Error::InvalidPlan(

@@ -2,9 +2,11 @@ use std::{path::Path, rc::Rc};
 
 use hio_buf::io_align;
 use hio_cache::{
-  DatasetIdentity, DiskCacheErr, RecoverMode, RegionCache, RegionCfg, TAIL_INDEX_HDR_LEN,
+  AlwaysAdmit, DatasetIdentity, DiskCacheErr, HybridCache, HybridCfg, RecoverMode, RegionCache,
+  RegionCfg, TAIL_INDEX_HDR_LEN,
 };
 use hio_exec::Executor;
+use hio_fs::OpenOpt;
 use hio_mock::MockDriver;
 use hio_trait::DriverCfg;
 
@@ -277,5 +279,157 @@ fn fd2_29_acrg_v4_strict_rejects_identity_when_cfg_dataset_id_is_none() {
       .err()
       .expect("Strict without dataset_id must reject bound ACRG header");
     assert!(matches!(err, DiskCacheErr::Corrupt), "got {err:?}");
+  }));
+}
+
+#[test]
+fn gv9_14_rejects_oversized_acix_and_safe_recovers_on_fallback_tail_mismatch() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  let dir = Path::new("/gv9_14_acix_bounds");
+
+  exec.block_on(hio_exec::cold_pin(|| async move {
+    let align = io_align();
+    let cfg = RegionCfg::new(dir, 2, (4 * align) as u64)
+      .with_direct(false)
+      .with_write_buf_byte(0);
+    let cache = RegionCache::open(Rc::clone(&driver), cfg.clone())
+      .await
+      .expect("open");
+    cache
+      .put(b"k-r0", &vec![0x11_u8; align * 2])
+      .await
+      .expect("put r0");
+    cache.put(b"k-r1", b"v-r1").await.expect("put r1");
+    cache.flush_and_seal_tail_index().await.expect("seal");
+    cache.close().await.expect("close");
+
+    // 1. Oversized `.acix` above theoretical max for `region_byte` fails Strict without OOM
+    //    and degrades cleanly in Safe mode.
+    let acix_r0 = dir.join("region_0000.acix");
+    let clean_r0_acix = read_raw(&driver, &acix_r0).await;
+    let bloated = vec![0_u8; 512 * 1024];
+    write_raw(&driver, &acix_r0, bloated).await;
+    let strict_err = RegionCache::open(
+      Rc::clone(&driver),
+      cfg.clone().with_recover_mode(RecoverMode::Strict),
+    )
+    .await
+    .err()
+    .expect("oversized acix must fail Strict");
+    assert!(matches!(strict_err, DiskCacheErr::Corrupt));
+
+    let safe = RegionCache::open(
+      Rc::clone(&driver),
+      cfg.clone().with_recover_mode(RecoverMode::Safe),
+    )
+    .await
+    .expect("Safe must unlink oversized acix and recover");
+    assert_eq!(safe.len(), 2);
+    safe.close().await.expect("close safe");
+
+    // 2. When an older region has no `.acix` (saw_unsealed_earlier) and a newer region has a
+    //    structurally valid `.acix` whose `last_batch_crc` mismatches `.acache`, Safe unlinks the
+    //    stale `.acix` and continues recovery instead of aborting.
+    write_raw(&driver, &acix_r0, clean_r0_acix).await;
+    let acix_r1 = dir.join("region_0001.acix");
+    let mut bad_r1_acix = read_raw(&driver, &acix_r1).await;
+    bad_r1_acix[28..32].copy_from_slice(&0xDEAD_BEEF_u32.to_le_bytes());
+    patch_acix_crcs(&mut bad_r1_acix);
+    write_raw(&driver, &acix_r1, bad_r1_acix).await;
+    hio_fs::remove_file(&*driver, &acix_r0)
+      .await
+      .expect("unlink r0 acix");
+
+    let strict_mismatch = RegionCache::open(
+      Rc::clone(&driver),
+      cfg.clone().with_recover_mode(RecoverMode::Strict),
+    )
+    .await
+    .err()
+    .expect("mismatched last_batch_crc must fail Strict");
+    assert!(matches!(strict_mismatch, DiskCacheErr::Corrupt));
+
+    let safe_mismatch =
+      RegionCache::open(Rc::clone(&driver), cfg.with_recover_mode(RecoverMode::Safe))
+        .await
+        .expect("Safe must unlink mismatched acix and recover");
+    assert_eq!(safe_mismatch.len(), 2);
+    safe_mismatch.close().await.expect("close safe mismatch");
+  }));
+}
+
+#[test]
+fn gv10_03_hybrid_close_seals_acix_and_skips_clean_regions() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  let dir = Path::new("/gv10_03_hybrid_seal");
+
+  exec.block_on(hio_exec::cold_pin(|| async move {
+    let align = io_align();
+    let cfg = RegionCfg::new(dir, 2, (4 * align) as u64)
+      .with_direct(false)
+      .with_write_buf_byte(0)
+      .with_recover_mode(RecoverMode::Safe);
+    let disk = RegionCache::open(Rc::clone(&driver), cfg.clone())
+      .await
+      .expect("open disk");
+    disk
+      .put(b"gv10-r0", &vec![0x33_u8; align * 2])
+      .await
+      .expect("put r0");
+    disk.put(b"gv10-r1", b"val-r1").await.expect("put r1");
+    let hybrid =
+      HybridCache::try_with_cfg(HybridCfg::new(4096), disk, AlwaysAdmit).expect("try_with_cfg");
+    hybrid.close().await.expect("hybrid close seals acix");
+
+    // Both regions now have valid `.acix` files written during HybridCache::close.
+    for rid in 0..2 {
+      let acix = dir.join(format!("region_{rid:04}.acix"));
+      let f = OpenOpt::new(Rc::clone(&driver))
+        .read(true)
+        .open(&acix)
+        .await
+        .expect("acix created on HybridCache::close");
+      f.close().await.expect("close acix");
+    }
+
+    // Reopen, remove key from r0 (tombstone committed to r1) and verify cross-region dirty flag
+    // updates r0's `.acix` so Safe recovery does not resurrect deleted key.
+    let reopened = RegionCache::open(Rc::clone(&driver), cfg.clone())
+      .await
+      .expect("reopen");
+    assert_eq!(reopened.len(), 2);
+    assert!(reopened.remove(b"gv10-r0"));
+    reopened
+      .flush_and_seal_tail_index()
+      .await
+      .expect("reseal after cross-region delete");
+    // Second seal with no changes is a clean no-op.
+    reopened
+      .flush_and_seal_tail_index()
+      .await
+      .expect("idempotent seal");
+    reopened.close().await.expect("close reopened");
+
+    let safe_after_delete = RegionCache::open(Rc::clone(&driver), cfg)
+      .await
+      .expect("safe reopen after delete");
+    assert_eq!(
+      safe_after_delete
+        .get_rc_checked(b"gv10-r0")
+        .await
+        .expect("get r0"),
+      None
+    );
+    assert_eq!(
+      safe_after_delete
+        .get_rc_checked(b"gv10-r1")
+        .await
+        .expect("get r1")
+        .as_deref(),
+      Some(b"val-r1".as_slice())
+    );
+    safe_after_delete.close().await.expect("close final");
   }));
 }

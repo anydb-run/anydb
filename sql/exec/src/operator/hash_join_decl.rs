@@ -134,6 +134,8 @@ pub struct HashJoinExec<B: ExecBackend> {
   build_chunk_li: Vec<DataChunk>,
   /// Cached per-row key hashes aligned with `build_chunk_li` until build completes or spills.
   build_hash_li: Vec<Vec<Option<u64>>>,
+  /// Retained heap bytes of cached `build_hash_li` inner vectors.
+  build_hash_byte: usize,
   /// Retained bytes of resident build chunk payloads.
   build_byte: usize,
   build_handle_li: Vec<RowHandle>,

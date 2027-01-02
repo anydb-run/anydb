@@ -162,6 +162,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
       work_mem: 64 * 1024 * 1024,
       build_chunk_li: Vec::new(),
       build_hash_li: Vec::new(),
+      build_hash_byte: 0,
       build_byte: 0,
       build_handle_li: Vec::new(),
       bucket: FlatMultiMap::new(0),
@@ -258,6 +259,8 @@ impl<B: ExecBackend> HashJoinExec<B> {
   pub(crate) fn remote_release(&mut self) {
     self.build_chunk_li.clear();
     self.build_hash_li.clear();
+    self.build_hash_byte = 0;
+    self.build_byte = 0;
     self.build_handle_li.clear();
     self.bucket.release();
     self.flat_build_keys.clear();
@@ -309,7 +312,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
       };
       manager = manager.with_collation_is_binary(self.collation_is_binary);
       let accumulated_li = take(&mut self.build_chunk_li);
-      let mut accumulated_hashes = take(&mut self.build_hash_li);
+      let mut accumulated_hashes = self.take_build_hash_li();
       self.bucket.release();
       self.flat_build_keys.clear();
       self.build_byte = 0;
@@ -465,6 +468,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let Some(mut build_spill) = self.parallel.remote_build_spill.take() else {
+      self.release_build_hash_li();
       self.prepare_flat_keys();
       self.filter = self.build_runtime_filter(self.work_mem.max(1), ctx).await?;
       self.initialized = true;

@@ -3,7 +3,7 @@
 use anydb_spi_type::SqlType;
 use pg_sql_lex::{ErrorKind, KeywordInfo, Lexer, NumKind, StrKind, Token, TokenKind, word};
 
-use super::in_fold::try_fold_in_list;
+use super::{guc_bits, in_fold::try_fold_in_list};
 
 /// SQL text with safe literals replaced by positional placeholders.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,7 +27,13 @@ pub struct NormalizedSql {
 /// already carries `$n` placeholders is returned unchanged, so a prepared
 /// statement never mixes two numbering schemes.
 pub fn normalize_sql(sql: &str) -> NormalizedSql {
-  normalize_impl(sql, false)
+  normalize_sql_with_guc(sql, guc_bits::STANDARD_CONFORMING_STRINGS)
+}
+
+/// Replaces string literals with bind placeholders under session `guc_bits`.
+pub fn normalize_sql_with_guc(sql: &str, session_guc_bits: u64) -> NormalizedSql {
+  let scs = (session_guc_bits & guc_bits::STANDARD_CONFORMING_STRINGS) != 0;
+  normalize_impl(sql, false, scs)
 }
 
 /// Builds a canonical lookup key that also hides numeric literals in value
@@ -35,7 +41,14 @@ pub fn normalize_sql(sql: &str) -> NormalizedSql {
 /// while keeping `ORDER BY` / `GROUP BY` positional numbers and type modifiers
 /// intact.
 pub fn normalize_sql_key(sql: &str) -> NormalizedSql {
-  normalize_impl(sql, true)
+  normalize_sql_key_with_guc(sql, guc_bits::STANDARD_CONFORMING_STRINGS)
+}
+
+/// Builds a canonical lookup key under session `guc_bits` (respecting
+/// `standard_conforming_strings` for backslash escapes inside `'...'`).
+pub fn normalize_sql_key_with_guc(sql: &str, session_guc_bits: u64) -> NormalizedSql {
+  let scs = (session_guc_bits & guc_bits::STANDARD_CONFORMING_STRINGS) != 0;
+  normalize_impl(sql, true, scs)
 }
 
 /// Significant preceding token kind used for syntax-aware numeric key normalization.
@@ -476,8 +489,22 @@ fn matches_kw(token: &str, kw_li: &[&str]) -> bool {
   kw_li.iter().any(|kw| token.eq_ignore_ascii_case(kw))
 }
 
-fn normalize_impl(sql: &str, numeric_key: bool) -> NormalizedSql {
+fn normalize_impl(
+  sql: &str,
+  numeric_key: bool,
+  standard_conforming_strings: bool,
+) -> NormalizedSql {
   let bytes = sql.as_bytes();
+  // When `standard_conforming_strings = off`, plain `'...'` literals treat `\'`
+  // as an escaped quote; skip auto-parameterization rather than mis-splitting
+  // with the standard-conforming lexer.
+  if !standard_conforming_strings && bytes.contains(&b'\'') && bytes.contains(&b'\\') {
+    return NormalizedSql {
+      text: sql.to_owned(),
+      param_type_li: Vec::new(),
+      param_text_li: Vec::new(),
+    };
+  }
   let mut out = String::with_capacity(sql.len());
   let mut param_type_li = Vec::new();
   let mut param_text_li = Vec::new();

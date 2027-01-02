@@ -347,7 +347,7 @@ fn distributed_sequence_state_advances_from_the_durable_window() -> TestResult {
       }],
     )?
     .with_state(Rc::clone(&state))
-    .with_seq_id(SCHEMA_ID.get(), 1);
+    .with_seq_id(1);
     let mut exec = PhysExec::Sequence(Box::new(exec));
     let mut ctx =
       ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
@@ -566,7 +566,7 @@ async fn distributed_next_value(
   )?
   .with_state(Rc::clone(state))
   .with_meta(meta)
-  .with_seq_id(SCHEMA_ID.get(), 1);
+  .with_seq_id(1);
   let mut exec = PhysExec::Sequence(Box::new(exec));
   let chunk = exec
     .next_chunk(ctx)
@@ -706,8 +706,8 @@ fn gv6_06_unbound_distributed_sequence_fails_closed_and_same_name_across_schemas
       .expect_err("unbound distributed sequence must fail closed");
     assert!(matches!(err, Error::Invalid(_)));
 
-    // Two distinct catalog sequences (even with identical name) are strictly isolated by (schema_id, seq_id).
-    let run_bound = |schema_id: u64, seq_id: u64| {
+    // Two distinct catalog sequences (even with identical name) are isolated by pg_oid.
+    let run_bound = |kind: SequenceCallKind, seq_id: u32| {
       let input = Box::new(PhysExec::Values(ValuesExec::new(
         vec![SqlType::Int8],
         vec![vec![OwnedDatum::Int8(0)]],
@@ -716,21 +716,19 @@ fn gv6_06_unbound_distributed_sequence_fails_closed_and_same_name_across_schemas
         input,
         vec![SqlType::Int8, SqlType::Int8],
         vec![SequenceCall {
-          kind: SequenceCallKind::NextVal,
+          kind,
           name: String::from("SHARED_NAME"),
         }],
       )
       .map(|exec| {
         PhysExec::Sequence(Box::new(
-          exec
-            .with_state(Rc::clone(&state))
-            .with_seq_id(schema_id, seq_id),
+          exec.with_state(Rc::clone(&state)).with_seq_id(seq_id),
         ))
       })
     };
 
-    let mut s1 = run_bound(10, 100)?;
-    let mut s2 = run_bound(20, 100)?;
+    let mut s1 = run_bound(SequenceCallKind::NextVal, 100)?;
+    let mut s2 = run_bound(SequenceCallKind::NextVal, 101)?;
     let c1 = s1.next_chunk(&mut ctx).await?.ok_or("missing chunk 1")?;
     let c2 = s2.next_chunk(&mut ctx).await?.ok_or("missing chunk 2")?;
     assert_eq!(

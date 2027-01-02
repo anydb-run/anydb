@@ -247,7 +247,7 @@ impl<B: KvStore> HashJoinExec<B> {
         };
         manager = manager.with_collation_is_binary(self.collation_is_binary);
         let accumulated_li = take(&mut self.build_chunk_li);
-        let mut accumulated_hashes = take(&mut self.build_hash_li);
+        let mut accumulated_hashes = self.take_build_hash_li();
         // Release the resident bucket, handles and match metadata before
         // partitioning so Grace buffers do not overlap the old build state.
         self.bucket.release();
@@ -293,7 +293,7 @@ impl<B: KvStore> HashJoinExec<B> {
       return Ok(());
     }
     // In-memory build finished without spilling; drop cached per-row hashes.
-    self.build_hash_li = Vec::new();
+    self.release_build_hash_li();
     self.prepare_flat_keys();
     self.filter = self.build_runtime_filter(work_mem, ctx).await?;
     self.push_probe_runtime_filter();
@@ -351,9 +351,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
     if self.kind.tracks_build_matches() {
       bitmap_grow_zero(&mut self.matched, self.build_handle_li.len());
     }
-    self.build_byte = self.build_byte.saturating_add(chunk_retained_byte(&chunk));
-    self.build_chunk_li.push(chunk);
-    self.build_hash_li.push(hash_li);
+    self.push_build_chunk_and_hash(chunk, hash_li);
     Ok(())
   }
 

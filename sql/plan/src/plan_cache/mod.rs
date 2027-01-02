@@ -30,7 +30,10 @@ mod in_fold;
 mod normalize;
 
 pub use heap::plan_ir_heap_bytes;
-pub use normalize::{NormalizedSql, normalize_sql, normalize_sql_key};
+pub use normalize::{
+  NormalizedSql, normalize_sql, normalize_sql_key, normalize_sql_key_with_guc,
+  normalize_sql_with_guc,
+};
 
 /// Largest plan count a [`WSieve`] accepts.
 const MAX_CAP: usize = u32::MAX as usize - 1;

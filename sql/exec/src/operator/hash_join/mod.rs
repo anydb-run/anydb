@@ -36,6 +36,7 @@ impl<B: KvStore> HashJoinExec<B> {
     }
     self.build_chunk_li.clear();
     self.build_hash_li.clear();
+    self.build_hash_byte = 0;
     self.build_byte = 0;
     self.build_handle_li.clear();
     self.bucket.clear();
@@ -399,6 +400,103 @@ impl<B: ExecBackend> HashJoinExec<B> {
       return Ok((None, None));
     }
     Ok((Some(self.emit_match_buf(chunk, &match_buf)?), None))
+  }
+}
+
+impl<B: ExecBackend> HashJoinExec<B> {
+  fn push_build_chunk_and_hash(&mut self, chunk: DataChunk, hash_li: Vec<Option<u64>>) {
+    self.build_byte = self.build_byte.saturating_add(chunk_retained_byte(&chunk));
+    self.build_hash_byte = self
+      .build_hash_byte
+      .saturating_add(hash_li.capacity().saturating_mul(size_of::<Option<u64>>()));
+    self.build_chunk_li.push(chunk);
+    self.build_hash_li.push(hash_li);
+  }
+
+  fn release_build_hash_li(&mut self) {
+    self.build_hash_li = Vec::new();
+    self.build_hash_byte = 0;
+  }
+
+  fn take_build_hash_li(&mut self) -> Vec<Vec<Option<u64>>> {
+    self.build_hash_byte = 0;
+    take(&mut self.build_hash_li)
+  }
+
+  /// Retained build-side bytes from resident chunks, handles, hash chains and
+  /// match metadata, maintained in `O(1)` from vector capacities.
+  fn resident_build_byte(&self) -> usize {
+    self
+      .build_byte
+      .saturating_add(self.build_hash_byte)
+      .saturating_add(
+        self
+          .build_hash_li
+          .capacity()
+          .saturating_mul(size_of::<Vec<Option<u64>>>()),
+      )
+      .saturating_add(
+        self
+          .build_handle_li
+          .capacity()
+          .saturating_mul(size_of::<RowHandle>()),
+      )
+      .saturating_add(
+        self
+          .build_chunk_li
+          .capacity()
+          .saturating_mul(size_of::<DataChunk>()),
+      )
+      .saturating_add(self.bucket.heap_bytes())
+      .saturating_add(self.flat_build_keys.byte())
+      .saturating_add(self.matched.capacity().saturating_mul(size_of::<u64>()))
+      .saturating_add(
+        self
+          .null_build_idx_li
+          .capacity()
+          .saturating_mul(size_of::<u32>()),
+      )
+  }
+
+  /// Conservative resident peak after absorbing `chunk`, including capacity
+  /// growth and the transient old/new hash-table arrays during a grow.
+  fn projected_absorb_peak_byte(&self, chunk: &DataChunk) -> usize {
+    let row_cnt = chunk.row_len();
+    let handle_cap = grown_vec_cap(
+      self.build_handle_li.capacity(),
+      self.build_handle_li.len(),
+      row_cnt,
+    );
+    let chunk_cap = grown_vec_cap(self.build_chunk_li.capacity(), self.build_chunk_li.len(), 1);
+    let hash_outer_cap = grown_vec_cap(self.build_hash_li.capacity(), self.build_hash_li.len(), 1);
+    let next_hash_byte = row_cnt.saturating_mul(size_of::<Option<u64>>());
+    let matched_cap = if self.kind.tracks_build_matches() {
+      let next_words = self
+        .build_handle_li
+        .len()
+        .saturating_add(row_cnt)
+        .div_ceil(64);
+      let add_words = next_words.saturating_sub(self.matched.len());
+      grown_vec_cap(self.matched.capacity(), self.matched.len(), add_words)
+    } else {
+      self.matched.capacity()
+    };
+    let null_cap = grown_vec_cap(
+      self.null_build_idx_li.capacity(),
+      self.null_build_idx_li.len(),
+      row_cnt,
+    );
+    self
+      .build_byte
+      .saturating_add(chunk_retained_byte(chunk))
+      .saturating_add(self.build_hash_byte)
+      .saturating_add(next_hash_byte)
+      .saturating_add(hash_outer_cap.saturating_mul(size_of::<Vec<Option<u64>>>()))
+      .saturating_add(handle_cap.saturating_mul(size_of::<RowHandle>()))
+      .saturating_add(chunk_cap.saturating_mul(size_of::<DataChunk>()))
+      .saturating_add(self.bucket.peak_after_push_byte(row_cnt))
+      .saturating_add(matched_cap.saturating_mul(size_of::<u64>()))
+      .saturating_add(null_cap.saturating_mul(size_of::<u32>()))
   }
 }
 

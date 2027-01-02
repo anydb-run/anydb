@@ -9,10 +9,11 @@
 use anydb_base::{ColId, Datum};
 use anydb_index::{IndexKeyBuf, encode_key_col_into};
 use anydb_spi_type::{KeyspaceId, RowKeyAad, SqlType, row_frame_crc32};
+use anyframe::{ANYFRAME_HDR_LEN, Error as FrameError, FrameSpec, decode_frame, encode_frame};
 use equi_depth::Histogram;
 use freq_sketch::Sketch as Frequency;
 use icode::Error as IcodeError;
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use sampled_ndv::Sketch;
 use ultra_loglog::UltraLogLog;
 
@@ -27,10 +28,10 @@ type KeyCount = (Vec<u8>, u64);
 pub const MAGIC: &[u8; 4] = b"PST2";
 /// Monotonic format version of `PST2` statistics payloads.
 pub const FORMAT_VERSION: u16 = 8;
-/// Fixed 24-byte `AnyFrame`-aligned header width (`magic(4) | ver(2) | compat(2) | incompat(2) | rsv(2) | len(4) | body_crc(4) | hdr_crc(4)`).
-pub const HEADER_LEN: usize = 24;
-const HDR_CRC_POS: usize = 20;
-const STATS_CRC_AAD: RowKeyAad<'static> = RowKeyAad::new(KeyspaceId::DEFAULT, b"");
+/// Shared `AnyFrame v1` header width in bytes.
+pub const HEADER_LEN: usize = ANYFRAME_HDR_LEN;
+const AAD_TAG_LEN: usize = 4;
+const MAX_STATS_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum exact distinct hashes retained before promoting to UltraLogLog.
 pub const NDV_EXACT_LIMIT: usize = 512;
@@ -270,35 +271,48 @@ pub struct AnalyzeResp {
   pub column_li: Vec<AnalyzeColumnResp>,
 }
 
+fn stats_aad_crc(
+  payload: &[u8],
+  tag_pos: usize,
+  keyspace_id: KeyspaceId,
+  table_id: i64,
+) -> Result<u32> {
+  let table_bytes = table_id.to_le_bytes();
+  let aad = RowKeyAad::new(keyspace_id, &table_bytes);
+  row_frame_crc32(payload, tag_pos, aad)
+    .map_err(|_| Error::InvalidPlan("SYS_STATS length overflow"))
+}
+
 /// Serialize one table or a borrowed subset of its columns in `PST2` format
-/// with CRC32C header/body integrity and `incompat_flags` gating.
+/// framed with `AnyFrame v1` and bound to `(keyspace_id, table_id)` AAD.
+pub fn try_encode_sample_in(
+  keyspace_id: KeyspaceId,
+  table_id: i64,
+  row_cnt: u64,
+  column_li: &[AnalyzeColumnResp],
+) -> Result<Vec<u8>> {
+  let wire = StatsWire {
+    table_id,
+    row_cnt,
+    column_li: column_li.iter().map(to_column_wire).collect(),
+  };
+  let mut payload = icode::encode(&wire);
+  let tag_pos = payload.len();
+  payload.resize(tag_pos.saturating_add(AAD_TAG_LEN), 0);
+  let aad_crc = stats_aad_crc(&payload, tag_pos, keyspace_id, table_id)?;
+  payload[tag_pos..].copy_from_slice(&aad_crc.to_le_bytes());
+  encode_frame(FrameSpec::raw(*MAGIC, FORMAT_VERSION), &payload)
+    .map_err(|_| Error::InvalidPlan("SYS_STATS length overflow"))
+}
+
+/// Serialize one table or a borrowed subset of its columns in `PST2` format
+/// under `KeyspaceId::DEFAULT` and `table_id` AAD.
 pub fn try_encode_sample(
   table_id: i64,
   row_cnt: u64,
   column_li: &[AnalyzeColumnResp],
 ) -> Result<Vec<u8>> {
-  let payload = StatsWire {
-    table_id,
-    row_cnt,
-    column_li: column_li.iter().map(to_column_wire).collect(),
-  };
-  let body = icode::encode(&payload);
-  let body_len =
-    u32::try_from(body.len()).map_err(|_| Error::InvalidPlan("SYS_STATS length overflow"))?;
-  let mut out = Vec::with_capacity(HEADER_LEN.saturating_add(body.len()));
-  out.resize(HEADER_LEN, 0);
-  out.extend_from_slice(&body);
-  let body_crc = row_frame_crc32(&out[HDR_CRC_POS..], 0, STATS_CRC_AAD)
-    .map_err(|_| Error::InvalidPlan("SYS_STATS length overflow"))?;
-  out[..4].copy_from_slice(MAGIC);
-  out[4..6].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-  // compat_flags = 0, incompat_flags = 0, reserved = 0 already zero-filled.
-  out[12..16].copy_from_slice(&body_len.to_le_bytes());
-  out[16..20].copy_from_slice(&body_crc.to_le_bytes());
-  let hdr_crc = row_frame_crc32(&out[..HEADER_LEN], HDR_CRC_POS, STATS_CRC_AAD)
-    .map_err(|_| Error::InvalidPlan("SYS_STATS length overflow"))?;
-  out[HDR_CRC_POS..HEADER_LEN].copy_from_slice(&hdr_crc.to_le_bytes());
-  Ok(out)
+  try_encode_sample_in(KeyspaceId::DEFAULT, table_id, row_cnt, column_li)
 }
 
 fn to_key_counts_wire(counts: &[KeyCount]) -> Vec<KeyCountWire> {
@@ -373,15 +387,33 @@ fn validate_counts(
     remaining -= n;
     items.push((item.key, n));
   }
-  if ordered && (remaining != 0 || items.is_empty()) {
-    return Err(Error::InvalidPlan("incomplete ordered sample"));
+  if ordered {
+    if remaining != 0 || items.is_empty() {
+      return Err(Error::InvalidPlan("incomplete ordered sample"));
+    }
+  } else if items.len() > 1 {
+    let mut seen: HashSet<&[u8]> = HashSet::with_capacity(items.len());
+    for (key, _) in &items {
+      if !seen.insert(key.as_slice()) {
+        return Err(Error::InvalidPlan("duplicate SYS_STATS MCV key"));
+      }
+    }
   }
   Ok(items)
 }
 
 /// Restore a sample for partition merging.
 pub fn decode_analyze_resp(data: &[u8]) -> Result<AnalyzeResp> {
-  decode::<true>(data)
+  decode::<true>(data, None)
+}
+
+/// Restore a sample for partition merging, enforcing `(keyspace_id, expected_table_id)` AAD.
+pub fn decode_analyze_resp_for(
+  keyspace_id: KeyspaceId,
+  expected_table_id: i64,
+  data: &[u8],
+) -> Result<AnalyzeResp> {
+  decode::<true>(data, Some((keyspace_id, expected_table_id)))
 }
 
 /// Decoded table generation with optional per-column updates.
@@ -396,7 +428,18 @@ pub struct TableSample {
 impl TableSample {
   /// Decode the table row once and preserve its sample size across updates.
   pub fn decode(raw: &[u8]) -> Result<Self> {
-    let table = decode::<false>(raw)?;
+    Self::from_resp(decode::<false>(raw, None)?)
+  }
+
+  /// Decode the table row while enforcing `(keyspace_id, expected_table_id)` AAD binding.
+  pub fn decode_for(keyspace_id: KeyspaceId, expected_table_id: i64, raw: &[u8]) -> Result<Self> {
+    Self::from_resp(decode::<false>(
+      raw,
+      Some((keyspace_id, expected_table_id)),
+    )?)
+  }
+
+  fn from_resp(table: AnalyzeResp) -> Result<Self> {
     let mut sample = Self {
       table_id: table.table_id,
       row_cnt: table.row_cnt,
@@ -419,7 +462,12 @@ impl TableSample {
 
   /// Merge a column payload belonging to the same physical table.
   pub fn merge_column(&mut self, id: ColId, raw: &[u8]) -> Result<()> {
-    let extra = decode::<false>(raw)?;
+    self.merge_column_for(KeyspaceId::DEFAULT, id, raw)
+  }
+
+  /// Merge a column payload belonging to `(keyspace_id, self.table_id)`.
+  pub fn merge_column_for(&mut self, keyspace_id: KeyspaceId, id: ColId, raw: &[u8]) -> Result<()> {
+    let extra = decode::<false>(raw, Some((keyspace_id, self.table_id)))?;
     if extra.table_id != self.table_id {
       return Err(Error::InvalidPlan("SYS_STATS physical table mismatch"));
     }
@@ -445,51 +493,62 @@ impl TableSample {
   }
 }
 
-fn decode<const RESTORE: bool>(data: &[u8]) -> Result<AnalyzeResp> {
-  if !data.starts_with(MAGIC.as_slice()) {
+fn map_frame_err(err: FrameError) -> Error {
+  match err {
+    FrameError::HeaderChecksumMismatch => Error::InvalidPlan("corrupt SYS_STATS header checksum"),
+    FrameError::PayloadChecksumMismatch => Error::InvalidPlan("corrupt SYS_STATS payload checksum"),
+    FrameError::UnknownIncompatFlags(_) => {
+      Error::InvalidPlan("unsupported SYS_STATS incompat flags")
+    }
+    FrameError::Truncated => Error::InvalidPlan("truncated SYS_STATS payload"),
+    FrameError::TrailingBytes => Error::InvalidPlan("trailing SYS_STATS bytes"),
+    FrameError::MagicMismatch => Error::InvalidPlan("unsupported SYS_STATS format"),
+    FrameError::PayloadTooLarge { .. } | FrameError::LengthOverflow => {
+      Error::InvalidPlan("SYS_STATS length overflow")
+    }
+    _ => Error::InvalidPlan("invalid SYS_STATS format"),
+  }
+}
+
+fn decode<const RESTORE: bool>(
+  data: &[u8],
+  expected_aad: Option<(KeyspaceId, i64)>,
+) -> Result<AnalyzeResp> {
+  let frame =
+    decode_frame(data, Some(*MAGIC), 0, MAX_STATS_PAYLOAD_BYTES).map_err(map_frame_err)?;
+  if frame.hdr.format_ver != FORMAT_VERSION {
     return Err(Error::InvalidPlan("unsupported SYS_STATS format"));
   }
-  let hdr = data
-    .get(..HEADER_LEN)
-    .ok_or(Error::InvalidPlan("truncated SYS_STATS payload"))?;
-  let ver = u16::from_le_bytes([hdr[4], hdr[5]]);
-  if ver != FORMAT_VERSION {
-    return Err(Error::InvalidPlan("unsupported SYS_STATS format"));
-  }
-  let stored_hdr_crc = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
-  let actual_hdr_crc = row_frame_crc32(hdr, HDR_CRC_POS, STATS_CRC_AAD)
-    .map_err(|_| Error::InvalidPlan("invalid SYS_STATS format"))?;
-  if actual_hdr_crc != stored_hdr_crc {
-    return Err(Error::InvalidPlan("corrupt SYS_STATS header checksum"));
-  }
-  let incompat_flags = u16::from_le_bytes([hdr[8], hdr[9]]);
-  let reserved = u16::from_le_bytes([hdr[10], hdr[11]]);
-  if incompat_flags != 0 || reserved != 0 {
-    return Err(Error::InvalidPlan("unsupported SYS_STATS incompat flags"));
-  }
-  let body_len = usize::try_from(u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]))
-    .map_err(|_| Error::InvalidPlan("SYS_STATS length overflow"))?;
-  let body_end = HEADER_LEN
-    .checked_add(body_len)
-    .ok_or(Error::InvalidPlan("SYS_STATS length overflow"))?;
-  if data.len() < body_end {
+  let Some(tag_pos) = frame.payload.len().checked_sub(AAD_TAG_LEN) else {
     return Err(Error::InvalidPlan("truncated SYS_STATS payload"));
-  }
-  if data.len() > body_end {
-    return Err(Error::InvalidPlan("trailing SYS_STATS bytes"));
-  }
-  let stored_body_crc = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
-  let actual_body_crc = row_frame_crc32(&data[HDR_CRC_POS..], 0, STATS_CRC_AAD)
-    .map_err(|_| Error::InvalidPlan("SYS_STATS length overflow"))?;
-  if actual_body_crc != stored_body_crc {
-    return Err(Error::InvalidPlan("corrupt SYS_STATS payload checksum"));
-  }
+  };
+  let Some((icode_body, tag_bytes)) = frame.payload.split_at_checked(tag_pos) else {
+    return Err(Error::InvalidPlan("truncated SYS_STATS payload"));
+  };
+  let stored_aad_crc = u32::from_le_bytes(
+    tag_bytes
+      .try_into()
+      .map_err(|_| Error::InvalidPlan("truncated SYS_STATS payload"))?,
+  );
   let StatsWire {
     table_id,
     row_cnt,
     column_li: columns,
-  } = icode::decode_exact(&data[HEADER_LEN..body_end]).map_err(decode_icode_err)?;
+  } = icode::decode_exact(icode_body).map_err(decode_icode_err)?;
+  let (aad_ks, aad_table_id) = if let Some((keyspace_id, expected_table_id)) = expected_aad {
+    if table_id != expected_table_id {
+      return Err(Error::InvalidPlan("SYS_STATS physical table mismatch"));
+    }
+    (keyspace_id, expected_table_id)
+  } else {
+    (KeyspaceId::DEFAULT, table_id)
+  };
+  let actual_aad_crc = stats_aad_crc(frame.payload, tag_pos, aad_ks, aad_table_id)?;
+  if actual_aad_crc != stored_aad_crc {
+    return Err(Error::InvalidPlan("corrupt SYS_STATS table binding"));
+  }
   let mut column_li = Vec::with_capacity(columns.len());
+  let mut seen_cols: HashSet<u32> = HashSet::with_capacity(columns.len());
   for col in columns {
     let ColumnWire {
       column_id,
@@ -501,6 +560,11 @@ fn decode<const RESTORE: bool>(data: &[u8]) -> Result<AnalyzeResp> {
       mcv_li,
       distribution,
     } = col;
+    let col_u32 =
+      u32::try_from(column_id).map_err(|_| Error::InvalidPlan("invalid SYS_STATS column id"))?;
+    if !seen_cols.insert(col_u32) {
+      return Err(Error::InvalidPlan("duplicate SYS_STATS column"));
+    }
     if rows > row_cnt || null_cnt > rows {
       return Err(Error::InvalidPlan("invalid SYS_STATS row counts"));
     }
@@ -515,18 +579,20 @@ fn decode<const RESTORE: bool>(data: &[u8]) -> Result<AnalyzeResp> {
       None => None,
     };
     let sketch = match sketch {
-      Some(SketchWire::Sample { mask, sample }) if RESTORE => Some(NdvSketch::Sample(
-        Sketch::restore(mask, sample).map_err(|_| Error::InvalidPlan("invalid distinct sample"))?,
-      )),
-      Some(SketchWire::Ultra(raw)) if RESTORE => {
+      Some(SketchWire::Sample { mask, sample }) => {
+        let restored = Sketch::restore(mask, sample)
+          .map_err(|_| Error::InvalidPlan("invalid distinct sample"))?;
+        RESTORE.then_some(NdvSketch::Sample(restored))
+      }
+      Some(SketchWire::Ultra(raw)) => {
         let sketch = UltraLogLog::from_bytes(&raw)
           .map_err(|_| Error::InvalidPlan("invalid ultra loglog sketch"))?;
         if sketch.precision() != NDV_PRECISION {
           return Err(Error::InvalidPlan("invalid ultra loglog sketch"));
         }
-        Some(NdvSketch::Ultra(sketch))
+        RESTORE.then_some(NdvSketch::Ultra(sketch))
       }
-      _ => None,
+      None => None,
     };
     let mcv_li = validate_counts(mcv_li, non_null, false)?;
     let distribution = match distribution {

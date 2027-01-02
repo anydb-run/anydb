@@ -665,3 +665,52 @@ fn hash_join_small_budget_skips_runtime_filter_without_error() -> TestResult {
   }))?;
   Ok(())
 }
+
+#[test]
+fn gv9_26_build_hash_li_counts_toward_work_mem_and_triggers_spill() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(Box::pin(async {
+    // 4,096 rows of 1 Int8 column:
+    // - payload ~32 KiB, RowHandle ~32 KiB, bucket ~64 KiB, build_hash_li ~64 KiB (16 B/row).
+    // A 160 KiB budget fits without build_hash_li (~130 KiB), but must spill once
+    // build_hash_li is included (~194 KiB > 160 KiB).
+    let row_cnt = 4_096_i64;
+    let build_row_li: Vec<DataRow> = (0..row_cnt).map(|v| vec![OwnedDatum::Int8(v)]).collect();
+    let probe_row_li: Vec<DataRow> = (0..16).map(|v| vec![OwnedDatum::Int8(v)]).collect();
+    let tight_budget = 160 * 1024;
+
+    let mut no_spill = PhysExec::HashJoin(Box::new(
+      HashJoinExec::new(
+        value_exec(vec![SqlType::Int8], build_row_li.clone()),
+        value_exec(vec![SqlType::Int8], probe_row_li.clone()),
+        vec![ScalarExpr::Col(0)],
+        vec![ScalarExpr::Col(0)],
+        JoinKind::Inner,
+        vec![SqlType::Int8, SqlType::Int8],
+      )
+      .with_work_mem(tight_budget),
+    ));
+    let mut run_ctx = ctx();
+    let err = no_spill
+      .next_chunk(&mut run_ctx)
+      .await
+      .expect_err("tight budget including build_hash_li must request spill");
+    assert!(matches!(err, Error::WorkMemExceeded));
+
+    let with_spill = HashJoinExec::new(
+      value_exec(vec![SqlType::Int8], build_row_li),
+      value_exec(vec![SqlType::Int8], probe_row_li),
+      vec![ScalarExpr::Col(0)],
+      vec![ScalarExpr::Col(0)],
+      JoinKind::Inner,
+      vec![SqlType::Int8, SqlType::Int8],
+    )
+    .with_work_mem(tight_budget)
+    .with_spill(hio_spill(tight_budget))
+    .with_probe_spill(hio_spill(tight_budget));
+    let mut with_spill = PhysExec::HashJoin(Box::new(with_spill));
+    assert_eq!(collect(&mut with_spill).await?.len(), 16);
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}

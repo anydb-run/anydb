@@ -109,6 +109,12 @@ pub struct SpillRun {
 
 /// Upper preallocation hint for reading one whole sealed spill run.
 const MAX_SPILL_READ_PREALLOC: u64 = 1024 * 1024 * 1024;
+/// Upper bound on an attached spill run static filter blob.
+const MAX_SPILL_FILTER_BYTES: usize = DEFAULT_MAX_FRAME_RAW_BYTES;
+/// Upper bound on the number of indexed blocks in one run (`u32::MAX` rows / `SPILL_BLOCK_ROW_CNT`).
+const MAX_SPILL_BLOCK_CNT: usize = (u32::MAX as usize).div_ceil(SPILL_BLOCK_ROW_CNT);
+/// Header/trailer framing slack allowed above per-lane `DEFAULT_MAX_FRAME_RAW_BYTES`.
+const MAX_SPILL_BLOCK_SLACK: usize = 4096;
 
 /// Synchronous discard plus asynchronous transfer contract of one spill device.
 pub trait SpillDevice {
@@ -122,6 +128,9 @@ pub trait SpillDevice {
 
   /// Reads one sealed run.
   fn read(&self, id: u64) -> impl Future<Output = Result<Vec<u8>>>;
+
+  /// Returns the physical byte length of sealed run `id`.
+  fn run_len(&self, id: u64) -> impl Future<Output = Result<usize>>;
 
   /// Reads one byte range of a sealed run without loading the whole run.
   fn read_range(
@@ -493,11 +502,37 @@ impl SpillDevice for HioSpillDevice {
     }
   }
 
+  async fn run_len(&self, id: u64) -> Result<usize> {
+    let Some(path) = self.path_li.get(&id).cloned() else {
+      return Err(Error::CorruptSpill("run is missing"));
+    };
+    if let Some(driver) = hio_fs::try_active_driver() {
+      let stat = driver.metadata(path).await?;
+      return usize::try_from(stat.size).map_err(|_| Error::CorruptSpill("run length overflows"));
+    }
+    self
+      .byte_map
+      .get(&id)
+      .copied()
+      .ok_or(Error::CorruptSpill("run is missing"))
+  }
+
   async fn read_range(&self, id: u64, offset: usize, len: usize) -> Result<Vec<u8>> {
     let offset_u64 =
       u64::try_from(offset).map_err(|_| Error::CorruptSpill("run range overflows"))?;
     if len == 0 {
       return Ok(Vec::new());
+    }
+    let len_u64 = u64::try_from(len).map_err(|_| Error::CorruptSpill("run range overflows"))?;
+    if len_u64 > MAX_SPILL_READ_PREALLOC {
+      return Err(Error::CorruptSpill("run range exceeds maximum"));
+    }
+    let end = offset
+      .checked_add(len)
+      .ok_or(Error::CorruptSpill("run range overflows"))?;
+    let actual_len = self.run_len(id).await?;
+    if end > actual_len {
+      return Err(Error::CorruptSpill("run range is truncated"));
     }
     let file = self.get_or_open_file(id).await?;
     let guard = BorrowedFileGuard {

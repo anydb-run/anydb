@@ -68,16 +68,16 @@ struct Cursor {
 /// Deterministic sequence slot key eliminating 64-bit name hash collisions.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum SeqSlotKey {
-  /// Catalog-bound sequence addressed bijectively by `(schema_id, seq_id)`.
-  Bound { schema_id: u64, seq_id: u64 },
+  /// Catalog-bound sequence addressed bijectively by its database-immutable `pg_oid`.
+  Bound(u32),
   /// Unbound session-local sequence addressed by its exact folded name.
   Unbound(Box<str>),
 }
 
 impl SeqSlotKey {
-  fn from_parts(bound: Option<(u64, u64)>, name: &str) -> Self {
+  fn from_parts(bound: Option<u32>, name: &str) -> Self {
     match bound {
-      Some((schema_id, seq_id)) => Self::Bound { schema_id, seq_id },
+      Some(seq_id) => Self::Bound(seq_id),
       None => Self::Unbound(Box::from(name)),
     }
   }
@@ -246,10 +246,10 @@ pub struct SequenceExec<B: KvStore> {
   meta: SequenceMeta,
   /// Per-occurrence metadata; index-aligned with `call_li`.
   meta_li: Vec<SequenceMeta>,
-  /// Default catalog `(schema_id, seq_id)` when `seq_id_li` omits an entry.
-  seq_id: Option<(u64, u64)>,
-  /// Per-occurrence catalog `(schema_id, seq_id)`; index-aligned with `call_li`.
-  seq_id_li: Vec<Option<(u64, u64)>>,
+  /// Default catalog `pg_oid` when `seq_id_li` omits an entry.
+  seq_id: Option<u32>,
+  /// Per-occurrence catalog `pg_oid`; index-aligned with `call_li`.
+  seq_id_li: Vec<Option<u32>>,
   /// Prefetched distributed ticks per `NEXTVAL` occurrence; index-aligned
   /// with `call_li`.
   tick_cache_li: Vec<TickCache>,
@@ -328,23 +328,23 @@ impl<B: KvStore> SequenceExec<B> {
     self
   }
 
-  /// Binds a default `(schema_id, seq_id)` catalog identity for every occurrence.
+  /// Binds a default catalog `pg_oid` identity for every occurrence.
   #[must_use]
-  pub const fn with_seq_id(mut self, schema_id: u64, seq_id: u64) -> Self {
-    self.seq_id = Some((schema_id, seq_id));
+  pub const fn with_seq_id(mut self, seq_id: u32) -> Self {
+    self.seq_id = Some(seq_id);
     self
   }
 
-  /// Binds independent `(schema_id, seq_id)` catalog identities per occurrence.
+  /// Binds independent catalog `pg_oid` identities per occurrence.
   #[must_use]
-  pub fn with_seq_id_li(mut self, seq_id_li: Vec<Option<(u64, u64)>>) -> Self {
+  pub fn with_seq_id_li(mut self, seq_id_li: Vec<Option<u32>>) -> Self {
     self.seq_id_li = seq_id_li;
     self
   }
 
-  /// Resolves the deterministic catalog `(schema_id, seq_id)` for `call_index`.
+  /// Resolves the deterministic catalog `pg_oid` for `call_index`.
   #[inline]
-  fn bound_seq_id(&self, call_index: usize) -> Option<(u64, u64)> {
+  fn bound_seq_id(&self, call_index: usize) -> Option<u32> {
     self
       .seq_id_li
       .get(call_index)
@@ -378,18 +378,12 @@ impl<B: KvStore> SequenceExec<B> {
       .call_li
       .get(call_index)
       .ok_or(Error::Invalid("sequence occurrence is out of range"))?;
-    let Some((schema_id, seq_id)) = self.bound_seq_id(call_index) else {
+    let Some(seq_id) = self.bound_seq_id(call_index) else {
       return Err(Error::Invalid(
         "unbound sequence requires catalog seq_id for distributed allocation",
       ));
     };
-    let key = AutoIdKey::domain(
-      AutoIdKind::NamedSeq,
-      ctx.org_id.get(),
-      ctx.db_id.get(),
-      seq_id,
-      schema_id,
-    );
+    let key = AutoIdKey::column(ctx.org_id.get(), ctx.db_id.get(), 0, seq_id);
     while self.tick_cache_li.len() <= call_index {
       self.tick_cache_li.push(TickCache::empty());
     }
@@ -405,7 +399,7 @@ impl<B: KvStore> SequenceExec<B> {
       u64::try_from(demand).map_err(|_| Error::SequenceExhausted(call.name.as_str().into()))?;
     let budget = ctx.budget;
     let range = ctx
-      .race(cache.alloc_batch_budget(key, AutoIdKind::NamedSeq, count, now_ms, budget))
+      .race(cache.alloc_batch_budget(key, AutoIdKind::Int8, count, now_ms, budget))
       .await??;
     slot.tick_li.reserve(demand);
     for tick in range {

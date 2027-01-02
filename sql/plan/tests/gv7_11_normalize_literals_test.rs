@@ -5,7 +5,8 @@ use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OrgId, RoleId};
 use anydb_plan::{
-  PlanCache, PlanId, PlanIr, PlanKey, PlanScope, normalize_sql_key, plan_cache::guc_bits,
+  PlanCache, PlanId, PlanIr, PlanKey, PlanScope, normalize_sql_key, normalize_sql_key_with_guc,
+  plan_cache::guc_bits,
 };
 use anydb_spi_type::{EngineId, SqlType};
 
@@ -127,4 +128,16 @@ fn gv7_11_schema_path_parts_collation_and_guc_bits_prevent_collisions() {
       .expect("s2 borrowed hit"),
     &p2
   ));
+}
+
+#[test]
+fn gv7_11_non_standard_conforming_strings_preserves_backslash_escapes() {
+  let sql = "SELECT 'it\\'s', 1";
+  let off = normalize_sql_key_with_guc(sql, 0);
+  assert_eq!(off.text, sql);
+  assert!(off.param_type_li.is_empty());
+
+  let plain_off = normalize_sql_key_with_guc("SELECT 'abc', 1", 0);
+  assert_eq!(plain_off.text, "SELECT $1, $2");
+  assert_eq!(plain_off.param_type_li, vec![SqlType::Text, SqlType::Int8]);
 }

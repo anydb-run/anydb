@@ -240,7 +240,7 @@ fn build_projection_drops_unreferenced_wide_column_before_spill_decision() -> Te
       JoinKind::Inner,
       vec![SqlType::Int8, SqlType::Int8, SqlType::Text],
     )
-    .with_work_mem(4_096)
+    .with_work_mem(6_144)
     .with_build_output_col_li(vec![0]);
     let mut exec = PhysExec::HashJoin(Box::new(exec));
     let row_li = collect(&mut exec).await?;

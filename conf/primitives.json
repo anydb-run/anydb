@@ -468,7 +468,7 @@
       "src_files": 12,
       "src_lines": 1592,
       "is_micro_crate": false,
-      "prod_callers_count": 12,
+      "prod_callers_count": 13,
       "dev_callers_count": 0,
       "forbidden_alternatives": [
         "custom crc32c/ieee implementation",
@@ -696,7 +696,7 @@
       "src_files": 3,
       "src_lines": 591,
       "is_micro_crate": false,
-      "prod_callers_count": 8,
+      "prod_callers_count": 10,
       "dev_callers_count": 0,
       "forbidden_alternatives": []
     },
@@ -6678,8 +6678,8 @@
       "src_files": 21,
       "src_lines": 5557,
       "is_micro_crate": false,
-      "prod_callers_count": 89,
-      "dev_callers_count": 5,
+      "prod_callers_count": 90,
+      "dev_callers_count": 4,
       "forbidden_alternatives": [
         "duplicate ID newtypes (TenantId/TableId/ShardId/Tso)",
         "duplicate Datum/RowRef/RowCodec"

@@ -76,7 +76,7 @@ where
           .meta_li
           .get(index)
           .and_then(Option::as_ref)
-          .map(|meta| (meta.schema_id.get(), u64::from(meta.pg_oid.get())))
+          .map(|meta| meta.pg_oid.get())
       })
       .collect();
     exec = exec.with_meta_li(meta_li).with_seq_id_li(seq_id_li);

@@ -385,6 +385,12 @@ impl<D: FsExtDriver> RegionCache<D> {
     }
   }
 
+  /// Returns the startup recovery mode configured for this cache.
+  #[must_use]
+  pub(crate) fn recover_mode(&self) -> RecoverMode {
+    self.cfg.recover_mode
+  }
+
   /// Returns the number of region files currently holding open handles.
   #[must_use]
   pub fn open_handle_cnt(&self) -> usize {
