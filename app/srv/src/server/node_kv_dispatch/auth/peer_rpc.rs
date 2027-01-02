@@ -616,6 +616,7 @@ impl RpcWitnessLeaseAuthority {
     method_id: u32,
     req: &Req,
     failover_on_sent_err: bool,
+    rpc_timeout_override: Option<Duration>,
   ) -> DriverResult<LeaseRpcResp> {
     self.sync_peer_states().await;
     let peer_order: Vec<NodeId> = {
@@ -639,20 +640,23 @@ impl RpcWitnessLeaseAuthority {
     let (mut last_err, mut active_seen) = (None::<DriverErr>, 0_usize);
     let step_after = |pid: NodeId| {
       let peers = self.inner.peers.borrow();
-      if peers.is_empty() {
-        self.inner.active_idx.set(0);
+      let next = if peers.is_empty() {
+        0
       } else if let Some(pos) = peers.iter().position(|slot| slot.node_id == pid) {
-        self.inner.active_idx.set((pos + 1) % peers.len());
+        (pos + 1) % peers.len()
       } else {
-        self
-          .inner
-          .active_idx
-          .set(self.inner.active_idx.get() % peers.len());
-      }
+        self.inner.active_idx.get() % peers.len()
+      };
+      self.inner.active_idx.set(next);
     };
     let pin_active = |pid: NodeId| {
-      let peers = self.inner.peers.borrow();
-      if let Some(pos) = peers.iter().position(|slot| slot.node_id == pid) {
+      if let Some(pos) = self
+        .inner
+        .peers
+        .borrow()
+        .iter()
+        .position(|s| s.node_id == pid)
+      {
         self.inner.active_idx.set(pos);
       }
     };
@@ -691,10 +695,12 @@ impl RpcWitnessLeaseAuthority {
       };
       let multi_peer = active_cnt > 1 || self.inner.peers.borrow().len() > 1;
       let plan = CallPlan::new(Plane::Control);
-      let rpc_timeout = if multi_peer {
-        LEASE_RPC_TIMEOUT
-      } else {
+      let rpc_timeout = if !multi_peer {
         LEASE_SINGLE_TIMEOUT
+      } else if let Some(t) = rpc_timeout_override.filter(|_| active_cnt > 1) {
+        t.min(LEASE_RPC_TIMEOUT)
+      } else {
+        LEASE_RPC_TIMEOUT
       };
       let opts = CallOpts::default().with_timeout(rpc_timeout);
       match timeout(
@@ -731,31 +737,16 @@ impl RpcWitnessLeaseAuthority {
           pin_active(pid);
           return Ok(resp);
         }
-        Err(_) => {
-          log::warn!(
-            "witness peer[{pid}] rpc method {method_id} timed out after {rpc_timeout:?} on core {}",
-            self.inner.core_idx
-          );
-          if !mp_has_live_control(&mp) {
-            self.drop_conn(pid);
-          }
-          self.mark_fail(pid);
-          step_after(pid);
-          if failover_on_sent_err {
-            last_err.get_or_insert(DriverErr::NoQuorum);
-            continue;
-          }
-          return Err(last_err.unwrap_or(DriverErr::NoQuorum));
-        }
-        Ok(Err(
-          err @ (RpcErr::Timeout
+        Err(_)
+        | Ok(Err(
+          RpcErr::Timeout
           | RpcErr::Closed
           | RpcErr::Transport(_)
           | RpcErr::Draining
-          | RpcErr::Canceled),
+          | RpcErr::Canceled,
         )) => {
           log::warn!(
-            "witness peer[{pid}] rpc method {method_id} transport error on core {}: {err}",
+            "witness peer[{pid}] rpc method {method_id} transport/timeout on core {} (budget={rpc_timeout:?})",
             self.inner.core_idx
           );
           if !mp_has_live_control(&mp) {
@@ -767,7 +758,11 @@ impl RpcWitnessLeaseAuthority {
             last_err.get_or_insert(DriverErr::NoQuorum);
             continue;
           }
-          return Err(last_err.unwrap_or(DriverErr::NoQuorum));
+          return Err(if let Some(err) = last_err {
+            err
+          } else {
+            DriverErr::NoQuorum
+          });
         }
         Ok(Err(err)) => {
           self.drop_conn(pid);

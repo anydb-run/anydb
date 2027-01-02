@@ -223,7 +223,11 @@ pub(super) mod topo {
       endpoint_li,
       state,
       roles: NodeRoleMask::DATA,
-      ready_roles: NodeRoleMask::DATA,
+      ready_roles: if state == MemberState::Active {
+        NodeRoleMask::DATA
+      } else {
+        NodeRoleMask::EMPTY
+      },
       ver: TopoVer(ver),
       last_seen_ms: DeadlineMs(1),
     }

@@ -2,6 +2,8 @@
 
 mod peer_rpc;
 
+#[cfg(not(feature = "role-consensus"))]
+use core::time::Duration;
 #[cfg(feature = "role-consensus")]
 use core::{cell::Cell, time::Duration};
 #[cfg(feature = "role-consensus")]
@@ -68,6 +70,7 @@ impl NodeLeaseAuthority {
     method: u32,
     req: &Req,
     failover_sent: bool,
+    rpc_timeout_override: Option<Duration>,
     #[cfg(feature = "role-consensus")] local_op: WitnessLeaseOp,
   ) -> DriverResult<LeaseRpcResp> {
     match self {
@@ -78,7 +81,10 @@ impl NodeLeaseAuthority {
             .get()
             .is_some_and(|dl| try_now_ns().is_ok_and(|now_ns| now_ns < dl))
         {
-          match rpc.call_peer(method, req, failover_sent).await {
+          match rpc
+            .call_peer(method, req, failover_sent, rpc_timeout_override)
+            .await
+          {
             Ok(LeaseRpcResp::Err(ref e)) if is_failover_wire_err(e) => prefer_peer_until.set(None),
             Err(DriverErr::NoQuorum | DriverErr::Fenced | DriverErr::NotLeader { .. }) => {
               prefer_peer_until.set(None);
@@ -95,7 +101,9 @@ impl NodeLeaseAuthority {
           && is_failover_wire_err(e)
           && let Some(rpc) = rpc_opt
         {
-          let peer_res = rpc.call_peer(method, req, failover_sent).await;
+          let peer_res = rpc
+            .call_peer(method, req, failover_sent, rpc_timeout_override)
+            .await;
           if let Ok(ref pr) = peer_res
             && !matches!(pr, LeaseRpcResp::Err(e) if is_failover_wire_err(e))
           {
@@ -105,7 +113,11 @@ impl NodeLeaseAuthority {
         }
         Ok(resp)
       }
-      Self::Rpc(rpc) => rpc.call_peer(method, req, failover_sent).await,
+      Self::Rpc(rpc) => {
+        rpc
+          .call_peer(method, req, failover_sent, rpc_timeout_override)
+          .await
+      }
     }
   }
   async fn dispatch_grant<Req: icode::Encode>(
@@ -114,6 +126,7 @@ impl NodeLeaseAuthority {
     method: u32,
     req: &Req,
     failover_sent: bool,
+    rpc_timeout_override: Option<Duration>,
     #[cfg(feature = "role-consensus")] local_op: WitnessLeaseOp,
   ) -> DriverResult<LeaseGrant> {
     match self
@@ -121,6 +134,7 @@ impl NodeLeaseAuthority {
         method,
         req,
         failover_sent,
+        rpc_timeout_override,
         #[cfg(feature = "role-consensus")]
         local_op,
       )
@@ -152,6 +166,7 @@ impl LeaseAuthority for NodeLeaseAuthority {
         M_LEASE_BEGIN_HANDOFF,
         &req,
         true,
+        None,
         #[cfg(feature = "role-consensus")]
         WitnessLeaseOp::BeginHandoff {
           shard: shard.0,
@@ -179,6 +194,7 @@ impl LeaseAuthority for NodeLeaseAuthority {
         M_LEASE_PUBLISH,
         &req,
         true,
+        None,
         #[cfg(feature = "role-consensus")]
         WitnessLeaseOp::Publish {
           shard: shard.0,
@@ -204,12 +220,15 @@ impl LeaseAuthority for NodeLeaseAuthority {
       prev_gen,
       ttl_ms,
     };
+    // Keep per-peer renewal failover well under the lease TTL so a dead peer never stalls recovery past expiry.
+    let renew_timeout = Some(Duration::from_millis((ttl_ms / 4).clamp(250, 2_500)));
     self
       .dispatch_grant(
         shard,
         M_LEASE_RENEW,
         &req,
         true,
+        renew_timeout,
         #[cfg(feature = "role-consensus")]
         WitnessLeaseOp::Renew {
           shard: shard.0,
@@ -239,6 +258,7 @@ impl LeaseAuthority for NodeLeaseAuthority {
         M_LEASE_REVOKE,
         &req,
         true,
+        None,
         #[cfg(feature = "role-consensus")]
         WitnessLeaseOp::Revoke {
           shard: shard.0,
@@ -266,6 +286,7 @@ impl LeaseAuthority for NodeLeaseAuthority {
         M_LEASE_VIEW,
         &req,
         true,
+        None,
         #[cfg(feature = "role-consensus")]
         WitnessLeaseOp::View {
           shard: shard.0,

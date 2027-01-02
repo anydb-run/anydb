@@ -210,6 +210,21 @@ impl TopoState {
   }
 
   #[cfg(feature = "role-consensus")]
+  pub(super) fn owned_grants_for(&self, owner: NodeId) -> Vec<(u64, u64)> {
+    self
+      .shard_override_owner_map
+      .iter()
+      .filter_map(|(&shard, &grant_owner)| {
+        if grant_owner != owner {
+          return None;
+        }
+        let (cur_owner, epoch) = self.view.match_shard_override(shard, DeadlineMs(0))?;
+        (cur_owner == owner).then_some((shard.0, epoch.0))
+      })
+      .collect()
+  }
+
+  #[cfg(feature = "role-consensus")]
   pub(super) fn retire_grant(&mut self, shard: ShardId, owner: NodeId, epoch: Epoch) {
     if self
       .view

@@ -438,6 +438,13 @@ async fn handle_expired_hb(
   stop: Shutdown,
   abort_tok: AbortToken,
 ) -> Result<()> {
+  // Snapshot announced overrides before `MarkDown` clears them, then merge any unannounced leases.
+  let mut by_shard: HashMap<u64, u64> = host
+    .borrow()
+    .state
+    .owned_grants_for(nid)
+    .into_iter()
+    .collect();
   let cmd = WireTopoCmd::MarkDown {
     id: nid.0,
     incarnation: inc,
@@ -464,7 +471,13 @@ async fn handle_expired_hb(
       h.hb_wake.notify_one();
     }
     if res.is_ok() {
-      h.state.retired_grants_for(nid)
+      for (sid, ep) in h.state.retired_grants_for(nid) {
+        by_shard
+          .entry(sid)
+          .and_modify(|cur| *cur = (*cur).max(ep))
+          .or_insert(ep);
+      }
+      by_shard.into_iter().collect()
     } else {
       Vec::new()
     }

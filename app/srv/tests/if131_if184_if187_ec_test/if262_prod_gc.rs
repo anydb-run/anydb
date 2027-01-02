@@ -62,14 +62,19 @@ async fn drive_pair(peer: SocketAddr) -> (PeerObjClient<PlatDriver>, PeerObjClie
 async fn put_aborted_stream(store: &NodeObjStore, key: &ObjKey) {
   let mut init = StreamPutInit::new(key.clone(), raw_absent());
   init.chunk_byte = DEFAULT_HOT_CHUNK_BYTE;
-  let first = Rc::new(Cell::new(true));
-  let first_ref = Rc::clone(&first);
+  // Exceed the 4-chunk stream pipeline window so at least chunk 0 reaches the
+  // data drives before the trailing chunk yields `ObjErr::Cancelled`.
+  let remaining = Rc::new(Cell::new(5_usize));
+  let remaining_ref = Rc::clone(&remaining);
   let res = store
     .put_stream(init, || {
-      let first_ref = Rc::clone(&first_ref);
-      let is_first = first_ref.replace(false);
+      let remaining_ref = Rc::clone(&remaining_ref);
+      let left = remaining_ref.get();
+      if left > 0 {
+        remaining_ref.set(left - 1);
+      }
       async move {
-        if is_first {
+        if left > 0 {
           Ok(Some(vec![0x6B_u8; DEFAULT_HOT_CHUNK_BYTE]))
         } else {
           Err(ObjErr::Cancelled)
