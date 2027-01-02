@@ -205,6 +205,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         cached_catalog: None,
         has_temp_table: false,
         prepared: HashMap::new(),
+        server_prep_eviction: false,
         portal: HashMap::new(),
         active_portal: RefCell::new(None),
         param_scratch: Vec::new(),

@@ -420,6 +420,10 @@ pub trait SqlSessionSpi {
   /// Publishes the wire backend process id to the session.
   fn set_backend_pid(&mut self, pid: u32);
 
+  /// Marks whether the server manages wire prepared-statement LRU eviction around `parse`.
+  #[inline]
+  fn set_prep_eviction_managed(&mut self, _managed: bool) {}
+
   /// Closes a prepared statement.
   fn close_stmt(&mut self, stmt: &str) -> impl Future<Output = PgResult<()>>;
 

@@ -579,6 +579,10 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
     }
   }
 
+  fn set_prep_eviction_managed(&mut self, managed: bool) {
+    self.plan.server_prep_eviction = managed;
+  }
+
   async fn set_guc(&mut self, key: &str, val: &str) -> PgResult<()> {
     self.apply_guc(key, val, false)
   }

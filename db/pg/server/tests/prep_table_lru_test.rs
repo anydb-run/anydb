@@ -593,7 +593,7 @@ async fn gv5_08_eviction_protects_statement_bound_to_active_portal() -> io::Resu
   let (mut client, session, trace) = open_gate_pair().await?;
   let srv = spawn_local(async move { session.run().await });
 
-  let mut init = encode_fe(&FeMessage::Parse(
+  let mut batch = encode_fe(&FeMessage::Parse(
     ParseMessage {
       statement: "pinned",
       query: "SELECT 1",
@@ -601,7 +601,7 @@ async fn gv5_08_eviction_protects_statement_bound_to_active_portal() -> io::Resu
     }
     .into(),
   ));
-  init.extend_from_slice(&encode_fe(&FeMessage::Bind(
+  batch.extend_from_slice(&encode_fe(&FeMessage::Bind(
     BindMessage {
       portal: "p_pin",
       statement: "pinned",
@@ -611,16 +611,9 @@ async fn gv5_08_eviction_protects_statement_bound_to_active_portal() -> io::Resu
     }
     .into(),
   )));
-  init.extend_from_slice(&encode_fe(&FeMessage::Sync));
-  client.send_all(init).await?;
-  assert_eq!(client.raw_frame().await?[0], b'1');
-  assert_eq!(client.raw_frame().await?[0], b'2');
-  assert_eq!(client.raw_frame().await?[0], b'Z');
-
-  let mut flood = Vec::new();
   for i in 0..PrepTable::CAP {
     let stmt = format!("f{i}");
-    flood.extend_from_slice(&encode_fe(&FeMessage::Parse(
+    batch.extend_from_slice(&encode_fe(&FeMessage::Parse(
       ParseMessage {
         statement: &stmt,
         query: "SELECT 1",
@@ -629,24 +622,22 @@ async fn gv5_08_eviction_protects_statement_bound_to_active_portal() -> io::Resu
       .into(),
     )));
   }
-  flood.extend_from_slice(&encode_fe(&FeMessage::Sync));
-  client.send_all(flood).await?;
+  batch.extend_from_slice(&encode_fe(&FeMessage::Execute(ExecuteMessage {
+    portal: "p_pin",
+    max_row: 0,
+  })));
+  batch.extend_from_slice(&encode_fe(&FeMessage::Sync));
+  client.send_all(batch).await?;
+  assert_eq!(client.raw_frame().await?[0], b'1');
+  assert_eq!(client.raw_frame().await?[0], b'2');
   for _ in 0..PrepTable::CAP {
     assert_eq!(client.raw_frame().await?[0], b'1');
   }
+  assert_eq!(client.raw_frame().await?[0], b'C');
   assert_eq!(client.raw_frame().await?[0], b'Z');
 
   assert!(!trace.borrow().closed.iter().any(|s| s == "pinned"));
   assert_eq!(trace.borrow().closed.as_slice(), &["f0"]);
-
-  let mut exec_pin = encode_fe(&FeMessage::Execute(ExecuteMessage {
-    portal: "p_pin",
-    max_row: 0,
-  }));
-  exec_pin.extend_from_slice(&encode_fe(&FeMessage::Sync));
-  client.send_all(exec_pin).await?;
-  assert_eq!(client.raw_frame().await?[0], b'C');
-  assert_eq!(client.raw_frame().await?[0], b'Z');
 
   client.send_all(encode_fe(&FeMessage::Terminate)).await?;
   assert!(srv.await.expect("join").is_ok());
@@ -659,7 +650,8 @@ async fn gv5_08_pinned_byte_cap_rejects_parse_with_54000_before_session_parse() 
   let srv = spawn_local(async move { session.run().await });
 
   let big_sql = "SELECT '".to_owned() + &"x".repeat(PrepTable::BYTE_CAP - 1024) + "'";
-  let mut init = encode_fe(&FeMessage::Parse(
+  let second_sql = "SELECT '".to_owned() + &"y".repeat(2048) + "'";
+  let mut batch = encode_fe(&FeMessage::Parse(
     ParseMessage {
       statement: "pinned_big",
       query: &big_sql,
@@ -667,7 +659,7 @@ async fn gv5_08_pinned_byte_cap_rejects_parse_with_54000_before_session_parse() 
     }
     .into(),
   ));
-  init.extend_from_slice(&encode_fe(&FeMessage::Bind(
+  batch.extend_from_slice(&encode_fe(&FeMessage::Bind(
     BindMessage {
       portal: "p_big",
       statement: "pinned_big",
@@ -677,23 +669,18 @@ async fn gv5_08_pinned_byte_cap_rejects_parse_with_54000_before_session_parse() 
     }
     .into(),
   )));
-  init.extend_from_slice(&encode_fe(&FeMessage::Sync));
-  client.send_all(init).await?;
-  assert_eq!(client.raw_frame().await?[0], b'1');
-  assert_eq!(client.raw_frame().await?[0], b'2');
-  assert_eq!(client.raw_frame().await?[0], b'Z');
-
-  let second_sql = "SELECT '".to_owned() + &"y".repeat(2048) + "'";
-  let mut over = encode_fe(&FeMessage::Parse(
+  batch.extend_from_slice(&encode_fe(&FeMessage::Parse(
     ParseMessage {
       statement: "cannot_fit",
       query: &second_sql,
       param_oid_li: Vec::new().into(),
     }
     .into(),
-  ));
-  over.extend_from_slice(&encode_fe(&FeMessage::Sync));
-  client.send_all(over).await?;
+  )));
+  batch.extend_from_slice(&encode_fe(&FeMessage::Sync));
+  client.send_all(batch).await?;
+  assert_eq!(client.raw_frame().await?[0], b'1');
+  assert_eq!(client.raw_frame().await?[0], b'2');
   let err_frame = client.raw_frame().await?;
   assert_error_sqlstate(&err_frame, "54000");
   assert_eq!(client.raw_frame().await?[0], b'Z');

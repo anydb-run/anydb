@@ -186,7 +186,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       auth,
       bypass_rls,
       foreign_key_checks,
-      session,
+      mut session,
       repl,
       pid,
       conn_epoch,
@@ -211,6 +211,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       TimeoutCeiling::default(),
       TimeoutCeiling::default(),
     );
+    session.set_prep_eviction_managed(true);
     Self {
       conn,
       auth,

@@ -270,7 +270,22 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         format!("prepared statement \"{name}\" already exists"),
       ));
     }
-    if !self.plan.prepared.contains_key(name) && self.plan.prepared.len() > PREPARED_CAP {
+    let at_cap = if self.plan.server_prep_eviction {
+      let wire_cnt = self
+        .plan
+        .prepared
+        .values()
+        .filter(|slot| !slot.from_sql)
+        .count();
+      if wire_cnt == 0 {
+        self.plan.prepared.len() >= PREPARED_CAP
+      } else {
+        self.plan.prepared.len() > PREPARED_CAP
+      }
+    } else {
+      self.plan.prepared.len() >= PREPARED_CAP
+    };
+    if !self.plan.prepared.contains_key(name) && at_cap {
       return Err(pg_error(
         SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
         "too many prepared statements in this session",

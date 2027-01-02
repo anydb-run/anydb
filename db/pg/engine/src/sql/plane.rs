@@ -385,6 +385,8 @@ pub(super) struct PlanPlane<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 's
   pub(super) has_temp_table: bool,
   /// Named prepared statements of the extended protocol.
   pub(super) prepared: HashMap<String, Prepared>,
+  /// Whether the connected front-end server evicts wire statements after `parse`.
+  pub(super) server_prep_eviction: bool,
   /// Named portals of the extended protocol.
   pub(super) portal: HashMap<String, Portal<B, P>>,
   /// Portal whose execution is currently driving the session, if any.
