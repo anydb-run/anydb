@@ -7,7 +7,7 @@ use anydb_alg_base::percent_codec::{PercentMode, decode_str};
 use anydb_mail_core::{
   Error as CoreError, FWD_TOKEN_CONFIRM, FWD_TOKEN_OPTOUT, MailAllocCategory, MailBlobCoord,
   MailForwardDestRecord, MailPlane, OutboxRecord, OutboxReq, coord_blob_ref, forward_object_key,
-  normalize_domain, normalize_forward_dest, placement_for_size,
+  forward_outbox_dest_key, normalize_domain, normalize_forward_dest, placement_for_size,
 };
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::{DeleteCond, ObjKey, ObjStore, PutCond};
@@ -518,12 +518,6 @@ pub fn build_forward_verify_email(req: &VerifyEmailBuildReq<'_>) -> Result<Verif
   })
 }
 
-fn outbox_dest_key(tenant_id: TenantId, outbox_id: u64) -> Vec<u8> {
-  let tid = tenant_id.get().to_be_bytes();
-  let tbl = MailForwardDestRecord::TABLE.get().to_be_bytes();
-  [b"s\x08", &tid[..], &tbl[..], b"x", &outbox_id.to_be_bytes()].concat()
-}
-
 /// Builds, optionally DKIM-signs, persists, and queues a `verify@<base>` confirmation email,
 /// atomically linking `outbox.outbox_id` to `mail_forward_dest.verify_outbox_id`.
 pub async fn queue_forward_verify_email<S: KvStore + Clone, O: ObjStore>(
@@ -632,10 +626,13 @@ pub async fn queue_forward_verify_email<S: KvStore + Clone, O: ObjStore>(
         req.now_ms,
       )?;
       if prev_outbox_id > 0 && prev_outbox_id != outbox_id {
-        writer.put_raw(outbox_dest_key(req.tenant_id, prev_outbox_id), Vec::new())?;
+        writer.put_raw(
+          forward_outbox_dest_key(req.tenant_id, prev_outbox_id),
+          Vec::new(),
+        )?;
       }
       writer.put_raw(
-        outbox_dest_key(req.tenant_id, outbox_id),
+        forward_outbox_dest_key(req.tenant_id, outbox_id),
         dest_norm_bytes.clone(),
       )?;
       writer.put_raw(dest_rkey.clone(), dest_rval.clone())?;

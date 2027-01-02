@@ -302,7 +302,7 @@ pub struct DkimKeyRecord {
 impl DkimKeyRecord {
   /// Whether the slot holds usable encrypted key material.
   pub fn has_secret(&self) -> bool {
-    !self.enc_secret.is_empty() && self.state != DKIM_EMPTY && self.state != DKIM_REVOKED
+    !self.enc_secret.is_empty() && matches!(self.state, DKIM_ACTIVE | DKIM_WARMUP | DKIM_RETIRING)
   }
 }
 

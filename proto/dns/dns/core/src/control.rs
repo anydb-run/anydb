@@ -1,20 +1,19 @@
 //! Controlled zone and record upsert/delete primitives over `dns_zone` and `dns_record`.
 
-use core::ops::ControlFlow;
-
 use anydb_rel_sys::{GlobalNameRow, GlobalNameRowKey};
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
-  PutMode, RelKey, RelRow, RelStaticTable, RelTxn, RowBuilder, RowBytes, ShardKey,
+  PutMode, RelIndex, RelKey, RelRow, RelStaticTable, RelTxn, RowBuilder, RowBytes, ShardKey,
   static_row_aad_key,
 };
-use anydb_spi_type::{EngineId, KeyspaceId, RowKeyAad, TenantId};
+use anydb_spi_type::{Datum, EngineId, KeyspaceId, RowKeyAad, TenantId};
 
 use crate::{
   error::{Error, Result},
   model::{DnsAllocCategory, RecordRecord, RecordRecordKey, ZoneRecord, ZoneRecordKey},
   platform::DnsPlane,
   validate::{DnsRowOp, validate_record_row, validate_zone_row},
+  zone::{RECORD_IDX_ZONE, rollback_quiet},
 };
 
 const GLOBAL_NAME_KIND_ZONE: u8 = 1;
@@ -72,7 +71,6 @@ impl<S: KvStore + Clone> DnsPlane<S> {
     let zone_norm = dns_wire::normalize_name(raw_zone)?;
     let mut txn = self.begin_for(tenant_id, ZoneRecord::TABLE).await?;
     let outcome: Result<ZoneRecord> = async {
-      let shard = ShardKey::from_u64(tenant_id.get());
       let existing = if zone_id > 0 {
         ZoneRecord::get(
           &txn,
@@ -83,18 +81,7 @@ impl<S: KvStore + Clone> DnsPlane<S> {
         )
         .await?
       } else {
-        let mut found = None;
-        self
-          .visit_shard_rows_until::<ZoneRecord, _>(&txn, &shard, |zone| {
-            if zone.zone_norm == zone_norm {
-              found = Some(zone);
-              ControlFlow::Break(())
-            } else {
-              ControlFlow::Continue(())
-            }
-          })
-          .await?;
-        found
+        self.zone_by_name_in(&txn, tenant_id, &zone_norm).await?
       };
       let zone_id = match existing.as_ref() {
         Some(zone) => zone.zone_id,
@@ -166,7 +153,7 @@ impl<S: KvStore + Clone> DnsPlane<S> {
         Ok(row)
       }
       Err(err) => {
-        let _ = txn.rollback().await;
+        rollback_quiet(txn).await;
         Err(err)
       }
     }
@@ -193,33 +180,29 @@ impl<S: KvStore + Clone> DnsPlane<S> {
         .await?
       } else {
         let zone_norm = dns_wire::normalize_name(raw_zone)?;
-        let mut found = None;
-        self
-          .visit_shard_rows_until::<ZoneRecord, _>(&txn, &shard, |zone| {
-            if zone.zone_norm == zone_norm {
-              found = Some(zone);
-              ControlFlow::Break(())
-            } else {
-              ControlFlow::Continue(())
-            }
-          })
-          .await?;
-        found
+        self.zone_by_name_in(&txn, tenant_id, &zone_norm).await?
       };
       let Some(zone) = zone else {
         return Ok(None);
       };
-      let mut has_active_record = false;
-      self
-        .visit_shard_rows_until::<RecordRecord, _>(&txn, &shard, |record| {
-          if record.zone_id == zone.zone_id {
-            has_active_record = true;
-            ControlFlow::Break(())
-          } else {
-            ControlFlow::Continue(())
-          }
-        })
+      let record_key_li = [Datum::Uint8(tenant_id.get()), Datum::Uint8(zone.zone_id)];
+      let handle_li = txn
+        .lookup(RecordRecord::TABLE, &shard, RECORD_IDX_ZONE, &record_key_li)
         .await?;
+      let mut has_active_record = false;
+      for handle in handle_li {
+        let rkey = RecordRecordKey::decode(handle.as_slice())?;
+        let full_key = RecordRecordKey {
+          tenant_id: tenant_id.get(),
+          record_id: rkey.record_id,
+        };
+        if let Some(rec) = RecordRecord::get(&txn, &full_key).await?
+          && rec.zone_id == zone.zone_id
+        {
+          has_active_record = true;
+          break;
+        }
+      }
       validate_zone_row(&zone, DnsRowOp::Delete, has_active_record)?;
       let gkey = zone_global_key(zone.zone_norm.as_str());
       if let Some(global) = GlobalNameRow::get(&txn, &gkey).await?
@@ -242,11 +225,11 @@ impl<S: KvStore + Clone> DnsPlane<S> {
         Ok(Some(removed))
       }
       Ok(None) => {
-        let _ = txn.rollback().await;
+        rollback_quiet(txn).await;
         Ok(None)
       }
       Err(err) => {
-        let _ = txn.rollback().await;
+        rollback_quiet(txn).await;
         Err(err)
       }
     }
@@ -315,7 +298,7 @@ impl<S: KvStore + Clone> DnsPlane<S> {
         Ok(record)
       }
       Err(err) => {
-        let _ = txn.rollback().await;
+        rollback_quiet(txn).await;
         Err(err)
       }
     }
@@ -329,7 +312,7 @@ impl<S: KvStore + Clone> DnsPlane<S> {
       record_id,
     };
     let Some(record) = RecordRecord::get(&txn, &key).await? else {
-      let _ = txn.rollback().await;
+      rollback_quiet(txn).await;
       return Ok(false);
     };
     let zone_key = ZoneRecordKey {
@@ -338,7 +321,7 @@ impl<S: KvStore + Clone> DnsPlane<S> {
     };
     let zone = ZoneRecord::get(&txn, &zone_key).await?;
     if let Err(err) = validate_record_row(&record, DnsRowOp::Delete, zone.as_ref()) {
-      let _ = txn.rollback().await;
+      rollback_quiet(txn).await;
       return Err(err);
     }
     RecordRecord::remove(&mut txn, &key).await?;

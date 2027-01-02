@@ -13,7 +13,7 @@ use anydb_spi_rel::{
 use anydb_spi_tenant::AncestorPath;
 use anydb_spi_type::{Datum, EngineId, IndexId, TenantId};
 use anydb_store::KvRelTxn;
-pub use forward_dest::normalize_forward_dest;
+pub use forward_dest::{forward_outbox_dest_key, normalize_forward_dest};
 
 use crate::{
   error::{Error, Result},

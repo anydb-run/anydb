@@ -6715,11 +6715,12 @@
         "obj::{ BucketBindingSpec, ObjBody, ObjChunkSource, ObjGetExRes, ObjGetOpt, ObjGetRes, ObjHttpMeta, ObjListExOpt, ObjListExRes, ObjListOpt, ObjListRes, ObjOnlyIf, ObjPutExOpt, ObjPutOpt, ObjRichMeta, }",
         "path::{FnPath, validate_rel_key}",
         "sql::{ DbBindingSpec, SqlColInfo, SqlFlatSink, SqlMeta, SqlRes, SqlRowSink, SqlStmt, SqlStmtRef, }",
-        "valkey::{ValkeyCmd, ValkeyValue}"
+        "valkey::{ValkeyCmd, ValkeyValue}",
+        "valkey_wire"
       ],
       "features": [],
-      "src_files": 13,
-      "src_lines": 2013,
+      "src_files": 14,
+      "src_lines": 2192,
       "is_micro_crate": false,
       "prod_callers_count": 9,
       "dev_callers_count": 1,

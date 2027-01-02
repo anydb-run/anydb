@@ -266,3 +266,92 @@ fn gv6_125_poison_cdc_row_quarantines_only_affected_worker_and_advances_cursor()
     Ok::<(), Box<dyn StdError>>(())
   }))
 }
+
+#[test]
+fn gv6_125_corrupt_cdc_key_handle_quarantines_without_head_of_line_blocking() -> TestResult {
+  block_on(Box::pin(async {
+    let kv = MemKvStore::new();
+    let t7 = TenantId::new(7).ok_or("tenant id must be non-zero")?;
+    let t8 = TenantId::new(8).ok_or("tenant id must be non-zero")?;
+    let ring = WorkerSecretKeyring::from_single(1, [0x66_u8; 32])?;
+
+    let (_, ct_t7) = seal_worker_secret(&ring, 7, "ops", "K", b"t7-initial")?;
+    let (_, ct_t8) = seal_worker_secret(&ring, 8, "api", "K", b"t8-initial")?;
+    put_secret_row(
+      &kv,
+      &WorkerSecretRow {
+        tenant_id: 7,
+        worker_name: String::from("ops"),
+        secret_key: String::from("K"),
+        ciphertext: ct_t7,
+        key_ver: 1,
+        updated_ms: 10,
+      },
+    )
+    .await?;
+    put_secret_row(
+      &kv,
+      &WorkerSecretRow {
+        tenant_id: 8,
+        worker_name: String::from("api"),
+        secret_key: String::from("K"),
+        ciphertext: ct_t8,
+        key_ver: 1,
+        updated_ms: 11,
+      },
+    )
+    .await?;
+
+    let mut cache = WorkerSecretCache::new();
+    assert!(cache.refresh_worker_from_kv(&kv, t7, "ops", &ring).await?);
+    assert!(cache.refresh_worker_from_kv(&kv, t8, "api", &ring).await?);
+    let _ = cache.poll_cdc_once(&kv, &ring).await?;
+    let cursor_before = cache.cdc_cursor();
+
+    // Inject a corrupt `worker_secret` row key whose `worker_name` prefix is intact (`ops`)
+    // but whose `secret_key` tail is truncated/corrupt, plus a valid update for tenant 8.
+    let mut bad_handle = anydb_rel_sys::WorkerSecretRowKey::worker_prefix(7, "ops");
+    bad_handle.extend_from_slice(&[0xff, 0xff]);
+    let bad_kv_key = row_key(
+      true,
+      &7_u64.to_be_bytes(),
+      WorkerSecretRow::TABLE,
+      &bad_handle,
+    )?
+    .into_vec();
+    let fence = kv.shard_fence(&bad_kv_key)?;
+    let mut txn = kv.begin(None).await?;
+    txn.put_cond(bad_kv_key, b"corrupt-val".to_vec(), WriteCond::None)?;
+    txn.commit(&[fence], None).await?;
+
+    let (_, ct_t8_next) = seal_worker_secret(&ring, 8, "api", "K", b"t8-updated")?;
+    put_secret_row(
+      &kv,
+      &WorkerSecretRow {
+        tenant_id: 8,
+        worker_name: String::from("api"),
+        secret_key: String::from("K"),
+        ciphertext: ct_t8_next,
+        key_ver: 1,
+        updated_ms: 20,
+      },
+    )
+    .await?;
+
+    let changed = cache.poll_cdc_once(&kv, &ring).await?;
+    assert!(changed.contains(&(t7, Box::from("ops"))));
+    assert!(changed.contains(&(t8, Box::from("api"))));
+    assert_ne!(cache.cdc_cursor(), cursor_before);
+    assert!(cache.is_quarantined(t7, "ops"));
+    let mut b7 = sample_bundle(7, "ops")?;
+    assert!(cache.inject_into_bundle(&mut b7).is_err());
+
+    let mut b8 = sample_bundle(8, "api")?;
+    cache.inject_into_bundle(&mut b8)?;
+    assert_eq!(
+      b8.env_var_li,
+      vec![(Box::from("K"), Box::from("t8-updated"))]
+    );
+    Ok::<(), Box<dyn StdError>>(())
+  }))
+}

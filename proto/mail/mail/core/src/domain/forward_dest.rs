@@ -14,7 +14,7 @@ use token::{
   find_dest_by_outbox_in_txn, invalidate_dest_tokens_in_txn, issue_forward_tokens_in_txn,
   put_dest_row_in_txn, random_token_pair, rule_matches_dest, scan_shard_until,
 };
-pub use token::{normalize_forward_dest, normalize_forward_rate_key};
+pub use token::{forward_outbox_dest_key, normalize_forward_dest, normalize_forward_rate_key};
 
 use super::{ForwardDestBounceReq, finish_read, finish_write};
 use crate::{

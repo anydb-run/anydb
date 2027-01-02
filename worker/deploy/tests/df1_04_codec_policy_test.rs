@@ -7,10 +7,8 @@ use anydb_worker_deploy::{
   BundleChunk, BundleManifest, ChunkEncoding, ChunkKind, DEFAULT_COMPAT_DATE, DeployErr,
   WorkerDeployer, chunk_crc32, decode_chunk, encode_chunk,
 };
-use crc32c_simd::crc32c;
 use tier_codec::{
-  CODEC_TAG_MASK, CodecKind, CodecPolicy, DefaultCodecPolicy, MIN_COMPRESS_INPUT_BYTES,
-  TierProfile, pack_crc_frame,
+  CodecPolicy, DefaultCodecPolicy, MIN_COMPRESS_INPUT_BYTES, TierProfile, pack_anyframe,
 };
 
 const TEXT_ALPHABET: &[u8; 64] =
@@ -57,10 +55,8 @@ fn compressible_text_payload_uses_lz4_frame_and_rejects_tamper() {
   for kind in [ChunkKind::Esm, ChunkKind::Text, ChunkKind::Json] {
     let (stored, encoding) = encode_chunk(&payload, kind).unwrap();
     assert_eq!(encoding, ChunkEncoding::Lz4);
-    assert_eq!(
-      stored.first().map(|&tag| tag & CODEC_TAG_MASK),
-      Some(CodecKind::Lz4Fast.tag())
-    );
+    assert!(stored.starts_with(b"AWCK"));
+    assert_eq!(stored.get(6).map(|&b| b & 0x0F), Some(1));
     assert!(stored.len() < payload.len());
     // Stored frame bytes must clear the same 10 percent saving gate as CHUNK_CODEC_POLICY.
     assert!(stored.len().saturating_mul(10) <= payload.len().saturating_mul(9));
@@ -115,19 +111,15 @@ fn sub_threshold_saving_text_falls_back_to_identity() {
   // The same payload passes the lenient default tier_codec gate with real byte savings,
   // proving that the 10 percent threshold inside tier_codec is what rejects it.
   let lenient_policy = DefaultCodecPolicy::new();
-  let lenient = pack_crc_frame(&[], TierProfile::Hot, &payload, &lenient_policy, crc32c).unwrap();
-  assert_eq!(
-    lenient.first().map(|&tag| tag & CODEC_TAG_MASK),
-    Some(CodecKind::Lz4Fast.tag())
-  );
-  let frame_len = lenient.len();
-  let body_len = frame_len - 9;
-  assert!(body_len < payload.len());
-  assert!(lenient_policy.accepts_compressed(payload.len(), frame_len));
+  let lenient = pack_anyframe(*b"AWCK", 1, TierProfile::Hot, &payload, &lenient_policy).unwrap();
+  assert_eq!(lenient.get(6).map(|&b| b & 0x0F), Some(1));
+  let net_stored = lenient.len() - 24;
+  assert!(net_stored < payload.len());
+  assert!(lenient_policy.accepts_compressed(payload.len(), net_stored));
   assert!(
     !DefaultCodecPolicy::new()
       .with_min_saving_bps(1_000)
-      .accepts_compressed(payload.len(), frame_len)
+      .accepts_compressed(payload.len(), net_stored)
   );
 
   let (stored, encoding) = encode_chunk(&payload, ChunkKind::Text).unwrap();

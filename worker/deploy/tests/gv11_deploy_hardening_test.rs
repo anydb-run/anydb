@@ -136,13 +136,14 @@ fn gv11_29_decode_chunk_rejects_oversized_lz4_header_and_size_mismatch_without_o
   let (mut crafted, enc) = encode_chunk(&sample, ChunkKind::Esm)?;
   assert_eq!(enc, ChunkEncoding::Lz4);
 
-  // Overwrite the 4-byte LE raw_len in the LZ4 frame header to claim 4_000_000_000 bytes
-  // and repair the trailing CRC32C so only the expected_len bound stops OOM preallocation.
+  // Overwrite the 4-byte LE raw_len inside the AnyFrame v1 payload (after the 24-byte header)
+  // to claim 4_000_000_000 bytes and repair payload_crc + hdr_crc so only expected_len stops OOM.
   let huge_raw_len: u32 = 4_000_000_000;
-  crafted[1..5].copy_from_slice(&huge_raw_len.to_le_bytes());
-  let crc_off = crafted.len() - 4;
-  let new_crc = crc32c(&crafted[..crc_off]);
-  crafted[crc_off..].copy_from_slice(&new_crc.to_le_bytes());
+  crafted[24..28].copy_from_slice(&huge_raw_len.to_le_bytes());
+  let payload_crc = crc32c(&crafted[24..]);
+  crafted[16..20].copy_from_slice(&payload_crc.to_le_bytes());
+  let hdr_crc = crc32c(&crafted[..20]);
+  crafted[20..24].copy_from_slice(&hdr_crc.to_le_bytes());
 
   assert!(matches!(
     decode_chunk(&crafted, ChunkEncoding::Lz4, sample.len() as u64),

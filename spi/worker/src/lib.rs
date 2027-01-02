@@ -14,6 +14,7 @@ mod obj;
 mod path;
 mod sql;
 mod valkey;
+pub mod valkey_wire;
 
 pub use anydb_spi_obj::{PutCond, RangeSpec};
 pub use binding::{

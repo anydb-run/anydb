@@ -7,6 +7,13 @@ use anydb_spi_kv::KvStore;
 use anydb_spi_type::{EngineId, ResourceId};
 use anydb_spi_worker::{
   BindingScope, ValkeyBindingSpec, ValkeyCmd, ValkeyValue, WorkerErr, WorkerResult,
+  valkey_wire::{
+    MAX_VALKEY_OUTPUT_BYTES, VALKEY_MAX_DEPTH, VALKEY_TAG_ARRAY, VALKEY_TAG_BOOL_FALSE,
+    VALKEY_TAG_BOOL_TRUE, VALKEY_TAG_BULK, VALKEY_TAG_ERROR, VALKEY_TAG_MAP, VALKEY_TAG_NULL,
+    VALKEY_TAG_NULL_ARRAY, VALKEY_TAG_SIMPLE, ValkeyReqCmdIter, validate_valkey_req_frame,
+    write_valkey_collection_hdr, write_valkey_double, write_valkey_int, write_valkey_reply_hdr,
+    write_valkey_tagged_bytes, write_valkey_unit_tag,
+  },
 };
 use anydb_tenant::Error as TenantErr;
 use anydb_usage::{UsageCollector, channel};
@@ -23,23 +30,7 @@ use super::gate::{CommitTicket, ScopedBindingGate};
 
 const MAX_VALKEY_SESSIONS: usize = 16;
 const MAX_VALKEY_RESOURCE_CACHE: usize = 64;
-const MAX_VALKEY_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const USAGE_RING_CAP: usize = 256;
-const MAX_CMDS: usize = 4096;
-const MAX_ARGS: usize = 4096;
-const MAX_DEPTH: usize = 32;
-
-const TAG_NULL: u8 = 0;
-const TAG_BOOL_FALSE: u8 = 1;
-const TAG_BOOL_TRUE: u8 = 2;
-const TAG_INT: u8 = 3;
-const TAG_DOUBLE: u8 = 4;
-const TAG_SIMPLE: u8 = 5;
-const TAG_BULK: u8 = 6;
-const TAG_ERROR: u8 = 7;
-const TAG_ARRAY: u8 = 8;
-const TAG_MAP: u8 = 9;
-const TAG_NULL_ARRAY: u8 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SessionKey {
@@ -256,240 +247,51 @@ async fn open_session<B: KvStore + Clone + 'static>(
   Ok((ticket, key, session))
 }
 
-fn read_u32_at(buf: &[u8], pos: &mut usize) -> WorkerResult<u32> {
-  let end = pos
-    .checked_add(4)
-    .ok_or_else(|| WorkerErr::Db(Box::from("valkey frame length overflow")))?;
-  let slice = buf
-    .get(*pos..end)
-    .ok_or_else(|| WorkerErr::Db(Box::from("truncated valkey request frame")))?;
-  *pos = end;
-  let arr: [u8; 4] = slice
-    .try_into()
-    .map_err(|_| WorkerErr::Db(Box::from("invalid u32 in valkey frame")))?;
-  Ok(u32::from_le_bytes(arr))
-}
-
-fn validate_req_frame(buf: &[u8]) -> WorkerResult<usize> {
-  let mut pos = 0;
-  let cmd_cnt = usize::try_from(read_u32_at(buf, &mut pos)?)
-    .map_err(|_| WorkerErr::Db(Box::from("valkey command batch count out of range")))?;
-  if cmd_cnt == 0 || cmd_cnt > MAX_CMDS {
-    return Err(WorkerErr::Db(Box::from(
-      "valkey command batch count out of range",
-    )));
-  }
-  for _ in 0..cmd_cnt {
-    let argc = usize::try_from(read_u32_at(buf, &mut pos)?)
-      .map_err(|_| WorkerErr::Db(Box::from("valkey argument count out of range")))?;
-    if argc == 0 || argc > MAX_ARGS {
-      return Err(WorkerErr::Db(Box::from(
-        "valkey argument count out of range",
-      )));
-    }
-    for arg_idx in 0..argc {
-      let arg_len = usize::try_from(read_u32_at(buf, &mut pos)?)
-        .map_err(|_| WorkerErr::Db(Box::from("valkey arg length exceeds usize")))?;
-      if arg_idx == 0 && arg_len == 0 {
-        return Err(WorkerErr::Db(Box::from("empty valkey command name")));
-      }
-      let end = pos
-        .checked_add(arg_len)
-        .ok_or_else(|| WorkerErr::Db(Box::from("valkey frame length overflow")))?;
-      if end > buf.len() {
-        return Err(WorkerErr::Db(Box::from("truncated valkey arg bytes")));
-      }
-      pos = end;
-    }
-  }
-  if pos != buf.len() {
-    return Err(WorkerErr::Db(Box::from(
-      "trailing bytes in valkey request frame",
-    )));
-  }
-  Ok(cmd_cnt)
-}
-
-struct ReqArgIter<'a> {
-  buf: &'a [u8],
-  pos: usize,
-  rem_args: usize,
-}
-
-impl<'a> Iterator for ReqArgIter<'a> {
-  type Item = &'a [u8];
-
-  #[inline]
-  fn next(&mut self) -> Option<Self::Item> {
-    if self.rem_args == 0 {
-      return None;
-    }
-    self.rem_args -= 1;
-    let len_end = self.pos.checked_add(4)?;
-    let len_bytes: [u8; 4] = self.buf.get(self.pos..len_end)?.try_into().ok()?;
-    let len = usize::try_from(u32::from_le_bytes(len_bytes)).ok()?;
-    let data_end = len_end.checked_add(len)?;
-    let slice = self.buf.get(len_end..data_end)?;
-    self.pos = data_end;
-    Some(slice)
-  }
-
-  #[inline]
-  fn size_hint(&self) -> (usize, Option<usize>) {
-    (self.rem_args, Some(self.rem_args))
-  }
-}
-
-struct ReqCmdIter<'a> {
-  buf: &'a [u8],
-  pos: usize,
-  rem_cmds: usize,
-}
-
-impl<'a> ReqCmdIter<'a> {
-  fn new(buf: &'a [u8], cmd_cnt: usize) -> Self {
-    Self {
-      buf,
-      pos: 4,
-      rem_cmds: cmd_cnt,
-    }
-  }
-}
-
-impl<'a> Iterator for ReqCmdIter<'a> {
-  type Item = ReqArgIter<'a>;
-
-  #[inline]
-  fn next(&mut self) -> Option<Self::Item> {
-    if self.rem_cmds == 0 {
-      return None;
-    }
-    self.rem_cmds -= 1;
-    let argc_end = self.pos.checked_add(4)?;
-    let argc_bytes: [u8; 4] = self.buf.get(self.pos..argc_end)?.try_into().ok()?;
-    let argc = usize::try_from(u32::from_le_bytes(argc_bytes)).ok()?;
-    let args_start = argc_end;
-    let mut scan = args_start;
-    for _ in 0..argc {
-      let len_end = scan.checked_add(4)?;
-      let len_bytes: [u8; 4] = self.buf.get(scan..len_end)?.try_into().ok()?;
-      let len = usize::try_from(u32::from_le_bytes(len_bytes)).ok()?;
-      scan = len_end.checked_add(len)?;
-    }
-    if scan > self.buf.len() {
-      return None;
-    }
-    self.pos = scan;
-    Some(ReqArgIter {
-      buf: self.buf,
-      pos: args_start,
-      rem_args: argc,
-    })
-  }
-
-  #[inline]
-  fn size_hint(&self) -> (usize, Option<usize>) {
-    (self.rem_cmds, Some(self.rem_cmds))
-  }
-}
-
-fn ensure_out_cap(out: &[u8], add: usize) -> WorkerResult<()> {
-  match out.len().checked_add(add) {
-    Some(total) if total <= MAX_VALKEY_OUTPUT_BYTES => Ok(()),
-    _ => Err(WorkerErr::BodyTooLarge {
-      limit: MAX_VALKEY_OUTPUT_BYTES,
-    }),
-  }
-}
-
-fn write_tagged_bytes(out: &mut Vec<u8>, tag: u8, bytes: &[u8]) -> WorkerResult<()> {
-  let len = u32::try_from(bytes.len())
-    .map_err(|_| WorkerErr::Db(Box::from("valkey reply length exceeds u32")))?;
-  ensure_out_cap(out, 5_usize.saturating_add(bytes.len()))?;
-  out.push(tag);
-  out.extend_from_slice(&len.to_le_bytes());
-  out.extend_from_slice(bytes);
-  Ok(())
-}
-
 fn encode_resp_frame_raw(
   out: &mut Vec<u8>,
   frame: &RespFrame<'_>,
   depth: usize,
 ) -> WorkerResult<()> {
-  if depth > MAX_DEPTH {
+  if depth > VALKEY_MAX_DEPTH {
     return Err(WorkerErr::Db(Box::from(
       "valkey reply exceeds max nesting depth",
     )));
   }
   match frame {
-    RespFrame::Simple(raw) => write_tagged_bytes(out, TAG_SIMPLE, raw)?,
+    RespFrame::Simple(raw) => write_valkey_tagged_bytes(out, VALKEY_TAG_SIMPLE, raw)?,
     RespFrame::Error(raw) | RespFrame::BlobError(raw) => {
-      write_tagged_bytes(out, TAG_ERROR, raw)?;
+      write_valkey_tagged_bytes(out, VALKEY_TAG_ERROR, raw)?;
     }
-    RespFrame::Integer(v) => {
-      ensure_out_cap(out, 9)?;
-      out.push(TAG_INT);
-      out.extend_from_slice(&v.to_le_bytes());
-    }
+    RespFrame::Integer(v) => write_valkey_int(out, *v)?,
     RespFrame::Bulk(Some(raw)) | RespFrame::BigNumber(raw) | RespFrame::Verbatim(raw) => {
-      write_tagged_bytes(out, TAG_BULK, raw)?;
+      write_valkey_tagged_bytes(out, VALKEY_TAG_BULK, raw)?;
     }
-    RespFrame::Bulk(None) | RespFrame::Null => {
-      ensure_out_cap(out, 1)?;
-      out.push(TAG_NULL);
-    }
+    RespFrame::Bulk(None) | RespFrame::Null => write_valkey_unit_tag(out, VALKEY_TAG_NULL)?,
     RespFrame::Array(None) | RespFrame::Set(None) | RespFrame::Map(None) => {
-      ensure_out_cap(out, 1)?;
-      out.push(TAG_NULL_ARRAY);
+      write_valkey_unit_tag(out, VALKEY_TAG_NULL_ARRAY)?;
     }
     RespFrame::Array(Some(items)) | RespFrame::Push(items) | RespFrame::Set(Some(items)) => {
-      let count = u32::try_from(items.len())
-        .map_err(|_| WorkerErr::Db(Box::from("valkey array exceeds u32")))?;
-      ensure_out_cap(out, 5)?;
-      out.push(TAG_ARRAY);
-      out.extend_from_slice(&count.to_le_bytes());
+      write_valkey_collection_hdr(out, VALKEY_TAG_ARRAY, items.len())?;
       for item in items {
         encode_resp_frame_raw(out, item, depth + 1)?;
       }
     }
     RespFrame::Map(Some(pairs)) | RespFrame::Attribute(pairs) => {
-      let count = u32::try_from(pairs.len())
-        .map_err(|_| WorkerErr::Db(Box::from("valkey map exceeds u32")))?;
-      ensure_out_cap(out, 5)?;
-      out.push(TAG_MAP);
-      out.extend_from_slice(&count.to_le_bytes());
+      write_valkey_collection_hdr(out, VALKEY_TAG_MAP, pairs.len())?;
       for (k, v) in pairs {
         encode_resp_frame_raw(out, k, depth + 1)?;
         encode_resp_frame_raw(out, v, depth + 1)?;
       }
     }
-    RespFrame::Bool(false) => {
-      ensure_out_cap(out, 1)?;
-      out.push(TAG_BOOL_FALSE);
-    }
-    RespFrame::Bool(true) => {
-      ensure_out_cap(out, 1)?;
-      out.push(TAG_BOOL_TRUE);
-    }
-    RespFrame::Double(v) => {
-      ensure_out_cap(out, 9)?;
-      out.push(TAG_DOUBLE);
-      out.extend_from_slice(&v.to_bits().to_le_bytes());
-    }
+    RespFrame::Bool(false) => write_valkey_unit_tag(out, VALKEY_TAG_BOOL_FALSE)?,
+    RespFrame::Bool(true) => write_valkey_unit_tag(out, VALKEY_TAG_BOOL_TRUE)?,
+    RespFrame::Double(v) => write_valkey_double(out, *v)?,
   }
   Ok(())
 }
 
 fn encode_resp_replies_raw(raw: &[u8], expected: usize, out: &mut Vec<u8>) -> WorkerResult<()> {
-  out.clear();
-  let count = u32::try_from(expected)
-    .map_err(|_| WorkerErr::Db(Box::from("valkey reply count exceeds u32")))?;
-  if let Err(err) = ensure_out_cap(out, 4) {
-    out.clear();
-    return Err(err);
-  }
-  out.extend_from_slice(&count.to_le_bytes());
+  write_valkey_reply_hdr(out, expected)?;
   let mut decoder = RespDecoder::new(raw);
   let mut reply_cnt = 0_usize;
   while let Some(frame) = decoder.next_frame().map_err(|err| {
@@ -554,7 +356,7 @@ pub(crate) async fn exec_valkey_raw_into<B: KvStore + Clone + 'static>(
   req_frame: &[u8],
   out: &mut Vec<u8>,
 ) -> WorkerResult<()> {
-  let cmd_cnt = validate_req_frame(req_frame)?;
+  let cmd_cnt = validate_valkey_req_frame(req_frame)?;
   let (ticket, key, mut session) = open_session(gate, state, spec).await?;
   let store = gate.plane().store();
   let mut buf = LocalBufMut::with_cap(256);
@@ -568,7 +370,7 @@ pub(crate) async fn exec_valkey_raw_into<B: KvStore + Clone + 'static>(
     .exec_borrowed_argv_batch(
       store,
       &state.meter,
-      ReqCmdIter::new(req_frame, cmd_cnt),
+      ValkeyReqCmdIter::new(req_frame, cmd_cnt),
       &mut sink,
       &abort,
     )

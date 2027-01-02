@@ -457,13 +457,14 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
 
     let mut slots = Vec::with_capacity(2);
     for record in [slot0, slot1].into_iter().flatten() {
-      if matches!(record.state, DKIM_EMPTY | DKIM_REVOKED) {
-        continue;
+      match record.state {
+        DKIM_EMPTY | DKIM_REVOKED => continue,
+        DKIM_WARMUP if !include_warmup => continue,
+        DKIM_ACTIVE | DKIM_WARMUP | DKIM_RETIRING => {
+          slots.push(self.derive_public_slot(tenant_id, domain_id, &clean_domain, &record)?);
+        }
+        _ => return Err(Error::InvalidRow("unknown dkim slot state")),
       }
-      if record.state == DKIM_WARMUP && !include_warmup {
-        continue;
-      }
-      slots.push(self.derive_public_slot(tenant_id, domain_id, &clean_domain, &record)?);
     }
 
     Ok(DkimEnsureResult { created, slots })

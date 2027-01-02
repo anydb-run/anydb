@@ -12,7 +12,7 @@ use anydb_net::Shutdown;
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::Epoch;
-use anydb_spi_worker::{WorkerReq, WorkerRes};
+use anydb_spi_worker::{WorkerReq, WorkerRes, WorkerResult};
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc, oneshot::OneshotTx};
 use hio_ctrl::ExpBackoff;
 use hio_exec::{ColdStack, Either, cold_pin, cold_stack, select, sleep};
@@ -98,13 +98,17 @@ const COMMIT_WAKE_COALESCE: Duration = Duration::from_millis(250);
 const WAKE_DISCOVERY_MIN: Duration = Duration::from_secs(1);
 /// Maximum cooldown between consecutive idle `commit_wake` full tenant discoveries.
 const WAKE_DISCOVERY_MAX: Duration = Duration::from_secs(60);
+/// Minimum retry delay after a transient `worker_secret` sync/CDC failure.
+const SECRET_RETRY_MIN: Duration = Duration::from_millis(200);
+/// Maximum retry delay after repeated `worker_secret` sync/CDC failures.
+const SECRET_RETRY_MAX: Duration = Duration::from_secs(30);
 
 trait SecretSync<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreFactory>
 {
   fn sync<'a>(
     rt: &'a WorkerdRuntime<B, O, F>,
     cur_epoch: Epoch,
-  ) -> impl Future<Output = usize> + 'a;
+  ) -> impl Future<Output = WorkerResult<usize>> + 'a;
 }
 
 struct EpochSecretSync;
@@ -112,17 +116,11 @@ struct EpochSecretSync;
 impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreFactory>
   SecretSync<B, O, F> for EpochSecretSync
 {
-  async fn sync(rt: &WorkerdRuntime<B, O, F>, cur_epoch: Epoch) -> usize {
+  async fn sync(rt: &WorkerdRuntime<B, O, F>, cur_epoch: Epoch) -> WorkerResult<usize> {
     let Some(inv) = &rt.invoker else {
-      return 0;
+      return Ok(0);
     };
-    match inv.sync_secrets_on_epoch(cur_epoch).await {
-      Ok(changed) => changed,
-      Err(err) => {
-        log::debug!("anydbd: worker secret epoch refresh failed: {err}");
-        0
-      }
-    }
+    inv.sync_secrets_on_epoch(cur_epoch).await
   }
 }
 
@@ -131,17 +129,11 @@ struct CdcSecretSync;
 impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreFactory>
   SecretSync<B, O, F> for CdcSecretSync
 {
-  async fn sync(rt: &WorkerdRuntime<B, O, F>, _cur_epoch: Epoch) -> usize {
+  async fn sync(rt: &WorkerdRuntime<B, O, F>, _cur_epoch: Epoch) -> WorkerResult<usize> {
     let Some(inv) = &rt.invoker else {
-      return 0;
+      return Ok(0);
     };
-    match inv.poll_secret_cdc().await {
-      Ok(changed) => changed,
-      Err(err) => {
-        log::debug!("anydbd: worker secret cdc refresh failed: {err}");
-        0
-      }
-    }
+    inv.poll_secret_cdc().await
   }
 }
 
@@ -248,6 +240,9 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
     let mut wake_discovery_delay = Duration::ZERO;
     let mut pending_wake_discovery = false;
     let mut initial_secret_sync = true;
+    let mut secret_retry_backoff =
+      ExpBackoff::from_duration(SECRET_RETRY_MIN, SECRET_RETRY_MAX).state();
+    let mut secret_retry_at: Option<Instant> = None;
 
     loop {
       if stop.hit() {
@@ -255,7 +250,16 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
       }
       if initial_secret_sync {
         initial_secret_sync = false;
-        let _ = cold_pin(|| M::sync(self, self.backend.epoch())).await;
+        match cold_pin(|| M::sync(self, self.backend.epoch())).await {
+          Ok(_) => {
+            secret_retry_at = None;
+            secret_retry_backoff.reset();
+          }
+          Err(err) => {
+            log::warn!("anydbd: initial worker secret sync failed: {err}");
+            secret_retry_at = Some(Instant::now() + secret_retry_backoff.next_equal_jitter());
+          }
+        }
       }
       while let Some(rx) = deploy_rx.as_mut() {
         let Ok(req) = rx.try_recv() else { break };
@@ -290,6 +294,8 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
             .is_none_or(|at| now.saturating_duration_since(at) >= wake_discovery_delay))
           || wake_discovery_due);
       let mut refresh_work = false;
+      let mut secret_sync_failed = false;
+      let secret_retry_due = secret_retry_at.is_some_and(|at| now >= at);
       if full_refresh {
         last_epoch = cur_epoch;
         if refresh || epoch_changed {
@@ -301,7 +307,18 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
         wake_refresh = false;
         pending_wake_refresh = false;
         pending_wake_discovery = false;
-        refresh_work |= cold_pin(|| M::sync(self, cur_epoch)).await > 0;
+        match cold_pin(|| M::sync(self, cur_epoch)).await {
+          Ok(changed) => {
+            refresh_work |= changed > 0;
+            secret_retry_at = None;
+            secret_retry_backoff.reset();
+          }
+          Err(err) => {
+            secret_sync_failed = true;
+            log::warn!("anydbd: worker secret refresh failed: {err}");
+            secret_retry_at = Some(Instant::now() + secret_retry_backoff.next_equal_jitter());
+          }
+        }
         if let Some(cron) = &self.cron {
           cron.refresh_tenants();
           cron_dirty = true;
@@ -313,8 +330,19 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
       } else if did_wake_refresh || did_wake_discovery {
         wake_refresh = false;
         pending_wake_refresh = false;
-        if did_wake_refresh {
-          refresh_work |= cold_pin(|| M::sync(self, cur_epoch)).await > 0;
+        if did_wake_refresh || secret_retry_due {
+          match cold_pin(|| M::sync(self, cur_epoch)).await {
+            Ok(changed) => {
+              refresh_work |= changed > 0;
+              secret_retry_at = None;
+              secret_retry_backoff.reset();
+            }
+            Err(err) => {
+              secret_sync_failed = true;
+              log::warn!("anydbd: worker secret wake sync failed: {err}");
+              secret_retry_at = Some(Instant::now() + secret_retry_backoff.next_equal_jitter());
+            }
+          }
         }
         if did_wake_discovery {
           pending_wake_discovery = false;
@@ -334,6 +362,19 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
             trig_dirty = has_trig;
           }
           pending_wake_discovery = has_cron || has_trig;
+        }
+      } else if secret_retry_due {
+        match cold_pin(|| M::sync(self, cur_epoch)).await {
+          Ok(changed) => {
+            refresh_work |= changed > 0;
+            secret_retry_at = None;
+            secret_retry_backoff.reset();
+          }
+          Err(err) => {
+            secret_sync_failed = true;
+            log::warn!("anydbd: worker secret retry failed: {err}");
+            secret_retry_at = Some(Instant::now() + secret_retry_backoff.next_equal_jitter());
+          }
         }
       }
       if let Some(cron) = &self.cron
@@ -376,7 +417,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
         last_wake_discovery_at = None;
         wake_discovery_delay = Duration::ZERO;
         pending_wake_discovery = false;
-      } else {
+      } else if !secret_sync_failed {
         if did_wake_refresh {
           last_idle_wake_at = Some(Instant::now());
         }
@@ -405,7 +446,8 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
             .map(|at| (at + wake_discovery_delay).saturating_duration_since(now))
         })
         .flatten();
-      let extra_wait = [scan_wait, wake_wait, discovery_wait]
+      let secret_wait = secret_retry_at.map(|at| at.saturating_duration_since(now));
+      let extra_wait = [scan_wait, wake_wait, discovery_wait, secret_wait]
         .into_iter()
         .flatten()
         .min();

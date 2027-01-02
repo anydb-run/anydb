@@ -201,10 +201,15 @@ pub(super) fn active_optout_key(tenant_id: TenantId, dest_norm: &str) -> Vec<u8>
   out
 }
 
-pub(super) fn outbox_dest_key(tenant_id: TenantId, outbox_id: u64) -> Vec<u8> {
+/// Builds the colocated auxiliary key mapping `(tenant_id, outbox_id)` to a normalized forwarding destination.
+pub fn forward_outbox_dest_key(tenant_id: TenantId, outbox_id: u64) -> Vec<u8> {
   let mut out = colocated_tenant_tag_key(tenant_id.get(), MailForwardDestRecord::TABLE, b'x');
   out.extend_from_slice(&outbox_id.to_be_bytes());
   out
+}
+
+pub(super) fn outbox_dest_key(tenant_id: TenantId, outbox_id: u64) -> Vec<u8> {
+  forward_outbox_dest_key(tenant_id, outbox_id)
 }
 
 pub(super) async fn bind_outbox_dest_in_txn<S: KvStore>(

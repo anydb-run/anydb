@@ -1,7 +1,5 @@
 //! DNS zones, explicit records, global lookup, and cascade cleanup over `rel` static tables.
 
-use core::ops::ControlFlow;
-
 use anydb_rel_sys::{GlobalNameRow, GlobalNameRowKey};
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
@@ -28,7 +26,7 @@ const GLOBAL_NAME_KIND_ZONE: u8 = 1;
 const ZONE_IDX_NAME: IndexId = IndexId::new(1);
 const RECORD_IDX_OWNER_RTYPE: IndexId = IndexId::new(1);
 const RECORD_IDX_OWNER: IndexId = IndexId::new(2);
-const RECORD_IDX_ZONE: IndexId = IndexId::new(3);
+pub(super) const RECORD_IDX_ZONE: IndexId = IndexId::new(3);
 const SCAN_BATCH_SIZE: usize = 256;
 // Each RelTxn::delete removes the primary row key plus every active secondary index key.
 // Keep cascade purge batches within both the 256-row and 512-KV-key per-transaction budgets.
@@ -92,6 +90,11 @@ fn encode_row_bytes<R: RelRow>(row: &R) -> Result<EncodedRow> {
     row.encode(&mut builder)?;
   }
   Ok((handle.into_vec(), val))
+}
+
+pub(super) async fn rollback_quiet<S: KvStore>(txn: anydb_store::KvRelTxn<S>) {
+  // reason: Best-effort cleanup on an already-failed or read-only transaction.
+  let _ = txn.rollback().await;
 }
 
 impl<S: KvStore + Clone> DnsPlane<S> {
@@ -244,6 +247,32 @@ impl<S: KvStore + Clone> DnsPlane<S> {
     Ok(ZoneRecord::get(&txn, &key).await?)
   }
 
+  pub(super) async fn zone_by_name_in(
+    &self,
+    txn: &anydb_store::KvRelTxn<S>,
+    tenant_id: TenantId,
+    zone_norm: &str,
+  ) -> Result<Option<ZoneRecord>> {
+    let key_li = [Datum::Uint8(tenant_id.get()), Datum::Text(zone_norm)];
+    let shard = ShardKey::from_u64(tenant_id.get());
+    let handle_li = txn
+      .lookup(ZoneRecord::TABLE, &shard, ZONE_IDX_NAME, &key_li)
+      .await?;
+    for handle in handle_li {
+      let decoded_key = ZoneRecordKey::decode(handle.as_slice())?;
+      let key = ZoneRecordKey {
+        tenant_id: tenant_id.get(),
+        zone_id: decoded_key.zone_id,
+      };
+      if let Some(zone) = ZoneRecord::get(txn, &key).await?
+        && zone.zone_norm == zone_norm
+      {
+        return Ok(Some(zone));
+      }
+    }
+    Ok(None)
+  }
+
   /// Looks up one zone by normalized name within a tenant shard.
   pub async fn zone_by_name(
     &self,
@@ -252,100 +281,107 @@ impl<S: KvStore + Clone> DnsPlane<S> {
   ) -> Result<Option<ZoneRecord>> {
     let zone_norm = dns_wire::normalize_name(raw_zone)?;
     let txn = self.begin_for(tenant_id, ZoneRecord::TABLE).await?;
-    let key_li = [
-      Datum::Uint8(tenant_id.get()),
-      Datum::Text(zone_norm.as_str()),
-    ];
-    let shard = ShardKey::from_u64(tenant_id.get());
-    let handle_li = txn
-      .lookup(ZoneRecord::TABLE, &shard, ZONE_IDX_NAME, &key_li)
-      .await?;
-    let shard = ShardKey::from_u64(tenant_id.get());
-    for handle in handle_li {
-      let decoded_key = ZoneRecordKey::decode(handle.as_slice())?;
-      let key = ZoneRecordKey {
-        tenant_id: tenant_id.get(),
-        zone_id: decoded_key.zone_id,
-      };
-      if let Some(zone) = ZoneRecord::get(&txn, &key).await?
-        && zone.zone_norm == zone_norm
-      {
-        return Ok(Some(zone));
-      }
-    }
-    let mut found = None;
-    self
-      .visit_shard_rows_until::<ZoneRecord, _>(&txn, &shard, |zone| {
-        if zone.zone_norm == zone_norm {
-          found = Some(zone);
-          ControlFlow::Break(())
-        } else {
-          ControlFlow::Continue(())
-        }
-      })
-      .await?;
-    Ok(found)
+    self.zone_by_name_in(&txn, tenant_id, &zone_norm).await
   }
 
-  /// Deletes one zone and all its explicit records, releasing the global zone key.
+  /// Deletes one zone and all its explicit records across bounded paginated transactions,
+  /// releasing the global zone key.
   pub async fn delete_zone(&self, tenant_id: TenantId, zone_id: u64) -> Result<bool> {
-    let mut txn = self.begin_for(tenant_id, ZoneRecord::TABLE).await?;
     let zkey = ZoneRecordKey {
       tenant_id: tenant_id.get(),
       zone_id,
     };
-    let Some(zone) = ZoneRecord::get(&txn, &zkey).await? else {
-      return Ok(false);
-    };
-    if zone.zone_kind == ZONE_SYSTEM && !tenant_id.is_root() {
-      return Err(Error::PermissionDenied);
-    }
-    let gkey = GlobalNameRowKey {
-      kind: GLOBAL_NAME_KIND_ZONE,
-      engine_id: EngineId::DNS.get(),
-      name: zone.zone_norm,
-    };
-    if let Some(global) = GlobalNameRow::get(&txn, &gkey).await?
-      && global.tenant_id == tenant_id.get()
-      && global.subject_id == zone_id
-    {
-      GlobalNameRow::remove(&mut txn, &gkey).await?;
-    }
-    let record_key_li = [Datum::Uint8(tenant_id.get()), Datum::Uint8(zone_id)];
     let shard = ShardKey::from_u64(tenant_id.get());
-    let handle_li = txn
-      .lookup(RecordRecord::TABLE, &shard, RECORD_IDX_ZONE, &record_key_li)
-      .await?;
-    if handle_li.is_empty() {
-      let mut record_ids = Vec::new();
-      self
-        .visit_shard_rows_until::<RecordRecord, _>(&txn, &shard, |record| {
-          if record.zone_id == zone_id {
-            record_ids.push(record.record_id);
-          }
-          ControlFlow::Continue(())
-        })
-        .await?;
-      for record_id in record_ids {
-        let full_key = RecordRecordKey {
-          tenant_id: tenant_id.get(),
-          record_id,
+    let record_key_li = [Datum::Uint8(tenant_id.get()), Datum::Uint8(zone_id)];
+    {
+      let txn = self.begin_for(tenant_id, ZoneRecord::TABLE).await?;
+      let check_res: Result<bool> = async {
+        let Some(zone) = ZoneRecord::get(&txn, &zkey).await? else {
+          return Ok(false);
         };
-        RecordRecord::remove(&mut txn, &full_key).await?;
+        if zone.zone_kind == ZONE_SYSTEM && !tenant_id.is_root() {
+          return Err(Error::PermissionDenied);
+        }
+        Ok(true)
       }
-    } else {
-      for handle in handle_li {
-        let rkey = RecordRecordKey::decode(handle.as_slice())?;
-        let full_key = RecordRecordKey {
-          tenant_id: tenant_id.get(),
-          record_id: rkey.record_id,
-        };
-        RecordRecord::remove(&mut txn, &full_key).await?;
+      .await;
+      rollback_quiet(txn).await;
+      if !check_res? {
+        return Ok(false);
       }
     }
-    ZoneRecord::remove(&mut txn, &zkey).await?;
-    txn.commit().await?;
-    Ok(true)
+
+    loop {
+      let mut txn = self.begin_for(tenant_id, RecordRecord::TABLE).await?;
+      let batch_res: Result<usize> = async {
+        let handle_li = txn
+          .lookup(RecordRecord::TABLE, &shard, RECORD_IDX_ZONE, &record_key_li)
+          .await?;
+        let mut batch_cnt = 0usize;
+        for handle in handle_li.into_iter().take(RECORD_PURGE_BATCH) {
+          let rkey = RecordRecordKey::decode(handle.as_slice())?;
+          let full_key = RecordRecordKey {
+            tenant_id: tenant_id.get(),
+            record_id: rkey.record_id,
+          };
+          RecordRecord::remove(&mut txn, &full_key).await?;
+          batch_cnt += 1;
+        }
+        Ok(batch_cnt)
+      }
+      .await;
+      match batch_res {
+        Ok(0) => {
+          rollback_quiet(txn).await;
+          break;
+        }
+        Ok(_) => {
+          txn.commit().await?;
+        }
+        Err(err) => {
+          rollback_quiet(txn).await;
+          return Err(err);
+        }
+      }
+    }
+
+    let mut txn = self.begin_for(tenant_id, ZoneRecord::TABLE).await?;
+    let del_res: Result<bool> = async {
+      let Some(zone) = ZoneRecord::get(&txn, &zkey).await? else {
+        return Ok(false);
+      };
+      if zone.zone_kind == ZONE_SYSTEM && !tenant_id.is_root() {
+        return Err(Error::PermissionDenied);
+      }
+      let gkey = GlobalNameRowKey {
+        kind: GLOBAL_NAME_KIND_ZONE,
+        engine_id: EngineId::DNS.get(),
+        name: zone.zone_norm,
+      };
+      if let Some(global) = GlobalNameRow::get(&txn, &gkey).await?
+        && global.tenant_id == tenant_id.get()
+        && global.subject_id == zone_id
+      {
+        GlobalNameRow::remove(&mut txn, &gkey).await?;
+      }
+      ZoneRecord::remove(&mut txn, &zkey).await?;
+      Ok(true)
+    }
+    .await;
+    match del_res {
+      Ok(true) => {
+        txn.commit().await?;
+        Ok(true)
+      }
+      Ok(false) => {
+        rollback_quiet(txn).await;
+        Ok(false)
+      }
+      Err(err) => {
+        rollback_quiet(txn).await;
+        Err(err)
+      }
+    }
   }
 
   /// Deletes a zone when `caller` lies on the target tenant ancestor path.
@@ -459,32 +495,18 @@ impl<S: KvStore + Clone> DnsPlane<S> {
       }
     };
     let mut out = Vec::with_capacity(handle_li.len());
-    if handle_li.is_empty() {
-      self
-        .visit_shard_rows_until::<RecordRecord, _>(txn, &shard, |record| {
-          if record.zone_id == zone_id
-            && record.owner_norm == owner_norm
-            && rtype.is_none_or(|kind| kind == record.rtype)
-          {
-            out.push(record);
-          }
-          ControlFlow::Continue(())
-        })
-        .await?;
-    } else {
-      for handle in handle_li {
-        let decoded_key = RecordRecordKey::decode(handle.as_slice())?;
-        let key = RecordRecordKey {
-          tenant_id: tenant_id.get(),
-          record_id: decoded_key.record_id,
-        };
-        if let Some(record) = RecordRecord::get(txn, &key).await?
-          && record.zone_id == zone_id
-          && record.owner_norm == owner_norm
-          && rtype.is_none_or(|kind| kind == record.rtype)
-        {
-          out.push(record);
-        }
+    for handle in handle_li {
+      let decoded_key = RecordRecordKey::decode(handle.as_slice())?;
+      let key = RecordRecordKey {
+        tenant_id: tenant_id.get(),
+        record_id: decoded_key.record_id,
+      };
+      if let Some(record) = RecordRecord::get(txn, &key).await?
+        && record.zone_id == zone_id
+        && record.owner_norm == owner_norm
+        && rtype.is_none_or(|kind| kind == record.rtype)
+      {
+        out.push(record);
       }
     }
     out.sort_by_key(|record| record.record_id);
@@ -584,44 +606,5 @@ impl<S: KvStore + Clone> DnsPlane<S> {
     }
 
     Ok(removed)
-  }
-
-  pub(super) async fn visit_shard_rows_until<R: RelRow, F>(
-    &self,
-    txn: &anydb_store::KvRelTxn<S>,
-    shard: &ShardKey,
-    mut on_row: F,
-  ) -> Result<()>
-  where
-    F: FnMut(R) -> ControlFlow<()>,
-  {
-    let mut cursor = Vec::new();
-    let mut batch = RowBatch::new();
-    loop {
-      let mut scan = txn
-        .scan(
-          R::TABLE,
-          &RowRange::forward(shard.clone(), cursor, Vec::new(), SCAN_BATCH_SIZE),
-        )
-        .await?;
-      let cnt = scan.next_batch(&mut batch, SCAN_BATCH_SIZE).await?;
-      if cnt == 0 {
-        break;
-      }
-      let mut next = Vec::new();
-      for raw in batch.iter() {
-        next = raw.handle.to_vec();
-        let row = decode_row_val::<R>(raw.shard, raw.handle, raw.val)?;
-        if on_row(row).is_break() {
-          return Ok(());
-        }
-      }
-      if cnt < SCAN_BATCH_SIZE {
-        break;
-      }
-      next.push(0);
-      cursor = next;
-    }
-    Ok(())
   }
 }

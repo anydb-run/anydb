@@ -9,8 +9,21 @@ use crate::{
 pub const MAX_VALKEY_DB: u64 = 16;
 pub const MAX_VALKEY_PREFIX_LEN: usize = 1024;
 
+fn reject_control_bytes(raw: &str, label: &str) -> WorkerResult<()> {
+  if raw.bytes().any(|b| b == 0 || b.is_ascii_control()) {
+    return Err(WorkerErr::Bundle(
+      format!("{label} contains invalid NUL or control character").into(),
+    ));
+  }
+  Ok(())
+}
+
 /// Validates Valkey database index and key prefix constraints.
 pub fn validate_valkey_binding_spec(spec: &ValkeyBindingSpec) -> WorkerResult<()> {
+  if spec.binding.trim().is_empty() {
+    return Err(WorkerErr::Bundle(Box::from("empty worker binding name")));
+  }
+  reject_control_bytes(&spec.binding, "valkey binding name")?;
   if spec.db >= MAX_VALKEY_DB {
     return Err(WorkerErr::Bundle(
       format!("valkey db {} out of range 0..{MAX_VALKEY_DB}", spec.db).into(),
@@ -21,6 +34,7 @@ pub fn validate_valkey_binding_spec(spec: &ValkeyBindingSpec) -> WorkerResult<()
       "valkey prefix exceeds 1024 bytes",
     )));
   }
+  reject_control_bytes(&spec.prefix, "valkey prefix")?;
   Ok(())
 }
 
@@ -148,6 +162,7 @@ pub fn validate_binding_specs(
     if name.trim().is_empty() {
       return Err(WorkerErr::Bundle(Box::from("empty worker binding name")));
     }
+    reject_control_bytes(name, "worker binding name")?;
     if seen.contains(&name) {
       return Err(WorkerErr::Bundle(
         format!("duplicate worker binding `{name}`").into(),
@@ -155,18 +170,26 @@ pub fn validate_binding_specs(
     }
     seen.push(name);
     match item {
-      WorkerBindingSpec::Sql(s) if s.db_name.trim().is_empty() => {
-        return Err(WorkerErr::Bundle(Box::from("empty sql db_name")));
+      WorkerBindingSpec::Sql(s) => {
+        if s.db_name.trim().is_empty() {
+          return Err(WorkerErr::Bundle(Box::from("empty sql db_name")));
+        }
+        reject_control_bytes(&s.db_name, "sql db_name")?;
+      }
+      WorkerBindingSpec::Bucket(b) => {
+        reject_control_bytes(&b.prefix, "bucket prefix")?;
       }
       WorkerBindingSpec::Valkey(s) => validate_valkey_binding_spec(s)?,
-      WorkerBindingSpec::Email { spec, .. }
-        if spec.allow_domain_li.iter().any(|d| d.trim().is_empty()) =>
-      {
-        return Err(WorkerErr::Bundle(Box::from(
-          "empty email allow_domain entry",
-        )));
+      WorkerBindingSpec::Email { spec, .. } => {
+        for domain in &spec.allow_domain_li {
+          if domain.trim().is_empty() {
+            return Err(WorkerErr::Bundle(Box::from(
+              "empty email allow_domain entry",
+            )));
+          }
+          reject_control_bytes(domain, "email allow_domain")?;
+        }
       }
-      _ => {}
     }
   }
   Ok(())

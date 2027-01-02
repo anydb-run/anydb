@@ -5,7 +5,7 @@ use core::{fmt, str};
 use anydb_rel_sys::{WORKER_SECRET_SCHEMA, WorkerSecretRow, WorkerSecretRowKey};
 use anydb_spi_kv::{CdcCursor, CdcOp, CdcSource, KeyRange, KvStore};
 use anydb_spi_rel::{
-  DecodedKey, RelKey, RelRow, RowKeyAad, SpiRowCodec, decode_kv_key, prefix_upper, row_key,
+  DecodedKey, RelKey, RelRow, RowKeyAad, SpiRowCodec, decode_kv_key, ordkey, prefix_upper, row_key,
 };
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{KeyspaceId, RowScratch, TableId, TenantId};
@@ -256,6 +256,47 @@ enum CdcSecretDelta {
     worker_name: Box<str>,
     err_msg: &'static str,
   },
+  BadTenant {
+    tenant_id: u64,
+    err_msg: &'static str,
+  },
+}
+
+fn decode_bad_secret_key(shard: &[u8], handle: &[u8]) -> Option<CdcSecretDelta> {
+  let shard_tid = if let Ok(arr) = <[u8; 8]>::try_from(shard) {
+    let tid = u64::from_be_bytes(arr);
+    (tid != 0).then_some(tid)
+  } else {
+    None
+  };
+  let tenant_id = match shard_tid {
+    Some(tid) => tid,
+    None => {
+      let Ok(head) = <[u8; 8]>::try_from(handle.get(..8)?) else {
+        return None;
+      };
+      let tid = ordkey::decode_u64_arr(head);
+      if tid == 0 {
+        return None;
+      }
+      tid
+    }
+  };
+  if let Some(after_tid) = handle.get(8..)
+    && let Ok((worker_raw, _)) = ordkey::decode_bytes(after_tid)
+    && let Ok(worker_name) = String::from_utf8(worker_raw)
+    && !worker_name.is_empty()
+  {
+    return Some(CdcSecretDelta::BadPut {
+      tenant_id,
+      worker_name: worker_name.into_boxed_str(),
+      err_msg: "corrupt worker_secret cdc key",
+    });
+  }
+  Some(CdcSecretDelta::BadTenant {
+    tenant_id,
+    err_msg: "corrupt worker_secret cdc key",
+  })
 }
 
 /// Scans and decrypts all `worker_secret` rows for `(tenant_id, worker_name)` without holding
@@ -328,14 +369,23 @@ pub async fn fetch_secret_cdc_batch<C: CdcSource>(
     .map_err(|e| WorkerErr::Db(e.to_string().into()))?;
   let mut deltas = Vec::new();
   for ev in &page.event_li {
-    let Ok(Some(DecodedKey::Row { table, handle, .. })) = decode_kv_key(&ev.key) else {
+    let Ok(Some(DecodedKey::Row {
+      table,
+      shard,
+      handle,
+    })) = decode_kv_key(&ev.key)
+    else {
       continue;
     };
     if !is_worker_secret_table(table) {
       continue;
     }
-    let key = WorkerSecretRowKey::decode(handle)
-      .map_err(|_| WorkerErr::InvalidState(Box::from("corrupt worker_secret cdc key")))?;
+    let Ok(key) = WorkerSecretRowKey::decode(handle) else {
+      if let Some(delta) = decode_bad_secret_key(shard, handle) {
+        deltas.push(delta);
+      }
+      continue;
+    };
     let Some(tid) = TenantId::new(key.tenant_id) else {
       continue;
     };
@@ -405,6 +455,7 @@ pub async fn fetch_secret_cdc_batch<C: CdcSource>(
 pub struct WorkerSecretCache {
   entries: HashMap<(u64, Box<str>), WorkerSecretMap>,
   quarantined: HashMap<(u64, Box<str>), &'static str>,
+  quarantined_tenants: HashMap<u64, &'static str>,
   cdc_cursor: CdcCursor,
 }
 
@@ -413,6 +464,7 @@ impl fmt::Debug for WorkerSecretCache {
     f.debug_struct("WorkerSecretCache")
       .field("worker_cnt", &self.entries.len())
       .field("quarantined_cnt", &self.quarantined.len())
+      .field("quarantined_tenant_cnt", &self.quarantined_tenants.len())
       .field("cdc_cursor", &self.cdc_cursor)
       .finish()
   }
@@ -425,6 +477,7 @@ impl WorkerSecretCache {
     Self {
       entries: HashMap::new(),
       quarantined: HashMap::new(),
+      quarantined_tenants: HashMap::new(),
       cdc_cursor: CdcCursor::ZERO,
     }
   }
@@ -433,15 +486,18 @@ impl WorkerSecretCache {
   #[must_use]
   pub fn is_loaded(&self, tenant_id: TenantId, worker_name: &str) -> bool {
     let key = (tenant_id.get(), Box::from(worker_name));
-    !self.quarantined.contains_key(&key) && self.entries.get(&key).is_some_and(|entry| !entry.stale)
+    !self.quarantined.contains_key(&key)
+      && !self.quarantined_tenants.contains_key(&tenant_id.get())
+      && self.entries.get(&key).is_some_and(|entry| !entry.stale)
   }
 
   /// Returns `true` when `(tenant_id, worker_name)` was quarantined by a corrupt or undecryptable CDC secret row.
   #[must_use]
   pub fn is_quarantined(&self, tenant_id: TenantId, worker_name: &str) -> bool {
-    self
-      .quarantined
-      .contains_key(&(tenant_id.get(), Box::from(worker_name)))
+    let key = (tenant_id.get(), Box::from(worker_name));
+    self.quarantined.contains_key(&key)
+      || (!self.entries.contains_key(&key)
+        && self.quarantined_tenants.contains_key(&tenant_id.get()))
   }
 
   /// Marks all cached workers stale so the next invocation or refresh revalidates KV ciphertexts.
@@ -455,6 +511,7 @@ impl WorkerSecretCache {
   pub fn clear(&mut self) {
     self.entries.clear();
     self.quarantined.clear();
+    self.quarantined_tenants.clear();
   }
 
   /// Returns the current CDC resume cursor.
@@ -537,6 +594,24 @@ impl WorkerSecretCache {
             push_unique_worker(&mut changed, tid, &worker_name);
           }
         }
+        CdcSecretDelta::BadTenant { tenant_id, err_msg } => {
+          self.quarantined_tenants.insert(tenant_id, err_msg);
+          let affected: Vec<Box<str>> = self
+            .entries
+            .keys()
+            .filter(|(tid, _)| *tid == tenant_id)
+            .map(|(_, name)| name.clone())
+            .collect();
+          let tid_opt = TenantId::new(tenant_id);
+          for name in affected {
+            let cache_key = (tenant_id, name.clone());
+            self.entries.remove(&cache_key);
+            self.quarantined.insert(cache_key, err_msg);
+            if let Some(tid) = tid_opt {
+              push_unique_worker(&mut changed, tid, &name);
+            }
+          }
+        }
         CdcSecretDelta::Put {
           tenant_id,
           worker_name,
@@ -546,6 +621,7 @@ impl WorkerSecretCache {
         } => {
           let cache_key = (tenant_id.get(), worker_name.clone());
           if !self.quarantined.contains_key(&cache_key)
+            && !self.quarantined_tenants.contains_key(&tenant_id.get())
             && let Some(entry) = self.entries.get_mut(&cache_key)
           {
             entry.values.insert(secret_key.clone(), plain);
@@ -606,6 +682,9 @@ impl WorkerSecretCache {
       return Err(WorkerErr::InvalidState(Box::from(err_msg)));
     }
     let Some(entry) = self.entries.get(&key) else {
+      if let Some(&err_msg) = self.quarantined_tenants.get(&bundle.path.tenant_id.get()) {
+        return Err(WorkerErr::InvalidState(Box::from(err_msg)));
+      }
       return Ok(());
     };
     if entry.values.is_empty() {

@@ -156,6 +156,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
       return Ok(0);
     }
     let changed = self.secrets.sync_loaded_on_epoch(&self.backend).await?;
+    self.secrets.mark_epoch_synced(cur_epoch);
     self.evict_pending_on_ready_core();
     Ok(changed)
   }
@@ -192,14 +193,14 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
     };
     let loaded = self.loader.load_bundle(&pinned).await;
     let mut bundle = loaded.map_err(|e| ("BUNDLE_LOAD_FAILED", e.to_string()))?;
-    let evict_needed = self
+    self
       .secrets
       .prepare_bundle_secrets(&self.backend, &mut bundle)
       .await
       .map_err(|e| ("SECRET_LOAD_FAILED", e.to_string()))?;
     let mut guard = self.borrow_core().await.map_err(|e| ("ENGINE_BUSY", e))?;
     if let Some(core) = guard.core.as_mut() {
-      if evict_needed {
+      if self.secrets.take_evict(pinned.tenant_id, &pinned.module) {
         let _ = core.evict_bundle(pinned.tenant_id, &pinned.module);
       }
       core

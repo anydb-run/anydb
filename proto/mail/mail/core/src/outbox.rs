@@ -421,8 +421,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     let Some(mut row) = OutboxRecord::get(txn, &key).await? else {
       return Err(Error::NotFound);
     };
-    if matches!(row.state, OUTBOX_DELIVERED | OUTBOX_FAILED) {
-      return Err(Error::Conflict);
+    match row.state {
+      OUTBOX_PENDING | OUTBOX_LEASED => {}
+      OUTBOX_DELIVERED | OUTBOX_FAILED => return Err(Error::Conflict),
+      _ => return Err(Error::InvalidRow("unknown outbox state")),
     }
     row.state = OUTBOX_PENDING;
     row.lease_owner_host_id = req.new_host_id;
