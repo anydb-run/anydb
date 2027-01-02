@@ -27,6 +27,8 @@ mod ddl_unification;
 mod execute;
 #[path = "support/fk_probe.rs"]
 mod fk_probe;
+#[path = "ddl/gv6_attach_partition_test.rs"]
+mod gv6_attach_partition_test;
 #[path = "ddl/index_recovery.rs"]
 mod index_recovery;
 #[path = "ddl/issue07f3e4a_autoid_window.rs"]

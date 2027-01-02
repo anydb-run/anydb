@@ -40,6 +40,7 @@ pub struct EmbedPartitionHost<'a, B: KvStore + Clone + 'static, P: TenantPlaneSp
   root_table_id: u64,
   abort: Option<AbortToken>,
   attached: Option<(&'a EmbedTable, Box<EmbedTable>)>,
+  retire_phys_id: Option<i64>,
 }
 
 impl<'a, B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedPartitionHost<'a, B, P> {
@@ -52,6 +53,7 @@ impl<'a, B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedPartiti
       root_table_id,
       abort: None,
       attached: None,
+      retire_phys_id: None,
     }
   }
 
@@ -64,6 +66,12 @@ impl<'a, B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedPartiti
   /// Publish the inherited keys and the routing change under one version fence.
   pub(crate) fn with_attached_fk(mut self, root: &'a EmbedTable, child: Box<EmbedTable>) -> Self {
     self.attached = Some((root, child));
+    self
+  }
+
+  /// Retires one replaced physical table id atomically alongside the partition commit.
+  pub(crate) fn with_retired_phys(mut self, phys_table_id: i64) -> Self {
+    self.retire_phys_id = Some(phys_table_id);
     self
   }
 
@@ -404,8 +412,12 @@ impl<'a, B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedPartiti
     if let Some(child) = &mut partition {
       child.meta.table_version = child.meta.table_version.saturating_add(1);
     }
-    let mut task_li = Vec::with_capacity(req.destroy_phys_li.len());
-    for phys in &req.destroy_phys_li {
+    let mut destroy_phys_li = req.destroy_phys_li.clone();
+    if let Some(retired) = self.retire_phys_id.take() {
+      destroy_phys_li.push(retired);
+    }
+    let mut task_li = Vec::with_capacity(destroy_phys_li.len());
+    for phys in &destroy_phys_li {
       let task_id = self
         .engine
         .store

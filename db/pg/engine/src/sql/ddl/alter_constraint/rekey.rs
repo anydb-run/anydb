@@ -1,23 +1,25 @@
 //! Row rekeying for primary-key backfills.
 
 use anydb_base::{DatabaseId, OrgId};
-use anydb_catalog::hnsw_intent_key;
 use anydb_fts::store::KvGinStore;
-use anydb_index::NodeWrite;
 use anydb_spi_tenant::TenantPlaneSpi;
 
-use super::{resolve::scan_rows_with_ctx, *};
-use crate::{engine, sql::dml_host::clear_hnsw_intent_li, tier2::GinOp};
+use super::{
+  rekey_hnsw::{reject_explicit_hnsw_rekey, rekey_hnsw_after_commit, stage_rekey_hnsw_intent_li},
+  resolve::scan_rows_with_ctx,
+  *,
+};
+use crate::{engine, tier2::GinOp};
 
 /// Nodes merged per bounded post-commit HNSW flush step.
-const HNSW_FLUSH_BATCH: usize = 256;
+pub(super) const HNSW_FLUSH_BATCH: usize = 256;
 
 /// Shared engine, session and table context of one rekey operation.
-struct RekeyCtx<'a, B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> {
-  engine: &'a EngineCtx<B, P>,
-  auth: &'a SessionIdentity,
-  meta: &'a TableMeta,
-  budget: TimeoutBudget,
+pub(super) struct RekeyCtx<'a, B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> {
+  pub(super) engine: &'a EngineCtx<B, P>,
+  pub(super) auth: &'a SessionIdentity,
+  pub(super) meta: &'a TableMeta,
+  pub(super) budget: TimeoutBudget,
 }
 
 impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> Clone for RekeyCtx<'_, B, P> {
@@ -27,153 +29,6 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> Clone for RekeyC
 }
 
 impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> Copy for RekeyCtx<'_, B, P> {}
-
-/// Root table descriptor owning shared HNSW indexes of a table or partition.
-fn hnsw_root_meta(
-  engine: &EngineCtx<impl KvStore + Clone + 'static, impl TenantPlaneSpi + 'static>,
-  meta: &TableMeta,
-) -> TableMeta {
-  let tier2 = &engine.tier2;
-  let (org_id, db_id) = (meta.org_id, meta.db_id);
-  let mut root = meta.clone();
-  for _ in 0..64 {
-    let Some(parent_id) = tier2.parent_of_child(org_id, db_id, root.table_id) else {
-      break;
-    };
-    let parent = engine
-      .catalog
-      .dir
-      .borrow()
-      .table_by_id(org_id, db_id, parent_id)
-      .map(|embed| embed.meta.clone());
-    let Some(parent) = parent else {
-      break;
-    };
-    root = parent;
-  }
-  root
-}
-
-/// Maps a root HNSW column id to the matching column id on a leaf partition.
-fn root_col_for_leaf(meta: &TableMeta, root: &TableMeta, col_id: ColId) -> Option<ColId> {
-  if meta.table_id == root.table_id {
-    return Some(col_id);
-  }
-  let name = root.column(col_id)?.name.as_str();
-  meta
-    .column_li
-    .iter()
-    .find(|col| !col.dropped && col.name.as_str() == name)
-    .map(|col| col.col_id)
-}
-
-/// Whether the table or its owning partition root carries an HNSW index.
-fn has_hnsw(
-  engine: &EngineCtx<impl KvStore + Clone + 'static, impl TenantPlaneSpi + 'static>,
-  meta: &TableMeta,
-) -> bool {
-  let root = hnsw_root_meta(engine, meta);
-  root
-    .index_li
-    .iter()
-    .any(|idx| matches!(idx.kind, IndexKind::Hnsw { .. }) && idx.state.maintains_write())
-}
-
-/// Rejects primary-key rekeys on HNSW-indexed tables inside explicit transactions.
-fn reject_explicit_hnsw_rekey<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
-  engine: &EngineCtx<B, P>,
-  bridge: Option<&BridgeCtx<'_, B, P>>,
-  old_meta: &TableMeta,
-  new_meta: &TableMeta,
-) -> PgResult<()> {
-  let explicit = bridge.is_some_and(|bridge| bridge.explicit_txn);
-  if explicit && (has_hnsw(engine, old_meta) || has_hnsw(engine, new_meta)) {
-    return Err(pg_error(
-      SQLSTATE_ACTIVE_SQL_TRANSACTION,
-      "primary-key rekey on a table with an HNSW index cannot run inside a transaction block",
-    ));
-  }
-  Ok(())
-}
-
-/// HNSW index identities owned by one table descriptor.
-fn hnsw_index_id_li(meta: &TableMeta) -> Vec<u64> {
-  meta
-    .index_li
-    .iter()
-    .filter(|idx| matches!(idx.kind, IndexKind::Hnsw { .. }))
-    .map(|idx| idx.index_id.get())
-    .collect()
-}
-
-/// Marker key of one `(table, index, handle)` HNSW synchronization intent.
-fn hnsw_marker_key(
-  org_id: OrgId,
-  db_id: DatabaseId,
-  table_id: u64,
-  index_id: u64,
-  handle: &Handle,
-) -> Vec<u8> {
-  let space = match handle {
-    Handle::Int(_) => 0_u8,
-    Handle::Common(_) => 1_u8,
-  };
-  let raw = handle.encode_handle();
-  hnsw_intent_key(org_id.get(), db_id.get(), table_id, index_id, space, &raw)
-}
-
-/// All marker keys of one rekey across the table's owning root HNSW indexes.
-fn hnsw_rekey_marker_li(
-  engine: &EngineCtx<impl KvStore + Clone + 'static, impl TenantPlaneSpi + 'static>,
-  org_id: OrgId,
-  db_id: DatabaseId,
-  meta: &TableMeta,
-  handle_pair_li: &[(Handle, Handle)],
-) -> Vec<Vec<u8>> {
-  let root = hnsw_root_meta(engine, meta);
-  let table_id = root.table_id.get();
-  let index_id_li = hnsw_index_id_li(&root);
-  let mut out = Vec::new();
-  for index_id in index_id_li {
-    for (old_handle, new_handle) in handle_pair_li {
-      if old_handle == new_handle {
-        continue;
-      }
-      out.push(hnsw_marker_key(
-        org_id, db_id, table_id, index_id, old_handle,
-      ));
-      out.push(hnsw_marker_key(
-        org_id, db_id, table_id, index_id, new_handle,
-      ));
-    }
-  }
-  out
-}
-
-/// Stages rekey recovery intents inside the main-table commit transaction.
-fn stage_rekey_hnsw_intent_li<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
-  engine: &EngineCtx<B, P>,
-  txn: &mut SqlTxn<B>,
-  auth: &SessionIdentity,
-  meta: &TableMeta,
-  handle_pair_li: &[(Handle, Handle)],
-) -> PgResult<()> {
-  let marker_li = hnsw_rekey_marker_li(
-    engine,
-    engine::OrgId::new(auth.tenant_id.get()),
-    DatabaseId::new(auth.db_id.get()),
-    meta,
-    handle_pair_li,
-  );
-  if marker_li.is_empty() {
-    return Ok(());
-  }
-  let version = txn.start_ts().to_be_bytes();
-  for key in marker_li {
-    txn.put(&key, &version).map_err(store_diag)?;
-  }
-  Ok(())
-}
 
 /// Rebuilds one GIN document's handle after a primary-key change.
 ///
@@ -245,171 +100,56 @@ async fn rekey_gin_in_txn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'sta
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))
 }
 
-/// Moves every HNSW graph node of a rekeyed table from its old handle to its
-/// new handle.
-///
-/// The graph cannot join `SqlTxn`, so this runs after the base-table
-/// transaction committed (and explicit transaction blocks are rejected before
-/// rekeying). All old nodes are tombstoned before any new node is written so
-/// crossed handles never remove a node written for another row.
-async fn rekey_hnsw_after_commit<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
-  ctx: RekeyCtx<'_, B, P>,
-  row_li: &[ChildRowPair],
-  handle_pair_li: &[(Handle, Handle)],
-) -> PgResult<()> {
-  let RekeyCtx {
-    engine,
-    auth,
-    meta,
-    budget,
-  } = ctx;
-  let root = hnsw_root_meta(engine, meta);
-  let table_id = root.table_id.get();
-  let target_set: HashSet<u64> = hnsw_index_id_li(&root).into_iter().collect();
-  let mut key_li: Vec<(u64, u64)> = engine
-    .tier2
-    .hnsw_map
-    .borrow()
-    .iter()
-    .filter(|((tid, iid), _)| *tid == table_id && target_set.contains(iid))
-    .map(|(key, _)| *key)
-    .collect();
-  if key_li.is_empty() {
-    return Ok(());
-  }
-  key_li.sort_unstable();
-  let mut result: PgResult<()> = Ok(());
-  for key in key_li {
-    let Some((index, col_id)) = engine
-      .tier2
-      .hnsw_map
-      .borrow()
-      .get(&key)
-      .map(|entry| (Rc::clone(&entry.index), entry.col_id))
-    else {
-      continue;
-    };
-    let mut index = index.lock().await;
-    let step: PgResult<()> = async {
-      for (old_handle, new_handle) in handle_pair_li {
-        if old_handle == new_handle {
-          continue;
-        }
-        if let Some(node) = index
-          .node_of_handle(old_handle, budget)
-          .await
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
-        {
-          index
-            .mark_tombstone(node, budget)
-            .await
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-        }
-      }
-      // Flush tombstones before binding new handles so old common-handle nodes
-      // release their forward/reverse mapping rows before an implicit row id
-      // claims the same numeric node id.
-      while index
-        .flush_delta(HNSW_FLUSH_BATCH, budget)
-        .await
-        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
-        > 0
-      {}
-      for ((_, val_li), (old_handle, new_handle)) in row_li.iter().zip(handle_pair_li) {
-        if old_handle == new_handle {
-          continue;
-        }
-        let Some(leaf_col_id) = root_col_for_leaf(meta, &root, col_id) else {
-          continue;
-        };
-        let Some(vector) = val_li.iter().find_map(|(cid, val)| {
-          if *cid != leaf_col_id {
-            return None;
-          }
-          match val {
-            OwnedDatum::Vector(vector) => Some(vector.as_slice()),
-            _ => None,
-          }
-        }) else {
-          continue;
-        };
-        let node = index
-          .bind_node(new_handle, budget)
-          .await
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-        let write_li = [NodeWrite {
-          node,
-          vector,
-          neighbor_li: &[],
-        }];
-        index
-          .put_and_enqueue_batch(&write_li, budget)
-          .await
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-      }
-      while index
-        .flush_delta(HNSW_FLUSH_BATCH, budget)
-        .await
-        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
-        > 0
-      {}
-      Ok(())
-    }
-    .await;
-    if let Err(err) = step {
-      result = Err(err);
-      break;
-    }
-  }
-  if result.is_ok() {
-    let marker_li = hnsw_rekey_marker_li(
-      engine,
-      engine::OrgId::new(auth.tenant_id.get()),
-      DatabaseId::new(auth.db_id.get()),
-      meta,
-      handle_pair_li,
-    );
-    clear_hnsw_intent_li(engine, &marker_li, budget).await?;
-  }
-  result
-}
-
-/// Inputs of one ATTACH PARTITION row rekey.
-pub(in super::super) struct AttachRekeyReq<
-  'a,
-  'b,
-  B: KvStore + Clone + 'static,
-  P: TenantPlaneSpi + 'static,
-> {
-  pub(in super::super) engine: &'a EngineCtx<B, P>,
-  pub(in super::super) auth: &'a SessionIdentity,
-  pub(in super::super) bridge: Option<&'a BridgeCtx<'b, B, P>>,
-  pub(in super::super) old_meta: &'a TableMeta,
-  pub(in super::super) old_store: &'a TableStore,
-  pub(in super::super) new_meta: &'a TableMeta,
-  pub(in super::super) pk_col_li: &'a [ColId],
-  pub(in super::super) row_li: &'a [ChildRowPair],
-  pub(in super::super) budget: TimeoutBudget,
-}
-
-/// Rekeys attached partition rows through the shared two-phase path.
-pub(in super::super) async fn rekey_attached_rows_with_ctx<
+/// Rekeys child GIN and local HNSW indexes after an atomic shadow attach commits.
+pub(in super::super) async fn rekey_shadow_ext_after_attach<
   B: KvStore + Clone + 'static,
   P: TenantPlaneSpi + 'static,
 >(
-  req: AttachRekeyReq<'_, '_, B, P>,
+  engine: &EngineCtx<B, P>,
+  auth: &SessionIdentity,
+  meta: &TableMeta,
+  row_li: &[ChildRowPair],
+  handle_pair_li: &[(Handle, Handle)],
+  budget: TimeoutBudget,
 ) -> PgResult<()> {
-  rekey_rows_with_ctx(RekeyRowsReq {
-    engine: req.engine,
-    auth: req.auth,
-    bridge: req.bridge,
-    old_meta: req.old_meta,
-    old_store: req.old_store,
-    new_meta: req.new_meta,
-    pk_col_li: req.pk_col_li,
-    row_li: req.row_li,
-    budget: req.budget,
-  })
+  if row_li.is_empty() || handle_pair_li.is_empty() {
+    return Ok(());
+  }
+  let has_local_gin = !engine.tier2.gin_col_id_li(meta.table_id.get()).is_empty();
+  if has_local_gin {
+    let cfg = SqlTxnCfg::new()
+      .with_keyspace_id(engine.store.keyspace.id())
+      .with_budget(budget)
+      .with_owner(Some(auth.principal_id.get()));
+    let mut txn = SqlTxn::begin(engine.backend.clone(), cfg)
+      .await
+      .map_err(store_diag)?;
+    txn.ensure_write_xid().await.map_err(store_diag)?;
+    rekey_gin_in_txn(
+      RekeyCtx {
+        engine,
+        auth,
+        meta,
+        budget,
+      },
+      row_li,
+      handle_pair_li,
+      &mut txn,
+    )
+    .await?;
+    let outcome = txn.commit().await.map_err(store_diag)?;
+    engine.record_txn_usage(&outcome.usage, auth, outcome.commit_ts);
+  }
+  rekey_hnsw_after_commit(
+    RekeyCtx {
+      engine,
+      auth,
+      meta,
+      budget,
+    },
+    row_li,
+    handle_pair_li,
+  )
   .await
 }
 

@@ -1,7 +1,11 @@
 //! ATTACH PARTITION action handler.
 
+#[path = "attach_shadow.rs"]
+mod attach_shadow;
+
 use anydb_base::DatabaseId;
 use anydb_spi_tenant::TenantPlaneSpi;
+use attach_shadow::{check_attach_common, enqueue_shadow_gc, populate_shadow_partition};
 
 use super::{
   attach_check::{
@@ -13,7 +17,7 @@ use super::{
 };
 use crate::{
   engine::OrgId,
-  sql::ddl::alter_constraint::{AttachRekeyReq, rekey_attached_rows_with_ctx, with_fk_read},
+  sql::ddl::alter_constraint::{rekey_shadow_ext_after_attach, with_fk_read},
 };
 
 pub(super) async fn attach_partition<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
@@ -102,6 +106,7 @@ pub(super) async fn attach_partition<B: KvStore + Clone + 'static, P: TenantPlan
         format!("cannot attach table \"{table_name}\" as a partition of itself"),
       ));
     }
+    check_attach_common(ctx, &parent_meta, &child_embed.meta).await?;
     let has_fk = !parent_meta.foreign_key_li.is_empty();
     if has_fk {
       check_attach_fk(ctx, &parent_meta, &child_embed.meta)?;
@@ -235,6 +240,12 @@ pub(super) async fn attach_partition<B: KvStore + Clone + 'static, P: TenantPlan
       .iter()
       .find(|c| c.kind == ConstraintKind::PrimaryKey)
       .map(|c| c.col_li.clone());
+    let staged = if has_fk {
+      Some(stage_attach_fk(ctx, bridge, embed, &child_embed, &child_row_li).await?)
+    } else {
+      None
+    };
+    let mut shadow_embed = staged.unwrap_or_else(|| Box::new(child_embed.clone()));
     let mut added_pk_col_li: Option<Vec<ColId>> = None;
     for parent_con in &parent_meta.constraint_li {
       if parent_con.conenforced
@@ -242,7 +253,7 @@ pub(super) async fn attach_partition<B: KvStore + Clone + 'static, P: TenantPlan
           parent_con.kind,
           ConstraintKind::Check | ConstraintKind::PrimaryKey | ConstraintKind::Unique
         )
-        && !child_embed
+        && !shadow_embed
           .meta
           .constraint_li
           .iter()
@@ -257,230 +268,124 @@ pub(super) async fn attach_partition<B: KvStore + Clone + 'static, P: TenantPlan
           .await
           .map_err(store_diag)?;
         let remapped =
-          remap_constraint_for_child(&parent_meta, &child_embed.meta, parent_con, pg_oid);
+          remap_constraint_for_child(&parent_meta, &shadow_embed.meta, parent_con, pg_oid);
         if remapped.kind == ConstraintKind::PrimaryKey {
           added_pk_col_li = Some(remapped.col_li.clone());
         }
-        child_embed.meta.constraint_li.push(remapped);
-      }
-    }
-    let staged = if has_fk {
-      Some(stage_attach_fk(ctx, bridge, embed, &child_embed, &child_row_li).await?)
-    } else {
-      None
-    };
-    // Keep FK changes private until routing, even if another constraint needs backfill.
-    let needs_flush = !has_fk || child_embed.meta != old_child_meta;
-    if needs_flush {
-      flush_alter_table_ext(engine, auth, &mut child_embed, budget).await?;
-      if let Some(slot) = engine.catalog.dir.borrow_mut().table_mut_in(
-        OrgId::new(auth.tenant_id.get()),
-        DatabaseId::new(auth.db_id.get()),
-        child_embed.meta.schema_id,
-        child_embed.meta.name.as_str(),
-      ) {
-        slot.meta = child_embed.meta.clone();
+        shadow_embed.meta.constraint_li.push(remapped);
       }
     }
 
-    let mut post_err: Option<Box<PgDiag>> = None;
-    if post_err.is_none()
-      && let Some(new_pk_col_li) = added_pk_col_li
-      && old_pk_col_li.as_deref() != Some(new_pk_col_li.as_slice())
-      && !child_row_li.is_empty()
-      && let Err(err) = rekey_attached_rows_with_ctx(AttachRekeyReq {
-        engine,
-        auth,
-        bridge,
-        old_meta: &old_child_meta,
-        old_store: &old_child_store,
-        new_meta: &child_embed.meta,
-        pk_col_li: &new_pk_col_li,
-        row_li: &child_row_li,
-        budget,
-      })
-      .await
-    {
-      post_err = Some(err);
-    }
-    if post_err.is_none() {
-      let mut min_next_id = 0;
-      let mut missing_idx_li: Vec<IndexMeta> = Vec::new();
-      for parent_idx in &parent_meta.index_li {
-        if child_embed
-          .meta
-          .index_li
-          .iter()
-          .any(|c| index_signature_matches(&parent_meta, &child_embed.meta, parent_idx, c))
-          || missing_idx_li
-            .iter()
-            .any(|r| r.name.as_str() == parent_idx.name.as_str())
-        {
-          continue;
-        }
-        match alloc_child_index_id(engine, auth, &child_embed.meta, min_next_id, budget).await {
-          Ok((idx_id, pg_oid)) => {
-            min_next_id = idx_id.get();
-            let mut remapped = match remap_index_for_child(
-              &parent_meta,
-              &child_embed.meta,
-              parent_idx,
-              Some((idx_id, pg_oid)),
-            ) {
-              Ok(remapped) => remapped,
-              Err(err) => {
-                post_err = Some(err);
-                break;
-              }
-            };
-            remapped.state = IndexState::Absent;
-            missing_idx_li.push(remapped);
-          }
-          Err(err) => {
-            post_err = Some(err);
-            break;
-          }
-        }
-      }
-      if post_err.is_none() && !missing_idx_li.is_empty() {
-        missing_idx_li.sort_by_key(|idx| idx.index_id);
-        if let Err(err) = backfill_attached_child_index_li(AttachIndexReq {
-          engine,
-          auth,
-          parent_meta: &parent_meta,
-          child_embed: &mut child_embed,
-          missing_idx_li,
-          budget,
-        })
-        .await
-        {
-          post_err = Some(err);
-        }
-      }
-    }
-    if post_err.is_none() {
-      let mut host = EmbedPartitionHost::new(
-        engine,
-        auth.tenant_id.get(),
-        auth.db_id.get(),
-        embed.meta.table_id.get(),
-      );
-      if let Some(mut staged) = staged {
-        staged.meta.table_version = child_embed.meta.table_version;
-        staged.meta.index_li.clone_from(&child_embed.meta.index_li);
-        host = host.with_attached_fk(embed, staged);
-      }
-      if let Err(err) = part_dir.attach(&mut host, &[], candidate, budget).await {
-        post_err = Some(pg_error(err.sqlstate(), err.to_string()));
-      }
-    }
-    if let Some(err) = post_err {
-      if !needs_flush && parent_meta.index_li.is_empty() {
-        return Err(err);
-      }
-      // Reload the latest durable descriptor so rollback sees the current
-      // `table_version` and any partially created/absent indexes from backfill.
-      engine.mark_db_stale(
-        OrgId::new(auth.tenant_id.get()),
-        DatabaseId::new(auth.db_id.get()),
-        0,
-        None,
-      );
-      if let Err(reload_err) = engine
-        .ensure_db_loaded(
-          OrgId::new(auth.tenant_id.get()),
-          DatabaseId::new(auth.db_id.get()),
-          budget,
-        )
-        .await
-      {
-        return Err(pg_error(
-          err.sqlstate,
-          format!(
-            "{}; attach rollback reload failed: {reload_err}",
-            err.message
-          ),
-        ));
-      }
-      if let Some(latest) = engine
-        .catalog
-        .dir
-        .borrow()
-        .table_by_id(
-          OrgId::new(auth.tenant_id.get()),
-          DatabaseId::new(auth.db_id.get()),
-          child_embed.meta.table_id,
-        )
-        .cloned()
-      {
-        child_embed = latest;
-      }
-      let added_idx_id_li: Vec<IndexId> = child_embed
+    let mut min_next_id = 0;
+    let mut missing_btree_li: Vec<IndexMeta> = Vec::new();
+    let mut missing_ext_li: Vec<IndexMeta> = Vec::new();
+    for parent_idx in &parent_meta.index_li {
+      if shadow_embed
         .meta
         .index_li
         .iter()
-        .filter(|idx| {
-          !old_child_meta
-            .index_li
-            .iter()
-            .any(|old| old.index_id == idx.index_id)
-        })
-        .map(|idx| idx.index_id)
-        .collect();
-      if !added_idx_id_li.is_empty() {
-        let executor = engine.ddl_executor().map_err(|rb_err| {
-          pg_error(
-            err.sqlstate,
-            format!(
-              "{}; attach rollback ddl_executor failed: {rb_err}",
-              err.message
-            ),
-          )
-        })?;
-        let abort_source = AbortSource::new();
-        let abort = abort_source.token();
-        let call = DdlCall {
-          budget,
-          abort: &abort,
-        };
-        for idx_id in added_idx_id_li {
-          let report = executor
-            .drop_index(&child_embed.meta, idx_id, call)
-            .await
-            .map_err(|rb_err| {
-              pg_error(
-                err.sqlstate,
-                format!(
-                  "{}; attach rollback drop_index failed: {rb_err}",
-                  err.message
-                ),
-              )
-            })?;
-          child_embed.meta = report.meta;
-        }
+        .any(|c| index_signature_matches(&parent_meta, &shadow_embed.meta, parent_idx, c))
+        || missing_btree_li
+          .iter()
+          .chain(missing_ext_li.iter())
+          .any(|r| r.name.as_str() == parent_idx.name.as_str())
+      {
+        continue;
       }
-      let current_version = child_embed.meta.table_version;
-      child_embed.meta = old_child_meta;
-      child_embed.meta.table_version = current_version;
-      if let Err(rb_err) = flush_alter_table_ext(engine, auth, &mut child_embed, budget).await {
-        return Err(pg_error(
-          err.sqlstate,
-          format!(
-            "{}; attach rollback flush failed: {}",
-            err.message, rb_err.message
-          ),
-        ));
+      let (idx_id, pg_oid) =
+        alloc_child_index_id(engine, auth, &shadow_embed.meta, min_next_id, budget).await?;
+      min_next_id = idx_id.get();
+      let mut remapped = remap_index_for_child(
+        &parent_meta,
+        &shadow_embed.meta,
+        parent_idx,
+        Some((idx_id, pg_oid)),
+      )?;
+      if remapped.is_btree() {
+        remapped.state = IndexState::Public;
+        missing_btree_li.push(remapped);
+      } else {
+        remapped.state = IndexState::Absent;
+        missing_ext_li.push(remapped);
       }
-      if let Some(slot) = engine.catalog.dir.borrow_mut().table_mut_in(
+    }
+
+    let needs_rekey = added_pk_col_li.is_some()
+      && old_pk_col_li.as_deref() != added_pk_col_li.as_deref()
+      && !child_row_li.is_empty();
+    let needs_shadow = needs_rekey || (!missing_btree_li.is_empty() && !child_row_li.is_empty());
+    shadow_embed.meta.index_li.extend(missing_btree_li);
+
+    let mut shadow_phys_id: Option<i64> = None;
+    let mut handle_pair_li: Vec<(Handle, Handle)> = Vec::new();
+    if needs_shadow {
+      let pk_arg = needs_rekey.then_some(added_pk_col_li.as_deref()).flatten();
+      let (phys_id, pairs) = populate_shadow_partition(
+        engine,
+        auth,
+        &old_child_store,
+        &mut shadow_embed.meta,
+        pk_arg,
+        &child_row_li,
+        budget,
+      )
+      .await?;
+      shadow_phys_id = Some(phys_id);
+      handle_pair_li = pairs;
+    }
+
+    let mut candidate = candidate;
+    candidate.meta.phys_table_id = shadow_embed.meta.phys_table_id;
+
+    let mut host = EmbedPartitionHost::new(
+      engine,
+      auth.tenant_id.get(),
+      auth.db_id.get(),
+      embed.meta.table_id.get(),
+    );
+    if has_fk || shadow_embed.meta != old_child_meta {
+      host = host.with_attached_fk(embed, shadow_embed.clone());
+    }
+    if shadow_phys_id.is_some() {
+      host = host.with_retired_phys(old_child_meta.phys_table_id);
+    }
+    if let Err(err) = part_dir.attach(&mut host, &[], candidate, budget).await {
+      if let Some(phys_id) = shadow_phys_id {
+        enqueue_shadow_gc(engine, auth, phys_id, budget).await;
+      }
+      return Err(pg_error(err.sqlstate(), err.to_string()));
+    }
+
+    if needs_rekey {
+      rekey_shadow_ext_after_attach(
+        engine,
+        auth,
+        &shadow_embed.meta,
+        &child_row_li,
+        &handle_pair_li,
+        budget,
+      )
+      .await?;
+    }
+    if !missing_ext_li.is_empty() {
+      let mut attached_child = match engine.catalog.dir.borrow().table_by_id(
         OrgId::new(auth.tenant_id.get()),
         DatabaseId::new(auth.db_id.get()),
-        child_embed.meta.schema_id,
-        child_embed.meta.name.as_str(),
+        shadow_embed.meta.table_id,
       ) {
-        slot.meta = child_embed.meta.clone();
-      }
-      engine.evict_table_store(&child_embed.meta);
-      return Err(err);
+        Some(entry) => entry.clone(),
+        None => *shadow_embed,
+      };
+      missing_ext_li.sort_by_key(|idx| idx.index_id);
+      backfill_attached_child_index_li(AttachIndexReq {
+        engine,
+        auth,
+        parent_meta: &parent_meta,
+        child_embed: &mut attached_child,
+        missing_idx_li: missing_ext_li,
+        budget,
+      })
+      .await?;
     }
     engine.tier2.store_partition_directory(
       OrgId::new(auth.tenant_id.get()),

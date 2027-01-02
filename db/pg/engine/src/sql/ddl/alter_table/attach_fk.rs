@@ -1,7 +1,6 @@
 //! Foreign keys on an existing table joining a partition tree.
 
 use anydb_catalog::ForeignKeyMeta;
-use ihash::{HashMap, HashMapExt};
 
 use super::*;
 use crate::sql::{
@@ -12,81 +11,17 @@ use crate::sql::{
   },
 };
 
-/// Reject cases where a single parent/child catalog commit cannot install every edge.
+/// Reject cases where a single parent/child catalog commit cannot install every FK edge.
 pub(super) fn check_attach_fk<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
   ctx: &DdlCtx<'_, '_, B, P>,
   parent: &TableMeta,
   child: &TableMeta,
 ) -> PgResult<()> {
-  require_table_owner(ctx.auth, child.owner, &child.name, "attach partition")?;
   let (org, db) = (parent.org_id, parent.db_id);
-  let tier = &ctx.engine.tier2;
-  if tier.parent_of_child(org, db, child.table_id).is_some() {
-    return Err(pg_error(
-      SQLSTATE_WRONG_OBJECT_TYPE,
-      format!("relation \"{}\" is already a partition", child.name),
-    ));
-  }
-  if tier.is_partitioned(org, db, child.table_id) {
+  if ctx.engine.tier2.is_partitioned(org, db, child.table_id) {
     return Err(pg_error(
       SQLSTATE_FEATURE_NOT_SUPPORTED,
       "attaching a partition tree with inherited foreign keys is not supported",
-    ));
-  }
-  if parent.temporary != child.temporary || (child.temporary && child.schema_id != parent.schema_id)
-  {
-    return Err(pg_error(
-      SQLSTATE_WRONG_OBJECT_TYPE,
-      "partition persistence must match its parent",
-    ));
-  }
-  if child.identity_col.is_some() {
-    return Err(pg_error(
-      "55000",
-      "the new partition may not contain an identity column",
-    ));
-  }
-  let mut child_col = HashMap::with_capacity(child.column_li.len());
-  for col in child.column_li.iter().filter(|col| !col.dropped) {
-    child_col.insert(col.name.as_str(), col);
-  }
-  for col in parent.column_li.iter().filter(|col| !col.dropped) {
-    let Some(other) = child_col.remove(col.name.as_str()) else {
-      return Err(pg_error(
-        "42804",
-        format!(
-          "child table \"{}\" is missing column \"{}\"",
-          child.name, col.name
-        ),
-      ));
-    };
-    if col.pg_type != other.pg_type
-      || col.typmod != other.typmod
-      || col.elem_type != other.elem_type
-      || col.enum_type_oid != other.enum_type_oid
-    {
-      return Err(pg_error(
-        "42804",
-        format!(
-          "child table \"{}\" has different type for column \"{}\"",
-          child.name, col.name
-        ),
-      ));
-    }
-    if col.attgenerated != other.attgenerated {
-      return Err(pg_error(
-        "42804",
-        format!(
-          r#"column "{}" of partition "{}" has a different generation kind"#,
-          col.name, child.name
-        ),
-      ));
-    }
-  }
-  if let Some(name) = child_col.keys().next() {
-    return Err(pg_error(
-      "42804",
-      format!(r#"column "{name}" is not present in the partitioned table"#),
     ));
   }
   Ok(())

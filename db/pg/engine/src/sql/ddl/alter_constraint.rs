@@ -43,6 +43,7 @@ mod not_null;
 mod parse;
 mod partition_fk;
 mod rekey;
+mod rekey_hnsw;
 mod resolve;
 mod validate;
 
@@ -55,8 +56,8 @@ pub(super) use parse::{
 use partition_fk::{FkChange, change_partition_fk};
 pub(super) use partition_fk::{drop_fk_copies, inherit_fk, remove_fk};
 pub(super) use rekey::{
-  AttachRekeyReq, apply_rekey_in_txn, collect_btree_sec_specs, rekey_attached_rows_with_ctx,
-  rekey_back_to_implicit,
+  apply_rekey_in_txn, collect_btree_sec_specs, rekey_back_to_implicit,
+  rekey_shadow_ext_after_attach,
 };
 pub(super) use resolve::{alloc_parent_index_id, resolve_constraint_name, scan_rows_with_ctx};
 pub(super) use validate::exec_validate_constraint;
