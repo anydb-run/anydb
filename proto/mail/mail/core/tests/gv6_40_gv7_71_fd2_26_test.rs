@@ -19,7 +19,7 @@ use anydb_mock_obj::MemObjStore;
 use anydb_rel_sys::{OutboxEntry, OutboxEnvelope};
 use anydb_spi_kv::{KeyRange, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, PutCond};
-use anydb_spi_rel::{RelStaticTable, RelTxn, StaticTable};
+use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn, StaticTable, TableSchema};
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TenantId};
 use anydb_store::KvRelEngine;
@@ -104,10 +104,10 @@ fn gv6_40_mail_blob_coord_roundtrips_and_isolates_distinct_coordinates() {
     let plane = MailPlane::new(kv.clone(), obj.clone()).expect("plane");
     let tid = tenant(40);
     let rel = KvRelEngine::new(kv);
-    let schema = OutboxEntry::SCHEMA;
-    rel.register_static_table(&schema);
+    const OUTBOX_SCHEMA: TableSchema = OutboxEntry::SCHEMA;
+    rel.register_static_table(&OUTBOX_SCHEMA);
     rel.register_table(
-      schema
+      OUTBOX_SCHEMA
         .to_table_meta()
         .with_db_schema(DatabaseId::new(1), SchemaId::new(1)),
     );
