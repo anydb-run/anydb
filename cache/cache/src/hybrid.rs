@@ -13,7 +13,7 @@ use hio_ctrl::SingleFlight;
 use hio_exec::try_spawn_local;
 use hio_sync::Notify;
 use hio_trait::FsExtDriver;
-use ihash::HashMap;
+use ihash::{HashMap, HashMapExt};
 use s3fifo::S3Fifo;
 
 use crate::{
