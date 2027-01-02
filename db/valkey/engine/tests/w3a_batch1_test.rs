@@ -507,10 +507,10 @@ fn gv7_15_and_fd2_45_stream_groups_xinfo_and_pathhash_snapshot() -> TestResult {
       run(
         &store,
         &mut s,
-        "PHGET p:ph a/b f1\r\nPHPATHCOUNT p:ph a/b\r\n"
+        "PHGET p:ph a/b f1\r\nPHPATHCOUNT p:ph PREFIX a/\r\n"
       )
       .await?,
-      "$2\r\nv1\r\n:1\r\n"
+      "*1\r\n$2\r\nv1\r\n:1\r\n"
     );
     TestResult::Ok(())
   })
