@@ -74,7 +74,7 @@ impl MountState {
 
   /// Detaches the slot of `id` and releases the registration when it was last.
   pub(super) fn close(&mut self, id: usize, out_waker_li: &mut Vec<Waker>) -> Option<MountNotify> {
-    let _ = self.table.remove(ReadyKey::decode(id as u64), out_waker_li);
+    self.table.remove(ReadyKey::decode(id as u64), out_waker_li);
     self.release_if_idle()
   }
 

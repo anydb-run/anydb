@@ -10,15 +10,11 @@ use std::{
 
 use anydb_net::{IdleConnPool, IdleParkReq, IdleTake, NetConn, NetListener};
 use anydb_spi_net::{DehydratedOverlay, IdleSessionSpi, IdleTlsMode, NetResult};
-use hio::{
-  current_net_core,
-  net::AsyncReadable,
-  slab::{PAGE_SLOT_CNT, PagedGenSlab, SlabKey},
-  tcp::TcpStream,
-};
+use hio::{current_net_core, net::AsyncReadable, tcp::TcpStream};
 use hio_buf::{WriteRentExt, page_byte};
 use hio_conn::{IDLE_SLOT_META_BYTE, IdleSlot, IdleWake, ListenerCfg};
 use hio_exec::{sleep, timeout};
+use hio_slab::{PAGE_SLOT_CNT, PagedGenSlab, SlabKey};
 use hio_sync::AbortSource;
 use hio_trait::{AsyncReadRent, AsyncWriteRent};
 

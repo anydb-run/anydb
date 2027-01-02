@@ -131,14 +131,8 @@ pub(crate) fn wait_u32(
   }
 }
 
-pub(crate) fn wake_one(atom: &AtomicU32) -> IoResult<()> {
-  // Unrelated addresses share a bucket, so a lone permit could wake a waiter
-  // that is not parked on `atom` and strand the target; wake the whole bucket
-  // and let peers recheck their own word and re-park.
-  wake_all(atom)
-}
-
-pub(crate) fn wake_all(atom: &AtomicU32) -> IoResult<()> {
+/// Wakes every waiter parked in `atom`'s bucket without a fallible wrapper.
+pub(crate) fn wake_bucket(atom: &AtomicU32) {
   let entry = bucket_of(atom);
   let mut guard = entry.waiters.lock().unwrap_or_else(PoisonError::into_inner);
   for ptr in guard.drain(..) {
@@ -149,5 +143,16 @@ pub(crate) fn wake_all(atom: &AtomicU32) -> IoResult<()> {
       (*ptr.0.as_ptr()).thread.unpark();
     }
   }
+}
+
+pub(crate) fn wake_one(atom: &AtomicU32) -> IoResult<()> {
+  // Unrelated addresses share a bucket, so a lone permit could wake a waiter
+  // that is not parked on `atom` and strand the target; wake the whole bucket
+  // and let peers recheck their own word and re-park.
+  wake_all(atom)
+}
+
+pub(crate) fn wake_all(atom: &AtomicU32) -> IoResult<()> {
+  wake_bucket(atom);
   Ok(())
 }

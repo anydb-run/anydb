@@ -75,7 +75,7 @@ impl MountState {
   /// A slot that was already released is no longer in the table, so a repeated
   /// release is a no-op.
   pub(crate) fn remove(&mut self, key: ReadyKey, out_waker_li: &mut Vec<Waker>) {
-    let _ = self.table.remove(key, out_waker_li);
+    self.table.remove(key, out_waker_li);
   }
 
   /// Removes the registration `id` of the open slot named by `key`.

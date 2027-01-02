@@ -66,7 +66,9 @@ fn assert_illegal_1rtt_frame_closes_conn(illegal_frame: Frame) {
     let cli_ep = PlainEndpoint::bind(
       current_net_core(),
       loopback(),
-      PlainCfg::client_only().with_mode(PlainMode::Crc32c),
+      PlainCfg::new(DcidRoute::new(0, 1))
+        .with_mode(PlainMode::Crc32c)
+        .with_accept_enabled(false),
     )
     .expect("bind client");
 

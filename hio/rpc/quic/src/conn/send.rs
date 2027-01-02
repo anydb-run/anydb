@@ -9,7 +9,7 @@ use hio_quic_core::ctrl::CtrlFreshView;
 pub(super) use super::send_pack::QuicStreams;
 pub use super::send_pack::{path_pad, take_buf};
 use super::{
-  Conn, State,
+  Conn, PATH_REPLY_BURST_CAP, State,
   send_pack::{kind_of, pack_control},
 };
 use crate::{

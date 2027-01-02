@@ -126,7 +126,7 @@ impl MountState {
   }
 
   fn remove(&mut self, key: ReadyKey, out_waker_li: &mut Vec<Waker>) {
-    let _ = self.table.remove(key, out_waker_li);
+    self.table.remove(key, out_waker_li);
   }
 
   pub(crate) fn is_empty(&self) -> bool {

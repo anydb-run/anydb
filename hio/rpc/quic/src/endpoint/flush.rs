@@ -70,7 +70,7 @@ impl<D: UdpDriver> Endpoint<D> {
     let mut inner = self.inner.borrow_mut();
     drop_pending(&mut inner.pool, pending, addr);
     if is_message_too_long(&err) {
-      let _ = inner.shrink_peer(addr, rejected, now);
+      inner.shrink_peer(addr, rejected, now);
       return Ok(());
     }
     // A permanent error means the path to this peer is gone. Drain only its

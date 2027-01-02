@@ -76,10 +76,25 @@ pub mod trampoline;
 mod ui_wake;
 mod waker;
 
+/// Canonical no-op waker shared across crate and codegen-unit boundaries.
+static NOOP_WAKER: &Waker = Waker::noop();
+
+/// Returns a canonical no-op [`Waker`] recognized across crate boundaries.
+///
+/// `core::task::Waker::noop()` promotes a `const` vtable per crate/CGU, so
+/// `will_wake(Waker::noop())` can return `false` across crate boundaries;
+/// callers that want [`maybe_yield`], [`yield_now`], or combinators to treat
+/// a dummy waker as no-op across crates should pass this handle.
+#[inline]
+#[must_use]
+pub fn noop_waker() -> &'static Waker {
+  NOOP_WAKER
+}
+
 /// Returns `true` when `waker` matches the core library's no-op waker.
 #[inline]
 pub(crate) fn is_noop_waker(waker: &Waker) -> bool {
-  waker.will_wake(Waker::noop())
+  waker.will_wake(NOOP_WAKER) || waker.will_wake(Waker::noop())
 }
 
 #[cfg(feature = "std")]

@@ -7,7 +7,7 @@ use core::{
   future::Future,
   marker::PhantomData,
   pin::Pin,
-  task::{Context, Poll, Waker},
+  task::{Context, Poll},
 };
 #[cfg(feature = "std")]
 use std::time::Instant;

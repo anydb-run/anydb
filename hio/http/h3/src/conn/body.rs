@@ -192,7 +192,7 @@ impl BodyReader {
           .await
           {
             Ok(field_li) => field_li?,
-            Err(_) => {
+            Err(_elapsed) => {
               return Err(Error::h3(code::H3_REQUEST_INCOMPLETE, "trailer timeout"));
             }
           };

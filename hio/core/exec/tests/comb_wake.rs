@@ -27,8 +27,8 @@ use std::{
 };
 
 use hio_exec::{
-  join_all, join_wave, maybe_yield, need_preempt, preempt_slice_ns, set_preempt_slice_ns,
-  try_join_all, yield_now,
+  join_all, join_wave, maybe_yield, need_preempt, noop_waker, preempt_slice_ns,
+  set_preempt_slice_ns, try_join_all, yield_now,
 };
 
 struct ParkState {
@@ -255,7 +255,7 @@ fn maybe_yield_custom_non_noop_waker_yields_once() {
   set_preempt_slice_ns(0);
 
   let mut fut = pin!(maybe_yield());
-  let mut noop_cx = Context::from_waker(Waker::noop());
+  let mut noop_cx = Context::from_waker(noop_waker());
   assert_eq!(fut.as_mut().poll(&mut noop_cx), Poll::Ready(()));
   assert!(
     need_preempt(),

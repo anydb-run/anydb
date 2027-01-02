@@ -133,7 +133,7 @@ impl LocalBuf {
   pub fn copy_from_slice(src: &[u8]) -> Self {
     match Self::try_copy_from_slice(src) {
       Ok(buf) => buf,
-      Err(_) => cap_overflow(),
+      Err(_err) => cap_overflow(),
     }
   }
 
@@ -177,7 +177,7 @@ impl LocalBuf {
   pub fn from_vec(src: Vec<u8>) -> Self {
     match Self::try_from_vec(src) {
       Ok(buf) => buf,
-      Err(_) => cap_overflow(),
+      Err(_err) => cap_overflow(),
     }
   }
 
@@ -195,7 +195,7 @@ impl LocalBuf {
   fn copy_into_shared(src: &[u8]) -> Self {
     match Self::try_copy_into_shared(src) {
       Ok(buf) => buf,
-      Err(_) => cap_overflow(),
+      Err(_err) => cap_overflow(),
     }
   }
 

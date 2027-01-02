@@ -64,7 +64,7 @@ pub fn put_raw(out: &mut [u8], val: u64) -> usize {
 #[inline]
 fn put_width(out: &mut [u8], val: u64, width: usize) {
   debug_assert!(
-    matches!(width, 1 | 2 | 4 | 8) && val <= (1_u64 << (width * 8 - 2)) - 1,
+    matches!(width, 1 | 2 | 4 | 8) && val < (1_u64 << (width * 8 - 2)),
     "varint value does not fit its width"
   );
   match width {

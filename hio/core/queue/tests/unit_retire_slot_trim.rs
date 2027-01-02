@@ -64,18 +64,20 @@ fn concurrent_replace_and_trim_retired_never_underflow_or_corrupt() {
   let trimmed = AtomicUsize::new(0);
 
   thread::scope(|scope| {
+    let slot_ref = &slot;
+    let active_ref = &active_replacers;
     for tid in 0..replacer_cnt {
-      scope.spawn(|| {
+      scope.spawn(move || {
         for idx in 0..rounds {
-          let ptr = slot.replace(Box::new(tid * rounds + idx + 1));
+          let ptr = slot_ref.replace(Box::new(tid * rounds + idx + 1));
           assert!(!ptr.is_null());
-          let obs = slot.retired_len();
+          let obs = slot_ref.retired_len();
           assert!(
             obs <= total_replaces,
             "retired_len underflowed or exceeded total replaces: {obs} > {total_replaces}"
           );
         }
-        active_replacers.fetch_sub(1, Ordering::AcqRel);
+        active_ref.fetch_sub(1, Ordering::AcqRel);
       });
     }
     for _ in 0..trimmer_cnt {

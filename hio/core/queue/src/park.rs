@@ -78,7 +78,7 @@ fn wait_fallback(atom: &AtomicU32, expected: u32, timeout: Option<Duration>) -> 
   FORCE_FALLBACK.store(true, Ordering::Release);
   match fallback_impl::wait_u32(atom, expected, timeout) {
     Ok(outcome) => outcome,
-    Err(_) => WaitOutcome::Woken,
+    Err(_err) => WaitOutcome::Woken,
   }
 }
 
@@ -106,7 +106,7 @@ fn wait_inner(atom: &AtomicU32, expected: u32, timeout: Option<Duration>) -> Wai
   {
     match miri_impl::wait_u32(atom, expected, timeout) {
       Ok(outcome) => outcome,
-      Err(_) => WaitOutcome::Woken,
+      Err(_err) => WaitOutcome::Woken,
     }
   }
   #[cfg(all(target_os = "macos", not(miri)))]
@@ -156,26 +156,27 @@ fn wait_inner(atom: &AtomicU32, expected: u32, timeout: Option<Duration>) -> Wai
 pub fn wake_one(atom: &AtomicU32) {
   #[cfg(miri)]
   {
-    let _ = miri_impl::wake_one(atom);
+    miri_impl::wake_bucket(atom);
   }
   #[cfg(all(target_os = "macos", not(miri)))]
   {
     if use_native()
       && let Some(api) = mac_impl::api()
+      && api.wake_one(SyncScope::ProcessLocal, atom).is_err()
     {
-      let _ = api.wake_one(SyncScope::ProcessLocal, atom);
+      FORCE_FALLBACK.store(true, Ordering::Release);
     }
     if !use_native() {
-      let _ = fallback_impl::wake_one(atom);
+      fallback_impl::wake_bucket(atom);
     }
   }
   #[cfg(all(target_os = "linux", not(miri)))]
   {
-    if use_native() {
-      let _ = linux_impl::wake_one(SyncScope::ProcessLocal, atom);
+    if use_native() && linux_impl::wake_one(SyncScope::ProcessLocal, atom).is_err() {
+      FORCE_FALLBACK.store(true, Ordering::Release);
     }
     if !use_native() {
-      let _ = fallback_impl::wake_one(atom);
+      fallback_impl::wake_bucket(atom);
     }
   }
   #[cfg(all(target_os = "windows", not(miri)))]
@@ -184,7 +185,7 @@ pub fn wake_one(atom: &AtomicU32) {
       win_impl::wake_local(atom, false);
     }
     if !use_native() {
-      let _ = fallback_impl::wake_one(atom);
+      fallback_impl::wake_bucket(atom);
     }
   }
   #[cfg(all(
@@ -194,7 +195,7 @@ pub fn wake_one(atom: &AtomicU32) {
     not(target_os = "windows"),
   ))]
   {
-    let _ = fallback_impl::wake_one(atom);
+    fallback_impl::wake_bucket(atom);
   }
 }
 
@@ -203,26 +204,27 @@ pub fn wake_one(atom: &AtomicU32) {
 pub fn wake_all(atom: &AtomicU32) {
   #[cfg(miri)]
   {
-    let _ = miri_impl::wake_all(atom);
+    miri_impl::wake_bucket(atom);
   }
   #[cfg(all(target_os = "macos", not(miri)))]
   {
     if use_native()
       && let Some(api) = mac_impl::api()
+      && api.wake_all(SyncScope::ProcessLocal, atom).is_err()
     {
-      let _ = api.wake_all(SyncScope::ProcessLocal, atom);
+      FORCE_FALLBACK.store(true, Ordering::Release);
     }
     if !use_native() {
-      let _ = fallback_impl::wake_all(atom);
+      fallback_impl::wake_bucket(atom);
     }
   }
   #[cfg(all(target_os = "linux", not(miri)))]
   {
-    if use_native() {
-      let _ = linux_impl::wake_all(SyncScope::ProcessLocal, atom);
+    if use_native() && linux_impl::wake_all(SyncScope::ProcessLocal, atom).is_err() {
+      FORCE_FALLBACK.store(true, Ordering::Release);
     }
     if !use_native() {
-      let _ = fallback_impl::wake_all(atom);
+      fallback_impl::wake_bucket(atom);
     }
   }
   #[cfg(all(target_os = "windows", not(miri)))]
@@ -231,7 +233,7 @@ pub fn wake_all(atom: &AtomicU32) {
       win_impl::wake_local(atom, true);
     }
     if !use_native() {
-      let _ = fallback_impl::wake_all(atom);
+      fallback_impl::wake_bucket(atom);
     }
   }
   #[cfg(all(
@@ -241,7 +243,7 @@ pub fn wake_all(atom: &AtomicU32) {
     not(target_os = "windows"),
   ))]
   {
-    let _ = fallback_impl::wake_all(atom);
+    fallback_impl::wake_bucket(atom);
   }
 }
 

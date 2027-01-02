@@ -325,6 +325,10 @@ impl Drop for CancelTaskGuard {
   }
 }
 
+/// Concrete `hio_conn::CoreServer` specialization driven by [`CoreServer`].
+type InnerCoreServer<H, K> =
+  HioCoreServer<PlatDriver, ProtocolServerBridge<H>, CoreHookBridge<H, K>>;
+
 /// Generic per-core server driver over one [`anydb_spi_net::ProtocolServerSpi`] implementation.
 pub struct CoreServer<H, K>
 where
@@ -335,7 +339,7 @@ where
   K: CoreHook<H>,
 {
   /// Underlying `hio_conn` core server.
-  inner: HioCoreServer<PlatDriver, ProtocolServerBridge<H>, CoreHookBridge<H, K>>,
+  inner: InnerCoreServer<H, K>,
   /// Shared protocol handler also driven directly by the bounded cancel consumer.
   handler: Rc<H>,
   /// Shutdown latch shared with the bounded cancel consumer task.
