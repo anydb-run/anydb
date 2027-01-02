@@ -11,7 +11,7 @@ use std::{
   error::Error,
   fs,
   future::Future,
-  net::{IpAddr, Ipv4Addr, SocketAddr},
+  net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
   path::{Path, PathBuf},
   process,
   rc::Rc,
@@ -26,8 +26,9 @@ use anydb_compact::{
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_server::ObjRpcServer;
 use anydb_spi_obj::{
-  DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
-  ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit, UnsupportedPinned,
+  DeleteCond, DirectTransferProbe, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta,
+  ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
+  UnsupportedPinned,
 };
 use anydb_spi_type::{
   Epoch, NetClass as SpiNetClass, NodeEndpoint, NodeEndpointSet, PlaneMask as SpiPlaneMask,
@@ -570,7 +571,7 @@ async fn gv5_74_failover_delete_preserves_idem_key_across_timeout_retry()
       &self,
       key: &ObjKey,
       range: Option<RangeSpec>,
-    ) -> ObjResult<anydb_spi_obj::DirectTransferProbe<Self::PinnedFile>> {
+    ) -> ObjResult<DirectTransferProbe<Self::PinnedFile>> {
       self.inner.probe_direct_transfer(key, range).await
     }
   }
@@ -602,10 +603,10 @@ async fn gv5_74_failover_delete_preserves_idem_key_across_timeout_retry()
   // Two loopback UDP relays pointing at the single `srv` (`idem_table` shared across failovers):
   // relay 1 drops server replies once attempt 0 executes `delete`, forcing timeout + failover to
   // relay 2 while `srv` already committed `IDEM_DONE_OK(true)`.
-  let sock_r1 = std::net::UdpSocket::bind(v4_loopback())?;
+  let sock_r1 = UdpSocket::bind(v4_loopback())?;
   sock_r1.set_nonblocking(true)?;
   let addr_r1 = sock_r1.local_addr()?;
-  let sock_r2 = std::net::UdpSocket::bind(v4_loopback())?;
+  let sock_r2 = UdpSocket::bind(v4_loopback())?;
   sock_r2.set_nonblocking(true)?;
   let addr_r2 = sock_r2.local_addr()?;
   let stop_relay = Rc::new(Cell::new(false));

@@ -165,7 +165,7 @@ fn gv5_26_discover_quorum_rejects_same_version_metadata_and_inline_payload_confl
     };
     let slot_diff_meta = SlotState {
       committed: Some(StateEntry {
-        stream_class: StreamClass::Cold,
+        stream_class: StreamClass::ColdRepack,
         ..same_entry
       }),
       committed_data: Some(payload_a.to_vec()),

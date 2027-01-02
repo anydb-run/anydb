@@ -15,7 +15,7 @@ use anydb_kv_compact_sched::{
 use anydb_kv_compact_spi::CompactionsStore;
 use anydb_kv_format::FilterKeyDomain;
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_compact::{CompactScheduler, CompactionManifestFence, PublishedManifestProof, SstId};
+use anydb_spi_compact::{CompactScheduler, PublishedManifestProof, SstId};
 use anydb_spi_obj::{
   DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
   RangeSpec,

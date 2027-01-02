@@ -297,7 +297,7 @@ fn m01_10000_consecutive_cas_versions_double_claim_winner_and_stale_token_reject
 fn gv5_74_reclaim_and_claim_retries_cas_conflict_and_exhausts_cleanly() {
   block_on(Box::pin(async {
     let inner = MemObjStore::default();
-    let fail_cnt = Rc::new(Cell::new(2_usize));
+    let fail_cnt = Rc::new(Cell::new(0_usize));
 
     #[derive(Clone)]
     struct ConflictOnceStore {
@@ -353,6 +353,7 @@ fn gv5_74_reclaim_and_claim_retries_cas_conflict_and_exhausts_cleanly() {
       .unwrap();
 
     // Two transient VersionConflicts must transparently retry and succeed.
+    fail_cnt.set(2);
     let claimed = store
       .reclaim_and_claim_job("w-retry", 20, 1_000)
       .await
