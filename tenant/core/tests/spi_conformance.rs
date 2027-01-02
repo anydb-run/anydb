@@ -620,6 +620,7 @@ fn tenant_plane_passes_engine_auth_lease_destroy_and_event_conformance() {
       )
       .expect("partial hop limit continues");
     assert_eq!(staged, 1);
-    assert_eq!(sink.puts, 2);
+    // 1 outbox row + 1 trigger_error row + 1 idx_trigger_error_tenant_occurred index entry.
+    assert_eq!(sink.puts, 3);
   }));
 }

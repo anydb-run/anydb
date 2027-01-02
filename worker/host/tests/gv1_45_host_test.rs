@@ -19,6 +19,7 @@ use anydb_worker_host::{EgressPolicy, EmailHostAdapter, HioSocketHost, interleav
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
   tcp,
+  time::timeout,
 };
 
 #[test]
@@ -378,5 +379,9 @@ async fn gv5_61_socket_read_caps_chunk_and_shares_write_deadline() {
     .await
     .expect_err("zero deadline must time out");
   assert_eq!(err, WorkerErr::Timeout);
-  let _ = srv.await;
+  drop(stream);
+  timeout(Duration::from_secs(2), srv)
+    .await
+    .expect("server task should exit after stream drop")
+    .expect("server task join");
 }

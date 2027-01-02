@@ -1,6 +1,6 @@
 //! Regression tests for native `byteacat`, runtime `Numeric` real power, and `crc32` (`GV5_45`, `GV5_69`).
 
-use core::str::FromStr;
+use core::{f64::consts::SQRT_2, str::FromStr};
 
 use anydb_base::{Datum, OwnedDatum, SqlDecimal};
 use anydb_expr::{BinaryOp, Error, EvalCtx, ExprId, ExprIr, ExprNode, FuncId, eval_row};
@@ -119,7 +119,7 @@ fn numeric_power_supports_exact_integers_real_exponents_and_errors() -> Result<(
   match sqrt2 {
     OwnedDatum::Numeric(val) => {
       let f = val.to_f64_lossy().expect("finite sqrt(2)");
-      assert!((f - core::f64::consts::SQRT_2).abs() < 1e-12);
+      assert!((f - SQRT_2).abs() < 1e-12);
     }
     other => panic!("expected Numeric sqrt(2), got {other:?}"),
   }

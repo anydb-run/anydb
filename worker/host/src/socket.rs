@@ -23,6 +23,7 @@ type TcpStream = HioTcpStream<PlatDriver>;
 
 /// Caps per-call zero-filled read buffer allocation to bound adversarial `max_len` requests.
 const MAX_READ_CHUNK: usize = 64 * 1024;
+const CLOSED_AFTER_WRITE_TIMEOUT: &str = "socket closed after write timeout";
 
 enum InnerStream {
   Plain(TcpStream),
@@ -32,7 +33,7 @@ enum InnerStream {
 /// Duplex TCP or TLS socket stream supporting half-close, STARTTLS upgrade,
 /// and reusable internal I/O buffers.
 pub struct HioSocketStream {
-  inner: InnerStream,
+  inner: Option<InnerStream>,
   tls: Option<TlsConnector>,
   read_buf: Vec<u8>,
   write_buf: Vec<u8>,
@@ -42,23 +43,23 @@ async fn write_and_flush_stream<S: AsyncWriteRent>(
   stream: &mut S,
   owned: Vec<u8>,
   deadline: EgressDeadline,
-) -> (WorkerResult<()>, Vec<u8>) {
+) -> (WorkerResult<()>, Vec<u8>, bool) {
   let Ok(write_remain) = deadline.remaining() else {
-    return (Err(WorkerErr::Timeout), owned);
+    return (Err(WorkerErr::Timeout), owned, false);
   };
   let Ok((res, returned)) = timeout(write_remain, stream.write_all(owned)).await else {
-    return (Err(WorkerErr::Timeout), Vec::new());
+    return (Err(WorkerErr::Timeout), Vec::new(), true);
   };
   if let Err(err) = res {
-    return (Err(WorkerErr::Io(err.to_string().into())), returned);
+    return (Err(WorkerErr::Io(err.to_string().into())), returned, false);
   }
   let Ok(flush_remain) = deadline.remaining() else {
-    return (Err(WorkerErr::Timeout), returned);
+    return (Err(WorkerErr::Timeout), returned, true);
   };
   match timeout(flush_remain, stream.flush()).await {
-    Ok(Ok(())) => (Ok(()), returned),
-    Ok(Err(err)) => (Err(WorkerErr::Io(err.to_string().into())), returned),
-    Err(_) => (Err(WorkerErr::Timeout), returned),
+    Ok(Ok(())) => (Ok(()), returned, false),
+    Ok(Err(err)) => (Err(WorkerErr::Io(err.to_string().into())), returned, false),
+    Err(_) => (Err(WorkerErr::Timeout), returned, true),
   }
 }
 
@@ -67,9 +68,13 @@ impl SocketStream for HioSocketStream {
     if max_len == 0 {
       return Ok(Vec::new());
     }
+    let inner = self
+      .inner
+      .as_mut()
+      .ok_or_else(|| WorkerErr::InvalidState(Box::from(CLOSED_AFTER_WRITE_TIMEOUT)))?;
     let mut buf = mem::take(&mut self.read_buf);
     buf.resize(max_len.min(MAX_READ_CHUNK), 0);
-    let (res, returned) = match &mut self.inner {
+    let (res, returned) = match inner {
       InnerStream::Plain(s) => timeout(dur, s.read(buf))
         .await
         .map_err(|_| WorkerErr::Timeout)?,
@@ -91,19 +96,32 @@ impl SocketStream for HioSocketStream {
 
   async fn write_all(&mut self, buf: &[u8], dur: Duration) -> WorkerResult<()> {
     let deadline = EgressDeadline::new(dur);
+    let inner = self
+      .inner
+      .as_mut()
+      .ok_or_else(|| WorkerErr::InvalidState(Box::from(CLOSED_AFTER_WRITE_TIMEOUT)))?;
     let mut owned = mem::take(&mut self.write_buf);
     owned.clear();
     owned.extend_from_slice(buf);
-    let (res, returned) = match &mut self.inner {
+    let (res, returned, broken) = match inner {
       InnerStream::Plain(s) => write_and_flush_stream(s, owned, deadline).await,
       InnerStream::Tls(s) => write_and_flush_stream(s.as_mut(), owned, deadline).await,
     };
     self.write_buf = returned;
+    if broken {
+      // Drop the underlying stream after an in-flight write/flush timeout so
+      // partial writes cannot corrupt subsequent frames.
+      self.inner = None;
+    }
     res
   }
 
   async fn shutdown_write(&mut self) -> WorkerResult<()> {
-    match &mut self.inner {
+    let inner = self
+      .inner
+      .as_mut()
+      .ok_or_else(|| WorkerErr::InvalidState(Box::from(CLOSED_AFTER_WRITE_TIMEOUT)))?;
+    match inner {
       InnerStream::Plain(s) => s
         .shutdown()
         .await
@@ -120,7 +138,10 @@ impl SocketStream for HioSocketStream {
       .tls
       .clone()
       .ok_or_else(|| WorkerErr::InvalidState(Box::from("TLS connector not configured")))?;
-    let tcp = match self.inner {
+    let inner = self
+      .inner
+      .ok_or_else(|| WorkerErr::InvalidState(Box::from(CLOSED_AFTER_WRITE_TIMEOUT)))?;
+    let tcp = match inner {
       InnerStream::Plain(s) => s,
       InnerStream::Tls(_) => {
         return Err(WorkerErr::InvalidState(Box::from(
@@ -133,7 +154,7 @@ impl SocketStream for HioSocketStream {
       .map_err(|_| WorkerErr::Timeout)?
       .map_err(|e| WorkerErr::Io(e.to_string().into()))?;
     Ok(Self {
-      inner: InnerStream::Tls(Box::new(tls_stream)),
+      inner: Some(InnerStream::Tls(Box::new(tls_stream))),
       tls: self.tls,
       read_buf: self.read_buf,
       write_buf: self.write_buf,
@@ -200,7 +221,7 @@ impl HioSocketHost {
       .map_err(|err| WorkerErr::Io(err.to_string().into()))?
     };
     Ok(HioSocketStream {
-      inner: InnerStream::Plain(tcp),
+      inner: Some(InnerStream::Plain(tcp)),
       tls: self.tls.clone(),
       read_buf: Vec::new(),
       write_buf: Vec::new(),
