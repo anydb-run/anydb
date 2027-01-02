@@ -223,7 +223,13 @@ fn gv6_48_zero_rtt_head_and_single_rtt_concurrent_bitrot_read() -> TestResult {
     vol.max_concurrent_reads.set(0);
     vol.gate_until.set(3);
     let slice = store
-      .range_read(&bitrot_key, RangeSpec::new(100, 4096))
+      .range_read(
+        &bitrot_key,
+        RangeSpec {
+          off: 100,
+          len: 4096,
+        },
+      )
       .await?;
     assert_eq!(slice.as_slice(), &bitrot_payload[100..4196]);
     assert!(
@@ -270,8 +276,8 @@ fn gv6_50_dead_victim_skip_and_multi_item_reclaim() -> TestResult {
         wait_for_pins: false,
       })
       .await?;
-    assert_eq!(stats_dead.relocated_items, 0);
-    assert!(stats_dead.reclaimed_segs >= 1);
+    assert_eq!(stats_dead.items_relocated, 0);
+    assert!(stats_dead.segments_reclaimed >= 1);
 
     // Put 12 small keys (> 8 threshold for LSM merge-scan), rotate, delete 2, reclaim victim.
     let live_keys: Vec<ObjKey> = (0..12)
@@ -294,8 +300,8 @@ fn gv6_50_dead_victim_skip_and_multi_item_reclaim() -> TestResult {
         wait_for_pins: false,
       })
       .await?;
-    assert_eq!(stats_live.relocated_items, 10);
-    assert!(stats_live.reclaimed_segs >= 1);
+    assert_eq!(stats_live.items_relocated, 10);
+    assert!(stats_live.segments_reclaimed >= 1);
     for (idx, key) in live_keys.iter().enumerate() {
       if idx < 2 {
         assert!(matches!(store.head(key).await, Err(ObjErr::NotFound)));

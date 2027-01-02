@@ -296,7 +296,7 @@ impl FsExtDriver for FaultFsDriver {
 }
 
 async fn read_region_epoch_from_disk(driver: &FaultFsDriver, path: &str) -> u64 {
-  let mut out = vec![0_u8; REGION_HDR_LEN];
+  let mut out = [0_u8; REGION_HDR_LEN];
   let f = driver
     .file_open(
       PathView::new(path.as_bytes()),
@@ -313,7 +313,7 @@ async fn read_region_epoch_from_disk(driver: &FaultFsDriver, path: &str) -> u64 
   out.copy_from_slice(&buf[..n]);
   driver.file_close(f).await.expect("close");
   assert_eq!(&out[0..4], &REGION_MAGIC);
-  u64::from_le_bytes(out[16..24].try_into().expect("epoch bytes"))
+  u64::from_le_bytes(out[12..20].try_into().expect("epoch bytes"))
 }
 
 #[test]
@@ -368,7 +368,6 @@ fn gv6_20_flush_cancel_does_not_requeue_failed_entries() {
         }
       })
       .await;
-      drop(drain_fut);
     }
 
     IoGate::set_permits(&driver.write_gate, None);
@@ -376,9 +375,10 @@ fn gv6_20_flush_cancel_does_not_requeue_failed_entries() {
     assert_eq!(stats.write_failed, 1);
     assert_eq!(stats.write_queued, 2);
 
-    // Must converge immediately without re-trying k_bad or livelocking.
+    // Must converge immediately without re-trying k_bad or livelocking; k_ok was rolled back
+    // from stage_buf on flush cancel and is requeued once here.
     let second = cache.try_drain_writes().await.expect("subsequent drain");
-    assert_eq!(second, 0);
+    assert_eq!(second, 1);
     let after = cache.stats();
     assert_eq!(after.write_failed, 1);
     assert_eq!(after.write_queued, 2);
@@ -422,20 +422,18 @@ fn gv6_20_closed_sink_cancel_keeps_fifo_empty() {
       CacheHint::Normal,
     );
     IoGate::set_permits(&driver.write_gate, Some(0));
-    let mut close_fut = pin!(cache.close());
-    poll_fn(|cx| {
-      if driver.write_gate.borrow().entered >= 1 {
-        return Poll::Ready(());
-      }
-      assert!(close_fut.as_mut().poll(cx).is_pending());
-      if driver.write_gate.borrow().entered >= 1 {
-        Poll::Ready(())
-      } else {
-        Poll::Pending
-      }
-    })
-    .await;
-    drop(close_fut);
+    {
+      let mut close_fut = pin!(cache.close());
+      let mut wait_fut = pin!(IoGate::wait_entered(&driver.write_gate, 1));
+      poll_fn(|cx| {
+        if wait_fut.as_mut().poll(cx).is_ready() {
+          return Poll::Ready(());
+        }
+        assert!(close_fut.as_mut().poll(cx).is_pending());
+        wait_fut.as_mut().poll(cx)
+      })
+      .await;
+    }
 
     IoGate::set_permits(&driver.write_gate, None);
     let stats = cache.stats();
@@ -611,7 +609,6 @@ fn gv6_22_size_replace_cancel_cleans_tmp_and_recovers() {
         }
       })
       .await;
-      drop(put_fut);
     }
     {
       let wakers = {
@@ -690,8 +687,11 @@ fn gv6_51_reinsert_coalesces_adjacent_hot_reads() {
     cache.flush().await.expect("flush2");
 
     driver.read_cnt.set(0);
-    // Trigger reclaim of Region 0.
-    cache.put(b"trigger", &filler).await.expect("trigger");
+    // Trigger reclaim of Region 0 while leaving ample reserve room for hot reinserts.
+    cache
+      .put(b"trigger", &[0x88_u8; 256])
+      .await
+      .expect("trigger");
     let reclaim_reads = driver.read_cnt.get();
 
     assert!(cache.reinserted_entry_cnt() >= 8);
