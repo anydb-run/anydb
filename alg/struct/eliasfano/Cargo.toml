@@ -24,7 +24,7 @@ name = "main"
 harness = false
 
 [dependencies]
-anydb_alg_base = { version = "0.1.0", path = "../../base", default-features = false }
+anydb_alg_base.workspace = true
 fearless_simd = { version = "1.4.0", default-features = false }
 
 [package.metadata.docs.rs]

@@ -11,38 +11,25 @@ extern crate std;
 #[cfg(feature = "alloc")]
 use alloc::{string::String, vec::Vec};
 use core::{error, fmt, str};
-#[cfg(feature = "std")]
-use std::io;
 
 mod ord;
+#[cfg(any(feature = "alloc", feature = "std"))]
+mod ws;
 
+pub use ord::{
+  B64_ORD, decode_ord_slice, decode_ord_u64, encode_ord_slice, encode_ord_u64, pull_ord_u64,
+  push_ord_u64,
+};
 #[cfg(feature = "alloc")]
 pub use ord::{decode_ord, decode_ord_into, encode_ord, write_ord};
-pub use ord::{
-  decode_ord_slice, decode_ord_u64, encode_ord_slice, encode_ord_u64, pull_ord_u64, push_ord_u64,
-};
+#[cfg(feature = "std")]
+pub use ws::write_to;
+#[cfg(feature = "alloc")]
+pub use ws::{decode_ascii_ws, decode_ascii_ws_into, decode_fws, decode_fws_into};
 
 const INVALID: u8 = 0xff;
 const STD_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const URL_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-/// Order-preserving ASCII-sorted URL-safe 64-symbol alphabet.
-///
-/// Character order matches byte lexicographic order (`'-' < '0'..='9' <
-/// 'A'..='Z' < '_' < 'a'..='z'`) while every symbol stays valid inside an
-/// object key.
-pub const B64_ORD: &[u8; 64] = b"-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz";
-
-const _: () = {
-  let mut idx = 0_usize;
-  while idx < B64_ORD.len() {
-    let ch = B64_ORD[idx];
-    assert!(ch != b'/' && ch != b'\\' && ch != b'.' && ch != 0);
-    if idx > 0 {
-      assert!(B64_ORD[idx - 1] < ch);
-    }
-    idx += 1;
-  }
-};
 
 pub(crate) const fn build_decode_table(alphabet: &[u8; 64]) -> [u8; 256] {
   let mut table = [INVALID; 256];
@@ -554,7 +541,7 @@ pub fn decode_url_array<const N: usize>(raw: &[u8]) -> Result<[u8; N], Error> {
 }
 
 #[inline]
-const fn is_fws(byte: u8) -> bool {
+pub(crate) const fn is_fws(byte: u8) -> bool {
   matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
 }
 
@@ -729,51 +716,4 @@ pub fn decode_skip(raw: &[u8], skip: impl FnMut(u8) -> bool) -> Result<Vec<u8>, 
   let mut out = Vec::new();
   decode_skip_into(raw, &mut out, skip)?;
   Ok(out)
-}
-
-/// Decodes standard padded Base64 into `out`, ignoring RFC 5322 FWS (` `, `\t`, `\r`, `\n`).
-#[cfg(feature = "alloc")]
-pub fn decode_fws_into(raw: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
-  if !raw.iter().any(|&b| is_fws(b)) {
-    return decode_into(raw, out);
-  }
-  decode_skip_into(raw, out, is_fws)
-}
-
-/// Decodes standard padded Base64 while ignoring RFC 5322 FWS (` `, `\t`, `\r`, `\n`).
-#[cfg(feature = "alloc")]
-pub fn decode_fws(raw: &[u8]) -> Result<Vec<u8>, Error> {
-  let mut out = Vec::new();
-  decode_fws_into(raw, &mut out)?;
-  Ok(out)
-}
-
-/// Decodes standard padded Base64 into `out`, ignoring all ASCII whitespace.
-#[cfg(feature = "alloc")]
-pub fn decode_ascii_ws_into(raw: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
-  if !raw.iter().any(u8::is_ascii_whitespace) {
-    return decode_into(raw, out);
-  }
-  decode_skip_into(raw, out, |byte| byte.is_ascii_whitespace())
-}
-
-/// Decodes standard padded Base64 while ignoring all ASCII whitespace.
-#[cfg(feature = "alloc")]
-pub fn decode_ascii_ws(raw: &[u8]) -> Result<Vec<u8>, Error> {
-  let mut out = Vec::new();
-  decode_ascii_ws_into(raw, &mut out)?;
-  Ok(out)
-}
-
-/// Streams standard padded RFC 4648 Base64 bytes to `out` without heap allocation.
-#[cfg(feature = "std")]
-pub fn write_to<W: io::Write + ?Sized>(raw: &[u8], out: &mut W) -> io::Result<()> {
-  let mut buf = [0_u8; 256];
-  for chunk in raw.chunks(192) {
-    let written = encode_slice(chunk, &mut buf).unwrap_or(0);
-    if let Some(slice) = buf.get(..written) {
-      out.write_all(slice)?;
-    }
-  }
-  Ok(())
 }

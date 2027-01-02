@@ -70,6 +70,7 @@ impl Manifest {
     let mut seen_all: HashSet<String> = HashSet::with_capacity(self.sst_li.len());
     let mut sst_obj_li = Vec::with_capacity(self.sst_li.len());
     for meta in &self.sst_li {
+      // reason: rebuild sst_id lookup table where duplicate entries supersede earlier slots
       let _ = sst_by_id.insert(meta.sst_id, meta);
       let key = meta.sst_obj_key(self.shard_id);
       if seen_all.insert(key.clone()) {

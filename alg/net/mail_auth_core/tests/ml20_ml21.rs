@@ -657,9 +657,21 @@ Hello world payload.\r\n";
 
     // Exactly 10 MX hosts must proceed cleanly to A/AAAA lookup and Pass on match.
     let mut spf_10 = SpfEval::new(ip, "example.com");
-    let _ = spf_10.step();
+    assert_eq!(
+      spf_10.step(),
+      SpfStep::NeedDns {
+        qtype: SpfQueryKind::Txt,
+        name: "example.com".to_owned(),
+      }
+    );
     spf_10.feed_dns(SpfDnsAnswer::Txt(vec!["v=spf1 mx -all".to_owned()]));
-    let _ = spf_10.step();
+    assert_eq!(
+      spf_10.step(),
+      SpfStep::NeedDns {
+        qtype: SpfQueryKind::Mx,
+        name: "example.com".to_owned(),
+      }
+    );
     let mx_10: Vec<String> = (1..=10).map(|i| format!("mx{i}.example.com")).collect();
     spf_10.feed_dns(SpfDnsAnswer::MxList(mx_10));
     for i in 1..=9 {
@@ -688,7 +700,7 @@ Hello world payload.\r\n";
       "v=spf1 a:%{i0}._spf.example.com -all",
     ] {
       let mut spf_zero = SpfEval::new(ip, "example.com");
-      let _ = spf_zero.step();
+      assert!(matches!(spf_zero.step(), SpfStep::NeedDns { .. }));
       spf_zero.feed_dns(SpfDnsAnswer::Txt(vec![bad_macro.to_owned()]));
       assert_eq!(spf_zero.step(), SpfStep::Done(SpfOutcome::PermError));
     }
@@ -696,7 +708,7 @@ Hello world payload.\r\n";
     // Macro expansion exceeding RFC 1035 255-byte domain limit must return PermError.
     let long_helo = format!("{}.{}.example.com", "a".repeat(60), "b".repeat(60));
     let mut spf_long = SpfEval::new(ip, "example.com").with_helo(long_helo);
-    let _ = spf_long.step();
+    assert!(matches!(spf_long.step(), SpfStep::NeedDns { .. }));
     spf_long.feed_dns(SpfDnsAnswer::Txt(vec![
       "v=spf1 exists:%{h}.%{h}._spf.example.com -all".to_owned(),
     ]));

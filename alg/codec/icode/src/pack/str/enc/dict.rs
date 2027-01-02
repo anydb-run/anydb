@@ -93,6 +93,7 @@ impl StrEnc {
     self.dict.used_li.push(p as u16);
     if (id + 1) * 8 >= self.dict.cap() && self.dict.cap() < SLOT48_MAX {
       let next_cap = (self.dict.cap() * 2).min(SLOT48_MAX);
+      // reason: best-effort table pre-expansion after entry is already stored in slot8
       let _ = self.dict.rehash48_cap(next_cap);
     }
     true
@@ -111,6 +112,7 @@ impl StrEnc {
     self.dict.used_li.push(p as u16);
     if (id + 1) * 3 >= self.dict.cap() && self.dict.cap() < SLOT_LONG_MAX {
       let next_cap = (self.dict.cap() * 2).min(SLOT_LONG_MAX);
+      // reason: best-effort table pre-expansion after entry is already stored in slot_long
       let _ = self.dict.rehash_long(next_cap);
     }
     true

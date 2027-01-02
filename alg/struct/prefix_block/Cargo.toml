@@ -24,7 +24,7 @@ name = "main"
 harness = false
 
 [dependencies]
-anydb_alg_base = { path = "../../base", version = "0.1.0", default-features = false, features = ["alloc"] }
+anydb_alg_base = { workspace = true, features = ["alloc"] }
 eliasfano = { version = "0.1.1", path = "../eliasfano", default-features = false }
 
 [package.metadata.docs.rs]

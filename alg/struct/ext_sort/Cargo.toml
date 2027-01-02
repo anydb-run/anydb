@@ -13,6 +13,6 @@ include = ["/src/", "/tests/"]
 workspace = true
 
 [dependencies]
-anydb_alg_base = { version = "0.1.0", path = "../../base" }
+anydb_alg_base = { workspace = true, features = ["std"] }
 loser_tree = { version = "0.1.0", path = "../loser_tree" }
 thiserror = "2.0.23"

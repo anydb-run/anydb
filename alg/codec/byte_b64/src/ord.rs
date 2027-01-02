@@ -3,9 +3,28 @@
 #[cfg(feature = "alloc")]
 use alloc::{string::String, vec::Vec};
 
-use crate::{B64_ORD, Error, build_decode_table, decode_unpadded_slice, encode_slice_with};
+use crate::{Error, build_decode_table, decode_unpadded_slice, encode_slice_with};
 #[cfg(feature = "alloc")]
 use crate::{append_str_with, decoded_len_upper, encode_len_checked, write_vec_with};
+
+/// Order-preserving ASCII-sorted URL-safe 64-symbol alphabet.
+///
+/// Character order matches byte lexicographic order (`'-' < '0'..='9' <
+/// 'A'..='Z' < '_' < 'a'..='z'`) while every symbol stays valid inside an
+/// object key.
+pub const B64_ORD: &[u8; 64] = b"-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz";
+
+const _: () = {
+  let mut idx = 0_usize;
+  while idx < B64_ORD.len() {
+    let ch = B64_ORD[idx];
+    assert!(ch != b'/' && ch != b'\\' && ch != b'.' && ch != 0);
+    if idx > 0 {
+      assert!(B64_ORD[idx - 1] < ch);
+    }
+    idx += 1;
+  }
+};
 
 const ORD_DEC: [u8; 256] = build_decode_table(B64_ORD);
 
