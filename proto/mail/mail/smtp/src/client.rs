@@ -12,8 +12,8 @@ use hio_cert::SharedCfg;
 use hio_conn::{DialContext, DialOutcome, SourceIpPickerSpi, connect_tcp_with_picker};
 use hio_ctrl::{SPLITMIX_GAMMA, splitmix64};
 use hio_dns::{
-  DnsClient, DnsError, QueryMode,
-  dns_wire::{Message, QType, RCode, RData},
+  DnsClient, QueryMode,
+  dns_wire::{QType, RCode, RData},
 };
 use hio_exec::timeout;
 use hio_net::NetCore;

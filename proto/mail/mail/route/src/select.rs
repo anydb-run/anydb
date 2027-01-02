@@ -5,7 +5,7 @@ use core::{cell::RefCell, cmp::Reverse};
 
 use anydb_mail_core::{
   HEALTH_ONLINE, HostHealthRecord, HostIpRecord, IpPoolMemberRecord, MailDomainRecord, MailPlane,
-  V6_ACTIVE, V6_RETIRED, V6LeaseRecord,
+  V6_ACTIVE, V6_RETIRED,
 };
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::TenantId;
