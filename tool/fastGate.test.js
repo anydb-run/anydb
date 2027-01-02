@@ -387,7 +387,7 @@ fn turbofish_assert_helper() {
     ).toBe(true)
   })
 
-  // Known tracked legacy exception passes --all with cfg_test_path_forwarder warning.
+  // Legacy #[path] forwarder path is now uniformly hard-blocked in --all as well.
   await withGitWorkspace(async ({ anydb, ratchetPath }) => {
     writeText(
       join(anydb, 'conf/modules.js'),
@@ -415,16 +415,19 @@ fn turbofish_assert_helper() {
       `pub fn ok() {}\n#[cfg(all(test, unix))]\n#[path = "../../../tests/unit/std_net.rs"]\nmod test;\n`
     )
     gitSync(anydb, 'add', '-A')
-    gitSync(anydb, 'commit', '-q', '-m', 'keep tracked legacy forwarder')
+    gitSync(anydb, 'commit', '-q', '-m', 'reject legacy #[path] forwarder')
     const trackedAllRes = await runFastGate({
       anydb,
       ratchet: ratchetPath,
       all: true
     })
-    expect(trackedAllRes.violations).toEqual([])
-    expect(trackedAllRes.ok).toBe(true)
+    expect(trackedAllRes.ok).toBe(false)
     expect(
-      trackedAllRes.warnings.some((w) => w.kind === 'cfg_test_path_forwarder')
+      trackedAllRes.violations.some(
+        (v) =>
+          v.kind === 'cfg_test_in_src' &&
+          v.file === 'hio/bench/suite/src/case/net/std_net.rs'
+      )
     ).toBe(true)
   })
 })

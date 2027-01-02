@@ -11,10 +11,9 @@ use anydb_spi_rel::{
   RowBatchPushErr, RowBuf, RowBytes, RowKeyAad, RowRange, SchemaFence, ShardKey, TableKind,
   TableMeta, decode_spi_row, decode_spi_row_with_aad, extract_key_li, fts_key, has_null_owned,
   non_unique_index_key, prefix_upper, project_spi_row, project_spi_row_with_aad, row_key,
-  row_prefix, static_row_aad_key, tokenize_text, try_encode_spi_key_col,
-  try_encode_spi_owned_key_col, unique_index_key,
+  row_prefix, static_row_aad_key, tokenize_text, try_encode_spi_owned_key_col, unique_index_key,
 };
-use anydb_spi_type::{ColId, Datum, IndexId, KeyBuf, KeyspaceId, OwnedDatum, TableId, Tso};
+use anydb_spi_type::{ColId, KeyBuf, KeyspaceId, OwnedDatum, TableId, Tso};
 
 use crate::state::RelState;
 
@@ -34,37 +33,6 @@ impl MemRelTable {
 impl RelTable for MemRelTable {
   fn meta(&self) -> &TableMeta {
     &self.meta
-  }
-
-  fn row_key(&self, shard: &ShardKey, handle: &Handle) -> RelResult<KeyBuf> {
-    row_key(
-      self.meta.is_colocated(),
-      shard.as_slice(),
-      self.meta.table_id,
-      handle.as_slice(),
-    )
-  }
-
-  fn index_key(&self, shard: &ShardKey, index: IndexId, col_li: &[Datum<'_>]) -> RelResult<KeyBuf> {
-    let mut encoded = Vec::new();
-    try_encode_spi_key_col(col_li, &mut encoded)?;
-    unique_index_key(
-      self.meta.is_colocated(),
-      shard.as_slice(),
-      self.meta.table_id,
-      index,
-      &encoded,
-    )
-  }
-
-  fn row_range(&self, shard: &ShardKey) -> RelResult<KeyRange> {
-    let prefix = row_prefix(
-      self.meta.is_colocated(),
-      shard.as_slice(),
-      self.meta.table_id,
-    )?;
-    let end = prefix_upper(&prefix)?;
-    Ok(KeyRange::forward(prefix, end, usize::MAX))
   }
 }
 

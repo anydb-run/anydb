@@ -5,8 +5,8 @@ use std::{cell::RefCell, future::Future, rc::Rc, time::Duration};
 use anydb_spi_obj::{
   DeleteCond, DirectTransferProbe, ListCursor, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta,
   ObjReadSession, ObjResult, ObjStorageStats, ObjStore, ObjStreamStore, PackSealResult,
-  PackWriteItem, PackedNeedleRef, PutCond, RangeSpec, ReadPage, ReadPageReq, StreamGetReq,
-  StreamPutInit,
+  PackWriteItem, PackedNeedleRef, PinnedClone, PinnedSource, PutCond, RangeSpec, ReadPage,
+  ReadPageReq, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
 use hio_rpc::{DEFAULT_IDEM_CAP, DEFAULT_IDEM_TTL, IdemTable};
@@ -254,10 +254,31 @@ impl<S: ObjStore, P: ObjStore> ObjStore for SlotStore<S, P> {
   }
 }
 
-impl<S: ObjStreamStore, P: ObjStreamStore<PinnedFile = S::PinnedFile>> ObjStreamStore
-  for SlotStore<S, P>
+#[derive(Clone, Debug)]
+pub(crate) enum SlotPinnedFile<A, B> {
+  Drive(A),
+  Pool(B),
+}
+
+impl<A: PinnedSource, B: PinnedSource<Duplicate = A::Duplicate>> PinnedSource
+  for SlotPinnedFile<A, B>
 {
-  type PinnedFile = S::PinnedFile;
+  type Duplicate = A::Duplicate;
+
+  #[inline]
+  fn clone_pinned(&self) -> PinnedClone<Self::Duplicate> {
+    match self {
+      Self::Drive(file) => file.clone_pinned(),
+      Self::Pool(file) => file.clone_pinned(),
+    }
+  }
+}
+
+impl<S: ObjStreamStore, P: ObjStreamStore> ObjStreamStore for SlotStore<S, P>
+where
+  P::PinnedFile: PinnedSource<Duplicate = <S::PinnedFile as PinnedSource>::Duplicate>,
+{
+  type PinnedFile = SlotPinnedFile<S::PinnedFile, P::PinnedFile>;
 
   async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
   where
@@ -287,8 +308,14 @@ impl<S: ObjStreamStore, P: ObjStreamStore<PinnedFile = S::PinnedFile>> ObjStream
     range: Option<RangeSpec>,
   ) -> ObjResult<DirectTransferProbe<Self::PinnedFile>> {
     match self {
-      Self::Drive(s) => s.probe_direct_transfer(key, range).await,
-      Self::Pool(p) => p.probe_direct_transfer(key, range).await,
+      Self::Drive(s) => s
+        .probe_direct_transfer(key, range)
+        .await
+        .map(|probe| probe.map_pinned(SlotPinnedFile::Drive)),
+      Self::Pool(p) => p
+        .probe_direct_transfer(key, range)
+        .await
+        .map(|probe| probe.map_pinned(SlotPinnedFile::Pool)),
     }
   }
 }

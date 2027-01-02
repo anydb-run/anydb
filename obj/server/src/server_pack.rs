@@ -1,7 +1,8 @@
 //! Server RPC dispatch and streamed batch handler for `blob_pack` operations.
 
 use anydb_spi_obj::{
-  MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjStore, ObjStreamStore, PackWriteItem, RangeSpec,
+  MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjStore, ObjStreamStore, PackWriteItem, PinnedSource,
+  RangeSpec,
 };
 use hio_rpc::{
   CallCtx, IdemBegin, IdemOutcome, MsgKind, RpcFrame, RpcStream, decode_msg, encode_msg,
@@ -191,13 +192,16 @@ async fn send_stream_ok<St: RpcStream + 'static>(
 pub(crate) async fn handle_put_packed_stream<
   St: RpcStream + 'static,
   S: ObjStore + ObjStreamStore + Clone + 'static,
-  P: ObjStore + ObjStreamStore<PinnedFile = S::PinnedFile> + Clone + 'static,
+  P: ObjStore + ObjStreamStore + Clone + 'static,
 >(
   handler: &ObjRpcHandler<S, P>,
   ctx: &CallCtx,
   first: &RpcFrame,
   stream_cell: &StreamCell<St>,
-) -> Result<(), PackStreamErr> {
+) -> Result<(), PackStreamErr>
+where
+  P::PinnedFile: PinnedSource<Duplicate = <S::PinnedFile as PinnedSource>::Duplicate>,
+{
   if first.kind != MsgKind::StreamItem {
     return Err(ObjErr::Protocol("put_packed_stream expects StreamItem init frame".into()).into());
   }

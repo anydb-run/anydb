@@ -11,10 +11,7 @@ use super::{
   admit_unregistered_local, check_deadline_live, fence_ts, finish_attempt, local_dispatch,
   validate_guard_for_mode,
 };
-use crate::server::{
-  kv_adapter,
-  kv_remote::{LATEST, RemoteKvStore, push_ordered_into_batch},
-};
+use crate::server::kv_remote::{LATEST, RemoteKvStore, push_ordered_into_batch};
 
 const SCAN_ITEM_OVERHEAD_BYTES: usize = 64;
 const SCAN_HEADER_OVERHEAD_BYTES: usize = 64;
@@ -142,7 +139,7 @@ async fn direct_scan_page_latest(
 }
 
 /// Same-core direct bypass for single-shard unpinned latest `scan`.
-pub(in kv_adapter) async fn direct_scan_latest(
+pub(in crate::server::kv_adapter) async fn direct_scan_latest(
   store: &RemoteKvStore,
   range: &KeyRange,
   deadline: Option<DeadlineMs>,
@@ -155,7 +152,7 @@ pub(in kv_adapter) async fn direct_scan_latest(
 }
 
 /// Same-core direct bypass for single-shard unpinned latest `scan_into`.
-pub(in kv_adapter) async fn direct_scan_into_latest(
+pub(in crate::server::kv_adapter) async fn direct_scan_into_latest(
   store: &RemoteKvStore,
   range: &KeyRange,
   out: &mut KvBatch,

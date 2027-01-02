@@ -23,7 +23,7 @@ use crate::{
   conn::RpcStream,
   ctx::{CallCtx, duration_ns},
   error::{ERR_CANCELED, ERR_DEADLINE_EXCEEDED, ERR_OVERLOADED, RpcErr, RpcResult},
-  frame::{MsgKind, RpcFrame, read_rpc_frame_head, write_rpc_err_parts},
+  frame::{MsgKind, RpcFrame, RpcFrameHead, read_rpc_frame_head, write_rpc_err_parts},
 };
 
 const DEFAULT_ERR_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -379,46 +379,35 @@ async fn dispatch_stream<S, H>(
     else {
       return;
     };
+    if head.kind == MsgKind::Cancel {
+      if head.payload_len == 8 {
+        let mut target_buf = [0_u8; 8];
+        if timeout(head_timeout, stream.recv_exact_into(&mut target_buf))
+          .await
+          .is_ok_and(|res| res.is_ok())
+        {
+          let target_id = u64::from_le_bytes(target_buf);
+          if let Some(source) = cancels.borrow().get(&target_id) {
+            source.abort();
+            state
+              .canceled_mid_flight
+              .set(state.canceled_mid_flight.get() + 1);
+          }
+        }
+      }
+      return;
+    }
     head
   };
   let arrival = ExecClock.now_ns();
-  if head.kind == MsgKind::Cancel {
-    if head.payload_len == 8 {
-      let mut target_buf = [0_u8; 8];
-      if timeout(head_timeout, stream.recv_exact_into(&mut target_buf))
-        .await
-        .is_ok_and(|res| res.is_ok())
-      {
-        let target_id = u64::from_le_bytes(target_buf);
-        if let Some(source) = cancels.borrow().get(&target_id) {
-          source.abort();
-          state
-            .canceled_mid_flight
-            .set(state.canceled_mid_flight.get() + 1);
-        }
-      }
-    }
-    return;
-  }
 
-  let deadline = head
-    .timeout_ms
-    .and_then(|ms| ms.checked_mul(1_000_000))
-    .and_then(|ns| arrival.checked_add(ns))
-    .map_or(DeadlineNs::EMPTY, DeadlineNs::at);
-  if head.timeout_ms == Some(0) || deadline.is_expired(ExecClock.now_ns()) {
-    state.rejected_expired.set(state.rejected_expired.get() + 1);
-    let _ = send_err_with_timeout(
-      &mut stream,
-      head.service_id,
-      head.method_id,
-      ERR_DEADLINE_EXCEEDED,
-      "deadline exceeded",
-      head_timeout,
-    )
-    .await;
-    return;
-  }
+  let deadline = match resolve_deadline(head.timeout_ms, arrival) {
+    Ok(dl) => dl,
+    Err(msg) => {
+      reject_expired(&state, &mut stream, &head, msg, head_timeout).await;
+      return;
+    }
+  };
 
   let cancel_source = AbortSource::new();
   let cancel_token = cancel_source.token();
@@ -438,12 +427,10 @@ async fn dispatch_stream<S, H>(
   {
     Either::Left(Ok(p)) => p,
     Either::Left(Err(RpcErr::Timeout)) => {
-      state.rejected_expired.set(state.rejected_expired.get() + 1);
-      let _ = send_err_with_timeout(
+      reject_expired(
+        &state,
         &mut stream,
-        head.service_id,
-        head.method_id,
-        ERR_DEADLINE_EXCEEDED,
+        &head,
         "deadline exceeded while queued",
         head_timeout,
       )
@@ -488,12 +475,10 @@ async fn dispatch_stream<S, H>(
   // Re-check deadline right after admission so expired queued calls produce zero side effects.
   if deadline.is_expired(ExecClock.now_ns()) {
     drop(permit);
-    state.rejected_expired.set(state.rejected_expired.get() + 1);
-    let _ = send_err_with_timeout(
+    reject_expired(
+      &state,
       &mut stream,
-      head.service_id,
-      head.method_id,
-      ERR_DEADLINE_EXCEEDED,
+      &head,
       "deadline exceeded before dispatch",
       head_timeout,
     )
@@ -520,12 +505,10 @@ async fn dispatch_stream<S, H>(
         let now = ExecClock.now_ns();
         let Some(rem) = deadline.remaining(now).filter(|rem| !rem.is_zero()) else {
           drop(permit);
-          state.rejected_expired.set(state.rejected_expired.get() + 1);
-          let _ = send_err_with_timeout(
+          reject_expired(
+            &state,
             &mut stream,
-            head.service_id,
-            head.method_id,
-            ERR_DEADLINE_EXCEEDED,
+            &head,
             "deadline exceeded before payload",
             head_timeout,
           )
@@ -551,12 +534,10 @@ async fn dispatch_stream<S, H>(
       Either::Left(GuardedOut::Expired(())) => {
         drop(permit);
         if deadline.is_expired(ExecClock.now_ns()) {
-          state.rejected_expired.set(state.rejected_expired.get() + 1);
-          let _ = send_err_with_timeout(
+          reject_expired(
+            &state,
             &mut stream,
-            head.service_id,
-            head.method_id,
-            ERR_DEADLINE_EXCEEDED,
+            &head,
             "deadline exceeded reading payload",
             head_timeout,
           )
@@ -688,6 +669,41 @@ async fn acquire_permit<'a>(
   drop(q_guard);
   let (sp, bp) = res?;
   Ok(PermitGuard::acquire(state, sp, bp, bytes))
+}
+
+fn resolve_deadline(timeout_ms: Option<u64>, arrival: u64) -> Result<DeadlineNs, &'static str> {
+  let Some(ms) = timeout_ms else {
+    return Ok(DeadlineNs::EMPTY);
+  };
+  if ms == 0 {
+    return Err("deadline exceeded");
+  }
+  let dl_ns = arrival.saturating_add(ms.saturating_mul(1_000_000));
+  let dl = DeadlineNs::at(dl_ns);
+  if dl.is_expired(ExecClock.now_ns()) {
+    return Err("deadline exceeded");
+  }
+  Ok(dl)
+}
+
+async fn reject_expired<S: RpcStream>(
+  state: &ServerState,
+  stream: &mut S,
+  head: &RpcFrameHead,
+  msg: &str,
+  head_timeout: Duration,
+) {
+  state.rejected_expired.set(state.rejected_expired.get() + 1);
+  // reason: best-effort error reply on an expired stream
+  let _ = send_err_with_timeout(
+    stream,
+    head.service_id,
+    head.method_id,
+    ERR_DEADLINE_EXCEEDED,
+    msg,
+    head_timeout,
+  )
+  .await;
 }
 
 async fn send_err_with_timeout<S: RpcStream>(

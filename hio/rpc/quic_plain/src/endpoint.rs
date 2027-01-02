@@ -297,10 +297,9 @@ impl<D: UdpDriver + 'static> EndpointInner<D> {
     let Some(pn_bytes) = buf.get(meta.pn_off..meta.pn_off + pn_len) else {
       return;
     };
-    let mut truncated = 0_u64;
-    for b in pn_bytes {
-      truncated = (truncated << 8) | u64::from(*b);
-    }
+    let truncated = pn_bytes
+      .iter()
+      .fold(0_u64, |acc, &b| (acc << 8) | u64::from(b));
     let largest = conn_rc.borrow().largest_recv[SPACE_DATA];
     let pn = decode_pn(largest, truncated, pn_len);
     let hlen = meta.pn_off + pn_len;
@@ -308,15 +307,16 @@ impl<D: UdpDriver + 'static> EndpointInner<D> {
       return;
     };
     let mut conn = conn_rc.borrow_mut();
-    conn.on_short_packet(ShortPkt {
+    if conn.on_short_packet(ShortPkt {
       now,
       first,
       pn,
       payload,
       from,
       endpoint_draining: self.draining.get(),
-    });
-    self.schedule_locked(dcid, &mut conn, now);
+    }) {
+      self.schedule_locked(dcid, &mut conn, now);
+    }
   }
 
   pub(crate) fn drive_timers_and_tx(

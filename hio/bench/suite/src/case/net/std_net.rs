@@ -453,7 +453,3 @@ pub fn reg(reg: &mut Registry) {
     "multi-core mesh row is implemented for hio only",
   );
 }
-
-#[cfg(all(test, unix))]
-#[path = "../../../tests/unit/std_net.rs"]
-mod test;

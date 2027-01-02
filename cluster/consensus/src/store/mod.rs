@@ -84,7 +84,7 @@ pub trait DurableLog {
 }
 
 /// Validates every embedded snapshot checksum or metadata header before writing to durable storage.
-pub(crate) fn verify_records_snapshots(records: &[PersistRecord]) -> DriverResult<()> {
+pub fn verify_records_snapshots(records: &[PersistRecord]) -> DriverResult<()> {
   for rec in records {
     match rec {
       PersistRecord::Snapshot(snap) if !snap.verify() => return Err(DriverErr::CorruptSnapshot),

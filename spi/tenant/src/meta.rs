@@ -101,6 +101,23 @@ pub fn is_valid_route_slug(slug: &str) -> bool {
     .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
+/// Parses `#<tenant_id>` flat routes without a global index lookup.
+#[must_use]
+pub fn parse_tenant_route(raw: &str) -> Option<TenantId> {
+  let digits = raw.strip_prefix('#')?;
+  if digits.is_empty() {
+    return None;
+  }
+  let mut val = 0_u64;
+  for byte in digits.bytes() {
+    if !byte.is_ascii_digit() {
+      return None;
+    }
+    val = val.checked_mul(10)?.checked_add(u64::from(byte - b'0'))?;
+  }
+  TenantId::new(val)
+}
+
 /// Tenant node metadata row.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TenantMeta {

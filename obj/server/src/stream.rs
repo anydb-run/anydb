@@ -9,8 +9,8 @@ use std::{
 };
 
 use anydb_spi_obj::{
-  ChecksumHasher, ObjErr, ObjKey, ObjResult, ObjStore, ObjStreamStore, RangeSpec, StreamGetReq,
-  StreamPutInit,
+  ChecksumHasher, ObjErr, ObjKey, ObjResult, ObjStore, ObjStreamStore, PinnedSource, RangeSpec,
+  StreamGetReq, StreamPutInit,
 };
 use hio_exec::Deadline;
 use hio_rpc::{
@@ -31,13 +31,16 @@ pub(crate) type StreamCell<St> = Rc<Cell<Option<St>>>;
 pub(crate) async fn handle_put_stream<
   St: RpcStream + 'static,
   S: ObjStore + ObjStreamStore + Clone + 'static,
-  P: ObjStore + ObjStreamStore<PinnedFile = S::PinnedFile> + Clone + 'static,
+  P: ObjStore + ObjStreamStore + Clone + 'static,
 >(
   handler: &ObjRpcHandler<S, P>,
   ctx: &CallCtx,
   first: &RpcFrame,
   stream_cell: &StreamCell<St>,
-) -> ObjResult<()> {
+) -> ObjResult<()>
+where
+  P::PinnedFile: PinnedSource<Duplicate = <S::PinnedFile as PinnedSource>::Duplicate>,
+{
   if first.kind != MsgKind::StreamItem {
     return Err(ObjErr::Protocol(
       "put_stream expects StreamItem init frame".into(),
@@ -198,13 +201,16 @@ pub(crate) async fn handle_put_stream<
 pub(crate) async fn handle_get_stream<
   St: RpcStream + 'static,
   S: ObjStore + ObjStreamStore + Clone + 'static,
-  P: ObjStore + ObjStreamStore<PinnedFile = S::PinnedFile> + Clone + 'static,
+  P: ObjStore + ObjStreamStore + Clone + 'static,
 >(
   handler: &ObjRpcHandler<S, P>,
   ctx: &CallCtx,
   first: &RpcFrame,
   stream_cell: &StreamCell<St>,
-) -> ObjResult<()> {
+) -> ObjResult<()>
+where
+  P::PinnedFile: PinnedSource<Duplicate = <S::PinnedFile as PinnedSource>::Duplicate>,
+{
   if first.kind != MsgKind::StreamItem {
     return Err(ObjErr::Protocol(
       "get_stream expects StreamItem init frame".into(),

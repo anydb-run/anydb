@@ -9,9 +9,8 @@ use core::{
 };
 use std::{thread, time::Instant};
 
-use hio_queue::{CachePad, barrier};
+use hio_queue::{CachePad, SpinMutex as Mutex, barrier};
 use hio_slab::IntrusiveList;
-use parking_lot::Mutex;
 
 #[cfg(feature = "rt")]
 use crate::ui_wake::UiWakeHook;

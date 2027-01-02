@@ -4,7 +4,7 @@ use std::{collections::VecDeque, time::Instant};
 
 use hio_quic_core::{
   batch::take_buf as take_pooled_buf,
-  ctrl::{CtrlPackStep, CtrlStreamAccess},
+  ctrl::{CtrlPackStep, CtrlStreamAccess, mark_flag_queued, update_pending_max_stream_data},
 };
 use ihash::HashMap;
 
@@ -41,20 +41,10 @@ impl CtrlStreamAccess for QuicStreams<'_> {
 
   #[inline]
   fn set_pending_max_stream_data(&mut self, id: u64, max: u64) -> bool {
-    let Some(st) = self.0.get_mut(&id) else {
-      return false;
-    };
-    match st.pending_max_stream_data {
-      Some(old) if old >= max => false,
-      Some(_) => {
-        st.pending_max_stream_data = Some(max);
-        false
-      }
-      None => {
-        st.pending_max_stream_data = Some(max);
-        true
-      }
-    }
+    self
+      .0
+      .get_mut(&id)
+      .is_some_and(|st| update_pending_max_stream_data(&mut st.pending_max_stream_data, max))
   }
 
   #[inline]
@@ -99,14 +89,10 @@ impl CtrlStreamAccess for QuicStreams<'_> {
 
   #[inline]
   fn mark_reset_queued(&mut self, id: u64) -> bool {
-    let Some(st) = self.0.get_mut(&id) else {
-      return false;
-    };
-    if st.ctrl_reset_queued {
-      return false;
-    }
-    st.ctrl_reset_queued = true;
-    true
+    self
+      .0
+      .get_mut(&id)
+      .is_some_and(|st| mark_flag_queued(&mut st.ctrl_reset_queued))
   }
 
   #[inline]

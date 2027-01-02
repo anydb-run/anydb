@@ -9,9 +9,9 @@ use std::{
 
 use anydb_spi_kv::{
   CdcEvent, CdcOp, KeyVersion, KvErr, KvResult, LockMode, ShardFence, VersionedVal, WriteCond,
-  WriteItem, WriteOp,
+  WriteItem, WriteOp, try_check_deadline_ms, try_deadline_ms_to_ns,
 };
-use anydb_spi_type::{Epoch, NodeId, ShardId};
+use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
 use hio_exec::yield_now;
 use hlc_clock::HlcTs;
 use ihash::HashSet;
@@ -347,9 +347,13 @@ pub(super) fn latest_from_ver(ver_li: &VerLi, read_ts: HlcTs) -> Option<Vec<u8>>
   None
 }
 
-pub(super) use anydb_spi_kv::{
-  check_deadline_ms as check_deadline, deadline_ms_to_ns as deadline_to_ns,
-};
+pub(super) fn check_deadline(deadline: Option<DeadlineMs>) -> KvResult<()> {
+  try_check_deadline_ms(deadline, hio_exec::try_now_ns)
+}
+
+pub(super) fn deadline_to_ns(deadline: Option<DeadlineMs>) -> KvResult<Option<u64>> {
+  try_deadline_ms_to_ns(deadline, hio_exec::try_now_ns)
+}
 
 pub(super) async fn maybe_yield_before_scan(state: &Rc<RefCell<State>>) {
   let need_yield = {

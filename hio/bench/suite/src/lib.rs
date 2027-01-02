@@ -60,7 +60,7 @@ mod report;
 
 pub use meta::{PollTag, PresetTag, ProfileMeta, RowMeta};
 pub use opt::{Opt, opt_parse, run};
-pub use registry::{CaseEntry, CaseSpec, Registry, registry};
+pub use registry::{CaseEntry, CaseSpec, Registry, registry, std_net_registry};
 pub use report::{Meta, Report, Row, measure};
 
 /// Number of timed samples taken per case.

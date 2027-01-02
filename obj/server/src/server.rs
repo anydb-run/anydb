@@ -4,7 +4,7 @@ use std::{cell::Cell, rc::Rc, time::Duration};
 
 use anydb_spi_obj::{
   ListCursor, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjResult, ObjStore, ObjStreamStore,
-  RangeSpec, ReadPageReq,
+  PinnedSource, RangeSpec, ReadPageReq,
 };
 use anydb_spi_type::Epoch;
 use hio_quic_plain::PlainStream;
@@ -90,10 +90,10 @@ impl<S: ObjStore + ObjStreamStore + Clone + 'static> ObjRpcHandler<S, S> {
   }
 }
 
-impl<
-  S: ObjStore + ObjStreamStore + Clone + 'static,
-  P: ObjStore + ObjStreamStore<PinnedFile = S::PinnedFile> + Clone + 'static,
-> ObjRpcHandler<S, P>
+impl<S: ObjStore + ObjStreamStore + Clone + 'static, P: ObjStore + ObjStreamStore + Clone + 'static>
+  ObjRpcHandler<S, P>
+where
+  P::PinnedFile: PinnedSource<Duplicate = <S::PinnedFile as PinnedSource>::Duplicate>,
 {
   /// Wraps physical drives with explicit volume UUIDs and a deferred logical pool handle (`IF131` + `IF184` + `IF187`).
   pub fn new_multi_with_pool_handle(
@@ -265,8 +265,10 @@ impl<
 impl<
   St: RpcStream + 'static,
   S: ObjStore + ObjStreamStore + Clone + 'static,
-  P: ObjStore + ObjStreamStore<PinnedFile = S::PinnedFile> + Clone + 'static,
+  P: ObjStore + ObjStreamStore + Clone + 'static,
 > StreamRpcHandler<St> for ObjRpcHandler<S, P>
+where
+  P::PinnedFile: PinnedSource<Duplicate = <S::PinnedFile as PinnedSource>::Duplicate>,
 {
   async fn handle(&self, ctx: CallCtx, first: RpcFrame, mut stream: St) -> RpcResult<()> {
     if first.service_id != SVC_OBJ {
@@ -510,8 +512,10 @@ impl<
 impl<
   D: UdpDriver + 'static,
   S: ObjStore + ObjStreamStore + Clone + 'static,
-  P: ObjStore + ObjStreamStore<PinnedFile = S::PinnedFile> + Clone + 'static,
+  P: ObjStore + ObjStreamStore + Clone + 'static,
 > RpcHandler<D> for ObjRpcHandler<S, P>
+where
+  P::PinnedFile: PinnedSource<Duplicate = <S::PinnedFile as PinnedSource>::Duplicate>,
 {
   async fn handle(&self, ctx: CallCtx, first: RpcFrame, stream: PlainStream<D>) -> RpcResult<()> {
     <Self as StreamRpcHandler<PlainStream<D>>>::handle(self, ctx, first, stream).await

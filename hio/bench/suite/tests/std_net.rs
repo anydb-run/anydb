@@ -1,8 +1,10 @@
 //! Lazy handshake tests for the `std_net` scenes.
 
+#![cfg(unix)]
+
 use std::fs::read_dir;
 
-use super::*;
+use hio_bench::std_net_registry;
 
 /// Open descriptors of this process, used to observe the lazy handshake.
 ///
@@ -15,18 +17,18 @@ fn fd_cnt() -> usize {
 #[test]
 fn scene_construction_defers_the_handshake() {
   let base = fd_cnt();
-  let echo = Echo64::new();
-  let udp = UdpPing::new();
-  let multi = EchoMulti64::new();
-  let proxy = TcpProxy4k::new();
-  let batch = UdpBatch64::new();
+  let mut reg = std_net_registry();
   assert_eq!(fd_cnt(), base, "construction must not open a socket");
 
   // The first prep still performs the whole handshake.
-  let mut echo = echo;
-  <Echo64 as SyncCase>::prep(&mut echo);
+  let echo = reg
+    .entry_li
+    .iter_mut()
+    .find(|entry| entry.scene == "net/tcp_echo_64b" && entry.imp == "std")
+    .expect("net/tcp_echo_64b std entry");
+  (echo.prep)();
   assert!(fd_cnt() > base, "prep must open the echo endpoints");
 
-  drop((echo, udp, multi, proxy, batch));
+  drop(reg);
   assert_eq!(fd_cnt(), base, "dropping a scene must close its endpoints");
 }

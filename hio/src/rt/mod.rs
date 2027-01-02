@@ -397,7 +397,3 @@ pub fn try_current_resolver() -> Option<Resolver> {
 pub fn current_resolver() -> Resolver {
   try_current_resolver().expect("hio::dns::current_resolver called outside a hio::Runtime")
 }
-
-#[cfg(all(test, feature = "net", not(miri)))]
-#[path = "../../tests/unit/driver_guard.rs"]
-mod tests;

@@ -29,7 +29,6 @@ spin-stats = ["hio_queue/spin-stats"]
 
 [dependencies]
 fastrand = "2.5.0"
-parking_lot = "0.12.5"
 thiserror = "2.0.21"
 
 [dependencies.hio_trait]

@@ -1,9 +1,6 @@
 //! Reusable read-session locators and pinned direct-transfer descriptors.
 
-use core::{
-  any::Any,
-  fmt::{Debug, Formatter, Result as FmtResult},
-};
+use core::fmt::{Debug, Formatter, Result as FmtResult};
 use std::rc::Rc;
 
 use crate::{
@@ -70,22 +67,13 @@ pub enum PinnedClone<F> {
 ///
 /// The object layer pins its own handle type and implements this trait to
 /// produce a fresh duplicate on demand. The SPI therefore stores no
-/// concrete file handle type and no boxed closure.
+/// concrete file handle type, no boxed closure, and no dynamic trait object.
 pub trait PinnedSource {
   /// Concrete duplicate handle produced on demand by [`Self::clone_pinned`].
   type Duplicate;
 
   /// Creates a fresh duplicate of the pinned handle.
   fn clone_pinned(&self) -> PinnedClone<Self::Duplicate>;
-
-  /// Attaches an opaque RAII guard kept alive until the handle drops.
-  #[inline]
-  fn attach_guard(self, _guard: Rc<dyn Any>) -> Self
-  where
-    Self: Sized,
-  {
-    self
-  }
 }
 
 /// Pinned source used by stores that never expose a direct-transfer handle.
@@ -101,16 +89,17 @@ impl PinnedSource for UnsupportedPinned {
   }
 }
 
-/// Pinned open source returned by direct-transfer probes.
+/// Pinned open source returned by direct-transfer probes with a statically typed RAII guard.
 ///
-/// A probe keeps the backing source pinned for as long as a response writer
-/// holds the value. Duplication dispatches statically through the source type.
-pub struct PinnedDirectFile<S: PinnedSource> {
+/// A probe keeps the backing source and any attached guard `G` pinned for as
+/// long as a response writer holds the value. Duplication and guard retention
+/// dispatch statically without `Rc<dyn Any>`.
+pub struct PinnedDirectFile<S: PinnedSource, G = ()> {
   source: Rc<S>,
-  guard: Option<Rc<dyn Any>>,
+  guard: G,
 }
 
-impl<S: PinnedSource> Clone for PinnedDirectFile<S> {
+impl<S: PinnedSource, G: Clone> Clone for PinnedDirectFile<S, G> {
   #[inline]
   fn clone(&self) -> Self {
     Self {
@@ -120,26 +109,37 @@ impl<S: PinnedSource> Clone for PinnedDirectFile<S> {
   }
 }
 
-impl<S: PinnedSource> Debug for PinnedDirectFile<S> {
+impl<S: PinnedSource, G> Debug for PinnedDirectFile<S, G> {
   fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
     f.write_str("PinnedDirectFile(<pinned>)")
   }
 }
 
-impl<S: PinnedSource> PinnedDirectFile<S> {
+impl<S: PinnedSource> PinnedDirectFile<S, ()> {
   /// Pins `source`, which implements [`PinnedSource`] for zero-copy writers.
   #[inline]
   pub fn new(source: Rc<S>) -> Self {
-    Self {
-      source,
-      guard: None,
-    }
+    Self { source, guard: () }
   }
 
-  /// Attaches an opaque RAII guard kept alive until all clones of this handle drop.
+  /// Attaches a statically typed RAII guard kept alive until all clones of this handle drop.
   #[inline]
-  pub fn with_guard(self, guard: impl Any + 'static) -> Self {
-    self.attach_guard(Rc::new(guard))
+  pub fn with_guard<G>(self, guard: G) -> PinnedDirectFile<S, Rc<G>> {
+    PinnedDirectFile {
+      source: self.source,
+      guard: Rc::new(guard),
+    }
+  }
+}
+
+impl<S: PinnedSource, G> PinnedDirectFile<S, G> {
+  /// Attaches an additional statically typed RAII guard alongside the existing guard.
+  #[inline]
+  pub fn attach_guard<NG>(self, guard: NG) -> PinnedDirectFile<S, (G, Rc<NG>)> {
+    PinnedDirectFile {
+      source: self.source,
+      guard: (self.guard, Rc::new(guard)),
+    }
   }
 
   /// Duplicates the pinned handle through its statically typed source.
@@ -149,29 +149,65 @@ impl<S: PinnedSource> PinnedDirectFile<S> {
   }
 }
 
-impl<S: PinnedSource> PinnedSource for PinnedDirectFile<S> {
+impl<S: PinnedSource, G> PinnedSource for PinnedDirectFile<S, G> {
   type Duplicate = S::Duplicate;
 
   #[inline]
   fn clone_pinned(&self) -> PinnedClone<Self::Duplicate> {
     self.source.clone_pinned()
   }
+}
+
+/// Statically typed RAII guard wrapper pairing any [`PinnedSource`] with a shared guard `G`.
+pub struct GuardedPinnedSource<P: PinnedSource, G> {
+  inner: P,
+  _guard: Rc<G>,
+}
+
+impl<P: PinnedSource + Clone, G> Clone for GuardedPinnedSource<P, G> {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self {
+      inner: self.inner.clone(),
+      _guard: Rc::clone(&self._guard),
+    }
+  }
+}
+
+impl<P: PinnedSource, G> Debug for GuardedPinnedSource<P, G> {
+  fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+    f.write_str("GuardedPinnedSource(<pinned>)")
+  }
+}
+
+impl<P: PinnedSource, G> GuardedPinnedSource<P, G> {
+  /// Wraps `inner` together with a statically typed guard retained until the last clone drops.
+  #[inline]
+  pub fn new(inner: P, guard: G) -> Self {
+    Self {
+      inner,
+      _guard: Rc::new(guard),
+    }
+  }
+
+  /// Duplicates the wrapped pinned handle while retaining the shared guard on this wrapper.
+  #[inline]
+  pub fn clone_pinned(&self) -> PinnedClone<P::Duplicate> {
+    self.inner.clone_pinned()
+  }
+}
+
+impl<P: PinnedSource, G> PinnedSource for GuardedPinnedSource<P, G> {
+  type Duplicate = P::Duplicate;
 
   #[inline]
-  fn attach_guard(mut self, guard: Rc<dyn Any>) -> Self
-  where
-    Self: Sized,
-  {
-    self.guard = match self.guard {
-      Some(prev) => Some(Rc::new((prev, guard))),
-      None => Some(guard),
-    };
-    self
+  fn clone_pinned(&self) -> PinnedClone<Self::Duplicate> {
+    self.inner.clone_pinned()
   }
 }
 
 /// Pinned direct-transfer file handle paired with its byte offset inside that file.
-pub type PinnedFileSpan<F> = (PinnedDirectFile<F>, u64);
+pub type PinnedFileSpan<F, G = ()> = (PinnedDirectFile<F, G>, u64);
 
 /// Block-level bitrot CRC32C trailer span associated with a direct-transfer raw range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,6 +271,34 @@ pub enum DirectTransferProbe<F: PinnedSource = UnsupportedPinned> {
 }
 
 impl<F: PinnedSource> DirectTransferProbe<F> {
+  /// Transforms the pinned handle type while preserving probe metadata or stream fallback state.
+  pub fn map_pinned<U: PinnedSource>(self, map: impl FnOnce(F) -> U) -> DirectTransferProbe<U> {
+    match self {
+      Self::Direct {
+        file,
+        file_offset,
+        len,
+        checksum,
+        bitrot,
+      } => DirectTransferProbe::Direct {
+        file: map(file),
+        file_offset,
+        len,
+        checksum,
+        bitrot,
+      },
+      Self::StreamTransform {
+        reason,
+        len,
+        checksum,
+      } => DirectTransferProbe::StreamTransform {
+        reason,
+        len,
+        checksum,
+      },
+    }
+  }
+
   /// Drops any pinned direct handle and rewrites the probe as a streaming fallback.
   pub fn retype_stream<T: PinnedSource>(self) -> DirectTransferProbe<T> {
     match self {

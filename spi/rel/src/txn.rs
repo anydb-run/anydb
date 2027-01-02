@@ -11,7 +11,8 @@ use anydb_spi_type::{
 use crate::{
   codec::decode_row_ref_with_aad,
   error::RelResult,
-  key::static_row_kv_key,
+  key::{prefix_upper, row_key, row_prefix, static_row_kv_key, unique_index_key},
+  key_ord::try_encode_spi_key_col,
   meta::{DatabaseMeta, SchemaFence, StaticTable, TableMeta, TableSchema},
   row::{Handle, KeyBuilder, RowBatch, RowBuf, RowBuilder, RowBytes, RowRange, ShardKey},
 };
@@ -54,13 +55,37 @@ pub trait RelTable {
   fn meta(&self) -> &TableMeta;
 
   /// Encodes the physical key of one row handle within `shard`.
-  fn row_key(&self, shard: &ShardKey, handle: &Handle) -> RelResult<KeyBuf>;
+  fn row_key(&self, shard: &ShardKey, handle: &Handle) -> RelResult<KeyBuf> {
+    let meta = self.meta();
+    row_key(
+      meta.is_colocated(),
+      shard.as_slice(),
+      meta.table_id,
+      handle.as_slice(),
+    )
+  }
 
   /// Encodes the physical prefix key of one secondary or unique index entry within `shard`.
-  fn index_key(&self, shard: &ShardKey, index: IndexId, col_li: &[Datum<'_>]) -> RelResult<KeyBuf>;
+  fn index_key(&self, shard: &ShardKey, index: IndexId, col_li: &[Datum<'_>]) -> RelResult<KeyBuf> {
+    let meta = self.meta();
+    let mut encoded = Vec::new();
+    try_encode_spi_key_col(col_li, &mut encoded)?;
+    unique_index_key(
+      meta.is_colocated(),
+      shard.as_slice(),
+      meta.table_id,
+      index,
+      &encoded,
+    )
+  }
 
   /// Returns the half-open key range covering every row of this table within `shard`.
-  fn row_range(&self, shard: &ShardKey) -> RelResult<KeyRange>;
+  fn row_range(&self, shard: &ShardKey) -> RelResult<KeyRange> {
+    let meta = self.meta();
+    let prefix = row_prefix(meta.is_colocated(), shard.as_slice(), meta.table_id)?;
+    let end = prefix_upper(&prefix)?;
+    Ok(KeyRange::forward(prefix, end, usize::MAX))
+  }
 }
 
 /// Forward or reverse cursor filling a caller-owned contiguous [`RowBatch`].

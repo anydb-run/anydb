@@ -72,7 +72,10 @@ impl ConnState {
   }
 
   /// Processes one authenticated 1-RTT short-header packet.
-  pub(crate) fn on_short_packet(&mut self, pkt: ShortPkt<'_>) {
+  ///
+  /// Returns `true` when the packet altered connection state in a way that
+  /// requires transmit, timer, or reap progression.
+  pub(crate) fn on_short_packet(&mut self, pkt: ShortPkt<'_>) -> bool {
     let ShortPkt {
       now,
       first,
@@ -82,7 +85,7 @@ impl ConnState {
       endpoint_draining,
     } = pkt;
     if self.phase == ConnPhase::Closed {
-      return;
+      return false;
     }
     if self.phase == ConnPhase::Closing {
       // Reply at most once per 10 ms to the active peer to avoid close-packet reflection storms.
@@ -92,11 +95,12 @@ impl ConnState {
           .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(10))
       {
         self.close_sent = false;
+        return true;
       }
-      return;
+      return false;
     }
     if payload.is_empty() {
-      return;
+      return false;
     }
     // Reject duplicate ack-eliciting PNs and stale packets behind the replay window
     // before decoding or mutating peer/activity/draining state.
@@ -104,7 +108,7 @@ impl ConnState {
       || self.largest_recv[SPACE_DATA]
         .is_some_and(|max_pn| pn < max_pn.saturating_sub(MAX_RECV_PN_SPAN))
     {
-      return;
+      return false;
     }
     let mut frame_li = Vec::with_capacity(4);
     let mut rd = Reader::new(payload);
@@ -112,12 +116,12 @@ impl ConnState {
       let Ok(fr) = frame::decode_ref(&mut rd) else {
         // Silently drop malformed packets without emitting CONNECTION_CLOSE or
         // mutating peer_addr / last_activity / draining / PN tracking.
-        return;
+        return false;
       };
       frame_li.push(fr);
     }
     if frame_li.is_empty() {
-      return;
+      return false;
     }
 
     let (out_of_order, is_new_largest) = self.note_recv_pn(SPACE_DATA, pn);
@@ -149,7 +153,7 @@ impl ConnState {
         FrameRef::Owned(Frame::Ack { delay, range_li }) => {
           let delay_dur = Duration::from_micros(delay.saturating_mul(8));
           if !self.on_ack_frame(now, SPACE_DATA, &range_li, delay_dur) {
-            return;
+            return true;
           }
         }
         FrameRef::Stream {
@@ -167,7 +171,7 @@ impl ConnState {
             data,
             endpoint_draining,
           }) {
-            return;
+            return true;
           }
         }
         FrameRef::Owned(Frame::MaxData(max)) => {
@@ -210,7 +214,7 @@ impl ConnState {
         }) => {
           ack_eliciting = true;
           if !self.on_reset_stream(now, id, code, final_size) {
-            return;
+            return true;
           }
         }
         FrameRef::Owned(Frame::StopSending { id, code }) => {
@@ -231,7 +235,7 @@ impl ConnState {
         }
         FrameRef::Owned(Frame::ConnectionClose { .. }) => {
           self.close_with_kind(CloseKind::Closed, now, false);
-          return;
+          return true;
         }
         FrameRef::Crypto { .. }
         | FrameRef::Owned(
@@ -246,7 +250,7 @@ impl ConnState {
           | Frame::StreamRef { .. },
         ) => {
           self.close_with_error(&Error::Protocol("illegal frame in 1-RTT packet"), now, true);
-          return;
+          return true;
         }
       }
     }
@@ -264,6 +268,7 @@ impl ConnState {
           .get_or_insert(now + self.cfg.max_ack_delay);
       }
     }
+    true
   }
 
   /// Processes an ACK frame, retiring acknowledged data and requeuing lost frames.

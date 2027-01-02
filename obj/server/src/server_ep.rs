@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 
-use anydb_spi_obj::{ObjErr, ObjResult, ObjStore, ObjStreamStore};
+use anydb_spi_obj::{ObjErr, ObjResult, ObjStore, ObjStreamStore, PinnedSource};
 use hio_quic_plain::{PlainEndpoint, PlainEndpointSet};
 use hio_rpc::{IdemTable, RpcResult, RpcServer, RpcSetServer, ServerLimits, ServerMetrics};
 use hio_trait::UdpDriver;
@@ -81,8 +81,10 @@ impl<D: UdpDriver + 'static, S: ObjStore + ObjStreamStore + Clone + 'static> Obj
 impl<
   D: UdpDriver + 'static,
   S: ObjStore + ObjStreamStore + Clone + 'static,
-  P: ObjStore + ObjStreamStore<PinnedFile = S::PinnedFile> + Clone + 'static,
+  P: ObjStore + ObjStreamStore + Clone + 'static,
 > ObjRpcServer<D, S, P>
+where
+  P::PinnedFile: PinnedSource<Duplicate = <S::PinnedFile as PinnedSource>::Duplicate>,
 {
   /// Constructs a server exposing physical drive slots (`0..n`) and a deferred logical pool (`POOL_DRIVE_ID`).
   pub fn new_multi_with_pool_handle(

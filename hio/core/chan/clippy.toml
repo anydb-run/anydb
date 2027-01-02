@@ -1,8 +1,9 @@
-# Cross-core synchronization and atomics are required for channel wait registries and shared kernels.
-# Pending w4h/w4j audit: `parking_lot::Mutex` in `sel_state/mod.rs`, `wait_multi.rs`, and `wg/mutex.rs`.
+# Cross-core synchronization and atomics are required for channel wait registries and shared kernels;
+# short critical sections use `hio_queue::SpinMutex` with `parking_lot` banned.
 disallowed-types = [
   "std::sync::Mutex",
   "std::sync::RwLock",
+  "parking_lot::Mutex",
   "parking_lot::RwLock",
   "parking_lot::Condvar",
   "parking_lot::ReentrantMutex",

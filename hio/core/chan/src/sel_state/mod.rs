@@ -13,8 +13,7 @@ use core::{
 };
 use std::{sync::Arc, time::Instant};
 
-use hio_queue::{Backoff, CachePad, barrier, park};
-use parking_lot::Mutex;
+use hio_queue::{Backoff, CachePad, SpinMutex as Mutex, barrier, park};
 
 #[cfg(feature = "spin-stats")]
 use crate::spin_stat::{
@@ -113,7 +112,7 @@ pub struct SelState {
 // SAFETY: atomic readiness bitmap, `AtomicPtr` extra blocks installed before handle handoff,
 // and `Mutex` guards allow concurrent `Send`/`Sync` access safely.
 unsafe impl Send for SelState {}
-// SAFETY: all cross-thread state uses atomic words/pointers and `parking_lot::Mutex`.
+// SAFETY: all cross-thread state uses atomic words/pointers and `hio_queue::SpinMutex`.
 unsafe impl Sync for SelState {}
 
 impl SelState {

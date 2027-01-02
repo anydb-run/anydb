@@ -9,6 +9,32 @@ use crate::{
   packet::SPACE_DATA,
 };
 
+/// Updates a deduplicated `MAX_STREAM_DATA` slot; returns `true` when newly queued.
+#[inline]
+pub fn update_pending_max_stream_data(slot: &mut Option<u64>, max: u64) -> bool {
+  match *slot {
+    Some(old) if old >= max => false,
+    Some(_) => {
+      *slot = Some(max);
+      false
+    }
+    None => {
+      *slot = Some(max);
+      true
+    }
+  }
+}
+
+/// Marks a deduplicated reset-queued flag; returns `true` when newly set.
+#[inline]
+pub fn mark_flag_queued(queued: &mut bool) -> bool {
+  if *queued {
+    return false;
+  }
+  *queued = true;
+  true
+}
+
 /// Outcome of attempting to pack one control frame into the current datagram.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CtrlPackStep {

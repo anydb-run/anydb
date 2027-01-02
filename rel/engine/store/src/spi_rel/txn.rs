@@ -158,34 +158,6 @@ impl RelTable for KvRelTable {
   fn meta(&self) -> &TableMeta {
     &self.meta
   }
-  fn row_key(&self, shard: &ShardKey, handle: &Handle) -> RelResult<KeyBuf> {
-    row_key(
-      self.meta.is_colocated(),
-      shard.as_slice(),
-      self.meta.table_id,
-      handle.as_slice(),
-    )
-  }
-  fn index_key(&self, shard: &ShardKey, index: IndexId, col_li: &[Datum<'_>]) -> RelResult<KeyBuf> {
-    let mut encoded = Vec::new();
-    try_encode_spi_key_col(col_li, &mut encoded)?;
-    unique_index_key(
-      self.meta.is_colocated(),
-      shard.as_slice(),
-      self.meta.table_id,
-      index,
-      &encoded,
-    )
-  }
-  fn row_range(&self, shard: &ShardKey) -> RelResult<KeyRange> {
-    let prefix = row_prefix(
-      self.meta.is_colocated(),
-      shard.as_slice(),
-      self.meta.table_id,
-    )?;
-    let end = prefix_upper(&prefix)?;
-    Ok(KeyRange::forward(prefix, end, usize::MAX))
-  }
 }
 
 /// Range scan cursor backed by a single reusable [`KvBatch`] arena.

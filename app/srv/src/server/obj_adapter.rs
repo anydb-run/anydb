@@ -3,11 +3,11 @@
 #[cfg(feature = "role-obj")]
 mod local_disk;
 #[cfg(feature = "role-obj")]
+mod meta_store;
+#[cfg(feature = "role-obj")]
 mod node_drive;
 
 use core::future::Future;
-#[cfg(feature = "role-obj")]
-use core::time::Duration;
 use std::rc::Rc;
 
 #[cfg(feature = "role-obj")]
@@ -17,8 +17,6 @@ use anydb_obj_pool::PoolCluster;
 use anydb_obj_server::PeerObjClient;
 #[cfg(feature = "quic-mtls")]
 use anydb_obj_server::RemoteOnly;
-#[cfg(feature = "role-obj")]
-use anydb_obj_wal_rep::{ReplicaNode, WalRepStore};
 #[cfg(not(feature = "role-obj"))]
 use anydb_spi_obj::UnsupportedPinned;
 use anydb_spi_obj::{
@@ -26,14 +24,14 @@ use anydb_spi_obj::{
   ObjReadSession, ObjResult, ObjStorageStats, ObjStore, ObjStreamStore, PackSealResult,
   PackWriteItem, PackedNeedleRef, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
-#[cfg(feature = "role-obj")]
-use anydb_spi_obj::{ReadPage, ReadPageReq};
 use anydb_spi_type::Epoch;
 use hio::PlatDriver;
 #[cfg(feature = "quic-mtls")]
 use hio_rpc::PeerRpcConn;
 #[cfg(feature = "role-obj")]
 pub use local_disk::LocalDiskObj;
+#[cfg(feature = "role-obj")]
+pub use meta_store::{NodePinnedFile, NodePoolMetaStore};
 #[cfg(feature = "role-obj")]
 pub use node_drive::NodeObjDrive;
 
@@ -44,101 +42,6 @@ use super::node_obj::{enter_foreground_io, read_io_cost, write_io_cost};
 #[cfg(feature = "role-obj")]
 fn stream_window_byte(chunk_byte: usize, max_inflight: usize) -> u64 {
   (chunk_byte as u64).saturating_mul(max_inflight as u64)
-}
-
-/// Metadata catalog backend backing [`PoolCluster`] (`IF195`).
-#[cfg(feature = "role-obj")]
-#[derive(Clone)]
-pub enum NodePoolMetaStore {
-  /// Single-host primary disk metadata catalog.
-  Single(LocalDiskObj),
-  /// Multi-host quorum-replicated metadata catalog across cross-host drives.
-  Replicated(Rc<WalRepStore<NodeObjDrive>>),
-}
-
-#[cfg(feature = "role-obj")]
-impl NodePoolMetaStore {
-  /// Uses only the physical replicas verified by the EC layout resolver.
-  pub(super) fn replicated(
-    replicas: Vec<ReplicaNode<NodeObjDrive>>,
-    writer_id: u64,
-  ) -> ObjResult<Self> {
-    let wal = WalRepStore::with_writer_id(replicas, writer_id)?
-      .with_resolve_budget(Duration::from_millis(1_500));
-    Ok(Self::Replicated(Rc::new(wal)))
-  }
-
-  /// Best-effort bounded fan-out of the latest committed state for `key` across all online replicas.
-  pub(super) async fn sync_committed_all(&self, key: &ObjKey) -> ObjResult<()> {
-    match self {
-      Self::Single(_) => Ok(()),
-      Self::Replicated(w) => w.sync_committed_all(key).await,
-    }
-  }
-}
-
-#[cfg(feature = "role-obj")]
-macro_rules! dispatch_meta_obj {
-  ($self:expr, |$s:ident| $call:expr) => {
-    match $self {
-      Self::Single($s) => $call,
-      Self::Replicated($s) => $call,
-    }
-  };
-}
-
-#[cfg(feature = "role-obj")]
-impl ObjStore for NodePoolMetaStore {
-  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-    dispatch_meta_obj!(self, |s| s.put(key, data, cond).await)
-  }
-  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
-    dispatch_meta_obj!(self, |s| s.get(key).await)
-  }
-  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
-    dispatch_meta_obj!(self, |s| s.range_read(key, range).await)
-  }
-  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
-    dispatch_meta_obj!(self, |s| s.head(key).await)
-  }
-  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
-    dispatch_meta_obj!(self, |s| s.delete(key, cond).await)
-  }
-  async fn open_read_session(&self, key: &ObjKey) -> ObjResult<ObjReadSession> {
-    dispatch_meta_obj!(self, |s| s.open_read_session(key).await)
-  }
-  async fn range_read_with_session(
-    &self,
-    session: &ObjReadSession,
-    range: RangeSpec,
-  ) -> ObjResult<Vec<u8>> {
-    dispatch_meta_obj!(self, |s| s.range_read_with_session(session, range).await)
-  }
-  async fn read_page(&self, req: ReadPageReq<'_>) -> ObjResult<ReadPage> {
-    dispatch_meta_obj!(self, |s| s.read_page(req).await)
-  }
-  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
-    dispatch_meta_obj!(self, |s| s.list_page(req).await)
-  }
-  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
-    dispatch_meta_obj!(self, |s| s.fence_epoch(scope, epoch).await)
-  }
-  fn max_stream_obj_bytes(&self) -> Option<u64> {
-    dispatch_meta_obj!(self, |s| s.max_stream_obj_bytes())
-  }
-  fn record_pack_stat_delta(&self, total_delta: i64, live_delta: i64) {
-    dispatch_meta_obj!(self, |s| s.record_pack_stat_delta(total_delta, live_delta));
-  }
-  fn record_blob_ref_delta(&self, logical_delta: i64, unique_delta: i64) {
-    dispatch_meta_obj!(self, |s| s
-      .record_blob_ref_delta(logical_delta, unique_delta));
-  }
-  async fn flush_stat_deltas(&self) {
-    dispatch_meta_obj!(self, |s| s.flush_stat_deltas().await);
-  }
-  fn storage_stats(&self) -> ObjStorageStats {
-    dispatch_meta_obj!(self, |s| s.storage_stats())
-  }
 }
 
 /// Non-recursive server-side business target (`Local` or `Pool`) exposed via `POOL_DRIVE_ID` (`IF131`).
@@ -361,7 +264,7 @@ impl ObjStore for LocalObjTarget {
 
 #[cfg(feature = "role-obj")]
 impl ObjStreamStore for LocalObjTarget {
-  type PinnedFile = <LocalDiskObj as ObjStreamStore>::PinnedFile;
+  type PinnedFile = NodePinnedFile;
 
   async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
   where
@@ -398,8 +301,14 @@ impl ObjStreamStore for LocalObjTarget {
   ) -> ObjResult<DirectTransferProbe<Self::PinnedFile>> {
     let _fg = self.enter_foreground(read_io_cost(0));
     match self {
-      Self::Local(store, _) => store.probe_direct_transfer(key, range).await,
-      Self::Pool(pool, _) => pool.probe_direct_transfer_drive(key, range).await,
+      Self::Local(store, _) => store
+        .probe_direct_transfer(key, range)
+        .await
+        .map(|probe| probe.map_pinned(NodePinnedFile::Local)),
+      Self::Pool(pool, _) => pool
+        .probe_direct_transfer_drive(key, range)
+        .await
+        .map(|probe| probe.map_pinned(NodePinnedFile::Pool)),
     }
   }
 }
@@ -699,7 +608,7 @@ impl ObjStore for NodeObjStore {
 
 impl ObjStreamStore for NodeObjStore {
   #[cfg(feature = "role-obj")]
-  type PinnedFile = <LocalDiskObj as ObjStreamStore>::PinnedFile;
+  type PinnedFile = NodePinnedFile;
   #[cfg(not(feature = "role-obj"))]
   type PinnedFile = UnsupportedPinned;
 
@@ -748,8 +657,14 @@ impl ObjStreamStore for NodeObjStore {
     let _fg = self.enter_foreground(read_io_cost(0));
     dispatch_node_obj!(
       self,
-      |s| s.probe_direct_transfer(key, range).await,
-      |p| p.probe_direct_transfer_drive(key, range).await,
+      |s| s
+        .probe_direct_transfer(key, range)
+        .await
+        .map(|probe| probe.map_pinned(NodePinnedFile::Local)),
+      |p| p
+        .probe_direct_transfer_drive(key, range)
+        .await
+        .map(|probe| probe.map_pinned(NodePinnedFile::Pool)),
       |c| c
         .probe_direct_transfer(key, range)
         .await

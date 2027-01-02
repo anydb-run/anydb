@@ -41,13 +41,6 @@ import {
 
 const DEFAULT_ANYDB = resolve(import.meta.dirname, '..')
 
-// TODO(GV9_20/w4h-hio-rpc): remove tracked legacy #[path] test forwarders once Rust lanes migrate them to tests/.
-const TRACKED_CFG_TEST_FORWARDERS = new Set([
-  'hio/bench/suite/src/case/net/std_net.rs',
-  'hio/src/rt/builder.rs',
-  'hio/src/rt/mod.rs'
-])
-
 const runFullBaselineGate = async (anydbDir, rootDir, ratchetPath, opt = {}) => {
   const violations = []
   const warnings = []
@@ -117,18 +110,12 @@ const runFullBaselineGate = async (anydbDir, rootDir, ratchetPath, opt = {}) => 
       if (isSrc && hasCfgTestAttr(ln)) {
         const nextWin = `${strippedLines[i + 1] ?? ''}\n${strippedLines[i + 2] ?? ''}`
         const isPathForward = /#\[\s*path\s*=/.test(nextWin)
-        const isTracked =
-          isPathForward && TRACKED_CFG_TEST_FORWARDERS.has(rel)
-        const item = {
-          kind: isTracked ? 'cfg_test_path_forwarder' : 'cfg_test_in_src',
+        violations.push({
+          kind: 'cfg_test_in_src',
           file: rel,
           line: i + 1,
-          detail: isTracked
-            ? `${rel}:${i + 1}: 存在待迁出 src/ #[path] 测试入口 (TODO GV9_20/w4h-hio-rpc)`
-            : `${rel}:${i + 1}: 禁止 src/ ${isPathForward ? '#[path] 挂载测试入口' : '内联 #[cfg(test)]'}`
-        }
-        if (isTracked) warnings.push(item)
-        else violations.push(item)
+          detail: `${rel}:${i + 1}: 禁止 src/ ${isPathForward ? '#[path] 挂载测试入口' : '内联 #[cfg(test)]'}`
+        })
       }
       if (isSrc && REDLINE_PATTERN_MAP.std_hashmap.test(ln)) {
         violations.push({
@@ -615,7 +602,6 @@ const formatFastGateSummary = (res) => {
 }
 
 export {
-  TRACKED_CFG_TEST_FORWARDERS,
   checkAddedTestsViaAudit,
   checkCargoTopology,
   collectGitChanges,

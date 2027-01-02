@@ -10,8 +10,8 @@ mod types;
 
 pub use checksum::{Checksum, ChecksumAlg, ChecksumHasher};
 pub use direct::{
-  BitrotSpanMeta, DirectBypassReason, DirectTransferProbe, ObjReadSession, PinnedClone,
-  PinnedDirectFile, PinnedFileSpan, PinnedSource, UnsupportedPinned,
+  BitrotSpanMeta, DirectBypassReason, DirectTransferProbe, GuardedPinnedSource, ObjReadSession,
+  PinnedClone, PinnedDirectFile, PinnedFileSpan, PinnedSource, UnsupportedPinned,
 };
 pub use error::{ObjErr, ObjResult, VolErr, VolResult};
 pub use page::{PageBudget, ReadPage, ReadPageReq};

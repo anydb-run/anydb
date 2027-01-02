@@ -31,7 +31,9 @@ pub use event::{
   match_event_pattern,
 };
 pub use gate::{AncestorPath, MAX_TENANT_DEPTH, TenantGate};
-pub use meta::{AllocCategory, PendingRetireResource, TenantMeta, is_valid_route_slug};
+pub use meta::{
+  AllocCategory, PendingRetireResource, TenantMeta, is_valid_route_slug, parse_tenant_route,
+};
 pub use plane::{
   ApiTokenInfo, ApiTokenIssueReq, ApiTokenIssued, ApiTokenListReq, ApiTokenPrincipal,
   ApiTokenRevokeReq, ApiTokenVerifyReq, AuthorizeSyncReq, CreateChildReq, TenantPlaneSpi,

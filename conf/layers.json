@@ -69,6 +69,18 @@
     "sonic-rs",
     "sonic_rs"
   ],
+  "SPI_FORBIDDEN_HIO_SET": [
+    "hio",
+    "hio_exec"
+  ],
+  "SPI_ALLOWED_STD_NET_TYPES": [
+    "IpAddr",
+    "Ipv4Addr",
+    "Ipv6Addr",
+    "SocketAddr",
+    "SocketAddrV4",
+    "SocketAddrV6"
+  ],
   "SCOPE_PREFIX_MAP": {
     "hio": ["hio/"],
     "alg": ["alg/"],

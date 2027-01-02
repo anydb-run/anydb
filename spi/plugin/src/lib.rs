@@ -16,7 +16,10 @@ pub use def::{
   PluginVolatility,
 };
 pub use error::{PluginDiag, PluginErr, PluginResult};
-pub use host::{ComputeHost, GucEntryLi, PluginCatalogView, PluginHost, PluginRegistryView};
+pub use host::{
+  CancelFlag, ComputeHost, GucEntryLi, NeverCancel, PluginCatalogView, PluginHost,
+  PluginRegistryView,
+};
 pub use plugin::{
   HostScalarPluginFnPtr, PgPlugin, PluginScalarDispatch, ScalarPluginFnPtr, ScalarTaggedFnPtr,
 };

@@ -11,7 +11,10 @@ mod gc_lease;
 mod store;
 mod types;
 
-pub use deadline::{check_deadline_ms, deadline_ms_to_ns};
+pub use deadline::{
+  check_deadline_at_ns, check_deadline_ms, deadline_ms_to_ns, deadline_ms_to_ns_at,
+  try_check_deadline_ms, try_deadline_ms_to_ns,
+};
 pub use error::{KvErr, KvResult, kv_err_sqlstate};
 pub use fence::{FenceSet, push_unique_fence};
 pub use gc_lease::{

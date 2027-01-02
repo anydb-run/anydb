@@ -164,3 +164,36 @@ test('reports corrupt Cargo.toml in parse_errors and propagates non-ENOENT direc
     expect(() => topoCheck(dir)).toThrow()
   })
 })
+
+test('CG1_20: enforces spi/* purity (blocks hio_exec/std::fs/std::net IO, whitelists pure std::net value types)', () => {
+  withTempRoot((dir) => {
+    put(dir, 'hio/core/exec/Cargo.toml', '[package]\nname = "hio_exec"\n')
+    put(dir, 'hio/core/exec/src/lib.rs', 'pub fn now() -> u64 { 0 }\n')
+
+    put(dir, 'spi/type/Cargo.toml', '[package]\nname = "anydb_spi_type"\n')
+    put(
+      dir,
+      'spi/type/src/lib.rs',
+      'use std::net::{IpAddr, SocketAddr};\npub fn ok(a: SocketAddr) -> IpAddr { a.ip() }\n'
+    )
+
+    put(
+      dir,
+      'spi/bad/Cargo.toml',
+      '[package]\nname = "anydb_spi_bad"\n[dependencies]\nhio_exec = { path = "../../hio/core/exec" }\n'
+    )
+    put(
+      dir,
+      'spi/bad/src/lib.rs',
+      'use std::fs::File;\nuse std::net::TcpStream;\npub fn bad() { let _ = hio_exec::now(); }\n'
+    )
+
+    const res = topoCheck(dir)
+    const kinds = new Set(res.violations.map((v) => v.kind))
+    expect(kinds.has('spi_forbidden_hio')).toBe(true)
+    expect(kinds.has('spi_forbidden_std_io')).toBe(true)
+    expect(kinds.has('spi_forbidden_std_net')).toBe(true)
+    expect(kinds.has('spi_forbidden_hio_import')).toBe(true)
+    expect(res.violations.some((v) => v.from === 'spi/type')).toBe(false)
+  })
+})

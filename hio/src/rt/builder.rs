@@ -477,7 +477,3 @@ impl<P: Default> Default for CoreBuilder<P> {
     Self::new()
   }
 }
-
-#[cfg(all(test, feature = "shm", not(miri)))]
-#[path = "../../tests/unit/builder_backoff.rs"]
-mod tests;

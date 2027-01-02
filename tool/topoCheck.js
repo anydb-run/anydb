@@ -2,6 +2,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { findOrphanFiles } from './lib/topoModScan.js'
+import { stripRustCode } from './lib/rustScan.js'
 
 const ROOT = resolve(import.meta.dirname, '..')
 const SKIP_DIR_SET = new Set([
@@ -18,11 +19,82 @@ const LAYERS_PATH = resolve(import.meta.dirname, '../conf/layers.json')
 const {
   LAYER_SPEC_LI,
   FRONTEND_GROUP_SET: FRONTEND_GROUP_LIST,
-  SPI_FORBIDDEN_EXT_SET: SPI_FORBIDDEN_EXT_LIST
+  SPI_FORBIDDEN_EXT_SET: SPI_FORBIDDEN_EXT_LIST,
+  SPI_FORBIDDEN_HIO_SET: SPI_FORBIDDEN_HIO_LIST = ['hio', 'hio_exec'],
+  SPI_ALLOWED_STD_NET_TYPES: SPI_ALLOWED_STD_NET_LIST = [
+    'IpAddr',
+    'Ipv4Addr',
+    'Ipv6Addr',
+    'SocketAddr',
+    'SocketAddrV4',
+    'SocketAddrV6'
+  ]
 } = JSON.parse(readFileSync(LAYERS_PATH, 'utf8'))
 
 const FRONTEND_GROUP_SET = new Set(FRONTEND_GROUP_LIST)
 const SPI_FORBIDDEN_EXT_SET = new Set(SPI_FORBIDDEN_EXT_LIST)
+const SPI_FORBIDDEN_HIO_SET = new Set(SPI_FORBIDDEN_HIO_LIST)
+const SPI_ALLOWED_STD_NET_SET = new Set(SPI_ALLOWED_STD_NET_LIST)
+
+const scanSpiSourcePurity = (root, crate, violations) => {
+  for (const fp of crate.src_files) {
+    const relFile = relative(root, fp).replaceAll('\\', '/')
+    const raw = readFileSync(fp, 'utf8')
+    if (
+      !raw.includes('std::fs') &&
+      !raw.includes('std::net') &&
+      !raw.includes('hio')
+    ) {
+      continue
+    }
+    const stripped = stripRustCode(raw)
+    if (/\bstd::fs\b/.test(stripped)) {
+      violations.push({
+        kind: 'spi_forbidden_std_io',
+        from: crate.rel_dir,
+        to: relFile,
+        detail: `${relFile}: spi/* 禁止使用 std::fs`
+      })
+    }
+    if (/\b(?:hio|hio_exec)::|use\s+(?:hio|hio_exec)\b/.test(stripped)) {
+      violations.push({
+        kind: 'spi_forbidden_hio_import',
+        from: crate.rel_dir,
+        to: relFile,
+        detail: `${relFile}: spi/* 禁止直接引用 hio 门面或 hio_exec`
+      })
+    }
+    const netRe = /\bstd::net::(?:\{([^}]*)\}|(\*)|([A-Za-z_][A-Za-z0-9_]*))/g
+    let m
+    while ((m = netRe.exec(stripped)) !== null) {
+      if (m[2] === '*') {
+        violations.push({
+          kind: 'spi_forbidden_std_net',
+          from: crate.rel_dir,
+          to: relFile,
+          detail: `${relFile}: spi/* 禁止通配导入 std::net::*`
+        })
+        continue
+      }
+      const names = m[1]
+        ? m[1]
+            .split(',')
+            .map((s) => s.trim().split(/\s+as\s+/)[0].trim())
+            .filter(Boolean)
+        : [m[3]]
+      for (const name of names) {
+        if (!SPI_ALLOWED_STD_NET_SET.has(name)) {
+          violations.push({
+            kind: 'spi_forbidden_std_net',
+            from: crate.rel_dir,
+            to: relFile,
+            detail: `${relFile}: spi/* 禁止使用非白名单 std::net::${name}`
+          })
+        }
+      }
+    }
+  }
+}
 
 const matchLayer = (rel_dir) => {
   for (const [prefix, level, group] of LAYER_SPEC_LI) {
@@ -357,6 +429,14 @@ export const topoCheck = (base = ROOT) => {
           detail: `${c.group} -> ${t.group}`
         })
       }
+      if (c.is_spi && SPI_FORBIDDEN_HIO_SET.has(t.name)) {
+        violations.push({
+          kind: 'spi_forbidden_hio',
+          from: c.rel_dir,
+          to: t.rel_dir,
+          detail: `${c.name} 禁止依赖 ${t.name}`
+        })
+      }
       if (c.is_spi && !t.is_spi && !t.is_alg && t.group !== 'hio-core') {
         const allow_net_tls =
           c.name === 'anydb_spi_net' &&
@@ -372,6 +452,7 @@ export const topoCheck = (base = ROOT) => {
       }
     }
     if (c.is_spi) {
+      scanSpiSourcePurity(root, c, violations)
       for (const ext of c.external_prod_deps) {
         if (SPI_FORBIDDEN_EXT_SET.has(ext)) {
           violations.push({

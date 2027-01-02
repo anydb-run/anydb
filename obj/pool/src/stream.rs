@@ -6,9 +6,9 @@ use core::{future::Future, mem, time::Duration};
 use std::{rc::Rc, time::Instant};
 
 use anydb_spi_obj::{
-  ChecksumAlg, ChecksumHasher, CodecKind, DirectBypassReason, DirectTransferProbe, ObjErr, ObjKey,
-  ObjMeta, ObjResult, ObjStore, ObjStreamStore, PinnedSource, PutCond, RangeSpec, StreamGetReq,
-  StreamPutInit, UnsupportedPinned,
+  ChecksumAlg, ChecksumHasher, CodecKind, DirectBypassReason, DirectTransferProbe,
+  GuardedPinnedSource, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PinnedSource,
+  PutCond, RangeSpec, StreamGetReq, StreamPutInit, UnsupportedPinned,
 };
 use hio_exec::now_instant;
 use prefetch::{PrefetchRing, deliver_buf_with_ring};
@@ -17,6 +17,7 @@ use crate::{
   catalog::make_chunk_shard_key,
   cluster::PoolCluster,
   error::PoolErr,
+  gc::ExtentPinGuard,
   io::{
     CasCommitInput, ChunkSlot, ChunkWriteOut, ChunkWriteOwnedReq, ReadTarget,
     WRITE_PIPELINE_WINDOW, drain_chunk_window, pull_while_driving,
@@ -629,7 +630,7 @@ impl<B: ObjStore + ObjStreamStore + Clone, M: ObjStore + Clone> PoolCluster<B, M
     &self,
     key: &ObjKey,
     range: Option<RangeSpec>,
-  ) -> ObjResult<DirectTransferProbe<B::PinnedFile>> {
+  ) -> ObjResult<DirectTransferProbe<GuardedPinnedSource<B::PinnedFile, ExtentPinGuard>>> {
     let target = match self.prepare_direct_target(key, range).await? {
       Ok(target) => target,
       Err(bypass) => return Ok(bypass),
@@ -660,13 +661,21 @@ impl<B: ObjStore + ObjStreamStore + Clone, M: ObjStore + Clone> PoolCluster<B, M
         checksum,
         bitrot,
       } => Ok(DirectTransferProbe::Direct {
-        file: file.attach_guard(Rc::new(read_pin)),
+        file: GuardedPinnedSource::new(file, read_pin),
         file_offset,
         len,
         checksum,
         bitrot,
       }),
-      other => Ok(other),
+      DirectTransferProbe::StreamTransform {
+        reason,
+        len,
+        checksum,
+      } => Ok(DirectTransferProbe::StreamTransform {
+        reason,
+        len,
+        checksum,
+      }),
     }
   }
 }

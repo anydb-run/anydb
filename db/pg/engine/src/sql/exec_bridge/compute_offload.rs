@@ -16,11 +16,11 @@ use anydb_expr::FuncId;
 use anydb_pg_sysview::{AdvisoryCall, SequenceRefill};
 use anydb_spi_kv::KvStore;
 use anydb_spi_plugin::{
-  ComputeHost, GucEntryLi, HostScalarPluginFnPtr, PluginErr, PluginResult, PluginScope,
+  CancelFlag, ComputeHost, GucEntryLi, HostScalarPluginFnPtr, PluginErr, PluginResult, PluginScope,
 };
 use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_spi_type::{Datum as SpiDatum, OwnedDatum as SpiOwnedDatum};
-use hio_exec::{BlockingHandle, try_spawn_blocking_cancellable};
+use hio_exec::{BlockingCancel, BlockingHandle, try_spawn_blocking_cancellable};
 use hio_sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::{
@@ -30,6 +30,18 @@ use super::{
   scalar_cache::{CachedScalarDispatch, with_borrowed_spi_args},
 };
 use crate::static_rel::{base_to_spi_datum, spi_to_base_datum};
+
+struct OffloadCancelFlag {
+  aborted: bool,
+  cancel: BlockingCancel,
+}
+
+impl CancelFlag for OffloadCancelFlag {
+  #[inline]
+  fn is_canceled(&self) -> bool {
+    self.aborted || self.cancel.is_cancelled()
+  }
+}
 
 /// Recorded outcome and backend replay-cursor deltas for one volatile plugin scalar.
 type PluginVolatileReply = (PluginResult<SpiOwnedDatum>, [usize; 7]);
@@ -360,12 +372,8 @@ impl<
     let aborted = self.abort.is_aborted();
     let node_cfg = self.node_plugin_cfg;
     let Ok(handle) = try_spawn_blocking_cancellable(move |cancel| {
-      let mut host = ComputeHost::new(
-        scope,
-        Box::new(move || aborted || cancel.is_cancelled()),
-        guc_li,
-      )
-      .with_node_plugin_cfg(node_cfg);
+      let mut host = ComputeHost::new(scope, OffloadCancelFlag { aborted, cancel }, guc_li)
+        .with_node_plugin_cfg(node_cfg);
       let borrowed: Vec<SpiDatum<'_>> = owned.iter().map(SpiOwnedDatum::as_datum).collect();
       ptr(&borrowed, &mut host)
     }) else {

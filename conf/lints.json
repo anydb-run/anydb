@@ -208,16 +208,14 @@
       },
       "hio/core/chan": {
         "comment": [
-          "Cross-core synchronization and atomics are required for channel wait registries and shared kernels.",
-          "Pending w4h/w4j audit: `parking_lot::Mutex` in `sel_state/mod.rs`, `wait_multi.rs`, and `wg/mutex.rs`."
+          "Cross-core synchronization and atomics are required for channel wait registries and shared kernels;",
+          "short critical sections use `hio_queue::SpinMutex` with `parking_lot` banned."
         ],
-        "pending_audit": "w4h_w4j_parking_lot",
         "exempt_types": [
           "std::sync::Arc",
           "alloc::sync::Arc",
           "std::sync::Weak",
-          "alloc::sync::Weak",
-          "parking_lot::Mutex"
+          "alloc::sync::Weak"
         ],
         "exempt_type_groups": ["atomics"],
         "exempt_methods": ["std::time::Instant::now"]
@@ -294,21 +292,7 @@
         "exempt_methods": ["std::time::Instant::now"]
       }
     },
-    "pending_deltas": {
-      "hio_parking_lot_workspaces": {
-        "workspaces": [
-          "hio",
-          "hio/core",
-          "hio/driver",
-          "hio/http",
-          "hio/net",
-          "hio/rpc",
-          "hio/tls"
-        ],
-        "status": "banned_in_workspace_clippy_pending_w4h_w4j_chan_closure",
-        "reason": "The 7 hio workspaces ban parking_lot in clippy.toml; hio/core/chan retains narrow parking_lot::Mutex exemption until w4h lands and w4j closes it."
-      }
-    },
+    "pending_deltas": {},
     "pending_clippy_toml_deltas": {
       "mock/tenant": {
         "exempt_methods": ["std::time::Instant::now"],

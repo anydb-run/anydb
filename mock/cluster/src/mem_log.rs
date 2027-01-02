@@ -12,27 +12,13 @@ use std::{
 use anydb_cluster_consensus::{
   DriverErr, DriverResult, DurableLog, FrameSpec, SnapPayloadReader, SnapPayloadStore,
   SnapSpoolReader, SnapSpoolStore, WalIdentity, decode_checkpoint_with, decode_wal_stream_with,
-  encode_wal_frame,
+  encode_wal_frame, verify_records_snapshots,
 };
 use ihash::HashMap;
 use quepaxa_io::{ConsensusErr, PersistRecord, crc32};
 
 /// Per-chunk allocation hint cap for in-memory snapshot spools.
 const SPOOL_READ_CHUNK_BYTE: usize = 64 * 1024;
-
-/// Validates every embedded snapshot checksum or metadata header before writing to durable storage.
-fn verify_records_snapshots(records: &[PersistRecord]) -> DriverResult<()> {
-  for rec in records {
-    match rec {
-      PersistRecord::Snapshot(snap) if !snap.verify() => return Err(DriverErr::CorruptSnapshot),
-      PersistRecord::SnapshotMeta(meta) if !meta.verify_meta() => {
-        return Err(DriverErr::CorruptSnapshot);
-      }
-      _ => {}
-    }
-  }
-  Ok(())
-}
 
 /// Returns `true` when exactly one of `cluster_id` or `replica_id` is zero.
 const fn is_half_zero(identity: WalIdentity) -> bool {

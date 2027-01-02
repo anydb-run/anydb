@@ -144,13 +144,7 @@ pub(crate) fn tenant_meta_into_row(meta: TenantMeta) -> Result<TenantRow> {
 }
 
 /// Parses `#<tenant_id>` flat routes without a global index lookup.
-pub fn parse_tenant_route(raw: &str) -> Option<TenantId> {
-  let digits = raw.strip_prefix('#')?;
-  if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-    return None;
-  }
-  digits.parse::<u64>().ok().and_then(TenantId::new)
-}
+pub use anydb_spi_tenant::parse_tenant_route;
 
 /// Pending background cascade retirement task.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

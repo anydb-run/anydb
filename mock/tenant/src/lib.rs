@@ -5,6 +5,7 @@
 mod adapter;
 pub mod conformance;
 mod plane;
+mod plane_auth;
 mod plane_spi;
 mod token;
 

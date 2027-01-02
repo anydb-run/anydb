@@ -296,3 +296,10 @@ pub fn registry() -> Registry {
   case::reg(&mut reg);
   reg
 }
+
+/// Builds a registry containing only the `std::net` network scenes.
+pub fn std_net_registry() -> Registry {
+  let mut reg = Registry::new();
+  case::net::std_net_reg(&mut reg);
+  reg
+}

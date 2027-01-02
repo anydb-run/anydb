@@ -2,7 +2,9 @@
 
 pub(crate) use hio_quic_core::ctrl::CtrlQueue;
 use hio_quic_core::{
-  ctrl::{CtrlFreshView, CtrlPackStep, CtrlStreamAccess},
+  ctrl::{
+    CtrlFreshView, CtrlPackStep, CtrlStreamAccess, mark_flag_queued, update_pending_max_stream_data,
+  },
   frame::{Dir, Frame},
 };
 use ihash::HashMap;
@@ -24,20 +26,10 @@ impl CtrlStreamAccess for PlainStreams<'_> {
 
   #[inline]
   fn set_pending_max_stream_data(&mut self, id: u64, max: u64) -> bool {
-    let Some(st) = self.0.get_mut(&id) else {
-      return false;
-    };
-    match st.pending_max_stream_data {
-      Some(old) if old >= max => false,
-      Some(_) => {
-        st.pending_max_stream_data = Some(max);
-        false
-      }
-      None => {
-        st.pending_max_stream_data = Some(max);
-        true
-      }
-    }
+    self
+      .0
+      .get_mut(&id)
+      .is_some_and(|st| update_pending_max_stream_data(&mut st.pending_max_stream_data, max))
   }
 
   #[inline]
@@ -78,14 +70,10 @@ impl CtrlStreamAccess for PlainStreams<'_> {
 
   #[inline]
   fn mark_reset_queued(&mut self, id: u64) -> bool {
-    let Some(st) = self.0.get_mut(&id) else {
-      return false;
-    };
-    if st.ctrl_reset_queued {
-      return false;
-    }
-    st.ctrl_reset_queued = true;
-    true
+    self
+      .0
+      .get_mut(&id)
+      .is_some_and(|st| mark_flag_queued(&mut st.ctrl_reset_queued))
   }
 
   #[inline]

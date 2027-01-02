@@ -316,7 +316,7 @@ impl DiskObjStore<VolBackend> {
 }
 
 impl<V: VolStore> ObjStreamStore for DiskObjStore<V> {
-  type PinnedFile = PinnedDirectFile<V::PinnedFile>;
+  type PinnedFile = PinnedDirectFile<V::PinnedFile, Rc<SegPinGuard>>;
 
   async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
   where

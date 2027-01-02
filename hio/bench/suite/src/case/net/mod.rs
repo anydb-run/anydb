@@ -56,6 +56,13 @@ pub(crate) fn uds_path(tag: &str) -> PathBuf {
   temp_dir().join(format!("hio_bench_uds_{}_{tag}.sock", process::id()))
 }
 
+/// Registers only the `std::net` baseline network scenes.
+pub(crate) fn std_net_reg(reg: &mut Registry) {
+  reg.set_meta(META_STD);
+  std_net::reg(reg);
+  reg.set_meta(RowMeta::default());
+}
+
 /// Registers every network scene of the available runtimes.
 pub fn reg(reg: &mut Registry) {
   reg.set_meta(META_STD);

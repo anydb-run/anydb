@@ -92,30 +92,50 @@ pub trait PluginHost {
 /// The alias keeps the signature of the off-core host constructor readable.
 pub type GucEntryLi = Vec<(Box<str>, Box<str>)>;
 
+/// Static cancellation token observed by [`ComputeHost`] without dynamic closure boxing.
+pub trait CancelFlag {
+  /// Returns `true` once the caller or awaiting statement has canceled execution.
+  fn is_canceled(&self) -> bool;
+}
+
+/// Default [`CancelFlag`] that never signals cancellation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NeverCancel;
+
+impl CancelFlag for NeverCancel {
+  #[inline]
+  fn is_canceled(&self) -> bool {
+    false
+  }
+}
+
+impl CancelFlag for bool {
+  #[inline]
+  fn is_canceled(&self) -> bool {
+    *self
+  }
+}
+
 /// Host snapshot handed to a compute-intensive scalar running off its core.
 ///
 /// The live [`PluginHost`] is bound to the owning core and never crosses a
 /// thread boundary. Hosts therefore capture the call scope and every extension
 /// GUC value up front and offloaded scalars observe them through this snapshot.
-pub struct ComputeHost {
+pub struct ComputeHost<C: CancelFlag = NeverCancel> {
   scope: PluginScope,
-  /// Shared cancellation flag raised when the awaiting statement stops waiting.
-  cancel: Box<dyn Fn() -> bool + Send + Sync>,
+  /// Statically typed cancellation token raised when the awaiting statement stops waiting.
+  cancel: C,
   /// Captured `(name, value)` pairs of the extension GUCs visible to the call.
   guc_li: GucEntryLi,
   /// Node-level plugin configuration captured before the core handoff.
   node_cfg: NodePluginCfg,
 }
 
-impl ComputeHost {
+impl<C: CancelFlag> ComputeHost<C> {
   /// Builds a snapshot for `scope` carrying the pre-resolved GUC values and the
-  /// cancellation flag shared with the awaiting statement.
+  /// statically typed cancellation flag shared with the awaiting statement.
   #[must_use]
-  pub fn new(
-    scope: PluginScope,
-    cancel: Box<dyn Fn() -> bool + Send + Sync>,
-    guc_li: GucEntryLi,
-  ) -> Self {
+  pub fn new(scope: PluginScope, cancel: C, guc_li: GucEntryLi) -> Self {
     Self {
       scope,
       cancel,
@@ -132,7 +152,7 @@ impl ComputeHost {
   }
 }
 
-impl PluginHost for ComputeHost {
+impl<C: CancelFlag> PluginHost for ComputeHost<C> {
   fn exec_sql(
     &mut self,
     _sql: &str,
@@ -175,7 +195,7 @@ impl PluginHost for ComputeHost {
   }
 
   fn is_aborted(&self) -> bool {
-    (self.cancel)()
+    self.cancel.is_canceled()
   }
 
   fn tenant_id(&self) -> TenantId {

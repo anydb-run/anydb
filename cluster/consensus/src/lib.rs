@@ -39,4 +39,5 @@ pub use spool::{
 pub use store::FsDurableLog;
 pub use store::{
   DurableLog, FsSnapReader, FsSnapStore, HioFsDurableLog, SnapPayloadReader, SnapPayloadStore,
+  verify_records_snapshots,
 };
