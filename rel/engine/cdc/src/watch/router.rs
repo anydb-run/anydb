@@ -6,8 +6,8 @@ use hio_mesh::{MeshError, WakeMatrix};
 use hio_trait::RemoteWake;
 
 use super::{
-  InvalidationKey, WatchId, WatchKind, WatchPayload, WatchProducer, WatchReport, WatchRx,
-  WatchScope, WatchTx,
+  InvalidationKey, WatchEvent, WatchId, WatchKind, WatchPayload, WatchProducer, WatchReport,
+  WatchRx, WatchScope, WatchTx,
   deliver::{DeliverScratch, collect_sys_target_li, collect_target_li, deliver},
   intake::submit_bytes,
   router_retry::{defer_dirty_invalidation, merge_dirty},
