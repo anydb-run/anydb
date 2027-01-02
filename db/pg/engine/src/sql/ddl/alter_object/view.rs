@@ -269,10 +269,14 @@ pub(in crate::sql::ddl) async fn exec_alter_view<
         .await
         .map_err(store_diag)
       {
-        if renamed {
-          let _ =
+        if renamed
+          && let Err(rollback_err) =
             catalog_store::persist_view_row(&engine.catalog.kv, org, db, &initial_entry, budget)
-              .await;
+              .await
+        {
+          log::error!(
+            "ALTER VIEW rename rollback failed after backing owner error {err:?}: {rollback_err:?}"
+          );
         }
         return Err(err);
       }
@@ -287,15 +291,22 @@ pub(in crate::sql::ddl) async fn exec_alter_view<
         .await
         .map_err(store_diag)
     {
-      if let Some(ref old_backing) = backing_embed {
-        let _ = engine
+      if let Some(ref old_backing) = backing_embed
+        && let Err(rollback_err) = engine
           .persist_table_meta_with_part(org, db, &old_backing.meta, None, budget)
-          .await;
+          .await
+      {
+        log::error!(
+          "ALTER VIEW backing owner rollback failed after error {err:?}: {rollback_err:?}"
+        );
       }
-      if renamed {
-        let _ =
-          catalog_store::persist_view_row(&engine.catalog.kv, org, db, &initial_entry, budget)
-            .await;
+      if renamed
+        && let Err(rollback_err) =
+          catalog_store::persist_view_row(&engine.catalog.kv, org, db, &initial_entry, budget).await
+      {
+        log::error!(
+          "ALTER VIEW rename rollback failed after owner error {err:?}: {rollback_err:?}"
+        );
       }
       return Err(err);
     }

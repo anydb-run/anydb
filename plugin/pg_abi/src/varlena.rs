@@ -173,7 +173,7 @@ pub unsafe extern "C" fn pg_detoast_datum_packed(datum: *mut c_void) -> *mut c_v
     // Validate 1-byte and 4-byte headers (reject external TOAST 0x01, compressed 0x02, and total < 4),
     // while keeping valid 1-byte short packed varlenas in place.
     // SAFETY: Caller guarantees `datum` is a valid `varlena*`.
-    let _ = unsafe { varlena_to_bytes(datum.cast_const()) };
+    let _bytes = unsafe { varlena_to_bytes(datum.cast_const()) };
     datum
   })
 }
