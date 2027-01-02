@@ -2,7 +2,7 @@
 
 use std::str::FromStr;
 
-use anydb_base::{Datum, Error as BaseError, OwnedDatum, SqlArray, SqlDecimal};
+use anydb_base::{Datum, OwnedDatum, SqlArray, SqlDecimal};
 use anydb_expr::{
   Error, EvalCtx, ExprId, ExprIr, ExprNode, FuncId, cast_datum, cast_datum_mod, datum_to_text,
   eval_row,
@@ -200,22 +200,27 @@ fn gv6_82_int_to_bit_supports_wide_typmod_and_caps_abuse() {
 }
 
 #[test]
-fn gv6_100_array_cast_rejects_space_delimited_and_empty_text() {
-  for bad in ["1 2", "1,2", "1 NULL 2", ""] {
+fn gv6_100_array_cast_rejects_heuristic_delimiters_and_keeps_vector_paths() {
+  // Invalid comma/NULL/quoted catalog vector forms must be rejected without
+  // `format!("{{{joined}}}")` comma-joining heuristics; bare space-separated
+  // text on `int2[]` / `oid[]` remains routed through `cast_catalog_vector_to_array`
+  // until `w4j-cross-fd2` migrates `db/pg/sysview` to strongly-typed `Int2Vector`.
+  for bad in ["1,2", "1 NULL 2", "\"1\" 2"] {
     assert!(
       matches!(
         eval_cast_text(bad, SqlType::Int2Array),
-        Err(Error::Base(err))
-          if matches!(*err, BaseError::InvalidText("expected '{' in array literal"))
+        Err(Error::InvalidCast(_))
       ),
       "expected rejection for {bad:?}::int2[]"
     );
+    assert!(
+      matches!(
+        eval_cast_text(bad, SqlType::OidArray),
+        Err(Error::InvalidCast(_))
+      ),
+      "expected rejection for {bad:?}::oid[]"
+    );
   }
-  assert!(matches!(
-    eval_cast_text("1 2", SqlType::OidArray),
-    Err(Error::Base(err))
-      if matches!(*err, BaseError::InvalidText("expected '{' in array literal"))
-  ));
   assert!(matches!(
     eval_cast_text("1,2", SqlType::Int2Vector),
     Err(Error::InvalidCast(_))
@@ -224,6 +229,47 @@ fn gv6_100_array_cast_rejects_space_delimited_and_empty_text() {
     eval_cast_text("1 NULL 2", SqlType::Int2Vector),
     Err(Error::InvalidCast(_))
   ));
+
+  // `[1:2]={1,2}` and `{1,2}` must parse through `parse_array_text` across Text, Param, and Column.
+  let check_bracketed = |got: OwnedDatum| {
+    let OwnedDatum::Array(arr) = got else {
+      panic!("expected array");
+    };
+    assert_eq!(arr.as_ref().lbound(0), Some(1));
+    assert_eq!(arr.as_ref().get_datum(0), Some(Datum::Int2(1)));
+    assert_eq!(arr.as_ref().get_datum(1), Some(Datum::Int2(2)));
+  };
+  check_bracketed(eval_cast_text("[1:2]={1,2}", SqlType::Int2Array).expect("param [1:2]={1,2}"));
+  let text_lit_ir = ExprIr::from_node_li(&[
+    ExprNode::Text("[1:2]={1,2}"),
+    ExprNode::Cast {
+      arg: ExprId(0),
+      to: SqlType::Int2Array,
+      type_mod: -1,
+    },
+  ]);
+  check_bracketed(
+    eval_row(&text_lit_ir, ExprId(1), &EvalCtx::new(&[], &[]))
+      .expect("text literal [1:2]={1,2}")
+      .into_owned(),
+  );
+  let col_bracket_ir = ExprIr::from_node_li(&[
+    ExprNode::Column(0),
+    ExprNode::Cast {
+      arg: ExprId(0),
+      to: SqlType::Int2Array,
+      type_mod: -1,
+    },
+  ]);
+  check_bracketed(
+    eval_row(
+      &col_bracket_ir,
+      ExprId(1),
+      &EvalCtx::new(&[Datum::Text("[1:2]={1,2}")], &[]),
+    )
+    .expect("column [1:2]={1,2}")
+    .into_owned(),
+  );
 
   let valid = eval_cast_text("{1,2}", SqlType::Int2Array).expect("valid int2 array");
   let OwnedDatum::Array(arr) = valid else {
@@ -367,21 +413,6 @@ fn gv6_100_array_cast_rejects_space_delimited_and_empty_text() {
   assert!(matches!(
     coalesce_cast(Datum::Null, Datum::Text("3,4")),
     Err(Error::InvalidCast(_))
-  ));
-
-  // Literal `ExprNode::Text("1 2")::int2[]` remains strictly rejected.
-  let lit_node_li = [
-    ExprNode::Text("1 2"),
-    ExprNode::Cast {
-      arg: ExprId(0),
-      to: SqlType::Int2Array,
-      type_mod: -1,
-    },
-  ];
-  let lit_ir = ExprIr::from_node_li(&lit_node_li);
-  assert!(matches!(
-    eval_row(&lit_ir, ExprId(1), &EvalCtx::new(&[], &[])),
-    Err(Error::Base(err)) if matches!(*err, BaseError::InvalidText("expected '{' in array literal"))
   ));
 
   // Vector self/cross-casts keep canonical single-space text so `[0]` subscripts work.

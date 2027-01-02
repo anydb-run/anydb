@@ -14,64 +14,6 @@ use crate::{
   ir::{BinaryOp, ExprId, ExprIr, ExprNode, UnaryOp},
 };
 
-/// Strategy for widening or casting a value in [`ExprNode::Cast`].
-#[derive(Clone, Copy)]
-enum CastSource {
-  /// Standard scalar or `{...}` array cast.
-  Standard,
-  /// Upstream node is an explicit `int2vector`/`oidvector` cast.
-  ExplicitVector(SqlType),
-  /// Non-literal, non-param upstream expression (`Column`, `Coalesce`, ...)
-  /// targeting `int2[]` or `oid[]` where sysview columns emit space-separated text.
-  CompatVectorFallback(SqlType),
-}
-
-/// Determines how [`ExprNode::Cast`] handles catalog vectors vs strict array literals.
-fn cast_source(ir: &ExprIr<'_>, arg: ExprId, to: SqlType) -> CastSource {
-  if !to.is_array() || matches!(to, SqlType::Int2Vector | SqlType::OidVector) {
-    return CastSource::Standard;
-  }
-  match ir.node(arg) {
-    Some(ExprNode::Cast { to: vec_ty, .. })
-      if matches!(vec_ty, SqlType::Int2Vector | SqlType::OidVector) =>
-    {
-      CastSource::ExplicitVector(*vec_ty)
-    }
-    Some(ExprNode::Text(_) | ExprNode::Param(_)) => CastSource::Standard,
-    Some(_) if matches!(to, SqlType::Int2Array | SqlType::OidArray) => {
-      let vec_ty = if to == SqlType::Int2Array {
-        SqlType::Int2Vector
-      } else {
-        SqlType::OidVector
-      };
-      CastSource::CompatVectorFallback(vec_ty)
-    }
-    _ => CastSource::Standard,
-  }
-}
-
-/// Executes a cast according to its resolved [`CastSource`].
-fn eval_cast_value<'a>(
-  value: Datum<'a>,
-  to: SqlType,
-  type_mod: i32,
-  source: CastSource,
-  ctx: &'a EvalCtx<'a>,
-) -> Result<Datum<'a>> {
-  match source {
-    CastSource::Standard => op::cast_value_mod(value, to, type_mod, ctx),
-    CastSource::ExplicitVector(vec_ty) => {
-      op::cast_catalog_vector_to_array(value, vec_ty, to, type_mod, ctx)
-    }
-    CastSource::CompatVectorFallback(vec_ty) => match value {
-      Datum::Text(raw) if !raw.trim_start().starts_with('{') => {
-        op::cast_catalog_vector_to_array(value, vec_ty, to, type_mod, ctx)
-      }
-      _ => op::cast_value_mod(value, to, type_mod, ctx),
-    },
-  }
-}
-
 /// One pending action on the evaluation work stack.
 enum Task {
   /// Evaluate a node.
@@ -86,8 +28,8 @@ enum Task {
     to: SqlType,
     /// Type modifier such as `bit(8)`, or `-1` when unspecified.
     type_mod: i32,
-    /// Catalog-vector handling mode for this cast.
-    source: CastSource,
+    /// Upstream catalog vector type when widening explicit `int2vector`/`oidvector` to an array.
+    from_vector: Option<SqlType>,
   },
   /// Apply a built-in to the top `arg_len` values.
   Func {
@@ -179,15 +121,16 @@ pub fn eval_row<'a>(ir: &ExprIr<'_>, root: ExprId, ctx: &'a EvalCtx<'a>) -> Resu
       Task::Cast {
         to,
         type_mod,
-        source,
+        from_vector,
       } => {
         let value = val_li
           .pop()
           .ok_or(Error::InvalidArgument("missing operand"))?;
-        val_li.push(normalize(
-          ctx,
-          eval_cast_value(value, to, type_mod, source, ctx)?,
-        ));
+        let cast = match from_vector {
+          Some(vec_ty) => op::cast_catalog_vector_to_array(value, vec_ty, to, type_mod, ctx)?,
+          None => op::cast_value_mod(value, to, type_mod, ctx)?,
+        };
+        val_li.push(normalize(ctx, cast));
       }
       Task::Func { id, arg_len } => {
         let len = arg_len as usize;
@@ -547,18 +490,26 @@ fn eval_node<'a>(
       task_li.push(Task::Eval(*left));
     }
     ExprNode::Cast { arg, to, type_mod } => {
-      let source = cast_source(ir, *arg, *to);
       if let Some(value) = eval_leaf_id(ir, *arg, ctx) {
         val_li.push(normalize(
           ctx,
-          eval_cast_value(value?, *to, *type_mod, source, ctx)?,
+          op::cast_value_mod(value?, *to, *type_mod, ctx)?,
         ));
         return Ok(());
       }
+      let from_vector = if to.is_array()
+        && !matches!(to, SqlType::Int2Vector | SqlType::OidVector)
+        && let Some(ExprNode::Cast { to: vec_ty, .. }) = ir.node(*arg)
+        && matches!(vec_ty, SqlType::Int2Vector | SqlType::OidVector)
+      {
+        Some(*vec_ty)
+      } else {
+        None
+      };
       task_li.push(Task::Cast {
         to: *to,
         type_mod: *type_mod,
-        source,
+        from_vector,
       });
       task_li.push(Task::Eval(*arg));
     }
