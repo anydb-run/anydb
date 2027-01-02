@@ -34,28 +34,21 @@ fn spin_mutex_guard_enforces_send_and_sync_soundness_bounds() {
 }
 
 #[cfg(feature = "std")]
-#[expect(
-  clippy::disallowed_methods,
-  reason = "cross-thread mutual exclusion test spawns worker threads"
-)]
 #[test]
 fn spin_mutex_excludes_concurrent_threads() {
-  use std::{sync::Arc, thread};
+  use std::thread;
 
-  let mutex = Arc::new(SpinMutex::new(0_u64));
-  let mut handle_li = Vec::new();
-  for _ in 0..4 {
-    let m = Arc::clone(&mutex);
-    handle_li.push(thread::spawn(move || {
-      for _ in 0..2_000 {
-        let mut g = m.lock();
-        *g += 1;
-      }
-    }));
-  }
-  for h in handle_li {
-    h.join().expect("worker join");
-  }
+  let mutex = SpinMutex::new(0_u64);
+  thread::scope(|s| {
+    for _ in 0..4 {
+      s.spawn(|| {
+        for _ in 0..2_000 {
+          let mut g = mutex.lock();
+          *g += 1;
+        }
+      });
+    }
+  });
   assert_eq!(*mutex.lock(), 8_000);
 }
 
@@ -90,60 +83,53 @@ fn permit_quota_preserves_fifo_and_cancellation() {
 }
 
 #[cfg(feature = "std")]
-#[expect(
-  clippy::disallowed_methods,
-  reason = "cross-thread SPSC channel test spawns a worker thread"
-)]
 #[test]
 fn spsc_worker_channel_delivers_jobs_and_coalesces_wakes() {
   use std::{
-    sync::{
-      Arc,
-      atomic::{AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicUsize, Ordering},
     thread,
   };
 
   use hio_queue::SpscWorkerChannel;
 
-  let ch = Arc::new(SpscWorkerChannel::<u64, u64>::new());
-  let wakes = Arc::new(AtomicUsize::new(0));
+  let ch = SpscWorkerChannel::<u64, u64>::new();
+  let wakes = AtomicUsize::new(0);
 
-  let ch_w = Arc::clone(&ch);
-  let wakes_w = Arc::clone(&wakes);
-  let worker = thread::spawn(move || {
-    let mut worked = false;
-    // SAFETY: single consumer of `sub`, single producer of `done`.
-    while let Some(v) = unsafe { ch_w.recv_sub(worked) } {
-      worked = true;
-      // SAFETY: single producer of `done`.
-      unsafe {
-        ch_w.push_done(v * 2, || -> Result<(), ()> {
-          wakes_w.fetch_add(1, Ordering::Relaxed);
-          Ok(())
-        });
+  thread::scope(|s| {
+    let worker = s.spawn(|| {
+      let mut worked = false;
+      // SAFETY: single consumer of `sub`, single producer of `done`.
+      while let Some(v) = unsafe { ch.recv_sub(worked) } {
+        worked = true;
+        // SAFETY: single producer of `done`.
+        unsafe {
+          ch.push_done(v * 2, || -> Result<(), ()> {
+            wakes.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+          });
+        }
+      }
+    });
+
+    // SAFETY: single producer of `sub`.
+    unsafe {
+      ch.push_sub(21);
+      ch.push_sub(22);
+    }
+    let mut got = Vec::new();
+    while got.len() < 2 {
+      // SAFETY: single consumer of `done`.
+      if let Some(v) = unsafe { ch.try_pop_done() } {
+        got.push(v);
+      } else {
+        thread::yield_now();
       }
     }
+    assert_eq!(got, vec![42, 44]);
+    assert!(ch.wake_cnt() >= 1);
+    assert_eq!(wakes.load(Ordering::Relaxed), ch.wake_cnt());
+
+    ch.close();
+    worker.join().expect("worker join");
   });
-
-  // SAFETY: single producer of `sub`.
-  unsafe {
-    ch.push_sub(21);
-    ch.push_sub(22);
-  }
-  let mut got = Vec::new();
-  while got.len() < 2 {
-    // SAFETY: single consumer of `done`.
-    if let Some(v) = unsafe { ch.try_pop_done() } {
-      got.push(v);
-    } else {
-      thread::yield_now();
-    }
-  }
-  assert_eq!(got, vec![42, 44]);
-  assert!(ch.wake_cnt() >= 1);
-  assert_eq!(wakes.load(Ordering::Relaxed), ch.wake_cnt());
-
-  ch.close();
-  worker.join().expect("worker join");
 }
