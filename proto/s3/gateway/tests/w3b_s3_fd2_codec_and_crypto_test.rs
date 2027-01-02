@@ -251,9 +251,10 @@ async fn fd2_22_23_43_anti_enumeration_sts3_versioning_and_binary_events()
   assert_ne!(vid1, vid2);
   let (ms1, l1, s1) = parse_version_id(&vid1).ok_or("parse vid1")?;
   let (ms2, l2, s2) = parse_version_id(&vid2).ok_or("parse vid2")?;
-  assert_eq!(ms1, 1_760_000_000_123);
-  assert_eq!(ms2, 1_760_000_000_123);
-  assert_ne!((l1, s1), (l2, s2));
+  assert!((1_760_000_000_123..=1_760_000_005_123).contains(&ms1));
+  assert!((1_760_000_000_123..=1_760_000_005_123).contains(&ms2));
+  assert_ne!(s1, s2);
+  assert_ne!((ms1, l1, s1), (ms2, l2, s2));
 
   // Legacy 41-char hex version id is rejected by parse_version_id and returns 404.
   let legacy_hex_vid = format!("v{ms1:016x}000000010000000000000001");

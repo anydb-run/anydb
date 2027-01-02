@@ -190,7 +190,8 @@ async fn rl5_04_post_commit_cleanup_tolerance_quota_and_kms_headers() {
     200
   );
   let payload_80k = vec![0x42u8; 80 * 1024];
-  let payload_72k = vec![0x24u8; 72 * 1024];
+  let payload_10k = vec![0x24u8; 10 * 1024];
+  let payload_62k = vec![0x25u8; 62 * 1024];
   let payload_8k = vec![0x11u8; 8 * 1024];
   assert_eq!(
     send_signed(
@@ -270,7 +271,7 @@ async fn rl5_04_post_commit_cleanup_tolerance_quota_and_kms_headers() {
     &format!("/mp-bkt/target.bin?partNumber=1&uploadId={uid}"),
     creds,
     &[],
-    &payload_72k,
+    &payload_10k,
   )
   .await;
   assert_eq!(p1.status, 200);
@@ -296,10 +297,30 @@ async fn rl5_04_post_commit_cleanup_tolerance_quota_and_kms_headers() {
   );
   let et2 = xml_tag(p2.body_str(), "ETag").expect("et2");
 
-  // Re-upload 80 KiB target via multipart (72K + 8K) in 100 KiB quota while delete fails post-commit.
+  let p3 = send_signed(
+    (addr, &host),
+    "PUT",
+    &format!("/mp-bkt/target.bin?partNumber=3&uploadId={uid}"),
+    creds,
+    &[],
+    &payload_62k,
+  )
+  .await;
+  assert_eq!(p3.status, 200);
+  assert_eq!(
+    p3.header("x-amz-server-side-encryption-aws-kms-key-id"),
+    Some(kms_key)
+  );
+  let et3 = p3.header("etag").expect("et3").to_owned();
+
+  // Re-upload 80 KiB target via multipart (10K + 8K + 62K) in 100 KiB quota while delete fails post-commit.
   obj.fail_delete.set(true);
   let comp_xml = format!(
-    "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{et1}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{et2}</ETag></Part></CompleteMultipartUpload>"
+    "<CompleteMultipartUpload>\
+     <Part><PartNumber>1</PartNumber><ETag>{et1}</ETag></Part>\
+     <Part><PartNumber>2</PartNumber><ETag>{et2}</ETag></Part>\
+     <Part><PartNumber>3</PartNumber><ETag>{et3}</ETag></Part>\
+     </CompleteMultipartUpload>"
   );
   let comp_resp = send_signed(
     (addr, &host),
@@ -584,12 +605,17 @@ async fn rl5_05_ssec_multipart_binary_search_range_and_corrupt_guard() {
       "GET",
       "/ssec-bkt/big-ssec.bin",
       creds,
-      &ssec_hdrs,
+      &[
+        ssec_hdrs[0],
+        ssec_hdrs[1],
+        ssec_hdrs[2],
+        ("Range", "bytes=0-65535"),
+      ],
       b""
     )
     .await
     .status,
-    500
+    403
   );
 
   // 2) Truncated < 64B CHKAEAD1 header (just magic + 4 bytes).

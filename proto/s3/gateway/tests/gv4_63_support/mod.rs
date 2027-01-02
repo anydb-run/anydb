@@ -13,6 +13,7 @@ use anydb_s3_gateway::provision_s3_credential;
 use anydb_spi_kv::{
   CdcCursor, CdcPage, CdcSource, CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore,
   KvTxn, LockMode, LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
+  WriteOp,
 };
 use anydb_spi_obj::{
   DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
@@ -23,6 +24,7 @@ use anydb_spi_tenant::{AuthSession, CapMask, TriggerCtx};
 use anydb_spi_type::{DeadlineMs, EngineId, EngineMask, Epoch, HlcTs, PrincipalId, TenantId};
 use anydb_tenant::TenantPlane;
 use crc32c_simd::crc32c;
+use icode::{Decode, Encode};
 
 const VOLUME_MAGIC: &[u8; 8] = b"PKVOL001";
 const VOLUME_HDR_LEN: usize = 16;
@@ -522,4 +524,44 @@ pub(crate) async fn list_all_catalogs(kv: &GateKvStore) -> Vec<PackCatalogRecord
     .into_iter()
     .map(|p| icode::decode(&p.val).expect("decode catalog"))
     .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
+struct CompactTargetMirror {
+  target_pack_id: u64,
+  writer_id: u64,
+  created_ms: u64,
+  total_byte: u64,
+  needle_li: Vec<(u64, u64, u32)>,
+  counted_blob_li: Vec<u64>,
+  generation: u64,
+}
+
+pub(crate) async fn expire_compact_targets(kv: &GateKvStore) {
+  const CLEANUP_KIND_PACK_TARGET: u8 = 3;
+  let start = vec![OBJ_PREFIX, OBJ_CLEANUP_PENDING, CLEANUP_KIND_PACK_TARGET];
+  let end = vec![
+    OBJ_PREFIX,
+    OBJ_CLEANUP_PENDING,
+    CLEANUP_KIND_PACK_TARGET + 1,
+  ];
+  let pairs = kv
+    .scan(&KeyRange::forward(start, end, 64), None, None)
+    .await
+    .expect("scan compact targets");
+  for pair in pairs {
+    let Ok(mut rec) = icode::decode::<CompactTargetMirror>(&pair.val) else {
+      continue;
+    };
+    rec.created_ms = 0;
+    let fence = kv.shard_fence(&pair.key).expect("fence compact target");
+    let item = WriteItem {
+      key: pair.key,
+      op: WriteOp::Put(icode::encode(&rec)),
+      cond: WriteCond::None,
+    };
+    kv.write_batch(&[fence], &[item], None)
+      .await
+      .expect("expire compact target");
+  }
 }

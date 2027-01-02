@@ -14,7 +14,7 @@ use anydb_obj_s3::{
 };
 use anydb_s3_gateway::{
   S3GatewayCfg, S3Store, bind_s3_gateway,
-  meta::{DEFAULT_BUCKET_NS, VersionListEntry},
+  meta::{DEFAULT_BUCKET_NS, StoredVersionId, VersionListEntry},
 };
 use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp, push_unique_fence};
 use anydb_spi_type::{EngineId, EngineMask};
@@ -309,10 +309,13 @@ async fn gv3_15_noncurrent_delete_guard_keeps_current_version_record() {
     "delete_expired_noncurrent_version must return Ok(false) for a current version"
   );
 
-  let version_id = format!(
-    "v{:016x}{:08x}{:016x}",
-    cur.hlc_physical_ms, cur.hlc_logical, cur.version_seq
-  );
+  let version_id = StoredVersionId::Assigned {
+    hlc_ms: cur.hlc_physical_ms,
+    hlc_logical: cur.hlc_logical,
+    seq: cur.version_seq,
+  }
+  .format_http()
+  .expect("assigned version id");
   assert!(
     kv.get(&cur_key, None, None)
       .await

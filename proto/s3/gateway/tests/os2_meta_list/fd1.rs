@@ -458,7 +458,7 @@ async fn fd1_02_direct_version_seek_linear_scan_and_interpage_delete() {
     let resp = put_object_ok(addr, &host, bucket, "hot.txt", creds, body.as_bytes()).await;
     if idx == 0 {
       let vid = resp.header("x-amz-version-id").expect("hot version id");
-      hot_ms = u64::from_str_radix(&vid[1..17], 16).expect("hot ms");
+      hot_ms = parse_version_id(vid).expect("hot vid").0;
     }
   }
   // 50 cross-ms versions including one delete marker.
@@ -532,8 +532,7 @@ async fn fd1_02_direct_version_seek_linear_scan_and_interpage_delete() {
     .iter()
     .filter(|row| row.key == "hot.txt")
     .filter_map(|row| {
-      let ms = u64::from_str_radix(&row.version_id[1..17], 16).ok()?;
-      let logical = u32::from_str_radix(&row.version_id[17..25], 16).ok()?;
+      let (ms, logical, _) = parse_version_id(&row.version_id)?;
       (ms == hot_ms).then_some(logical)
     })
     .collect();

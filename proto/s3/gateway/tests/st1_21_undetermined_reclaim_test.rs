@@ -245,21 +245,27 @@ async fn undetermined_rollback_reclaims_orphans_in_two_rounds() {
   assert_eq!((read.status, read.body), (200, src_body.clone()));
 
   // CompleteMultipartUpload rolled back: no object appears and the assembly is reclaimed.
-  let (uid, etag) = env
-    .init_part_upload("/rb-bkt/obj", &[], None, &body(17))
+  let inline_9k = vec![0x71_u8; 9 * 1024];
+  let tail_64k = body(17);
+  let mut expected_mp = Vec::with_capacity(inline_9k.len() * 2 + tail_64k.len());
+  expected_mp.extend_from_slice(&inline_9k);
+  expected_mp.extend_from_slice(&inline_9k);
+  expected_mp.extend_from_slice(&tail_64k);
+  let (uid, etags) = env
+    .init_assembled_part_upload("/rb-bkt/obj", &[&inline_9k, &inline_9k, &tail_64k])
     .await;
   env.arm(Fault::LostRolledBack);
-  let lost = env.complete_mp("/rb-bkt/obj", &uid, &etag).await;
+  let lost = env.complete_mp_parts("/rb-bkt/obj", &uid, &etags).await;
   assert_s3_err(&lost, 500, "InternalError", "rolled back complete");
   assert_eq!(env.call("GET", "/rb-bkt/obj", &[], b"").await.status, 404);
   assert_eq!(env.sweeps(2).await, 2);
   assert!(intent_li(&env.kv.inner).await.is_empty());
   assert_eq!(env.call("GET", "/rb-bkt/obj", &[], b"").await.status, 404);
-  let done = env.complete_mp("/rb-bkt/obj", &uid, &etag).await;
+  let done = env.complete_mp_parts("/rb-bkt/obj", &uid, &etags).await;
   assert_eq!(done.status, 200, "retried complete: {}", done.body_str());
   assert_eq!(
     env.call("GET", "/rb-bkt/obj", &[], b"").await.body,
-    body(17)
+    expected_mp
   );
 
   // Concurrent abort wins while completion pauses before its publication lock.
@@ -446,13 +452,33 @@ async fn healthy_publication_adds_no_write_intent_traffic_after_commit() {
     env.kv.trace.reset();
     let done = env.call("POST", &target, &[], xml.as_bytes()).await;
     assert_eq!(done.status, 200, "complete {path}: {}", done.body_str());
-    assert!(env.kv.trace.ops.get() > 0);
+    assert_eq!(
+      env.kv.trace.ops.get(),
+      0,
+      "manifest complete uses zero intents"
+    );
     assert_eq!(
       env.kv.trace.after_commit_ops.get(),
       0,
       "complete after commit"
     );
   }
+  let inline_9k = vec![0x61_u8; 9 * 1024];
+  let tail_64k = body(23);
+  let (uid, etags) = env
+    .init_assembled_part_upload("/ok-bkt/assembled", &[&inline_9k, &inline_9k, &tail_64k])
+    .await;
+  env.kv.trace.reset();
+  let done = env
+    .complete_mp_parts("/ok-bkt/assembled", &uid, &etags)
+    .await;
+  assert_eq!(done.status, 200, "complete assembled: {}", done.body_str());
+  assert!(env.kv.trace.ops.get() > 0);
+  assert_eq!(
+    env.kv.trace.after_commit_ops.get(),
+    0,
+    "assembled complete after commit"
+  );
   assert!(intent_li(&env.kv.inner).await.is_empty());
   env.shutdown().await;
 }

@@ -528,6 +528,12 @@ async fn gv2_02_retired_pack_persists_across_restart_under_active_read_lease()
   let srv2 = spawn_local(async move { bound2.serve().await });
 
   let store2 = S3Store::new(kv.clone(), obj.clone())?;
+  assert_eq!(
+    store2.compact_low_live_packs(50, 16).await?,
+    Vec::<u64>::new()
+  );
+  assert!(obj.head(&pack_vol_key(old_pack_id)).await.is_ok());
+  expire_retired_pack_intents(&kv).await;
   let _ = store2.compact_low_live_packs(50, 16).await?;
   assert!(matches!(
     obj.head(&pack_vol_key(old_pack_id)).await,

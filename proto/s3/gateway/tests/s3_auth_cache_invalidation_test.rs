@@ -281,10 +281,9 @@ async fn compiled_policy_and_pab_cache_reuse_and_cross_store_invalidation() {
   )
   .await;
 
-  // Public policy allows ungranted reader; warm both gateway and standalone store.
+  // Public policy allows ungranted reader; warm standalone store then gateway right before reset.
   let pub_allow = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:*","Resource":["arn:aws:s3:::pol-bkt","arn:aws:s3:::pol-bkt/*"]}]}"#;
   assert_req(ep, "PUT", "/pol-bkt?policy", owner_creds, pub_allow, 204).await;
-  assert_req(ep, "GET", "/pol-bkt/doc.txt", reader_creds, b"", 200).await;
   let empty_q = QueryParams::default();
   assert!(
     store
@@ -292,6 +291,7 @@ async fn compiled_policy_and_pab_cache_reuse_and_cross_store_invalidation() {
       .await
       .is_ok()
   );
+  assert_req(ep, "GET", "/pol-bkt/doc.txt", reader_creds, b"", 200).await;
 
   // Warm steady-state request must execute zero KV transactions and zero CDC polls.
   metered_kv.cnt.reset();

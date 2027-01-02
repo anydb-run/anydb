@@ -706,16 +706,15 @@ async fn r2l5_06_multiwindow_range_over_4gib_ssec_streaming_copy_and_cleanup_swe
   assert_eq!(init.status, 200);
   let uid = xml_tag(init.body_str(), "UploadId").expect("uid");
   let part_32k = vec![0x5Au8; 32 * 1024];
-  let p1 = gw
-    .req(
-      "PUT",
-      &format!("/big-bkt/bg-clean.bin?partNumber=1&uploadId={uid}"),
-      &[],
-      &part_32k,
-    )
-    .await;
-  assert_eq!(p1.status, 200);
-  let et1 = p1.header("etag").expect("et1").to_owned();
+  let mut et1 = String::new();
+  for pn in 1..=2 {
+    let path = format!("/big-bkt/bg-clean.bin?partNumber={pn}&uploadId={uid}");
+    let p = gw.req("PUT", &path, &[], &part_32k).await;
+    assert_eq!(p.status, 200);
+    if pn == 1 {
+      et1 = p.header("etag").expect("et1").to_owned();
+    }
+  }
   obj.fail_delete.set(true);
   let comp_xml = format!(
     "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{et1}</ETag></Part></CompleteMultipartUpload>"

@@ -200,7 +200,11 @@ pub(crate) async fn read_range_checked_with<O: ObjStore>(
   len: u32,
   err_msg: &'static str,
 ) -> S3Result<Vec<u8>> {
-  let bytes = obj.range_read(obj_key, RangeSpec { off, len }).await?;
+  let bytes = match obj.range_read(obj_key, RangeSpec { off, len }).await {
+    Ok(bytes) => bytes,
+    Err(ObjErr::InvalidRange) => return Err(S3Error::new(S3ErrCode::InternalError, err_msg)),
+    Err(err) => return Err(err.into()),
+  };
   if bytes.len() != len as usize {
     return Err(S3Error::new(S3ErrCode::InternalError, err_msg));
   }
@@ -214,9 +218,14 @@ pub(crate) async fn read_range_checked_with_session<O: ObjStore>(
   len: u32,
   err_msg: &'static str,
 ) -> S3Result<Vec<u8>> {
-  let bytes = obj
+  let bytes = match obj
     .range_read_with_session(session, RangeSpec { off, len })
-    .await?;
+    .await
+  {
+    Ok(bytes) => bytes,
+    Err(ObjErr::InvalidRange) => return Err(S3Error::new(S3ErrCode::InternalError, err_msg)),
+    Err(err) => return Err(err.into()),
+  };
   if bytes.len() != len as usize {
     return Err(S3Error::new(S3ErrCode::InternalError, err_msg));
   }

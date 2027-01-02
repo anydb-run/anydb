@@ -533,6 +533,11 @@ async fn os2_02_pack_compaction_rewrites_survivors() {
   assert_ne!(new_pack, old_pack);
   assert_eq!(obj.compacts.get(), 1);
   assert!(load_catalog(&kv, old_pack).await.is_none());
+  expire_retired_pack_intents(&kv).await;
+  store
+    .flush_retired_packs()
+    .await
+    .expect("flush retired packs");
   let old_volume = volume_key(old_pack);
   assert!(matches!(obj.head(&old_volume).await, Err(ObjErr::NotFound)));
   let new_cat = load_catalog(&kv, new_pack).await.expect("new catalog");

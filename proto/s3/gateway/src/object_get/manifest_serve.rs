@@ -151,6 +151,9 @@ async fn stream_plain_manifest<O: ObjStore + 'static>(
 ) -> S3Result<()> {
   let mut crc_acc = 0_u32;
   for entry in matching {
+    if tx.is_closed() {
+      return Ok(());
+    }
     let p_start = start.saturating_sub(entry.plain_off);
     let p_end = end.saturating_sub(entry.plain_off).min(entry.plain_len - 1);
     let Some(coord) = entry.blob_coord else {
@@ -325,12 +328,20 @@ impl<
         }
         Response::from_vec(status, out)
       } else {
+        let mut first_hdr_opt = if matching[0].blob_coord.is_some() {
+          Some(load_manifest_part_hdr(&self.obj, &matching[0]).await?)
+        } else {
+          None
+        };
         let (tx, stream_body) = StreamBody::channel(MAX_INFLIGHT_CHUNKS);
         let obj = self.obj.clone();
         let bucket_id = res.resource_id;
         let key_owned = key.to_owned();
         spawn_local(async move {
           for entry in &matching {
+            if tx.is_closed() {
+              break;
+            }
             let p_start = start.saturating_sub(entry.plain_off);
             let p_end = end.saturating_sub(entry.plain_off).min(entry.plain_len - 1);
             let part_aad = sse_part_aad(
@@ -342,28 +353,31 @@ impl<
               entry.part_number,
             );
             let res = if let Some(coord) = entry.blob_coord {
-              match (
-                load_manifest_part_hdr(&obj, entry).await,
-                coord.to_obj_key(),
-              ) {
-                (Ok(hdr), Ok(obj_key)) => stream_ssec_chunk_span(
-                  &obj,
-                  &SsecChunkSpanReq {
-                    obj_key: &obj_key,
-                    ssec_key: &ssec_key,
-                    aad: &part_aad,
-                    data_off: 0,
-                    hdr,
-                    p_start,
-                    p_end,
-                  },
-                  &tx,
-                )
-                .await
-                .map(|_| ()),
+              let hdr_res = match first_hdr_opt.take() {
+                Some(hdr) => Ok(hdr),
+                None => load_manifest_part_hdr(&obj, entry).await,
+              };
+              match (hdr_res, coord.to_obj_key()) {
+                (Ok(hdr), Ok(obj_key)) => {
+                  stream_ssec_chunk_span(
+                    &obj,
+                    &SsecChunkSpanReq {
+                      obj_key: &obj_key,
+                      ssec_key: &ssec_key,
+                      aad: &part_aad,
+                      data_off: 0,
+                      hdr,
+                      p_start,
+                      p_end,
+                    },
+                    &tx,
+                  )
+                  .await
+                }
                 (Err(err), _) | (_, Err(err)) => Err(err),
               }
             } else {
+              first_hdr_opt = None;
               match open_chunked_stored_checked(
                 &ChunkedOpenReq {
                   key: &ssec_key,
@@ -380,7 +394,7 @@ impl<
                 Ok(plain) => {
                   let (s, e) = (p_start as usize, p_end as usize);
                   match plain.get(s..=e) {
-                    Some(slice) => send_buf(&tx, slice.to_vec()).await,
+                    Some(slice) => send_buf(&tx, slice.to_vec()).await.map(|()| true),
                     None => Err(S3Error::new(
                       S3ErrCode::InvalidRange,
                       "encrypted slice out of bounds",
@@ -390,9 +404,13 @@ impl<
                 Err(err) => Err(err),
               }
             };
-            if res.is_err() {
-              tx.abort();
-              break;
+            match res {
+              Ok(true) => {}
+              Ok(false) => break,
+              Err(_) => {
+                tx.abort();
+                break;
+              }
             }
           }
           drop(tx);

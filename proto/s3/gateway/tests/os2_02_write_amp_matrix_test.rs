@@ -127,8 +127,14 @@ fn os2_02_three_tier_64b_to_100gib_frame_net_write_and_amp_accounting() {
       assert_eq!(s.put_stream_calls, 0);
       assert_eq!(s.packed_batch_calls, 0);
     }
-    assert_eq!(h.kv.txn_commits(), inline_sizes.len() as u64);
+    // First write warms the per-core s3_blob epoch window (+1 KV commit); steady-state
+    // subsequent inline PUTs commit exactly 1 KV txn per object.
+    assert_eq!(h.kv.txn_commits(), inline_sizes.len() as u64 + 1);
     assert!(h.kv.write_bytes() > inline_logical);
+    h.kv.reset_counters();
+    let warm_resp = put(addr, "/amp-bkt/inline-warm.bin", creds, &[], &[0xab_u8; 64]).await;
+    assert_eq!(warm_resp.status, 200);
+    assert_eq!(h.kv.txn_commits(), 1);
 
     // 2. Pack tier (32 x 32 KiB): 1 batched pack (6 EC shards) vs 32 unbatched objects (192 shards).
     h.kv.reset_counters();

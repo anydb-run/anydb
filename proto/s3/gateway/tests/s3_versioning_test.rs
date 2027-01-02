@@ -431,11 +431,7 @@ async fn st1_20_fixed_ms_three_round_interleave_and_retained_control() {
     probe::expect_status(&put_a, 200, "round put A");
     let a = probe::vid(&put_a);
     probe::assert_vid_ms(&a, MS);
-    assert_eq!(
-      a.len(),
-      41,
-      "version id must carry full 41-char v+hlc+logical+seq"
-    );
+    assert_eq!(a.len(), 29, "version id must carry 29-char v2 base64url id");
     probe::pin_ms(MS);
     let del_a = client
       .request("DELETE", &format!("/{bucket}/k?versionId={a}"), &[], b"")
@@ -448,11 +444,7 @@ async fn st1_20_fixed_ms_three_round_interleave_and_retained_control() {
     probe::expect_status(&put_b, 200, "round put B");
     let b = probe::vid(&put_b);
     probe::assert_vid_ms(&b, MS);
-    assert_eq!(
-      b.len(),
-      41,
-      "version id must carry full 41-char v+hlc+logical+seq"
-    );
+    assert_eq!(b.len(), 29, "version id must carry 29-char v2 base64url id");
     assert_ne!(a, b, "round {round} reused version id");
     let old_get = client
       .request("GET", &format!("/{bucket}/k?versionId={a}"), &[], b"")

@@ -333,7 +333,9 @@ impl<
       )
       .await
     {
-      let _ = lock_txn.rollback().await;
+      if let Err(rb_err) = lock_txn.rollback().await {
+        log::warn!("s3 retired bucket lock rollback failed: {rb_err}");
+      }
       if err == KvErr::KeyLocked {
         return Ok(RetiredBucketSweep::SkippedLocked);
       }
@@ -348,7 +350,9 @@ impl<
       Ok(None) => Ok(RetiredBucketSweep::SkippedLocked),
       Err(err) => Err(err.into()),
     };
-    let _ = lock_txn.rollback().await;
+    if let Err(rb_err) = lock_txn.rollback().await {
+      log::warn!("s3 retired bucket lock rollback failed: {rb_err}");
+    }
     res
   }
 
@@ -520,9 +524,15 @@ impl<
     bucket_id: u64,
     upload_id: u64,
   ) -> S3Result<()> {
-    let _ = self
+    if !self
       .drain_parts(bucket_id, Some(upload_id), &|| false, &Cell::new(None))
-      .await?;
+      .await?
+    {
+      return Err(S3Error::new(
+        S3ErrCode::InternalError,
+        "multipart part drain interrupted unexpectedly",
+      ));
+    }
     Ok(())
   }
 
@@ -581,6 +591,9 @@ impl<
         let key_refs: Vec<&[u8]> = bkeys.iter().map(Vec::as_slice).collect();
         let entries = kv.batch_get(&key_refs, None, None).await?;
         for (coord, entry_opt) in delete_candidates.into_iter().zip(entries) {
+          if should_stop() {
+            return Ok(false);
+          }
           if entry_opt.is_none() {
             let key = coord.to_obj_key()?;
             if let Err(err) = self.obj.delete(&key, DeleteCond::any()).await
@@ -590,6 +603,9 @@ impl<
             }
           }
         }
+      }
+      if should_stop() {
+        return Ok(false);
       }
       commit_delete_keys(kv, del_keys).await?;
       if batch_len < DELETE_BATCH_LIMIT {

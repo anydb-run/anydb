@@ -451,6 +451,53 @@ impl Env {
       .await
   }
 
+  pub(super) async fn init_assembled_part_upload(
+    &self,
+    path: &str,
+    payloads: &[&[u8]],
+  ) -> (String, Vec<String>) {
+    let init = self
+      .call("POST", &format!("{path}?uploads"), &[], b"")
+      .await;
+    assert_eq!(init.status, 200, "init {path}: {}", init.body_str());
+    let uid = xml_tag(init.body_str(), "UploadId").expect("upload id");
+    let mut etags = Vec::with_capacity(payloads.len());
+    for (idx, payload) in payloads.iter().enumerate() {
+      let pn = u32::try_from(idx + 1).expect("part num");
+      let part_target = format!("{path}?partNumber={pn}&uploadId={uid}");
+      let part = self.call("PUT", &part_target, &[], payload).await;
+      assert_eq!(part.status, 200, "part {pn} {path}: {}", part.body_str());
+      let etag = part_etag_num(&self.kv.inner, self.bucket_id, &uid, pn).await;
+      etags.push(etag);
+    }
+    (uid, etags)
+  }
+
+  pub(super) async fn complete_mp_parts(
+    &self,
+    path: &str,
+    uid: &str,
+    etags: &[String],
+  ) -> HttpResp {
+    let mut xml = String::from("<CompleteMultipartUpload>");
+    for (idx, etag) in etags.iter().enumerate() {
+      let pn = idx + 1;
+      xml.push_str(&format!(
+        "<Part><PartNumber>{pn}</PartNumber><ETag>{}</ETag></Part>",
+        etag.trim_matches('"')
+      ));
+    }
+    xml.push_str("</CompleteMultipartUpload>");
+    self
+      .call(
+        "POST",
+        &format!("{path}?uploadId={uid}"),
+        &[],
+        xml.as_bytes(),
+      )
+      .await
+  }
+
   pub(super) async fn shutdown(mut self) {
     self.stop.trigger();
     if let Some(srv) = self.srv.take() {
@@ -493,6 +540,11 @@ pub(super) async fn object_blob_key(kv: &MemKvStore, bucket_id: u64, key: &str) 
   let extra: ObjectExtraMeta = icode::decode(&cur.http_meta_raw).expect("decode inline extra");
   extra
     .blob_coord
+    .or_else(|| {
+      extra
+        .part_manifest()
+        .and_then(|manifest| manifest.parts.first().and_then(|part| part.blob_coord))
+    })
     .expect("out-of-line coord")
     .to_obj_key()
     .expect("object key")
@@ -522,13 +574,22 @@ pub(super) async fn part_blob_key(
     .to_owned()
 }
 
-pub(super) async fn part_etag(kv: &MemKvStore, bucket_id: u64, upload_id: &str) -> String {
+pub(super) async fn part_etag_num(
+  kv: &MemKvStore,
+  bucket_id: u64,
+  upload_id: &str,
+  part: u32,
+) -> String {
   let uid = parse_upload_id(upload_id).expect("upload id");
   let raw = kv
-    .get(&mp_part_key(bucket_id, uid, 1), None, None)
+    .get(&mp_part_key(bucket_id, uid, part), None, None)
     .await
     .expect("kv get")
     .expect("part row");
   let rec: MultipartPartRecord = icode::decode(&raw).expect("decode part");
   rec.etag_str()
+}
+
+pub(super) async fn part_etag(kv: &MemKvStore, bucket_id: u64, upload_id: &str) -> String {
+  part_etag_num(kv, bucket_id, upload_id, 1).await
 }

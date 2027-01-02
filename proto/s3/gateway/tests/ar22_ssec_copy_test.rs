@@ -269,22 +269,49 @@ async fn ar22_02_plain_to_ssec_copy_uses_256kib_step_and_rejects_oversized_sseci
   .await;
   assert_eq!(init.status, 200);
   let uid = xml_tag(init.body_str(), "UploadId").expect("uid");
-  let part: Vec<u8> = (0..180_000_usize)
-    .map(|i| ((i.wrapping_mul(13) + 5) & 0xFF) as u8)
-    .collect();
-  let up = send_signed(
+  let inline_part = vec![0x3a_u8; 9 * 1024];
+  let up1 = send_signed(
     (addr, &host),
     "PUT",
     &format!("/cp-bkt/mp.bin?partNumber=1&uploadId={uid}"),
     creds,
     &ssec_hdrs,
+    &inline_part,
+  )
+  .await;
+  assert_eq!(up1.status, 200);
+  let etag1 = up1.header("etag").expect("etag1").to_owned();
+  let up2 = send_signed(
+    (addr, &host),
+    "PUT",
+    &format!("/cp-bkt/mp.bin?partNumber=2&uploadId={uid}"),
+    creds,
+    &ssec_hdrs,
+    &inline_part,
+  )
+  .await;
+  assert_eq!(up2.status, 200);
+  let etag2 = up2.header("etag").expect("etag2").to_owned();
+  let part: Vec<u8> = (0..180_000_usize)
+    .map(|i| ((i.wrapping_mul(13) + 5) & 0xFF) as u8)
+    .collect();
+  let up3 = send_signed(
+    (addr, &host),
+    "PUT",
+    &format!("/cp-bkt/mp.bin?partNumber=3&uploadId={uid}"),
+    creds,
+    &ssec_hdrs,
     &part,
   )
   .await;
-  assert_eq!(up.status, 200);
-  let etag = up.header("etag").expect("etag").to_owned();
+  assert_eq!(up3.status, 200);
+  let etag3 = up3.header("etag").expect("etag3").to_owned();
   let comp_xml = format!(
-    "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+    "<CompleteMultipartUpload>\
+     <Part><PartNumber>1</PartNumber><ETag>{etag1}</ETag></Part>\
+     <Part><PartNumber>2</PartNumber><ETag>{etag2}</ETag></Part>\
+     <Part><PartNumber>3</PartNumber><ETag>{etag3}</ETag></Part>\
+     </CompleteMultipartUpload>"
   );
   assert_eq!(
     send_signed(

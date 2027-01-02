@@ -432,10 +432,10 @@ fn wave3_s3_large_obj_streaming_coalescing_pipeline_and_multipart() {
 
       let mut expected_mp = Vec::new();
       let mut comp_xml = String::from("<CompleteMultipartUpload>");
-      // 4 small inline parts (10 KiB each) + 5 large parts (2.1 MiB each) > 10.5 MiB total (> 8 MiB spill).
+      // 4 small inline parts (3 KiB each, total <= 16 KiB) + 5 large parts (2.1 MiB each) > 10.5 MiB total.
       for part_num in 1_u32..=9 {
         let part_len = if part_num <= 4 {
-          10 * 1024 + part_num as usize
+          3 * 1024 + part_num as usize
         } else {
           2 * 1024 * 1024 + 128 * 1024 + (part_num as usize * 17)
         };

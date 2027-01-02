@@ -374,35 +374,30 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
   .await;
   assert_eq!(init_plain.status, 200);
   let uid_plain = xml_tag(init_plain.body_str(), "UploadId").expect("uid");
+  let inline_plain = vec![0x4d_u8; 9 * 1024];
   let plain_part = vec![0x4d_u8; 200 * 1024];
-  let up_p1 = send_signed(
-    (addr, &host),
-    "PUT",
-    &format!("/ar42-bkt/plain-mp.bin?partNumber=1&uploadId={uid_plain}"),
-    creds,
-    &[],
-    &plain_part,
-  )
-  .await;
-  assert_eq!(up_p1.status, 200);
-  let etag1 = up_p1.header("etag").expect("etag1").to_owned();
-  let up_p2 = send_signed(
-    (addr, &host),
-    "PUT",
-    &format!("/ar42-bkt/plain-mp.bin?partNumber=2&uploadId={uid_plain}"),
-    creds,
-    &[],
-    &plain_part,
-  )
-  .await;
-  assert_eq!(up_p2.status, 200);
-  let etag2 = up_p2.header("etag").expect("etag2").to_owned();
-  let comp_plain_xml = format!(
-    "<CompleteMultipartUpload>\
-     <Part><PartNumber>1</PartNumber><ETag>{etag1}</ETag></Part>\
-     <Part><PartNumber>2</PartNumber><ETag>{etag2}</ETag></Part>\
-     </CompleteMultipartUpload>"
-  );
+  let mut comp_plain_xml = String::from("<CompleteMultipartUpload>");
+  for (pn, data) in [
+    (1, inline_plain.as_slice()),
+    (2, inline_plain.as_slice()),
+    (3, plain_part.as_slice()),
+  ] {
+    let up = send_signed(
+      (addr, &host),
+      "PUT",
+      &format!("/ar42-bkt/plain-mp.bin?partNumber={pn}&uploadId={uid_plain}"),
+      creds,
+      &[],
+      data,
+    )
+    .await;
+    assert_eq!(up.status, 200);
+    let et = up.header("etag").expect("etag");
+    comp_plain_xml.push_str(&format!(
+      "<Part><PartNumber>{pn}</PartNumber><ETag>{et}</ETag></Part>"
+    ));
+  }
+  comp_plain_xml.push_str("</CompleteMultipartUpload>");
 
   obj.short_read_by_one.set(true);
   let short_stream_resp = send_signed(

@@ -229,7 +229,6 @@ impl ObjStore for PackMemObjStore {
     let refs: Vec<(u64, &[u8])> = payloads.iter().map(|(id, d)| (*id, d.as_slice())).collect();
     let (buf, live, needles) = build_volume(new_pack_id, &refs);
     let meta = self.inner.put(new_key, &buf, cond).await?;
-    let _ = self.inner.delete(old_key, DeleteCond::any()).await;
     let seal = PackSealResult {
       meta,
       pack_id: new_pack_id,

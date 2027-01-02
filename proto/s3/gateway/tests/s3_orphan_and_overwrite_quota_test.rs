@@ -263,11 +263,33 @@ async fn copy_ssec_and_multipart_failures_leave_zero_orphan_blobs_and_shrink_ove
     &format!("/mp-bkt/fail-mp.bin?partNumber=1&uploadId={uid}"),
     creds,
     &[],
-    &vec![0x77u8; 20 * 1024],
+    &vec![0x77u8; 9 * 1024],
   )
   .await;
   assert_eq!(up1.status, 200);
   let et1 = up1.header("etag").expect("et1").to_owned();
+  let up2 = send_signed(
+    (addr, &host),
+    "PUT",
+    &format!("/mp-bkt/fail-mp.bin?partNumber=2&uploadId={uid}"),
+    creds,
+    &[],
+    &vec![0x77u8; 9 * 1024],
+  )
+  .await;
+  assert_eq!(up2.status, 200);
+  let et2 = up2.header("etag").expect("et2").to_owned();
+  let up3 = send_signed(
+    (addr, &host),
+    "PUT",
+    &format!("/mp-bkt/fail-mp.bin?partNumber=3&uploadId={uid}"),
+    creds,
+    &[],
+    &vec![0x77u8; 20 * 1024],
+  )
+  .await;
+  assert_eq!(up3.status, 200);
+  let et3 = up3.header("etag").expect("et3").to_owned();
   let objs_before_fail = obj
     .list_page(&ListPageReq::prefix("", 100))
     .await
@@ -278,7 +300,11 @@ async fn copy_ssec_and_multipart_failures_leave_zero_orphan_blobs_and_shrink_ove
 
   obj.corrupt_next_stream_size.set(true);
   let comp_xml = format!(
-    "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{et1}</ETag></Part></CompleteMultipartUpload>"
+    "<CompleteMultipartUpload>\
+     <Part><PartNumber>1</PartNumber><ETag>{et1}</ETag></Part>\
+     <Part><PartNumber>2</PartNumber><ETag>{et2}</ETag></Part>\
+     <Part><PartNumber>3</PartNumber><ETag>{et3}</ETag></Part>\
+     </CompleteMultipartUpload>"
   );
   let comp_fail = send_signed(
     (addr, &host),

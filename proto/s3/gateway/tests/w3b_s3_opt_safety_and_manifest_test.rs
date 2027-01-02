@@ -421,7 +421,8 @@ async fn gv6_45_62_73_manifest_zero_copy_part_hash_and_pack_copy() -> Result<(),
     )
     .await;
     assert_eq!(upc_part.status, 200);
-    let upc_etag = upc_part.header("etag").ok_or("upc etag")?.trim_matches('"');
+    let upc_etag_raw = xml_tag(upc_part.body_str(), "ETag").ok_or("upc etag")?;
+    let upc_etag = upc_etag_raw.trim_matches('"');
     let upc_comp = send_signed(
       (addr, &host),
       "POST",
@@ -500,7 +501,8 @@ async fn gv6_45_62_73_manifest_zero_copy_part_hash_and_pack_copy() -> Result<(),
     )
     .await;
     assert_eq!(p1.status, 200);
-    let e1 = p1.header("etag").ok_or("p1 etag")?.trim_matches('"');
+    let e1_raw = xml_tag(p1.body_str(), "ETag").ok_or("p1 etag")?;
+    let e1 = e1_raw.trim_matches('"');
     let cp = send_signed(
       (addr, &host),
       "POST",

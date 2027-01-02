@@ -24,8 +24,8 @@ use anydb_spi_type::{EngineId, EngineMask};
 use anydb_tenant::TenantPlane;
 use common::{send_signed, setup_tenant_owner, xml_tag};
 use gv4_63_support::{
-  GateKvStore, PackTestObj, list_all_catalogs, load_catalog, make_payload, pack_vol_key,
-  setup_owner,
+  GateKvStore, PackTestObj, expire_compact_targets, list_all_catalogs, load_catalog, make_payload,
+  pack_vol_key, setup_owner,
 };
 use hio::{JoinHandle, spawn_local, time::timeout};
 use pack_store::PackMemObjStore;
@@ -561,6 +561,7 @@ async fn gv4_63_corrupt_pack_obj_ref_key_aborts_recovery_compaction_and_keeps_ol
   write_raw_key(&fx.kv, corrupt_key.clone(), victim.val.clone()).await;
   delete_raw_key(&fx.kv, &victim.key).await;
 
+  expire_compact_targets(&fx.kv).await;
   let restarted = S3Store::new(fx.kv.clone(), fx.obj.clone()).expect("restarted store");
   let err = restarted
     .compact_packed_volume_by_id(fx.old_pack_id)
@@ -601,6 +602,7 @@ async fn gv4_63_corrupt_pack_obj_ref_value_aborts_recovery_compaction_and_keeps_
     .expect("remaining old pack ref");
   write_raw_key(&fx.kv, victim.key.clone(), malformed_record_bytes()).await;
 
+  expire_compact_targets(&fx.kv).await;
   let restarted = S3Store::new(fx.kv.clone(), fx.obj.clone()).expect("restarted store");
   let err = restarted
     .compact_packed_volume_by_id(fx.old_pack_id)
