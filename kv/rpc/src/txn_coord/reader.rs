@@ -15,9 +15,9 @@ use ihash::{HashMap, HashMapExt};
 
 use super::{
   ClusterTxnCoord, INTENT_RESOLVE_MAX_RETRY,
-  batch::{
-    BatchKeyGroup, BatchShardRead, apply_batch_shard_pairs, dedup_batch_keys, expand_batch_slots,
-    fill_batch_slots,
+  batch::BatchShardRead,
+  batch_slots::{
+    BatchKeyGroup, apply_batch_shard_pairs, dedup_batch_keys, expand_batch_slots, fill_batch_slots,
   },
   cursor::{ScanBinding, advance_scan_range, check_cursor_deadline},
   read_scan::{ScanPageCtx, backoff_key_locked},

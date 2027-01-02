@@ -11,14 +11,11 @@ use hio_trait::UdpDriver;
 use hlc_clock::{HlcTs, WallClock};
 use ihash::{HashMap, HashMapExt};
 
-pub(super) use super::batch_slots::{
-  BatchKeyGroup, MultiShardSlotLi, apply_batch_shard_pairs, dedup_batch_keys,
-};
 use super::{
   ClusterTxnCoord, INTENT_RESOLVE_MAX_RETRY, IntentLockRef,
   batch_slots::{
-    InitialBatchResp, apply_multi_shard_ok, batch_internal, expand_batch_slots, fill_batch_slots,
-    mark_batch_slot,
+    BatchKeyGroup, InitialBatchResp, MultiShardSlotLi, apply_batch_shard_pairs,
+    apply_multi_shard_ok, batch_internal, expand_batch_slots, fill_batch_slots, mark_batch_slot,
   },
   read_scan::{
     LATEST, LOCK_BACKOFF_GUARD, LOCK_BACKOFF_POLICY, LOCK_BACKOFF_RETRY_MAX, backoff_key_locked,
