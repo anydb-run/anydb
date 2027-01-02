@@ -5,7 +5,7 @@ use alloc::{string::String, vec::Vec};
 
 use crate::{Error, build_decode_table, decode_unpadded_slice, encode_slice_with};
 #[cfg(feature = "alloc")]
-use crate::{append_str_with, decoded_len_upper, encode_len_checked, write_vec_with};
+use crate::{append_str_with, decoded_len_upper, encoded_len_url, write_vec_with};
 
 /// Order-preserving ASCII-sorted URL-safe 64-symbol alphabet.
 ///
@@ -51,7 +51,7 @@ pub fn write_ord(raw: &[u8], out: &mut Vec<u8>) {
 #[cfg(feature = "alloc")]
 #[must_use]
 pub fn encode_ord(raw: &[u8]) -> String {
-  let mut out = String::with_capacity(encode_len_checked(raw.len(), false).unwrap_or(0));
+  let mut out = String::with_capacity(encoded_len_url(raw.len()));
   append_str_with(raw, &mut out, B64_ORD, false);
   out
 }

@@ -24,9 +24,7 @@ pub fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
 #[inline]
 #[must_use]
 pub fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
-  let end = off.checked_add(8)?;
-  let slice = buf.get(off..end)?;
-  let bytes: [u8; 8] = slice.try_into().ok()?;
+  let bytes = *buf.get(off..)?.first_chunk::<8>()?;
   Some(u64::from_le_bytes(bytes))
 }
 
@@ -52,9 +50,7 @@ pub fn read_u32_be(buf: &[u8], off: usize) -> Option<u32> {
 #[inline]
 #[must_use]
 pub fn read_u64_be(buf: &[u8], off: usize) -> Option<u64> {
-  let end = off.checked_add(8)?;
-  let slice = buf.get(off..end)?;
-  let bytes: [u8; 8] = slice.try_into().ok()?;
+  let bytes = *buf.get(off..)?.first_chunk::<8>()?;
   Some(u64::from_be_bytes(bytes))
 }
 

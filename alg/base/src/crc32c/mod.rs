@@ -110,9 +110,8 @@ pub fn seal_tagged_frame(frame: &mut [u8]) -> bool {
 /// checksum does not match.
 #[inline]
 pub fn verify_tagged_frame(raw: &[u8]) -> Option<&[u8]> {
-  let body_len = raw.len().checked_sub(TAG_TRAILER_LEN)?;
-  let (body, trailer) = raw.split_at(body_len);
-  let want = u32::from_le_bytes(trailer.try_into().ok()?);
+  let (body, trailer) = raw.split_last_chunk::<TAG_TRAILER_LEN>()?;
+  let want = u32::from_le_bytes(*trailer);
   (crc32c(body) == want).then_some(body)
 }
 

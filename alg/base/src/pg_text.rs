@@ -41,11 +41,14 @@ pub fn parse_fixed_offset(raw: &str) -> Option<i32> {
     return None;
   }
   let (hour, minute, second) = match (minute_text, second_text) {
-    (None, None) if hour_text.len() == 4 && hour_text.bytes().all(|b| b.is_ascii_digit()) => (
-      hour_text[..2].parse().ok()?,
-      hour_text[2..].parse().ok()?,
-      0,
-    ),
+    (None, None) if hour_text.len() == 4 => {
+      let (hour_part, minute_part) = hour_text.split_at_checked(2)?;
+      (
+        parse_offset_pair(hour_part)?,
+        parse_offset_pair(minute_part)?,
+        0,
+      )
+    }
     (None, None) => (parse_offset_hour(hour_text)?, 0, 0),
     (Some(minute), None) => (parse_offset_hour(hour_text)?, parse_offset_pair(minute)?, 0),
     (Some(minute), Some(second)) => (
@@ -62,15 +65,15 @@ pub fn parse_fixed_offset(raw: &str) -> Option<i32> {
 }
 
 fn parse_offset_hour(text: &str) -> Option<i32> {
-  if text.is_empty() || text.len() > 2 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-    return None;
+  match text.as_bytes() {
+    &[d0 @ b'0'..=b'9'] => Some(i32::from(d0 - b'0')),
+    _ => parse_offset_pair(text),
   }
-  text.parse().ok()
 }
 
 fn parse_offset_pair(text: &str) -> Option<i32> {
-  if text.len() != 2 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-    return None;
+  match text.as_bytes() {
+    &[d0 @ b'0'..=b'9', d1 @ b'0'..=b'9'] => Some(i32::from(d0 - b'0') * 10 + i32::from(d1 - b'0')),
+    _ => None,
   }
-  text.parse().ok()
 }
