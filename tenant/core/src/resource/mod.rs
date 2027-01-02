@@ -16,26 +16,26 @@ use anydb_rel_sys::{
 };
 use anydb_spi_kv::{KvErr, KvStore, WriteCond};
 use anydb_spi_rel::{
-  PutMode, RelErr, RelKey, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowBuilder, RowBytes,
-  RowKeyAad, RowRange, ShardKey, static_row_aad_key,
+  PutMode, RelErr, RelKey, RelRow, RelStaticTable, RelTxn, RowBuilder, RowBytes, RowKeyAad,
+  static_row_aad_key,
 };
 use anydb_spi_tenant::{
   AuthSession, CredentialMode, CredentialPayload, EngineChain, EngineHub, ProvisionReq, RetireReq,
   TenantErr,
 };
-use anydb_spi_type::{DeadlineMs, EngineId, KeyspaceId, ResourceId, RowScratch, TenantId};
+use anydb_spi_type::{DeadlineMs, EngineId, KeyspaceId, ResourceId, TenantId};
 use anydb_store::KvRelTxn;
 use hio_sync::AbortToken;
+use recovery::{acquire_active_resource_lock, release_active_resource_lock};
 
 use crate::{
   error::{Error, Result},
   key::{
-    AllocCategory, GLOBAL_NAME_KIND_INC, ROUTE_KIND_RESOURCE_OWNER, decode_quota_cnt,
-    decode_row_buf, insert_only, resource_quota_key,
+    AllocCategory, GLOBAL_NAME_KIND_INC, ROUTE_KIND_RESOURCE_OWNER, decode_quota_cnt, insert_only,
+    resource_cred_global_name, resource_quota_key, resource_scoped_global_name,
   },
   model::{
-    CAP_TENANT_ADMIN, CredentialRecord, RESOURCE_ACTIVE, RESOURCE_PROVISIONING, RESOURCE_RETIRED,
-    RESOURCE_RETIRING, ResourceRecord, tenant_meta_from_row,
+    CAP_TENANT_ADMIN, CredentialRecord, ResourceRecord, ResourceState, tenant_meta_from_row,
   },
   plane::{TenantPlane, resource_owner_route_key},
 };
@@ -57,27 +57,6 @@ pub(crate) const GLOBAL_NAME_KIND_RES_CRED: u8 = 2;
 const QUOTA_RETRY_LIMIT: usize = 4;
 /// Maximum number of `ResourceRow` entries scanned per bounded recovery page (`IF110`).
 pub const RESOURCE_RECOVERY_PAGE_LIMIT: usize = 64;
-
-fn retiring_name(raw_name: &str, resource_id: u64) -> String {
-  let suffix = format!("#retiring:{resource_id}");
-  if raw_name.ends_with(&suffix) {
-    raw_name.to_owned()
-  } else {
-    format!("{raw_name}{suffix}")
-  }
-}
-
-fn retired_name(raw_name: &str, resource_id: u64) -> String {
-  let retiring_suffix = format!("#retiring:{resource_id}");
-  let retired_suffix = format!("#retired:{resource_id}");
-  if raw_name.ends_with(&retired_suffix) {
-    raw_name.to_owned()
-  } else if let Some(base) = raw_name.strip_suffix(&retiring_suffix) {
-    format!("{base}{retired_suffix}")
-  } else {
-    format!("{raw_name}{retired_suffix}")
-  }
-}
 
 #[derive(Clone, Copy)]
 pub(crate) struct IncompleteResourceRef {
@@ -128,7 +107,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       &GlobalNameRowKey {
         kind: GLOBAL_NAME_KIND_RES_CRED,
         engine_id: 0,
-        name: format!("{}:{}", tenant_id.get(), resource_id),
+        name: resource_cred_global_name(tenant_id, resource_id),
       },
     )
     .await?;
@@ -218,7 +197,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       None
     };
 
-    let inc_name = format!("{}:{}:{}", tenant_id.get(), args.namespace, args.name);
+    let inc_name = resource_scoped_global_name(tenant_id, args.namespace, args.name);
     let mut incarnation = 1u64;
     let mut cred_owner_key: Option<String> = None;
     let mut reserved = false;
@@ -229,6 +208,16 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         txn.rollback().await?;
         return Err(err);
       }
+
+      acquire_active_resource_lock(
+        &mut txn,
+        tenant_id,
+        args.engine_id,
+        args.namespace,
+        args.name,
+        resource_id_raw,
+      )
+      .await?;
 
       if encoded_cred.is_some() {
         let pname = PrincipalRow::get(
@@ -274,7 +263,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         engine_id: args.engine_id.get(),
         name: args.name.to_owned(),
         incarnation,
-        state: RESOURCE_PROVISIONING,
+        state: ResourceState::Provisioning.as_u8(),
         tier: 0,
         config: config.clone(),
         home_region: 0,
@@ -347,7 +336,9 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         else {
           return Err(err);
         };
-        if current.incarnation == incarnation && current.state == RESOURCE_ACTIVE {
+        if current.incarnation == incarnation
+          && ResourceState::from_u8(current.state) == Some(ResourceState::Active)
+        {
           let resolved_cred_id = if cred_id.is_some() {
             self
               .resource_credential_id(tenant_id, resource_id_raw)
@@ -357,7 +348,9 @@ impl<S: KvStore + Clone> TenantPlane<S> {
           };
           return Ok(ResourceRecord::from_row(current, resolved_cred_id));
         }
-        if current.incarnation != incarnation || current.state == RESOURCE_RETIRED {
+        if current.incarnation != incarnation
+          || ResourceState::from_u8(current.state) == Some(ResourceState::Retired)
+        {
           return Err(err);
         }
         let _ = self
@@ -420,14 +413,16 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       txn.rollback().await?;
       return Err(Error::NotFound);
     };
-    if current.state != RESOURCE_PROVISIONING || current.incarnation != incarnation {
+    if ResourceState::from_u8(current.state) != Some(ResourceState::Provisioning)
+      || current.incarnation != incarnation
+    {
       txn.rollback().await?;
       return Err(Error::Conflict);
     }
 
     // Active rows persist `created_ms` and `retired_ms: None` without a separate `updated_ms`,
     // so construct the returned snapshot from the persisted row via `ResourceRecord::from_row`.
-    current.state = RESOURCE_ACTIVE;
+    current.state = ResourceState::Active.as_u8();
     current.retired_ms = None;
     self.put_resource_update(&mut txn, &current).await?;
 
@@ -462,7 +457,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         &GlobalNameRow {
           kind: GLOBAL_NAME_KIND_RES_CRED,
           engine_id: 0,
-          name: format!("{}:{}", tenant_id.get(), resource_id),
+          name: resource_cred_global_name(tenant_id, resource_id),
           tenant_id: tenant_id.get(),
           subject_id: cid,
         },
@@ -515,21 +510,25 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       claim_txn.rollback().await?;
       return Ok(false);
     };
+    let state = ResourceState::from_u8(row.state);
     if row.resource_id != resource_id_raw
       || row.tenant_id != tenant_id.get()
       || row.engine_id != engine_id.get()
       || row.incarnation != incarnation
-      || !matches!(row.state, RESOURCE_PROVISIONING | RESOURCE_RETIRING)
+      || !matches!(
+        state,
+        Some(ResourceState::Provisioning | ResourceState::Retiring)
+      )
     {
       claim_txn.rollback().await?;
       return Ok(false);
     }
-    if row.state == RESOURCE_PROVISIONING {
+    if state == Some(ResourceState::Provisioning) {
       let cleanup_key = H::retirement_key(engine_id, res_id).map_err(Error::Spi)?;
-      row.state = RESOURCE_RETIRING;
-      row.name = retiring_name(&row.name, row.resource_id);
+      row.state = ResourceState::Retiring.as_u8();
       row.retired_ms = None;
       self.put_resource_update(&mut claim_txn, &row).await?;
+      release_active_resource_lock(&mut claim_txn, tenant_id, &row).await?;
       if let Some(key) = cleanup_key {
         claim_txn.put_raw_cond(key, Vec::new(), WriteCond::None)?;
       }
@@ -546,7 +545,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
             || curr.tenant_id != tenant_id.get()
             || curr.engine_id != engine_id.get()
             || curr.incarnation != incarnation
-            || !matches!(curr.state, RESOURCE_RETIRING)
+            || ResourceState::from_u8(curr.state) != Some(ResourceState::Retiring)
           {
             return Ok(false);
           }
@@ -583,13 +582,12 @@ impl<S: KvStore + Clone> TenantPlane<S> {
           || curr.tenant_id != tenant_id.get()
           || curr.engine_id != engine_id.get()
           || curr.incarnation != incarnation
-          || curr.state != RESOURCE_RETIRING
+          || ResourceState::from_u8(curr.state) != Some(ResourceState::Retiring)
         {
           ftxn.rollback().await?;
           return Ok(false);
         }
-        curr.state = RESOURCE_RETIRED;
-        curr.name = retired_name(&curr.name, curr.resource_id);
+        curr.state = ResourceState::Retired.as_u8();
         curr.retired_ms = Some(self.current_ms());
         self.put_resource_update(&mut ftxn, &curr).await?;
         let route_key = GlobalRouteRowKey {
@@ -628,36 +626,38 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     if row.tenant_id != caller.tenant_id.get() {
       return Err(Error::PermissionDenied);
     }
-    if row.state == RESOURCE_PROVISIONING {
+    let init_state = ResourceState::from_u8(row.state);
+    if init_state == Some(ResourceState::Provisioning) {
       return Err(Error::NotFound);
     }
-    if row.state == RESOURCE_RETIRED {
+    if init_state == Some(ResourceState::Retired) {
       return Ok(ResourceRecord::from_row(row, None));
     }
 
     let res_id = ResourceId::new(resource_id).ok_or(Error::InvalidRow("zero resource id"))?;
-    let was_retiring = row.state == RESOURCE_RETIRING;
-    if row.state == RESOURCE_ACTIVE {
+    let was_retiring = init_state == Some(ResourceState::Retiring);
+    if init_state == Some(ResourceState::Active) {
       let mut txn = self.begin_rel(caller.tenant_id, ResourceRow::TABLE).await?;
       let Some(mut current) = ResourceRow::get(&txn, &key).await? else {
         txn.rollback().await?;
         return Err(Error::NotFound);
       };
-      if current.state == RESOURCE_RETIRED {
+      let cur_state = ResourceState::from_u8(current.state);
+      if cur_state == Some(ResourceState::Retired) {
         txn.rollback().await?;
         return Ok(ResourceRecord::from_row(current, None));
       }
-      if current.state == RESOURCE_PROVISIONING {
+      if cur_state == Some(ResourceState::Provisioning) {
         txn.rollback().await?;
         return Err(Error::NotFound);
       }
-      if current.state == RESOURCE_ACTIVE {
+      if cur_state == Some(ResourceState::Active) {
         let cleanup_key =
           H::retirement_key(EngineId::new(current.engine_id), res_id).map_err(Error::Spi)?;
-        current.state = RESOURCE_RETIRING;
-        current.name = retiring_name(&current.name, current.resource_id);
+        current.state = ResourceState::Retiring.as_u8();
         current.retired_ms = None;
         self.put_resource_update(&mut txn, &current).await?;
+        release_active_resource_lock(&mut txn, caller.tenant_id, &current).await?;
         if let Some(key) = cleanup_key {
           txn.put_raw_cond(key, Vec::new(), WriteCond::None)?;
         }
@@ -694,16 +694,16 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       ftxn.rollback().await?;
       return Err(Error::NotFound);
     };
-    if current.state == RESOURCE_RETIRED {
+    let fstate = ResourceState::from_u8(current.state);
+    if fstate == Some(ResourceState::Retired) {
       ftxn.rollback().await?;
       return Ok(ResourceRecord::from_row(current, None));
     }
-    if current.state != RESOURCE_RETIRING || current.incarnation != row.incarnation {
+    if fstate != Some(ResourceState::Retiring) || current.incarnation != row.incarnation {
       ftxn.rollback().await?;
       return Err(Error::Conflict);
     }
-    current.state = RESOURCE_RETIRED;
-    current.name = retired_name(&current.name, current.resource_id);
+    current.state = ResourceState::Retired.as_u8();
     current.retired_ms = Some(self.current_ms());
     self.put_resource_update(&mut ftxn, &current).await?;
     self
@@ -711,78 +711,5 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       .await?;
     ftxn.commit().await?;
     Ok(ResourceRecord::from_row(current, None))
-  }
-
-  pub(crate) async fn scan_resource_page(
-    &self,
-    tenant_id: TenantId,
-    start: &[u8],
-  ) -> Result<(Vec<ResourceRow>, Option<Vec<u8>>)> {
-    self
-      .scan_resource_page_with_deadline(tenant_id, start, None)
-      .await
-  }
-
-  pub(crate) async fn scan_resource_page_with_deadline(
-    &self,
-    tenant_id: TenantId,
-    start: &[u8],
-    deadline: Option<DeadlineMs>,
-  ) -> Result<(Vec<ResourceRow>, Option<Vec<u8>>)> {
-    let limit = RESOURCE_RECOVERY_PAGE_LIMIT;
-    let shard = ShardKey::from_u64(tenant_id.get());
-    let txn = self
-      .begin_rel_with_deadline(tenant_id, ResourceRow::TABLE, deadline)
-      .await?;
-    let range = RowRange::forward(shard, start.to_vec(), Vec::new(), limit);
-    let mut scan = txn.scan(ResourceRow::TABLE, &range).await?;
-    let mut batch = RowBatch::new();
-    let mut scratch = RowScratch::new();
-    let mut rows = Vec::new();
-    let mut last_resource_id = 0u64;
-    while rows.len() < limit && scan.next_batch(&mut batch, limit - rows.len()).await? > 0 {
-      for raw in batch.iter() {
-        let row: ResourceRow = decode_row_buf(raw, &mut scratch)?;
-        last_resource_id = row.resource_id;
-        rows.push(row);
-      }
-    }
-    txn.rollback().await?;
-    let next_start = if rows.len() < limit {
-      None
-    } else {
-      last_resource_id.checked_add(1).map(|next_id| {
-        ResourceRowKey {
-          tenant_id: tenant_id.get(),
-          resource_id: next_id,
-        }
-        .to_handle()
-        .into_vec()
-      })
-    };
-    Ok((rows, next_start))
-  }
-
-  /// Lists resources belonging to `tenant_id` that are not yet retired
-  /// (active, provisioning, or retiring).
-  pub async fn pending_retire_resources_of(
-    &self,
-    tenant_id: TenantId,
-  ) -> Result<Vec<ResourceRecord>> {
-    let mut start = Vec::new();
-    let mut out = Vec::new();
-    loop {
-      let (rows, next_start) = self.scan_resource_page(tenant_id, &start).await?;
-      for row in rows {
-        if row.state != RESOURCE_RETIRED {
-          out.push(ResourceRecord::from_row(row, None));
-        }
-      }
-      let Some(next) = next_start else {
-        break;
-      };
-      start = next;
-    }
-    Ok(out)
   }
 }

@@ -18,9 +18,11 @@ use crate::{
   event::stage_tenant_created_in_txn,
   key::{
     AllocCategory, ROUTE_KIND_TENANT_SLUG, child_quota_key, decode_quota_cnt, decode_row_bytes,
-    encode_static_row,
+    encode_static_row, source_binding_global_name, tenant_dir_global_name,
   },
-  model::{TenantMeta, is_valid_route_slug, tenant_meta_from_row, tenant_meta_into_row},
+  model::{
+    SourceBinding, TenantMeta, is_valid_route_slug, tenant_meta_from_row, tenant_meta_into_row,
+  },
 };
 
 fn validate_identity(name: &str, slug: Option<&str>) -> Result<()> {
@@ -41,10 +43,10 @@ fn validate_identity(name: &str, slug: Option<&str>) -> Result<()> {
 }
 
 #[derive(Default)]
-struct ChildInit<'a> {
+struct ChildInit {
   requested: Option<TenantId>,
   timeout: Option<u64>,
-  binding: Option<&'a str>,
+  binding: Option<SourceBinding>,
 }
 
 struct TenantWrite<'a, S: KvStore + Clone> {
@@ -151,10 +153,16 @@ impl<'a, S: KvStore + Clone> TenantWrite<'a, S> {
     Ok(())
   }
 
-  fn bind(&mut self, tenant_id: u64, binding: &str) -> Result<()> {
+  fn bind(&mut self, tenant_id: u64, binding: SourceBinding) -> Result<()> {
     for (kind, name) in [
-      (GLOBAL_NAME_SOURCE_BINDING, binding.to_owned()),
-      (GLOBAL_NAME_TENANT_DIR, format!("{tenant_id:020}:{binding}")),
+      (
+        GLOBAL_NAME_SOURCE_BINDING,
+        source_binding_global_name(binding),
+      ),
+      (
+        GLOBAL_NAME_TENANT_DIR,
+        tenant_dir_global_name(tenant_id, binding),
+      ),
     ] {
       self.put(
         &GlobalNameRow {
@@ -162,7 +170,7 @@ impl<'a, S: KvStore + Clone> TenantWrite<'a, S> {
           engine_id: 0,
           name,
           tenant_id,
-          subject_id: tenant_id,
+          subject_id: binding.binding,
         },
         WriteCond::IfAbsent,
       )?;
@@ -263,22 +271,16 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       .await
   }
 
-  /// Reserves a canonical `source:binding` and its directory entry with the new child.
+  /// Reserves split `(source, binding)` columns and their directory entry with the new child.
   pub async fn create_bound_child(
     &self,
     caller: TenantId,
     parent_id: TenantId,
     name: &str,
     route_slug: &str,
-    binding: &str,
+    binding: SourceBinding,
   ) -> Result<TenantMeta> {
-    let valid_id = |s: &str| !s.starts_with(['0', '+']) && s.parse::<u64>().is_ok();
-    if !binding
-      .split_once(':')
-      .is_some_and(|(source, id)| valid_id(source) && valid_id(id))
-    {
-      return Err(Error::InvalidRow("invalid tenant binding"));
-    }
+    let binding = SourceBinding::new(binding.source, binding.binding)?;
     self
       .create_child_inner(
         caller,
@@ -299,7 +301,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     parent_id: TenantId,
     name: &str,
     route_slug: Option<&str>,
-    init: ChildInit<'_>,
+    init: ChildInit,
   ) -> Result<TenantMeta> {
     validate_identity(name, route_slug)?;
     self.prepare_tenant(parent_id).await?;

@@ -297,7 +297,13 @@ fn validate_sst_meta(meta: &SstMeta, limits: ManifestLimits) -> FormatResult<usi
       meta.sst_id
     )));
   }
-  if meta.min_ts != 0 && meta.max_ts != 0 && meta.min_ts > meta.max_ts {
+  if meta.min_ts != 0 && meta.max_ts == 0 {
+    return Err(bad_block(format!(
+      "sst {} min_ts non-zero while max_ts is zero",
+      meta.sst_id
+    )));
+  }
+  if meta.min_ts != 0 && meta.min_ts > meta.max_ts {
     return Err(bad_block(format!(
       "sst {} min_ts exceeds max_ts",
       meta.sst_id

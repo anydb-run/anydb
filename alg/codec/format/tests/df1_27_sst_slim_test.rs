@@ -80,12 +80,36 @@ fn df1_27_sst_footer_rejects_zero_index_and_inverted_ts_bounds() -> TestResult {
     Err(FormatErr::InvalidBlock(_))
   ));
 
-  // Unrecorded `0` on either timestamp side or equal bounds remains valid.
+  // Contradictory `(min_ts > 0, max_ts == 0)` must be rejected on both decode and build.
   let mut one_sided = tail.footer;
   one_sided.min_ts = 200;
   one_sided.max_ts = 0;
   let one_sided_bytes = one_sided.encode();
-  assert_eq!(SstFooter::decode(&one_sided_bytes)?, one_sided);
+  assert!(matches!(
+    SstFooter::decode(&one_sided_bytes),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+
+  let mut bad_build = SstStreamBuilder::new(MIN_BLOCK_SIZE).with_ts_and_flags(200, 0, 0);
+  bad_build.push(b"k1", EntryKind::Put, b"v1")?;
+  assert!(matches!(
+    bad_build.finish(),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+
+  let mut inverted_build = SstStreamBuilder::new(MIN_BLOCK_SIZE).with_ts_and_flags(250, 200, 0);
+  inverted_build.push(b"k1", EntryKind::Put, b"v1")?;
+  assert!(matches!(
+    inverted_build.finish(),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+
+  // Unrecorded `min_ts == 0` with recorded `max_ts > 0` or equal bounds remains valid.
+  let mut min_zero = tail.footer;
+  min_zero.min_ts = 0;
+  min_zero.max_ts = 200;
+  let min_zero_bytes = min_zero.encode();
+  assert_eq!(SstFooter::decode(&min_zero_bytes)?, min_zero);
 
   let mut equal_ts = tail.footer;
   equal_ts.min_ts = 300;

@@ -2,12 +2,16 @@
 
 use anydb_base::now_ms;
 use anydb_mock_kv::MemKvStore;
-use anydb_rel_sys::{GrantRow, PrincipalPgRow, PrincipalPgRowKey};
+use anydb_rel_sys::{GrantRow, PrincipalPgRow, PrincipalPgRowKey, ResourceRow, ResourceRowKey};
 use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
-use anydb_spi_tenant::{AuthorizeSyncReq, CapMask, TenantErr};
+use anydb_spi_tenant::{
+  AuthorizeSyncReq, CapMask, CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub,
+  ProvisionReq, ProvisionRes, RetireReq, TenantErr, TenantResult,
+};
 use anydb_spi_type::{DatabaseId, EngineId, EngineMask, ResourceId, SchemaId, TenantId};
 use anydb_tenant::{
-  CAP_TENANT_ADMIN, Error, RESOURCE_RETIRED, ResourceArgs, TenantPlane, is_grant_active,
+  CAP_TENANT_ADMIN, Error, RESOURCE_RETIRED, ResourceArgs, ResourceState, TenantPlane,
+  is_grant_active,
 };
 use hio_sync::AbortSource;
 
@@ -183,6 +187,8 @@ fn multi_engine_resource_directory_and_tenant_isolation() {
       .await
       .expect("retire");
     assert_eq!(retired.state, RESOURCE_RETIRED);
+    assert_eq!(retired.lifecycle_state(), Some(ResourceState::Retired));
+    assert_eq!(retired.name, "shared");
     assert!(
       plane
         .resource_by_name(tenant_a, "ns", EngineId::S3.get(), "shared")
@@ -190,6 +196,134 @@ fn multi_engine_resource_directory_and_tenant_isolation() {
         .expect("by name")
         .is_none()
     );
+    // Retiring/retired ResourceRow keeps its original name without `#retiring:`/`#retired:` suffix.
+    let rtxn = plane
+      .rel()
+      .begin(
+        tenant_a,
+        DatabaseId::new(0),
+        SchemaId::new(0),
+        ResourceRow::TABLE,
+      )
+      .await
+      .unwrap();
+    let retired_row = ResourceRow::get(
+      &rtxn,
+      &ResourceRowKey {
+        tenant_id: tenant_a.get(),
+        resource_id: bucket_a.resource_id,
+      },
+    )
+    .await
+    .unwrap()
+    .expect("retired row");
+    rtxn.rollback().await.unwrap();
+    assert_eq!(retired_row.name, "shared");
+    assert_eq!(retired_row.state, ResourceState::Retired.as_u8());
+
+    // Namespace/name pairs containing colons never collide on incarnation counters,
+    // and `#retiring:`/`#retired:` literal text in resource names is preserved verbatim.
+    struct RawNameAdapter;
+    impl EngineAdapterSpi for RawNameAdapter {
+      const ENGINE_ID: EngineId = EngineId::VALKEY;
+      const ENGINE_NAME: &'static str = "raw";
+      fn credential_mode() -> CredentialMode {
+        CredentialMode::None
+      }
+      fn validate_resource_name(name: &str) -> TenantResult<()> {
+        if name.is_empty() {
+          Err(TenantErr::InvalidResourceName(name.into()))
+        } else {
+          Ok(())
+        }
+      }
+      fn parse_config(bytes: &[u8]) -> TenantResult<Vec<u8>> {
+        Ok(bytes.to_vec())
+      }
+      fn encode_credential(kind: u8, bytes: &[u8]) -> TenantResult<CredentialPayload> {
+        Ok(CredentialPayload::new(kind, bytes.to_vec()))
+      }
+      async fn provision(&self, req: &ProvisionReq<'_>) -> TenantResult<ProvisionRes> {
+        Ok(ProvisionRes {
+          resource_id: req.resource_id,
+          incarnation: req.incarnation,
+        })
+      }
+      async fn retire(&self, _req: &RetireReq) -> TenantResult<()> {
+        Ok(())
+      }
+    }
+    let raw_hub = EngineHub::empty().with(RawNameAdapter);
+    let col_a = plane
+      .provision_resource(
+        &raw_hub,
+        &ResourceArgs {
+          caller: &session_a,
+          namespace: "a:b",
+          engine_id: EngineId::VALKEY,
+          name: "c",
+          config: b"v1",
+          password: None,
+        },
+      )
+      .await
+      .expect("a:b / c");
+    let col_b = plane
+      .provision_resource(
+        &raw_hub,
+        &ResourceArgs {
+          caller: &session_a,
+          namespace: "a",
+          engine_id: EngineId::VALKEY,
+          name: "b:c",
+          config: b"v1",
+          password: None,
+        },
+      )
+      .await
+      .expect("a / b:c");
+    assert_eq!(col_a.incarnation, 1);
+    assert_eq!(col_b.incarnation, 1);
+    plane
+      .retire_resource(&raw_hub, &session_a, col_a.resource_id, false)
+      .await
+      .unwrap();
+    let col_a_v2 = plane
+      .provision_resource(
+        &raw_hub,
+        &ResourceArgs {
+          caller: &session_a,
+          namespace: "a:b",
+          engine_id: EngineId::VALKEY,
+          name: "c",
+          config: b"v2",
+          password: None,
+        },
+      )
+      .await
+      .expect("a:b / c v2");
+    assert_eq!(col_a_v2.incarnation, 2);
+
+    let literal_suffix_name = format!("bucket#retiring:{}", bucket_a.resource_id);
+    let literal_res = plane
+      .provision_resource(
+        &raw_hub,
+        &ResourceArgs {
+          caller: &session_a,
+          namespace: "ns",
+          engine_id: EngineId::VALKEY,
+          name: &literal_suffix_name,
+          config: b"v1",
+          password: None,
+        },
+      )
+      .await
+      .expect("literal suffix name");
+    let literal_retired = plane
+      .retire_resource(&raw_hub, &session_a, literal_res.resource_id, false)
+      .await
+      .unwrap();
+    assert_eq!(literal_retired.name, literal_suffix_name);
     let recreated = plane
       .provision_resource(
         &hub,

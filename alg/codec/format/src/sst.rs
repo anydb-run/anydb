@@ -78,6 +78,16 @@ struct SstFooterWire {
 
 const _: () = assert!(mem::size_of::<SstFooterWire>() == FOOTER_LEN);
 
+#[inline]
+fn validate_ts_bounds(min_ts: u64, max_ts: u64) -> FormatResult<()> {
+  if (min_ts != 0 && max_ts == 0) || (min_ts != 0 && min_ts > max_ts) {
+    return Err(FormatErr::InvalidBlock(Box::from(
+      "sst footer has contradictory min_ts/max_ts bounds",
+    )));
+  }
+  Ok(())
+}
+
 impl SstFooter {
   /// Serializes into an exact contiguous 64-byte array protected by CRC32C.
   pub fn encode(&self) -> [u8; FOOTER_LEN] {
@@ -133,11 +143,9 @@ impl SstFooter {
         format!("unsupported SST incompat_flags {incompat_flags:#x}").into(),
       ));
     }
-    let compat_flags = wire.compat_flags.get();
-    let filter_off = wire.filter_off.get();
-    let entry_cnt = wire.entry_cnt.get();
     let min_ts = wire.min_ts.get();
     let max_ts = wire.max_ts.get();
+    let filter_off = wire.filter_off.get();
     let filter_len = wire.filter_len.get();
     let index_len = wire.index_len.get();
     if wire.reserved_tail != [0; 4] {
@@ -145,17 +153,12 @@ impl SstFooter {
         "footer trailing reserved bytes must be zero",
       )));
     }
-
     if index_len == 0 {
       return Err(FormatErr::InvalidBlock(Box::from(
         "sst footer index_len must be non-zero",
       )));
     }
-    if min_ts != 0 && max_ts != 0 && min_ts > max_ts {
-      return Err(FormatErr::InvalidBlock(Box::from(
-        "sst footer min_ts exceeds max_ts",
-      )));
-    }
+    validate_ts_bounds(min_ts, max_ts)?;
 
     let index_off = filter_off
       .checked_add(u64::from(filter_len))
@@ -168,12 +171,12 @@ impl SstFooter {
       ver,
       checksum_type: wire.checksum_type,
       incompat_flags,
-      compat_flags,
+      compat_flags: wire.compat_flags.get(),
       filter_off,
       filter_len,
       index_off,
       index_len,
-      entry_cnt,
+      entry_cnt: wire.entry_cnt.get(),
       min_ts,
       max_ts,
     })
@@ -554,6 +557,7 @@ impl SstStreamBuilder {
     if self.entry_cnt == 0 {
       return Err(FormatErr::InvalidBlock(Box::from("cannot build empty SST")));
     }
+    validate_ts_bounds(self.min_ts, self.max_ts)?;
     let last_block = self.flush_block()?;
     if let Some((last_key, last_handle)) = self.pending_index.take() {
       self.index.entry_li.push(IndexEntry {
@@ -752,14 +756,9 @@ impl SstBuilder {
 
 #[inline]
 const fn max_separator_len(domain: FilterKeyDomain, prev_last_len: usize) -> usize {
-  match domain {
-    FilterKeyDomain::FullKey => prev_last_len,
-    FilterKeyDomain::UserKeyPrefix => {
-      if prev_last_len < 13 {
-        13
-      } else {
-        prev_last_len
-      }
-    }
+  if matches!(domain, FilterKeyDomain::UserKeyPrefix) && prev_last_len < 13 {
+    13
+  } else {
+    prev_last_len
   }
 }

@@ -165,7 +165,7 @@ impl RelRow for CronJobRow {
 
   fn encode(&self, out: &mut RowBuilder<'_>) -> RelResult<()> {
     let mark = out.len();
-    out.start_schema(Self::SCHEMA.col_li);
+    out.try_start_schema(Self::SCHEMA.col_li)?;
     let res = self.encode_cols(out);
     if res.is_err() {
       out.truncate(mark);
@@ -363,7 +363,7 @@ impl RelRow for CronRunRow {
 
   fn encode(&self, out: &mut RowBuilder<'_>) -> RelResult<()> {
     let mark = out.len();
-    out.start_schema(Self::SCHEMA.col_li);
+    out.try_start_schema(Self::SCHEMA.col_li)?;
     let res = self.encode_cols(out);
     if res.is_err() {
       out.truncate(mark);

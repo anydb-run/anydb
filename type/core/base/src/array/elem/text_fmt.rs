@@ -93,21 +93,28 @@ pub(in crate::array) fn write_fixed_elem_text(ty: SqlType, raw: &[u8], out: &mut
 }
 
 /// pgvector element-wise ordering followed by the vector length.
+///
+/// Malformed buffers whose byte length is not a multiple of 4 sort strictly
+/// before valid vectors so element comparison keeps a strict total order.
 pub(super) fn cmp_vector(left: &[u8], right: &[u8]) -> Ordering {
-  if !left.len().is_multiple_of(4) || !right.len().is_multiple_of(4) {
-    return left.cmp(right);
-  }
-  let l_li = left.as_chunks::<4>().0;
-  let r_li = right.as_chunks::<4>().0;
-  let common = l_li.len().min(r_li.len());
-  for idx in 0..common {
-    let ordering = cmp_float_pg(
-      f64::from(f32::from_le_bytes(l_li[idx])),
-      f64::from(f32::from_le_bytes(r_li[idx])),
-    );
-    if ordering != Ordering::Equal {
-      return ordering;
+  match (left.len().is_multiple_of(4), right.len().is_multiple_of(4)) {
+    (true, true) => {
+      let l_li = left.as_chunks::<4>().0;
+      let r_li = right.as_chunks::<4>().0;
+      let common = l_li.len().min(r_li.len());
+      for idx in 0..common {
+        let ordering = cmp_float_pg(
+          f64::from(f32::from_le_bytes(l_li[idx])),
+          f64::from(f32::from_le_bytes(r_li[idx])),
+        );
+        if ordering != Ordering::Equal {
+          return ordering;
+        }
+      }
+      l_li.len().cmp(&r_li.len())
     }
+    (false, true) => Ordering::Less,
+    (true, false) => Ordering::Greater,
+    (false, false) => left.cmp(right),
   }
-  l_li.len().cmp(&r_li.len())
 }

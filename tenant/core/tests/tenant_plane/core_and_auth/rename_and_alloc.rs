@@ -3,7 +3,7 @@
 use anydb_mock_kv::MemKvStore;
 use anydb_spi_tenant::CreateChildReq;
 use anydb_spi_type::{EngineMask, TenantId};
-use anydb_tenant::{Error, TenantPlane};
+use anydb_tenant::{Error, SourceBinding, TenantPlane};
 
 use super::super::common::block_on;
 
@@ -113,7 +113,7 @@ fn bound_child_keeps_its_route_and_releases_its_binding_only_on_retirement() {
       .mutate_tenant(root, parent_id, |m| m.child_limit = 2)
       .await
       .unwrap();
-    let binding = "42:18446744073709551615";
+    let binding = SourceBinding::new(42, u64::MAX).unwrap();
     let child = plane
       .create_bound_child(parent_id, parent_id, "team", "team", binding)
       .await
@@ -121,7 +121,8 @@ fn bound_child_keeps_its_route_and_releases_its_binding_only_on_retirement() {
     let id = TenantId::new(child.tenant_id).unwrap();
     assert_eq!(child.ancestor_li, [root.get(), parent_id.get(), id.get()]);
     assert_eq!(plane.source_binding(parent_id).await.unwrap(), None);
-    for (name, key) in [("team", "42:2"), ("other", binding)] {
+    let other_binding = SourceBinding::new(42, 2).unwrap();
+    for (name, key) in [("team", other_binding), ("other", binding)] {
       assert_eq!(
         plane
           .create_bound_child(root, parent_id, name, "other", key)
@@ -131,7 +132,7 @@ fn bound_child_keeps_its_route_and_releases_its_binding_only_on_retirement() {
       assert_eq!(plane.resolve_route_slug("other").await.unwrap(), None);
     }
     let other = plane
-      .create_bound_child(root, parent_id, "other", "other", "42:2")
+      .create_bound_child(root, parent_id, "other", "other", other_binding)
       .await
       .unwrap();
     let other_id = TenantId::new(other.tenant_id).unwrap();
@@ -143,15 +144,12 @@ fn bound_child_keeps_its_route_and_releases_its_binding_only_on_retirement() {
     assert_eq!(renamed.route_slug.as_deref(), Some("team"));
     let cold = TenantPlane::new(store).unwrap();
     assert_eq!(cold.resolve_route_slug("team").await.unwrap(), Some(id));
-    assert_eq!(
-      cold.source_binding(id).await.unwrap().as_deref(),
-      Some(binding)
-    );
+    assert_eq!(cold.source_binding(id).await.unwrap(), Some(binding));
     assert!(cold.delete_tenant(root, id, false).await.unwrap());
     assert_eq!(cold.source_binding(id).await.unwrap(), None);
     assert_eq!(
-      cold.source_binding(other_id).await.unwrap().as_deref(),
-      Some("42:2")
+      cold.source_binding(other_id).await.unwrap(),
+      Some(other_binding)
     );
     let replacement = cold
       .create_bound_child(root, parent_id, "team", "team", binding)
@@ -167,18 +165,20 @@ fn bound_child_requires_canonical_positive_source_and_binding() {
     let plane = TenantPlane::new(MemKvStore::new()).unwrap();
     let root = TenantId::ROOT;
     plane.bootstrap_root(EngineMask::ALL).await.unwrap();
-    for binding in [
-      "1",
-      "0:1",
-      "1:0",
-      "+1:2",
-      "1:02",
-      "1:2:3",
-      "1:18446744073709551616",
-    ] {
+    for (source, binding) in [(0, 1), (1, 0), (0, 0)] {
+      assert!(matches!(
+        SourceBinding::new(source, binding),
+        Err(Error::InvalidRow(_))
+      ));
       assert!(matches!(
         plane
-          .create_bound_child(root, root, "name", "slug", binding)
+          .create_bound_child(
+            root,
+            root,
+            "name",
+            "slug",
+            SourceBinding { source, binding }
+          )
           .await,
         Err(Error::InvalidRow(_))
       ));

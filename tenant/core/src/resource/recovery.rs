@@ -1,19 +1,85 @@
 //! Bounded interrupted-resource recovery sweeps (`IF110`).
 
-use anydb_rel_sys::{GlobalNameRow, GlobalNameRowKey};
+use anydb_rel_sys::{GlobalNameRow, GlobalNameRowKey, ResourceRow, ResourceRowKey};
 use anydb_spi_kv::KvStore;
-use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
+use anydb_spi_rel::{
+  RelIndex, RelKey, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowRange, ShardKey,
+};
 use anydb_spi_tenant::{EngineChain, EngineHub, TenantErr};
-use anydb_spi_type::{EngineId, TenantId};
+use anydb_spi_type::{Datum, DeadlineMs, EngineId, IndexId, RowScratch, TenantId};
 use hio_sync::AbortToken;
 
-use super::{IncompleteResourceRef, race_abort};
+use super::{IncompleteResourceRef, RESOURCE_RECOVERY_PAGE_LIMIT, race_abort};
 use crate::{
   GLOBAL_NAME_RESOURCE_ORG,
   error::{Error, Result},
-  model::{RESOURCE_PROVISIONING, RESOURCE_RETIRING},
+  key::{GLOBAL_NAME_KIND_RES_ACTIVE, decode_row_buf, insert_only, resource_scoped_global_name},
+  model::{ResourceRecord, ResourceState},
   plane::TenantPlane,
 };
+
+pub(super) async fn acquire_active_resource_lock<S: KvStore + Clone>(
+  txn: &mut anydb_store::KvRelTxn<S>,
+  tenant_id: TenantId,
+  engine_id: EngineId,
+  namespace: &str,
+  name: &str,
+  resource_id: u64,
+) -> Result<()> {
+  let lock = GlobalNameRow {
+    kind: GLOBAL_NAME_KIND_RES_ACTIVE,
+    engine_id: engine_id.get(),
+    name: resource_scoped_global_name(tenant_id, namespace, name),
+    tenant_id: tenant_id.get(),
+    subject_id: resource_id,
+  };
+  insert_only(txn, &lock).await?;
+  let shard = ShardKey::from_u64(tenant_id.get());
+  let handle_li = RelIndex::lookup(
+    txn,
+    ResourceRow::TABLE,
+    &shard,
+    IndexId::new(1),
+    &[
+      Datum::Uint8(tenant_id.get()),
+      Datum::Text(namespace),
+      Datum::Uint2(engine_id.get()),
+      Datum::Text(name),
+    ],
+  )
+  .await?;
+  for handle in handle_li {
+    let mut pk = ResourceRowKey::decode(handle.as_slice())?;
+    pk.tenant_id = tenant_id.get();
+    if let Some(existing) = ResourceRow::get(txn, &pk).await?
+      && matches!(
+        ResourceState::from_u8(existing.state),
+        Some(ResourceState::Active | ResourceState::Provisioning)
+      )
+    {
+      return Err(Error::Conflict);
+    }
+  }
+  Ok(())
+}
+
+pub(super) async fn release_active_resource_lock<S: KvStore + Clone>(
+  txn: &mut anydb_store::KvRelTxn<S>,
+  tenant_id: TenantId,
+  row: &ResourceRow,
+) -> Result<()> {
+  let key = GlobalNameRowKey {
+    kind: GLOBAL_NAME_KIND_RES_ACTIVE,
+    engine_id: row.engine_id,
+    name: resource_scoped_global_name(tenant_id, &row.namespace, &row.name),
+  };
+  if let Some(existing) = GlobalNameRow::get(txn, &key).await?
+    && existing.subject_id == row.resource_id
+  {
+    GlobalNameRow::remove(txn, &key).await?;
+  }
+  Ok(())
+}
 
 impl<S: KvStore + Clone> TenantPlane<S> {
   // Only the admin request ticket may resume its installation. Engine configs
@@ -117,10 +183,13 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         if should_stop() {
           return Err(Error::Spi(TenantErr::Cancelled));
         }
-        if !matches!(row.state, RESOURCE_PROVISIONING | RESOURCE_RETIRING) {
+        if !matches!(
+          ResourceState::from_u8(row.state),
+          Some(ResourceState::Provisioning | ResourceState::Retiring)
+        ) {
           continue;
         }
-        if row.state == RESOURCE_PROVISIONING
+        if ResourceState::from_u8(row.state) == Some(ResourceState::Provisioning)
           && self.admin_reservation(tenant_id, row.resource_id).await?
         {
           continue;
@@ -156,5 +225,78 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       start = next;
     }
     Ok((recovered, deferred))
+  }
+
+  pub(crate) async fn scan_resource_page(
+    &self,
+    tenant_id: TenantId,
+    start: &[u8],
+  ) -> Result<(Vec<ResourceRow>, Option<Vec<u8>>)> {
+    self
+      .scan_resource_page_with_deadline(tenant_id, start, None)
+      .await
+  }
+
+  pub(crate) async fn scan_resource_page_with_deadline(
+    &self,
+    tenant_id: TenantId,
+    start: &[u8],
+    deadline: Option<DeadlineMs>,
+  ) -> Result<(Vec<ResourceRow>, Option<Vec<u8>>)> {
+    let limit = RESOURCE_RECOVERY_PAGE_LIMIT;
+    let shard = ShardKey::from_u64(tenant_id.get());
+    let txn = self
+      .begin_rel_with_deadline(tenant_id, ResourceRow::TABLE, deadline)
+      .await?;
+    let range = RowRange::forward(shard, start.to_vec(), Vec::new(), limit);
+    let mut scan = txn.scan(ResourceRow::TABLE, &range).await?;
+    let mut batch = RowBatch::new();
+    let mut scratch = RowScratch::new();
+    let mut rows = Vec::new();
+    let mut last_resource_id = 0u64;
+    while rows.len() < limit && scan.next_batch(&mut batch, limit - rows.len()).await? > 0 {
+      for raw in batch.iter() {
+        let row: ResourceRow = decode_row_buf(raw, &mut scratch)?;
+        last_resource_id = row.resource_id;
+        rows.push(row);
+      }
+    }
+    txn.rollback().await?;
+    let next_start = if rows.len() < limit {
+      None
+    } else {
+      last_resource_id.checked_add(1).map(|next_id| {
+        ResourceRowKey {
+          tenant_id: tenant_id.get(),
+          resource_id: next_id,
+        }
+        .to_handle()
+        .into_vec()
+      })
+    };
+    Ok((rows, next_start))
+  }
+
+  /// Lists resources belonging to `tenant_id` that are not yet retired
+  /// (active, provisioning, or retiring).
+  pub async fn pending_retire_resources_of(
+    &self,
+    tenant_id: TenantId,
+  ) -> Result<Vec<ResourceRecord>> {
+    let mut start = Vec::new();
+    let mut out = Vec::new();
+    loop {
+      let (rows, next_start) = self.scan_resource_page(tenant_id, &start).await?;
+      for row in rows {
+        if ResourceState::from_u8(row.state) != Some(ResourceState::Retired) {
+          out.push(ResourceRecord::from_row(row, None));
+        }
+      }
+      let Some(next) = next_start else {
+        break;
+      };
+      start = next;
+    }
+    Ok(out)
   }
 }

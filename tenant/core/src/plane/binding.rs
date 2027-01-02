@@ -9,7 +9,11 @@ use super::{TenantPlane, push_unique_fence};
 use crate::{
   GLOBAL_NAME_SOURCE_BINDING, GLOBAL_NAME_TENANT_DIR,
   error::{Error, Result},
-  key::decode_row_bytes,
+  key::{
+    decode_row_bytes, decode_tenant_dir_global_name, source_binding_global_name,
+    tenant_dir_prefix_bounds,
+  },
+  model::SourceBinding,
 };
 
 impl<S: KvStore + Clone> TenantPlane<S> {
@@ -32,30 +36,27 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     &self,
     txn: &impl KvTxn,
     tenant_id: TenantId,
-  ) -> Result<Option<(Vec<u8>, String)>> {
+  ) -> Result<Option<(Vec<u8>, SourceBinding)>> {
     let id = tenant_id.get();
-    // ':' and ';' are adjacent bytes, so the interval contains only this tenant's directory.
+    let (start_name, end_name) = tenant_dir_prefix_bounds(id)?;
     let range = KeyRange::forward(
-      self.global_name_key(GLOBAL_NAME_TENANT_DIR, format!("{id:020}:"))?,
-      self.global_name_key(GLOBAL_NAME_TENANT_DIR, format!("{id:020};"))?,
+      self.global_name_key(GLOBAL_NAME_TENANT_DIR, start_name)?,
+      self.global_name_key(GLOBAL_NAME_TENANT_DIR, end_name)?,
       1,
     );
     let Some(pair) = txn.scan(&range, None).await?.pop() else {
       return Ok(None);
     };
     let row: GlobalNameRow = decode_row_bytes(&pair.key, &pair.val, &mut RowScratch::new())?;
-    if row.tenant_id != id || row.subject_id != id {
+    let binding = decode_tenant_dir_global_name(&row.name, id)?;
+    if row.tenant_id != id || row.subject_id != binding.binding {
       return Err(Error::Conflict);
     }
-    let (_, binding) = row
-      .name
-      .split_once(':')
-      .ok_or(Error::InvalidRow("invalid tenant directory entry"))?;
-    Ok(Some((pair.key, binding.to_owned())))
+    Ok(Some((pair.key, binding)))
   }
 
-  /// Reads the canonical `source:binding` independently of the tenant's route.
-  pub async fn source_binding(&self, tenant_id: TenantId) -> Result<Option<String>> {
+  /// Reads the split `(source, binding)` identity independently of the tenant's route.
+  pub async fn source_binding(&self, tenant_id: TenantId) -> Result<Option<SourceBinding>> {
     let txn = self.store().begin(None).await?;
     let entry = self.binding_entry(&txn, tenant_id).await;
     txn.rollback().await?;
@@ -71,10 +72,13 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     let Some((dir, binding)) = self.binding_entry(txn, tenant_id).await? else {
       return Ok(());
     };
-    let key = self.global_name_key(GLOBAL_NAME_SOURCE_BINDING, binding)?;
+    let key = self.global_name_key(
+      GLOBAL_NAME_SOURCE_BINDING,
+      source_binding_global_name(binding),
+    )?;
     if let Some(raw) = txn.get(&key, None).await? {
       let row: GlobalNameRow = decode_row_bytes(&key, &raw, &mut RowScratch::new())?;
-      if row.tenant_id == tenant_id.get() {
+      if row.tenant_id == tenant_id.get() && row.subject_id == binding.binding {
         push_unique_fence(self.store(), fences, &key)?;
         txn.delete(key)?;
       }

@@ -5,7 +5,8 @@ use std::error::Error;
 use anydb_kv_format::{
   FilterKeyDomain, FormatErr, SstMeta, manifest_edit_key, manifest_edit_prefix,
   parse_manifest_edit_seq, parse_sst_key_id, parse_wal_seq, scope_shard_id, shard_manifest_key,
-  shard_segment, shard_sst_key, sst_obj_key, sst_prefix, sst_prefix_for_scope, wal_key, wal_prefix,
+  shard_segment, shard_sst_key, sst_obj_key, sst_prefix, sst_prefix_for_scope, try_shard_segment,
+  try_sst_obj_key, try_sst_prefix_for_scope, wal_key, wal_prefix,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -94,6 +95,33 @@ fn os5_27_shared_paths_round_trip_and_reject_malformed_keys() -> TestResult {
     parse_wal_seq(&w_pfx, "shard/7/wal/0000000000000000000x"),
     Err(FormatErr::InvalidBlock(_))
   ));
+
+  assert_eq!(try_shard_segment("shard/17")?, "17");
+  assert_eq!(try_sst_prefix_for_scope("shard:7")?, s_pfx);
+  assert_eq!(try_sst_obj_key("shard/7", 55)?, s_key);
+  for bad_scope in [
+    "",
+    ".",
+    "..",
+    "../secret",
+    "shard/../secret",
+    "shard/1/extra",
+    "shard:1\\2",
+    "shard/1\0x",
+  ] {
+    assert!(matches!(
+      try_shard_segment(bad_scope),
+      Err(FormatErr::InvalidBlock(_))
+    ));
+    assert!(matches!(
+      try_sst_prefix_for_scope(bad_scope),
+      Err(FormatErr::InvalidBlock(_))
+    ));
+    assert!(matches!(
+      try_sst_obj_key(bad_scope, 1),
+      Err(FormatErr::InvalidBlock(_))
+    ));
+  }
 
   Ok(())
 }

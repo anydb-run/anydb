@@ -332,3 +332,84 @@ fn like_escape_uses_the_explicit_character() -> Result<(), Error> {
   );
   Ok(())
 }
+
+#[test]
+fn interval_parse_handles_day_clock_exact_large_micros_and_rejects_sci_and_overflow()
+-> Result<(), Error> {
+  for (text, expected) in [
+    (
+      "1 2:00:00",
+      SqlInterval {
+        month: 0,
+        day: 1,
+        micro: 7_200_000_000,
+      },
+    ),
+    (
+      "-1 2:00:00",
+      SqlInterval {
+        month: 0,
+        day: -1,
+        micro: -7_200_000_000,
+      },
+    ),
+    // Exact integer arithmetic preserves 2^53 + 1 microseconds without f64 rounding.
+    (
+      "9007199254740993 us",
+      SqlInterval {
+        month: 0,
+        day: 0,
+        micro: 9_007_199_254_740_993,
+      },
+    ),
+    (
+      "-9007199254740993 us",
+      SqlInterval {
+        month: 0,
+        day: 0,
+        micro: -9_007_199_254_740_993,
+      },
+    ),
+  ] {
+    let node_li = [ExprNode::Text(text), cast(0, SqlType::Interval)];
+    assert_eq!(
+      eval(&node_li, &[], ExprId(1))?.as_datum(),
+      Datum::Interval(expected),
+      "{text}"
+    );
+  }
+
+  for invalid in [
+    "1e2:00:00",
+    "01:1e1:00",
+    "01:02:1e1",
+    "1.5:00:00",
+    "1e3 seconds",
+    "",
+  ] {
+    let node_li = [ExprNode::Text(invalid), cast(0, SqlType::Interval)];
+    assert!(
+      matches!(
+        eval(&node_li, &[], ExprId(1)),
+        Err(Error::InvalidArgument(_))
+      ),
+      "{invalid}"
+    );
+  }
+
+  for overflow in [
+    "1000000000 years",
+    "9223372036854775808 us",
+    "3000000000 hours",
+  ] {
+    let node_li = [ExprNode::Text(overflow), cast(0, SqlType::Interval)];
+    assert!(
+      matches!(
+        eval(&node_li, &[], ExprId(1)),
+        Err(Error::NumericOutOfRange("interval"))
+      ),
+      "{overflow}"
+    );
+  }
+  Ok(())
+}

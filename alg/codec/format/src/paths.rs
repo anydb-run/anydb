@@ -25,6 +25,19 @@ pub fn shard_segment(scope: &str) -> &str {
     .map_or(scope, |seg| seg)
 }
 
+/// Validates and extracts a single path-safe shard segment from `scope`,
+/// rejecting empty segments, path separators, NUL bytes, `.` and `..`.
+#[inline]
+pub fn try_shard_segment(scope: &str) -> FormatResult<&str> {
+  let seg = shard_segment(scope);
+  if seg.is_empty() || seg == "." || seg.contains("..") || seg.contains(['/', '\\', '\0']) {
+    return Err(FormatErr::InvalidBlock(
+      format!("unsafe shard scope segment: {scope}").into(),
+    ));
+  }
+  Ok(seg)
+}
+
 /// Parses the canonical numeric shard identifier encoded in `scope`.
 pub fn scope_shard_id(scope: &str) -> FormatResult<u64> {
   let seg = shard_segment(scope);
@@ -76,6 +89,12 @@ pub fn sst_prefix_for_scope(scope: &str) -> String {
   format!("shard/{}/sst/", shard_segment(scope))
 }
 
+/// Validates `scope` against path-traversal escapes before formatting `shard/<seg>/sst/`.
+#[inline]
+pub fn try_sst_prefix_for_scope(scope: &str) -> FormatResult<String> {
+  Ok(format!("shard/{}/sst/", try_shard_segment(scope)?))
+}
+
 /// Formats the SST prefix for a numeric shard (`shard/<shard_id>/sst/`).
 #[inline]
 pub fn sst_prefix(shard_id: u64) -> String {
@@ -92,6 +111,15 @@ pub fn shard_sst_key(shard_id: u64, sst_id: u64) -> String {
 #[inline]
 pub fn sst_obj_key(scope: &str, sst_id: u64) -> String {
   format!("shard/{}/sst/{sst_id:020}", shard_segment(scope))
+}
+
+/// Validates `scope` against path-traversal escapes before formatting `shard/<seg>/sst/<sst_id:020>`.
+#[inline]
+pub fn try_sst_obj_key(scope: &str, sst_id: u64) -> FormatResult<String> {
+  Ok(format!(
+    "shard/{}/sst/{sst_id:020}",
+    try_shard_segment(scope)?
+  ))
 }
 
 /// Parses a 20-digit SST identifier under `prefix`.

@@ -269,12 +269,19 @@ where
   }
 
   let mut selector = ColSelector::new(col_li);
-  let (mut tag_idx, mut prev_end) = (0_usize, 0_usize);
+  let (mut tag_idx, mut prev_end, mut prev_col_id) = (0_usize, 0_usize, 0_u32);
   for slot in 0..col_cnt {
     let col_id = if dense_ids {
       ColId::new((slot + 1) as u32)
     } else {
-      ColId::new(id_at_le(id_raw, big_ids, slot).ok_or(TypeErr::Truncated)?)
+      let raw_id = id_at_le(id_raw, big_ids, slot).ok_or(TypeErr::Truncated)?;
+      if raw_id == 0 || raw_id <= prev_col_id {
+        return Err(TypeErr::InvalidValue(
+          "sparse col_id must be >= 1 and strictly increasing",
+        ));
+      }
+      prev_col_id = raw_id;
+      ColId::new(raw_id)
     };
     let end = offset_at_le(offset_raw, big_off, slot).ok_or(TypeErr::Truncated)?;
     if end < prev_end {

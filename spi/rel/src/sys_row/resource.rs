@@ -3,8 +3,8 @@
 use anydb_spi_type::{ColId, ColSchema, Datum, DecodedRow, IndexId, SqlType, TableId};
 
 use super::{
-  col_bytes, col_opt_u64, col_str, col_u8, col_u8_or_zero, col_u16, col_u16_or_zero,
-  col_u32_or_zero, col_u64, decode_int_handle,
+  check_signed_int_pk, col_bytes, col_opt_u64, col_str, col_u8, col_u8_or_zero, col_u16,
+  col_u16_or_zero, col_u32_or_zero, col_u64, decode_signed_int_handle,
 };
 use crate::{
   CdcMode, IndexSchema, KeyBuilder, RelKey, RelResult, RelRow, RowBuilder, ShardKey,
@@ -37,7 +37,7 @@ impl RelKey for ResourceRowKey {
   fn decode(bytes: &[u8]) -> RelResult<Self> {
     Ok(Self {
       tenant_id: 0,
-      resource_id: decode_int_handle(bytes)?,
+      resource_id: decode_signed_int_handle(bytes, "resource_id")?,
     })
   }
 
@@ -134,7 +134,7 @@ impl StaticTable for ResourceRow {
         name: "idx_resource_tenant_ns_engine_name",
         key_col_li: &[ColId::new(2), ColId::new(3), ColId::new(4), ColId::new(5)],
         include_col_li: &[],
-        unique: true,
+        unique: false,
         null_not_distinct: false,
         kind_tag: 0,
       },
@@ -166,8 +166,9 @@ impl RelRow for ResourceRow {
   }
 
   fn encode(&self, out: &mut RowBuilder<'_>) -> RelResult<()> {
+    check_signed_int_pk(self.resource_id, "resource_id")?;
     let mark = out.len();
-    out.start_schema(Self::SCHEMA.col_li);
+    out.try_start_schema(Self::SCHEMA.col_li)?;
     let res = self.encode_cols(out);
     if res.is_err() {
       out.truncate(mark);
@@ -176,8 +177,10 @@ impl RelRow for ResourceRow {
   }
 
   fn decode(row: &DecodedRow<'_>) -> RelResult<Self> {
+    let resource_id = col_u64(row, 1, "resource_id")?;
+    check_signed_int_pk(resource_id, "resource_id")?;
     Ok(Self {
-      resource_id: col_u64(row, 1, "resource_id")?,
+      resource_id,
       tenant_id: col_u64(row, 2, "tenant_id")?,
       namespace: col_str(row, 3, "namespace")?,
       engine_id: col_u16(row, 4, "engine_id")?,

@@ -242,7 +242,7 @@ fn sf15_corrupt_unselected_columns_and_unordered_rows_are_handled_strictly() {
   let truncated = &raw[..raw.len() - 1];
   assert!(project_spi_row(truncated, &sel).is_err());
 
-  // 6. Unordered self-contained row with huge sparse IDs falls back cleanly without false misses.
+  // 6. Unordered or duplicate sparse column IDs must be rejected on decode and projection.
   let unordered_cols = vec![
     (ColId::new(100_000), OwnedDatum::Uint8(10)),
     (ColId::new(5), OwnedDatum::Text("five".into())),
@@ -252,24 +252,25 @@ fn sf15_corrupt_unselected_columns_and_unordered_rows_are_handled_strictly() {
     (ColId::new(1), OwnedDatum::Int8(-1)),
   ];
   let unordered_raw = encode_spi_row(&unordered_cols).expect("encode unordered");
-  let sparse_proj = vec![
-    ColId::new(200_000),
-    ColId::new(1),
-    ColId::new(5),
-    ColId::new(2),
-    ColId::new(999_999),
-    ColId::new(5),
-  ];
-  assert_eq!(
-    project_spi_row(&unordered_raw, &sparse_proj).expect("unordered sparse proj"),
-    ref_project_row(&unordered_raw, &sparse_proj).expect("ref unordered sparse")
+  let sparse_proj = vec![ColId::new(1), ColId::new(5)];
+  assert!(project_spi_row(&unordered_raw, &sparse_proj).is_err());
+  assert!(
+    SpiRowCodec
+      .decode_row(&[], &unordered_raw, &sparse_proj, &mut scratch)
+      .is_err()
   );
 }
 
 #[test]
 fn sf15_sparse_max_col_id_and_zero_col_id_no_oom() {
-  let cols = vec![
+  let zero_cols = vec![
     (ColId::new(0), OwnedDatum::Uint4(7)),
+    (ColId::new(1), OwnedDatum::Text("one".into())),
+  ];
+  let zero_raw = encode_spi_row(&zero_cols).expect("encode zero col_id");
+  assert!(project_spi_row(&zero_raw, &[ColId::new(1)]).is_err());
+
+  let cols = vec![
     (ColId::new(1), OwnedDatum::Text("one".into())),
     (ColId::new(50_000_000), OwnedDatum::Null),
     (ColId::new(u32::MAX - 1), OwnedDatum::Uint8(42)),
@@ -278,11 +279,10 @@ fn sf15_sparse_max_col_id_and_zero_col_id_no_oom() {
   let raw = encode_spi_row(&cols).expect("encode extreme sparse");
   let proj = vec![
     ColId::new(u32::MAX),
-    ColId::new(0),
     ColId::new(50_000_000),
     ColId::new(1),
     ColId::new(999_999_999),
-    ColId::new(0),
+    ColId::new(1),
   ];
   let got = project_spi_row(&raw, &proj).expect("extreme sparse project");
   assert_eq!(got, ref_project_row(&raw, &proj).expect("ref extreme"));

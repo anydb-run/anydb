@@ -2,7 +2,9 @@
 
 use anydb_spi_type::{ColId, ColSchema, Datum, DecodedRow, IndexId, SqlType, TableId};
 
-use super::{col_bool, col_str, col_u8, col_u32, col_u64, decode_int_handle};
+use super::{
+  check_signed_int_pk, col_bool, col_str, col_u8, col_u32, col_u64, decode_signed_int_handle,
+};
 use crate::{
   CdcMode, IndexSchema, KeyBuilder, RelKey, RelResult, RelRow, RowBuilder, ShardKey,
   StaticHandleLayout, StaticTable, TableKind, TableSchema, WritePolicy,
@@ -25,7 +27,7 @@ impl RelKey for TriggerRuleRecordKey {
   fn decode(bytes: &[u8]) -> RelResult<Self> {
     Ok(Self {
       tenant_id: 0,
-      rule_id: decode_int_handle(bytes)?,
+      rule_id: decode_signed_int_handle(bytes, "rule_id")?,
     })
   }
 
@@ -136,8 +138,9 @@ impl RelRow for TriggerRuleRecord {
   }
 
   fn encode(&self, out: &mut RowBuilder<'_>) -> RelResult<()> {
+    check_signed_int_pk(self.rule_id, "rule_id")?;
     let mark = out.len();
-    out.start_schema(Self::SCHEMA.col_li);
+    out.try_start_schema(Self::SCHEMA.col_li)?;
     let res = self.encode_cols(out);
     if res.is_err() {
       out.truncate(mark);
@@ -146,8 +149,10 @@ impl RelRow for TriggerRuleRecord {
   }
 
   fn decode(row: &DecodedRow<'_>) -> RelResult<Self> {
+    let rule_id = col_u64(row, 1, "rule_id")?;
+    check_signed_int_pk(rule_id, "rule_id")?;
     Ok(Self {
-      rule_id: col_u64(row, 1, "rule_id")?,
+      rule_id,
       tenant_id: col_u64(row, 2, "tenant_id")?,
       scope: col_u8(row, 3, "scope")?,
       engine_mask: col_u64(row, 4, "engine_mask")?,

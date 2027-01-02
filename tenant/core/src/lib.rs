@@ -35,8 +35,8 @@ pub use model::{
   ACCESS_KEY_LEN, AccessKeyId, CAP_CLUSTER_ADMIN, CAP_TENANT_ADMIN, CredentialRecord,
   ERR_LOOP_DEPTH_EXCEEDED, GrantRecord, PrincipalRecord, RESOURCE_ACTIVE, RESOURCE_PROVISIONING,
   RESOURCE_RETIRED, RESOURCE_RETIRING, RULE_SCOPE_SELF, RULE_SCOPE_SUBTREE, ResourceRecord,
-  RetireTask, TenantMeta, envelope_for_rule, is_grant_active, is_valid_route_slug,
-  parse_tenant_route,
+  ResourceState, RetireTask, SourceBinding, TenantMeta, envelope_for_rule, is_grant_active,
+  is_valid_route_slug, parse_tenant_route,
 };
 pub use plane::{
   BootstrapCredential, BootstrapRootOutcome, ROOT_CREDENTIAL_ENGINES, TenantPlane,

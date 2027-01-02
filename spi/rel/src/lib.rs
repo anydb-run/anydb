@@ -18,6 +18,7 @@ mod key;
 mod key_ord;
 mod meta;
 mod row;
+mod row_builder;
 mod sys_row;
 mod txn;
 

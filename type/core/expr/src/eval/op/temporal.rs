@@ -218,6 +218,14 @@ fn interval_rescale(interval: &SqlInterval, factor: f64, divide: bool) -> Result
   })
 }
 
+/// Rounds a finite float to `i64`, reporting out-of-range instead of saturating.
+fn round_i64(value: f64) -> Result<i64> {
+  if !value.is_finite() || value < i64::MIN as f64 || value >= -(i64::MIN as f64) {
+    return Err(Error::NumericOutOfRange("interval"));
+  }
+  Ok(value.round() as i64)
+}
+
 /// Truncates toward zero to `i32`, reporting out-of-range instead of saturating.
 fn trunc_i32(value: f64) -> Result<i32> {
   if !value.is_finite() || value < f64::from(i32::MIN) || value > f64::from(i32::MAX) {

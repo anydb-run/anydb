@@ -13,7 +13,8 @@ use anydb_rel_sys::{
 };
 use anydb_spi_kv::{KeyVersion, KvErr, KvStore};
 use anydb_spi_rel::{
-  RelErr, RelKey, RelRow, RelScan, RelStaticTable, RelTable, RelTxn, RowBatch, RowRange, ShardKey,
+  RelErr, RelIndex, RelKey, RelRow, RelScan, RelStaticTable, RelTable, RelTxn, RowBatch, RowRange,
+  ShardKey,
 };
 use anydb_spi_tenant::AuthSession;
 use anydb_spi_type::{Datum, DeadlineMs, IndexId, RowScratch, TenantId};
@@ -22,8 +23,8 @@ use size_lru::{ENTRY_OVERHEAD, Lhd};
 
 use crate::{
   error::{Error, Result},
-  key::{decode_row_buf, decode_row_bytes},
-  model::{CAP_TENANT_ADMIN, PrincipalRecord, RESOURCE_ACTIVE, ResourceRecord, is_grant_active},
+  key::{decode_row_buf, decode_row_bytes, resource_cred_global_name},
+  model::{CAP_TENANT_ADMIN, PrincipalRecord, ResourceRecord, ResourceState, is_grant_active},
   plane::{SCAN_PAGE_LIMIT, TenantPlane, now_ms},
   resource::GLOBAL_NAME_KIND_RES_CRED,
 };
@@ -305,7 +306,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     let key = GlobalNameRowKey {
       kind: GLOBAL_NAME_KIND_RES_CRED,
       engine_id: 0,
-      name: format!("{}:{}", tenant_id.get(), resource_id),
+      name: resource_cred_global_name(tenant_id, resource_id),
     };
     let row_key = table.row_key(&key.shard_key(), &key.to_handle())?;
     let Some(raw) = self.store().get(row_key.as_slice(), None, deadline).await? else {
@@ -396,7 +397,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         Some(vv) => {
           let mut scratch = RowScratch::new();
           let row: ResourceRow = decode_row_bytes(&cached.row_key, &vv.val, &mut scratch)?;
-          if row.state != RESOURCE_ACTIVE {
+          if ResourceState::from_u8(row.state) != Some(ResourceState::Active) {
             with_query_caches(self.instance_id(), |c| {
               c.resources.rm(&(tenant_id.get(), resource_id));
             });
@@ -430,7 +431,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     };
     let mut scratch = RowScratch::new();
     let row: ResourceRow = decode_row_bytes(&row_key, &vv.val, &mut scratch)?;
-    if row.state != RESOURCE_ACTIVE {
+    if ResourceState::from_u8(row.state) != Some(ResourceState::Active) {
       return Ok(None);
     }
     let cred_id = self
@@ -459,7 +460,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         .scan_resource_page_with_deadline(tenant_id, &start, deadline)
         .await?;
       for row in rows {
-        if row.state == RESOURCE_ACTIVE {
+        if ResourceState::from_u8(row.state) == Some(ResourceState::Active) {
           row_li.push(row);
         }
       }
@@ -482,7 +483,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         &GlobalNameRowKey {
           kind: GLOBAL_NAME_KIND_RES_CRED,
           engine_id: 0,
-          name: format!("{}:{}", tenant_id.get(), row.resource_id),
+          name: resource_cred_global_name(tenant_id, row.resource_id),
         },
       )
       .await?
@@ -514,9 +515,11 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       with_query_caches(self.instance_id(), |c| c.resource_names.rm(&key));
     }
 
-    let table = self.rel.table_handle(ResourceRow::TABLE)?;
+    let txn = self.begin_rel(tenant_id, ResourceRow::TABLE).await?;
     let shard = ShardKey::from_u64(tenant_id.get());
-    let ukey = table.index_key(
+    let handle_li = RelIndex::lookup(
+      &txn,
+      ResourceRow::TABLE,
       &shard,
       IDX_RESOURCE_NAME,
       &[
@@ -525,21 +528,22 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         Datum::Uint2(engine_id),
         Datum::Text(name),
       ],
-    )?;
-    let Some(handle) = self.rel.kv().get(ukey.as_slice(), None, None).await? else {
-      return Ok(None);
-    };
-    let mut pk = ResourceRowKey::decode(&handle)?;
-    pk.tenant_id = tenant_id.get();
-    let res = self.get_resource(tenant_id, pk.resource_id).await?;
-    if let Some(ref rec) = res
-      && rec.namespace == namespace
-      && rec.engine_id == engine_id
-      && rec.name == name
-    {
-      self.store_cached_resource_name(tenant_id, namespace, engine_id, name, rec.resource_id);
+    )
+    .await?;
+    txn.rollback().await?;
+    for handle in handle_li {
+      let mut pk = ResourceRowKey::decode(handle.as_slice())?;
+      pk.tenant_id = tenant_id.get();
+      if let Some(rec) = self.get_resource(tenant_id, pk.resource_id).await?
+        && rec.namespace == namespace
+        && rec.engine_id == engine_id
+        && rec.name == name
+      {
+        self.store_cached_resource_name(tenant_id, namespace, engine_id, name, rec.resource_id);
+        return Ok(Some(rec));
+      }
     }
-    Ok(res)
+    Ok(None)
   }
 
   /// Looks up a principal by `(tenant_id, name)` via unique index.

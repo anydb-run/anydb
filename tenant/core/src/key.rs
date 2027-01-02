@@ -12,7 +12,10 @@ pub use anydb_spi_tenant::AllocCategory;
 use anydb_spi_type::{KeyspaceId, RowScratch, TableId, TenantId};
 use anydb_store::{DecodedKey, KvRelEngine, KvRelTable, decode_kv_key, rel_table_range};
 
-use crate::error::{Error, Result};
+use crate::{
+  error::{Error, Result},
+  model::SourceBinding,
+};
 
 /// Atomic bootstrap completion marker in `global_alloc` (category 255).
 pub(crate) const ALLOC_BOOTSTRAP_COMPLETED: u8 = 255;
@@ -24,6 +27,80 @@ pub(crate) const ROUTE_KIND_RETIRE_DONE: u8 = 3;
 
 /// Global name kinds in `global_name` (table 252).
 pub(crate) const GLOBAL_NAME_KIND_INC: u8 = 1;
+pub(crate) const GLOBAL_NAME_KIND_RES_ACTIVE: u8 = 3;
+
+/// Encodes `(tenant_id, namespace, name)` with `ordkey` length/terminator framing into lowercase hex.
+pub(crate) fn resource_scoped_global_name(
+  tenant_id: TenantId,
+  namespace: &str,
+  name: &str,
+) -> String {
+  let mut raw = Vec::with_capacity(8 + namespace.len() + name.len() + 8);
+  raw.extend_from_slice(&ordkey::encode_u64_arr(tenant_id.get()));
+  ordkey::encode_bytes(namespace.as_bytes(), &mut raw);
+  ordkey::encode_bytes(name.as_bytes(), &mut raw);
+  byte_hex::encode_hex(&raw)
+}
+
+/// Encodes fixed-width `(tenant_id, resource_id)` with `ordkey` into 32-char lowercase hex.
+pub(crate) fn resource_cred_global_name(tenant_id: TenantId, resource_id: u64) -> String {
+  let mut raw = [0_u8; 16];
+  raw[..8].copy_from_slice(&ordkey::encode_u64_arr(tenant_id.get()));
+  raw[8..].copy_from_slice(&ordkey::encode_u64_arr(resource_id));
+  byte_hex::encode_hex(&raw)
+}
+
+/// Encodes split `(source, binding)` columns with `ordkey` into 32-char lowercase hex.
+pub(crate) fn source_binding_global_name(binding: SourceBinding) -> String {
+  let mut raw = [0_u8; 16];
+  raw[..8].copy_from_slice(&ordkey::encode_u64_arr(binding.source));
+  raw[8..].copy_from_slice(&ordkey::encode_u64_arr(binding.binding));
+  byte_hex::encode_hex(&raw)
+}
+
+/// Encodes `(tenant_id, source, binding)` directory key with `ordkey` into 48-char lowercase hex.
+pub(crate) fn tenant_dir_global_name(tenant_id: u64, binding: SourceBinding) -> String {
+  let mut raw = [0_u8; 24];
+  raw[..8].copy_from_slice(&ordkey::encode_u64_arr(tenant_id));
+  raw[8..16].copy_from_slice(&ordkey::encode_u64_arr(binding.source));
+  raw[16..].copy_from_slice(&ordkey::encode_u64_arr(binding.binding));
+  byte_hex::encode_hex(&raw)
+}
+
+/// Returns inclusive/exclusive `global_name.name` prefix bounds for `tenant_id`'s directory.
+pub(crate) fn tenant_dir_prefix_bounds(tenant_id: u64) -> Result<(String, String)> {
+  let start = byte_hex::encode_hex(&ordkey::encode_u64_arr(tenant_id));
+  let end_bytes = ordkey::prefix_end(start.as_bytes())
+    .ok_or(Error::InvalidRow("unbounded tenant directory range"))?;
+  let end = String::from_utf8(end_bytes)
+    .map_err(|_| Error::InvalidRow("invalid tenant directory bound"))?;
+  Ok((start, end))
+}
+
+/// Decodes a `GLOBAL_NAME_TENANT_DIR` entry key and verifies its owning `tenant_id`.
+pub(crate) fn decode_tenant_dir_global_name(
+  name: &str,
+  expected_tenant_id: u64,
+) -> Result<SourceBinding> {
+  let raw = byte_hex::decode_hex_array::<24>(name.as_bytes())
+    .ok_or(Error::InvalidRow("invalid tenant directory entry"))?;
+  let tid_arr: [u8; 8] = raw[..8]
+    .try_into()
+    .map_err(|_| Error::InvalidRow("invalid tenant directory entry"))?;
+  if ordkey::decode_u64_arr(tid_arr) != expected_tenant_id {
+    return Err(Error::Conflict);
+  }
+  let src_arr: [u8; 8] = raw[8..16]
+    .try_into()
+    .map_err(|_| Error::InvalidRow("invalid tenant directory entry"))?;
+  let bind_arr: [u8; 8] = raw[16..24]
+    .try_into()
+    .map_err(|_| Error::InvalidRow("invalid tenant directory entry"))?;
+  SourceBinding::new(
+    ordkey::decode_u64_arr(src_arr),
+    ordkey::decode_u64_arr(bind_arr),
+  )
+}
 
 /// Creates a `KvRelEngine` with all 21 R03 static control-plane schemas mounted.
 pub(crate) fn mount_control_plane_rel<S: KvStore + Clone>(store: S) -> KvRelEngine<S> {

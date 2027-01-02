@@ -269,3 +269,46 @@ fn corrupt_cron_action_header_is_rejected() {
   let record: CronResult<CronRunRecord> = row_to_run(&CronRunRow::default());
   assert!(record.is_err());
 }
+
+#[test]
+fn signed_int_pk_sys_rows_reject_high_bit_ids_and_try_start_builds_empty_row() -> RelResult<()> {
+  use anydb_spi_rel::{
+    ResourceRow, ResourceRowKey, TenantRow, TenantRowKey, TriggerRuleRecord, TriggerRuleRecordKey,
+  };
+
+  let over = (i64::MAX as u64) + 1;
+  let over_handle = (over ^ (1_u64 << 63)).to_be_bytes();
+  assert!(TenantRowKey::decode(&over_handle).is_err());
+  assert!(ResourceRowKey::decode(&over_handle).is_err());
+  assert!(TriggerRuleRecordKey::decode(&over_handle).is_err());
+
+  let mut buf = Vec::new();
+  let bad_tenant = TenantRow {
+    tenant_id: over,
+    ..TenantRow::default()
+  };
+  assert!(bad_tenant.encode(&mut RowBuilder::new(&mut buf)).is_err());
+  let bad_res = ResourceRow {
+    resource_id: over,
+    ..ResourceRow::default()
+  };
+  assert!(bad_res.encode(&mut RowBuilder::new(&mut buf)).is_err());
+  let bad_rule = TriggerRuleRecord {
+    rule_id: over,
+    ..TriggerRuleRecord::default()
+  };
+  assert!(bad_rule.encode(&mut RowBuilder::new(&mut buf)).is_err());
+
+  buf.clear();
+  let mut builder = RowBuilder::new(&mut buf);
+  builder.try_start_row(0)?;
+  builder.finish()?;
+  assert_eq!(anydb_spi_rel::decode_spi_row(&buf)?, Vec::new());
+
+  buf.clear();
+  let mut schema_builder = RowBuilder::new(&mut buf);
+  schema_builder.try_start_schema(&[])?;
+  schema_builder.finish()?;
+  assert_eq!(anydb_spi_rel::decode_spi_row(&buf)?, Vec::new());
+  Ok(())
+}

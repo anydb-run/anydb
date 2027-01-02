@@ -3,8 +3,8 @@
 use anydb_spi_type::{CharacterWidth, ColId, ColSchema, Datum, DecodedRow, SqlType, TableId};
 
 use super::{
-  col_bool, col_opt_str, col_str, col_u8, col_u8_or_zero, col_u16_or_zero, col_u32,
-  col_u32_or_zero, col_u64, col_u64_arr, decode_int_handle,
+  check_signed_int_pk, col_bool, col_opt_str, col_str, col_u8, col_u8_or_zero, col_u16_or_zero,
+  col_u32, col_u32_or_zero, col_u64, col_u64_arr, decode_signed_int_handle,
 };
 use crate::{
   CdcMode, KeyBuilder, RelKey, RelResult, RelRow, RowBuilder, ShardKey, StaticHandleLayout,
@@ -25,7 +25,7 @@ impl RelKey for TenantRowKey {
 
   fn decode(bytes: &[u8]) -> RelResult<Self> {
     Ok(Self {
-      tenant_id: decode_int_handle(bytes)?,
+      tenant_id: decode_signed_int_handle(bytes, "tenant_id")?,
     })
   }
 
@@ -169,8 +169,9 @@ impl RelRow for TenantRow {
   }
 
   fn encode(&self, out: &mut RowBuilder<'_>) -> RelResult<()> {
+    check_signed_int_pk(self.tenant_id, "tenant_id")?;
     let mark = out.len();
-    out.start_schema(Self::SCHEMA.col_li);
+    out.try_start_schema(Self::SCHEMA.col_li)?;
     let res = self.encode_cols(out);
     if res.is_err() {
       out.truncate(mark);
@@ -179,8 +180,10 @@ impl RelRow for TenantRow {
   }
 
   fn decode(row: &DecodedRow<'_>) -> RelResult<Self> {
+    let tenant_id = col_u64(row, 1, "tenant_id")?;
+    check_signed_int_pk(tenant_id, "tenant_id")?;
     Ok(Self {
-      tenant_id: col_u64(row, 1, "tenant_id")?,
+      tenant_id,
       parent_id: col_u64(row, 2, "parent_id")?,
       depth: col_u8(row, 3, "depth")?,
       ancestor_path: col_u64_arr(row, 4, "ancestor_path")?,

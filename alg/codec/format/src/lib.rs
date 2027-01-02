@@ -58,7 +58,8 @@ pub use manifest_validate::{
 pub use paths::{
   manifest_edit_key, manifest_edit_prefix, parse_manifest_edit_seq, parse_sst_key_id,
   parse_wal_seq, scope_shard_id, shard_manifest_key, shard_segment, shard_sst_key, sst_obj_key,
-  sst_prefix, sst_prefix_for_scope, wal_key, wal_prefix,
+  sst_prefix, sst_prefix_for_scope, try_shard_segment, try_sst_obj_key, try_sst_prefix_for_scope,
+  wal_key, wal_prefix,
 };
 pub use sst::{
   BuiltSst, CHECKSUM_TYPE_CRC32C, FOOTER_LEN, FORMAT_VER, SST_MAGIC, SST_TAIL_PREFETCH_BYTES,

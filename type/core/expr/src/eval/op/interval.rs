@@ -65,182 +65,89 @@ pub(crate) fn scaled_i64(value: i64, sign: i128) -> Result<i64> {
   i64::try_from(sign * i128::from(value)).map_err(|_| Error::NumericOutOfRange("interval"))
 }
 
+fn is_signed_int_token(token: &str) -> bool {
+  let body = token.strip_prefix(['+', '-']).unwrap_or(token);
+  !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn push_normalized_clock(out: &mut String, token: &str, negate_unsigned: bool) {
+  let (sign, body) = match token.strip_prefix('-') {
+    Some(rest) => ("-", rest),
+    None => match token.strip_prefix('+') {
+      Some(rest) => ("+", rest),
+      None => (if negate_unsigned { "-" } else { "" }, token),
+    },
+  };
+  out.push_str(sign);
+  if let Some((first, rest)) = body.split_once(':')
+    && !rest.contains(':')
+    && rest.contains('.')
+    && !first.contains('.')
+  {
+    // Two-part clock with fractional seconds (`MM:SS.fff`) maps to `00:MM:SS.fff`.
+    out.push_str("00:");
+  }
+  out.push_str(body);
+}
+
 pub(crate) fn parse_interval_text(raw: &str) -> Result<SqlInterval> {
-  let text = raw.trim().trim_start_matches('@').trim();
+  let text = raw.trim_ascii().trim_start_matches('@').trim_ascii();
   if text.is_empty() {
-    return Ok(SqlInterval {
-      month: 0,
-      day: 0,
-      micro: 0,
-    });
-  }
-  let mut out = SqlInterval {
-    month: 0,
-    day: 0,
-    micro: 0,
-  };
-  let mut token_li = text.split_whitespace();
-  while let Some(token) = token_li.next() {
-    let token = token.trim_end_matches(',');
-    if token.is_empty() {
-      continue;
-    }
-    if token.contains(':') {
-      out.micro = out
-        .micro
-        .checked_add(parse_clock_text(token)?)
-        .ok_or(Error::NumericOutOfRange("interval"))?;
-      continue;
-    }
-    let value: f64 = token
-      .parse()
-      .map_err(|_| Error::InvalidArgument("invalid interval literal"))?;
-    // The unit token may carry the separator of a multi-field literal such as
-    // `1 year, 2 months`.
-    let unit = token_li.next().unwrap_or("second").trim_end_matches(',');
-    accumulate_interval(&mut out, value, unit)?;
-  }
-  Ok(out)
-}
-
-pub(crate) fn parse_clock_segment(segment: &str) -> Result<f64> {
-  if segment.is_empty() || segment.starts_with(['+', '-']) {
-    return Err(Error::InvalidArgument("invalid interval time"));
-  }
-  let value = segment
-    .parse::<f64>()
-    .map_err(|_| Error::InvalidArgument("invalid interval time"))?;
-  if !value.is_finite() {
-    return Err(Error::InvalidArgument("invalid interval time"));
-  }
-  Ok(value)
-}
-
-pub(crate) fn parse_clock_text(text: &str) -> Result<i64> {
-  let (negative, body) = if let Some(rest) = text.strip_prefix('-') {
-    (true, rest)
-  } else if let Some(rest) = text.strip_prefix('+') {
-    (false, rest)
-  } else {
-    (false, text)
-  };
-  let mut seg_iter = body.split(':');
-  let first = seg_iter
-    .next()
-    .ok_or(Error::InvalidArgument("invalid interval time"))?;
-  let second_opt = seg_iter.next();
-  let third_opt = seg_iter.next();
-  if seg_iter.next().is_some() {
-    return Err(Error::InvalidArgument("invalid interval time"));
-  }
-  let (hour, minute, second) = match (second_opt, third_opt) {
-    (Some(minute), Some(second)) => (
-      parse_clock_segment(first)?,
-      parse_clock_segment(minute)?,
-      parse_clock_segment(second)?,
-    ),
-    // A two-part clock without a fraction is `HH:MM`; only a dotted second
-    // part (`MM:SS.fff`) makes the leading field a minute. This mirrors
-    // PostgreSQL `DecodeTimeCommon`.
-    (Some(second), None) => {
-      if second.contains('.') {
-        (
-          0.0,
-          parse_clock_segment(first)?,
-          parse_clock_segment(second)?,
-        )
-      } else {
-        (
-          parse_clock_segment(first)?,
-          parse_clock_segment(second)?,
-          0.0,
-        )
-      }
-    }
-    (None, None) => (0.0, 0.0, parse_clock_segment(first)?),
-    (None, Some(_)) => return Err(Error::InvalidArgument("invalid interval time")),
-  };
-  let micro = (hour * 3_600.0 + minute * 60.0 + second) * 1_000_000.0;
-  if !micro.is_finite() {
-    return Err(Error::NumericOutOfRange("interval"));
-  }
-  let rounded = micro.round();
-  if rounded < i64::MIN as f64 || rounded >= -(i64::MIN as f64) {
-    return Err(Error::NumericOutOfRange("interval"));
-  }
-  let val = rounded as i64;
-  if negative {
-    val
-      .checked_neg()
-      .ok_or(Error::NumericOutOfRange("interval"))
-  } else {
-    Ok(val)
-  }
-}
-
-/// Rounds a finite float to `i32`, reporting out-of-range instead of saturating.
-pub(crate) fn round_i32(value: f64) -> Result<i32> {
-  if !value.is_finite() || value < f64::from(i32::MIN) || value > f64::from(i32::MAX) {
-    return Err(Error::NumericOutOfRange("interval"));
-  }
-  Ok(value.round() as i32)
-}
-
-/// Rounds a finite float to `i64`, reporting out-of-range instead of saturating.
-pub(crate) fn round_i64(value: f64) -> Result<i64> {
-  if !value.is_finite() || value < i64::MIN as f64 || value >= -(i64::MIN as f64) {
-    return Err(Error::NumericOutOfRange("interval"));
-  }
-  Ok(value.round() as i64)
-}
-
-pub(crate) fn accumulate_interval(out: &mut SqlInterval, value: f64, unit: &str) -> Result<()> {
-  if !value.is_finite() {
     return Err(Error::InvalidArgument("invalid interval literal"));
   }
-  let eq = |singular: &str, plural: &str| {
-    unit.eq_ignore_ascii_case(singular) || unit.eq_ignore_ascii_case(plural)
-  };
-  let micro_us = if eq("year", "years") || eq("yr", "yrs") || unit.eq_ignore_ascii_case("y") {
-    out.month = out
-      .month
-      .checked_add(round_i32(value * 12.0)?)
-      .ok_or(Error::NumericOutOfRange("interval"))?;
-    return Ok(());
-  } else if eq("month", "months") || eq("mon", "mons") {
-    out.month = out
-      .month
-      .checked_add(round_i32(value)?)
-      .ok_or(Error::NumericOutOfRange("interval"))?;
-    return Ok(());
-  } else if eq("week", "weeks") || unit.eq_ignore_ascii_case("w") {
-    out.day = out
-      .day
-      .checked_add(round_i32(value * 7.0)?)
-      .ok_or(Error::NumericOutOfRange("interval"))?;
-    return Ok(());
-  } else if eq("day", "days") || unit.eq_ignore_ascii_case("d") {
-    out.day = out
-      .day
-      .checked_add(round_i32(value)?)
-      .ok_or(Error::NumericOutOfRange("interval"))?;
-    return Ok(());
-  } else if eq("hour", "hours") || eq("hr", "hrs") || unit.eq_ignore_ascii_case("h") {
-    value * 3_600_000_000.0
-  } else if eq("minute", "minutes") || eq("min", "mins") || unit.eq_ignore_ascii_case("m") {
-    value * 60_000_000.0
-  } else if eq("second", "seconds") || eq("sec", "secs") || unit.eq_ignore_ascii_case("s") {
-    value * 1_000_000.0
-  } else if eq("millisecond", "milliseconds") || unit.eq_ignore_ascii_case("ms") {
-    value * 1_000.0
-  } else if eq("microsecond", "microseconds") || unit.eq_ignore_ascii_case("us") {
-    value
+  let parsed = if text.starts_with(['P', 'p']) {
+    pg_temporal_wire::parse_interval(text)
   } else {
-    return Err(Error::InvalidArgument("unsupported interval unit"));
+    let mut normalized = String::with_capacity(text.len() + 8);
+    let mut tokens = text.split_ascii_whitespace().peekable();
+    while let Some(raw_tok) = tokens.next() {
+      let token = raw_tok.trim_end_matches(',');
+      if token.is_empty() {
+        return Err(Error::InvalidArgument("invalid interval literal"));
+      }
+      if !normalized.is_empty() {
+        normalized.push(' ');
+      }
+      if is_signed_int_token(token) && tokens.peek().is_some_and(|next| next.contains(':')) {
+        let clock_tok = tokens
+          .next()
+          .ok_or(Error::InvalidArgument("invalid interval literal"))?
+          .trim_end_matches(',');
+        normalized.push_str(token);
+        normalized.push_str(" days ");
+        push_normalized_clock(&mut normalized, clock_tok, token.starts_with('-'));
+        continue;
+      }
+      if token.contains(':') {
+        push_normalized_clock(&mut normalized, token, false);
+      } else {
+        normalized.push_str(token);
+      }
+    }
+    pg_temporal_wire::parse_interval(&normalized)
   };
-  out.micro = out
-    .micro
-    .checked_add(round_i64(micro_us)?)
-    .ok_or(Error::NumericOutOfRange("interval"))?;
-  Ok(())
+  match parsed {
+    Ok(pg) => Ok(SqlInterval {
+      month: pg.month,
+      day: pg.day,
+      micro: pg.micro,
+    }),
+    Err(pg_temporal_wire::Error::OutOfRange) => Err(Error::NumericOutOfRange("interval")),
+    Err(
+      pg_temporal_wire::Error::InvalidInterval
+      | pg_temporal_wire::Error::InvalidDate
+      | pg_temporal_wire::Error::InvalidTime
+      | pg_temporal_wire::Error::InvalidTimeTz
+      | pg_temporal_wire::Error::InvalidTimestamp
+      | pg_temporal_wire::Error::InvalidTimestampTz
+      | pg_temporal_wire::Error::InvalidTimeZoneOffset
+      | pg_temporal_wire::Error::InvalidBinaryLength { .. },
+    ) => {
+      if text.contains(':') {
+        Err(Error::InvalidArgument("invalid interval time"))
+      } else {
+        Err(Error::InvalidArgument("invalid interval literal"))
+      }
+    }
+  }
 }

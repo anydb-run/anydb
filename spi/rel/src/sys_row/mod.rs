@@ -39,6 +39,30 @@ pub(super) fn decode_int_handle(bytes: &[u8]) -> RelResult<u64> {
 }
 
 #[inline]
+pub(super) fn decode_signed_int_handle(bytes: &[u8], name: &str) -> RelResult<u64> {
+  let arr: [u8; 8] = bytes
+    .try_into()
+    .map_err(|_| RelErr::TypeMismatch(Box::from("expected 8-byte int handle")))?;
+  let ord = u64::from_be_bytes(arr);
+  if ord < (1_u64 << 63) {
+    return Err(RelErr::TypeMismatch(Box::from(format!(
+      "{name} exceeds signed IntPk maximum"
+    ))));
+  }
+  Ok(ord ^ (1_u64 << 63))
+}
+
+#[inline]
+pub(super) fn check_signed_int_pk(id: u64, name: &str) -> RelResult<()> {
+  if i64::try_from(id).is_err() {
+    return Err(RelErr::TypeMismatch(Box::from(format!(
+      "{name} exceeds signed IntPk maximum"
+    ))));
+  }
+  Ok(())
+}
+
+#[inline]
 fn missing_col(name: &str) -> RelErr {
   RelErr::TypeMismatch(Box::from(format!("missing column {name}")))
 }

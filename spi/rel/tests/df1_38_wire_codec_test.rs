@@ -288,5 +288,30 @@ fn df1_38_key_ord_tags_mac_and_bitcmp_isomorphism() -> TestResult {
       .is_err()
   );
   assert!(project_spi_row(&bad_bool, &[ColId::new(1)]).is_err());
+
+  // Sparse col_id == 0, duplicate col_id, and decreasing col_id must all be rejected.
+  let bad_sparse_cases = [
+    vec![
+      (ColId::new(0), anydb_spi_type::OwnedDatum::Uint4(1)),
+      (ColId::new(2), anydb_spi_type::OwnedDatum::Uint4(2)),
+    ],
+    vec![
+      (ColId::new(2), anydb_spi_type::OwnedDatum::Uint4(1)),
+      (ColId::new(2), anydb_spi_type::OwnedDatum::Uint4(2)),
+    ],
+    vec![
+      (ColId::new(3), anydb_spi_type::OwnedDatum::Uint4(1)),
+      (ColId::new(1), anydb_spi_type::OwnedDatum::Uint4(2)),
+    ],
+  ];
+  for cols in bad_sparse_cases {
+    let raw = encode_spi_row(&cols)?;
+    assert!(
+      SpiRowCodec
+        .decode_row(&[], &raw, &[], &mut scratch)
+        .is_err()
+    );
+    assert!(project_spi_row(&raw, &[ColId::new(2)]).is_err());
+  }
   Ok(())
 }

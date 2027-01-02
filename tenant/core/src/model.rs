@@ -22,6 +22,59 @@ pub const RESOURCE_RETIRED: u8 = RESOURCE_STATE_RETIRED;
 /// Resource quota is reserved while engine provisioning is in flight.
 pub const RESOURCE_PROVISIONING: u8 = RESOURCE_STATE_PROVISIONING;
 
+/// Strongly typed lifecycle state of a logical resource.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResourceState {
+  /// Resource is active and routable.
+  Active = RESOURCE_STATE_ACTIVE,
+  /// Resource is retiring its old generation or cleanup retry is pending.
+  Retiring = RESOURCE_STATE_RETIRING,
+  /// Resource generation is retired and quota has been returned.
+  Retired = RESOURCE_STATE_RETIRED,
+  /// Resource quota is reserved while engine provisioning is in flight.
+  Provisioning = RESOURCE_STATE_PROVISIONING,
+}
+
+impl ResourceState {
+  /// Converts a persisted `u8` state discriminant into [`ResourceState`].
+  #[must_use]
+  pub const fn from_u8(raw: u8) -> Option<Self> {
+    match raw {
+      RESOURCE_STATE_ACTIVE => Some(Self::Active),
+      RESOURCE_STATE_RETIRING => Some(Self::Retiring),
+      RESOURCE_STATE_RETIRED => Some(Self::Retired),
+      RESOURCE_STATE_PROVISIONING => Some(Self::Provisioning),
+      _ => None,
+    }
+  }
+
+  /// Returns the persisted `u8` discriminant.
+  #[must_use]
+  pub const fn as_u8(self) -> u8 {
+    self as u8
+  }
+}
+
+/// Strongly typed external `(source, binding)` identity attached to a bound tenant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SourceBinding {
+  /// External source identifier (non-zero).
+  pub source: u64,
+  /// External source-local binding identifier (non-zero).
+  pub binding: u64,
+}
+
+impl SourceBinding {
+  /// Validates and constructs a non-zero `(source, binding)` pair.
+  pub const fn new(source: u64, binding: u64) -> Result<Self> {
+    if source == 0 || binding == 0 {
+      return Err(Error::InvalidRow("invalid tenant binding"));
+    }
+    Ok(Self { source, binding })
+  }
+}
+
 /// Trigger rule scope encoded in storage.
 pub const RULE_SCOPE_SELF: u8 = 0;
 /// Trigger rule scope encoded in storage for control-plane subtree rules.
@@ -265,6 +318,12 @@ pub struct ResourceRecord {
 }
 
 impl ResourceRecord {
+  /// Returns the strongly typed lifecycle state of this resource.
+  #[must_use]
+  pub const fn lifecycle_state(&self) -> Option<ResourceState> {
+    ResourceState::from_u8(self.state)
+  }
+
   pub(crate) fn from_row(row: ResourceRow, credential_id: Option<u64>) -> Self {
     let updated_ms = row.retired_ms.unwrap_or(row.created_ms);
     Self {
