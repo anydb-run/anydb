@@ -79,14 +79,14 @@ fn bytea_array_text_supports_octal_backslash_and_spaced_hex() {
   let oct = SqlArray::parse_pg_text(SqlType::Bytea, br#"{"\\001","\\\\","\\x 41"}"#).expect("oct");
   assert_eq!(
     oct.as_ref().get_owned(0),
-    Some(OwnedDatum::Bytea(vec![1].into_boxed_slice()))
+    Some(OwnedDatum::Bytea([1_u8].into()))
   );
   assert_eq!(
     oct.as_ref().get_owned(1),
-    Some(OwnedDatum::Bytea(vec![b'\\'].into_boxed_slice()))
+    Some(OwnedDatum::Bytea([b'\\'].into()))
   );
   assert_eq!(
     oct.as_ref().get_owned(2),
-    Some(OwnedDatum::Bytea(vec![0x41].into_boxed_slice()))
+    Some(OwnedDatum::Bytea([0x41_u8].into()))
   );
 }
