@@ -26,7 +26,7 @@ use rustix::time::{ClockId, clock_gettime};
 use super::CmdId;
 use crate::{
   Failure, Result, Session,
-  replica::decode_checkpoint_raw,
+  replica::{decode_checkpoint_raw, decode_staging_raw},
   storage::{after_key, split},
 };
 
@@ -272,10 +272,7 @@ async fn load_replica_status<K: KvStore>(
 
   let sync_in_progress = match raw_staging {
     None => false,
-    Some(raw) => {
-      let marker: [u8; 8] = raw.try_into().map_err(|_| Failure::Storage)?;
-      u64::from_be_bytes(marker) != 0
-    }
+    Some(raw) => decode_staging_raw(&raw).map_err(|_| Failure::Storage)? != 0,
   };
   let (repl_id, offset, connected) = match raw_pos.as_deref() {
     None => ([b'0'; REPL_ID_LEN], 0, false),

@@ -9,9 +9,9 @@ use anydb_valkey_lua::ScriptReply as Reply;
 use anydb_valkey_proto::CmdArg;
 use byte_wild::glob_match;
 use codec::{
-  PrefixValues, SetCond, common_prefix_len, decode_path_and_field, encode_path_cursor,
-  exact_path_bounds, field_subkey, parse_path_groups, parse_pathcount_prefix, parse_pathdel,
-  parse_pathscan, parse_phscan, parse_phset, parse_prefixes, path_prefix, subpath_bounds,
+  PrefixValues, SetCond, decode_path_and_field, encode_path_cursor, exact_path_bounds,
+  field_subkey, parse_path_groups, parse_pathcount_prefix, parse_pathdel, parse_pathscan,
+  parse_phscan, parse_phset, parse_prefixes, path_prefix, subpath_bounds,
 };
 
 use super::{
@@ -648,7 +648,12 @@ impl<'a, K: KvStore> Batch<'a, K> {
       }
       // Jump straight to the longest common prefix; no path strictly between
       // `query[..lcp]` and `found` can be a prefix of `query`.
-      let lcp = common_prefix_len(&found, opts.query).min(max_len);
+      let lcp = found
+        .iter()
+        .zip(opts.query)
+        .take(max_len)
+        .take_while(|(a, b)| a == b)
+        .count();
       let next_end = if opts.exclude_self && lcp == opts.query.len() {
         path_prefix(&base, opts.query)
       } else {

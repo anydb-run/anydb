@@ -153,11 +153,6 @@ pub(super) fn decode_path_and_field(suffix: &[u8]) -> Result<PathAndField<'_>> {
   Err(Failure::Storage)
 }
 
-/// Returns the byte length of the longest common prefix of `left` and `right`.
-pub(super) fn common_prefix_len(left: &[u8], right: &[u8]) -> usize {
-  left.iter().zip(right).take_while(|(a, b)| a == b).count()
-}
-
 /// Encodes a non-terminal opaque `PHPATHSCAN` cursor after `last_path`.
 pub(super) fn encode_path_cursor(last_path: &[u8]) -> Vec<u8> {
   let mut out = Vec::with_capacity(CURSOR_TAG.len() + last_path.len());

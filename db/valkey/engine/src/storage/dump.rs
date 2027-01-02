@@ -9,11 +9,11 @@
 
 use anydb_spi_kv::{KeyRange, KvBatch, KvStore, KvTxn, ScanStatus};
 use anydb_valkey_lua::ScriptReply as Reply;
-use anydb_valkey_proto::CmdArg;
+use anydb_valkey_proto::{CmdArg, MAX_BULK_LEN};
 use anydb_valkey_repl::{
-  DEFAULT_RDB_BUFFER_BYTES, DEFAULT_RDB_ELEMENT_CNT, DEFAULT_RDB_STRING_BYTES, DUMP_CHECKSUM_LEN,
-  DUMP_VERSION_LEN, DumpError, HashField, RDB_TYPE_HASH, RDB_TYPE_LIST, RDB_TYPE_SET,
-  RDB_TYPE_ZSET_2, RdbVersion, RdbWriter, SnapshotValue, decode_dump_value, encode_dump_value,
+  DEFAULT_RDB_ELEMENT_CNT, DUMP_CHECKSUM_LEN, DUMP_VERSION_LEN, DumpError, HashField,
+  RDB_TYPE_HASH, RDB_TYPE_LIST, RDB_TYPE_SET, RDB_TYPE_ZSET_2, RdbVersion, RdbWriter,
+  SnapshotValue, decode_dump_value, encode_dump_value,
 };
 
 use super::{
@@ -34,10 +34,10 @@ use super::{
 const DUMP_TRAILER_LEN: usize = DUMP_VERSION_LEN + DUMP_CHECKSUM_LEN;
 /// Maximum subkeys fetched per paginated KV scan page while exporting a collection.
 const DUMP_SCAN_PAGE_SIZE: usize = 1024;
-/// Upper bound on serialized `DUMP`/`RESTORE` payload size.
-const MAX_DUMP_PAYLOAD_BYTES: usize = DEFAULT_RDB_BUFFER_BYTES;
+/// Upper bound on serialized `DUMP`/`RESTORE` payload size, aligned with RESP `MAX_BULK_LEN`.
+const MAX_DUMP_PAYLOAD_BYTES: usize = MAX_BULK_LEN;
 /// Upper bound on one key, field, value, or element payload byte length.
-const MAX_DUMP_STRING_BYTES: usize = DEFAULT_RDB_STRING_BYTES;
+const MAX_DUMP_STRING_BYTES: usize = MAX_BULK_LEN;
 /// Upper bound on element count exported inside one collection value.
 const MAX_DUMP_ELEMENTS: u64 = DEFAULT_RDB_ELEMENT_CNT;
 /// Byte width of a binary IEEE-754 double score in `RDB_TYPE_ZSET_2`.

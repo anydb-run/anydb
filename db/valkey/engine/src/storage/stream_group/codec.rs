@@ -77,17 +77,18 @@ impl GroupMeta {
     if raw.len() != GROUP_META_LEN {
       return Err(Failure::Storage);
     }
-    let group_id = read_u128_le(raw, 0)?;
-    let last_id = decode_id_wire(&raw[16..32])?;
-    let flag = *raw.get(32).ok_or(Failure::Storage)?;
-    let er_val = read_u64_le(raw, 33)?;
+    let mut cur = raw;
+    let group_id = u128::from_le_bytes(take_chunk::<16>(&mut cur)?);
+    let last_id = decode_id_wire(&take_chunk::<16>(&mut cur)?)?;
+    let flag = take_chunk::<1>(&mut cur)?[0];
+    let er_val = u64::from_le_bytes(take_chunk::<8>(&mut cur)?);
     let entries_read = match (flag, er_val) {
       (0, 0) => None,
       (1, val) => Some(val),
       _ => return Err(Failure::Storage),
     };
-    let pel_len = read_u64_le(raw, 41)?;
-    let consumers_len = read_u64_le(raw, 49)?;
+    let pel_len = u64::from_le_bytes(take_chunk::<8>(&mut cur)?);
+    let consumers_len = u64::from_le_bytes(take_chunk::<8>(&mut cur)?);
     Ok(Self {
       group_id,
       last_id,
@@ -124,10 +125,11 @@ impl ConsumerMeta {
     if raw.len() != CONSUMER_META_LEN {
       return Err(Failure::Storage);
     }
+    let mut cur = raw;
     Ok(Self {
-      seen_time: read_u64_le(raw, 0)?,
-      active_time: read_u64_le(raw, 8)?,
-      pel_len: read_u64_le(raw, 16)?,
+      seen_time: u64::from_le_bytes(take_chunk::<8>(&mut cur)?),
+      active_time: u64::from_le_bytes(take_chunk::<8>(&mut cur)?),
+      pel_len: u64::from_le_bytes(take_chunk::<8>(&mut cur)?),
     })
   }
 }
@@ -157,22 +159,15 @@ impl PelEntry {
     if raw.len() < PEL_HEAD_LEN {
       return Err(Failure::Storage);
     }
-    let delivery_time = read_u64_le(raw, 0)?;
-    let delivery_count = read_u64_le(raw, 8)?;
-    let len_bytes: [u8; 4] = raw
-      .get(16..20)
-      .ok_or(Failure::Storage)?
-      .try_into()
+    let mut cur = raw;
+    let delivery_time = u64::from_le_bytes(take_chunk::<8>(&mut cur)?);
+    let delivery_count = u64::from_le_bytes(take_chunk::<8>(&mut cur)?);
+    let consumer_len = usize::try_from(u32::from_le_bytes(take_chunk::<4>(&mut cur)?))
       .map_err(|_| Failure::Storage)?;
-    let consumer_len =
-      usize::try_from(u32::from_le_bytes(len_bytes)).map_err(|_| Failure::Storage)?;
-    let end = PEL_HEAD_LEN
-      .checked_add(consumer_len)
-      .ok_or(Failure::Storage)?;
-    if raw.len() != end {
+    if cur.len() != consumer_len {
       return Err(Failure::Storage);
     }
-    let consumer = raw.get(PEL_HEAD_LEN..end).ok_or(Failure::Storage)?.to_vec();
+    let consumer = cur.to_vec();
     Ok(Self {
       delivery_time,
       delivery_count,
@@ -181,24 +176,10 @@ impl PelEntry {
   }
 }
 
-fn read_u64_le(raw: &[u8], offset: usize) -> Result<u64> {
-  let end = offset.checked_add(8).ok_or(Failure::Storage)?;
-  let bytes: [u8; 8] = raw
-    .get(offset..end)
-    .ok_or(Failure::Storage)?
-    .try_into()
-    .map_err(|_| Failure::Storage)?;
-  Ok(u64::from_le_bytes(bytes))
-}
-
-fn read_u128_le(raw: &[u8], offset: usize) -> Result<u128> {
-  let end = offset.checked_add(16).ok_or(Failure::Storage)?;
-  let bytes: [u8; 16] = raw
-    .get(offset..end)
-    .ok_or(Failure::Storage)?
-    .try_into()
-    .map_err(|_| Failure::Storage)?;
-  Ok(u128::from_le_bytes(bytes))
+fn take_chunk<const N: usize>(buf: &mut &[u8]) -> Result<[u8; N]> {
+  let (head, rest) = buf.split_first_chunk::<N>().ok_or(Failure::Storage)?;
+  *buf = rest;
+  Ok(*head)
 }
 
 /// Builds the prefix covering all group metadata records of one stream instance.

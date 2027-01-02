@@ -27,10 +27,13 @@ pub use gc_codec::{
 mod gc_tracker;
 pub use gc_tracker::{GenerationTracker, ReaderGuard, ReaderTracker};
 mod lease;
-pub(crate) use gc_codec::decode_checkpoint_raw;
+pub(crate) use gc_codec::{
+  decode_checkpoint_raw, decode_staging as decode_staging_raw, open_control_frame_raw,
+  seal_control_frame_raw,
+};
 use gc_codec::{
-  decode_gen_alloc, decode_lifecycle, decode_position_generation, encode_checkpoint,
-  encode_gen_alloc, lifecycle_key, progress_key,
+  decode_gen_alloc, decode_lifecycle, decode_position_generation, decode_staging,
+  encode_checkpoint, encode_gen_alloc, encode_staging, lifecycle_key, progress_key,
 };
 pub use lease::{
   LeaseCheck, LeaseToken, lease_key, release_lease, renew_lease, try_acquire_lease,
@@ -112,14 +115,11 @@ async fn clear_staging_if_owned<K: KvStore>(
     let Some(raw) = txn.get(&key, None).await.map_err(storage)? else {
       return Ok(false);
     };
-    let marker: [u8; 8] = raw.try_into().map_err(|_| Error::Corrupt)?;
-    if u64::from_be_bytes(marker) != generation {
+    if decode_staging(&raw)? != generation {
       return Ok(false);
     }
     push_unique_fence(store, &mut fences, &key).map_err(storage)?;
-    txn
-      .put(key.clone(), 0_u64.to_be_bytes().to_vec())
-      .map_err(storage)?;
+    txn.put(key.clone(), encode_staging(0)?).map_err(storage)?;
     Ok::<_, Error>(true)
   }
   .await;
@@ -321,7 +321,7 @@ impl<'a, K: KvStore> Receiver<'a, K> {
       batch
         .put(
           staging_key(self.org, self.resource),
-          generation.to_be_bytes().to_vec(),
+          encode_staging(generation)?,
         )
         .map_err(storage)?;
       Ok::<_, Error>(generation)
@@ -501,10 +501,7 @@ impl<'a, K: KvStore> Receiver<'a, K> {
           .map_err(storage)?;
         // The published generation is complete; no staging marker remains.
         batch
-          .put(
-            staging_key(self.org, self.resource),
-            0_u64.to_be_bytes().to_vec(),
-          )
+          .put(staging_key(self.org, self.resource), encode_staging(0)?)
           .map_err(storage)?;
         state.pos.offset = offset;
         let encoded = state.encode(&self.source)?;

@@ -368,18 +368,37 @@ pub(super) fn inline_zset_score(body: &[u8], target: &[u8]) -> Result<Option<f64
   let mut at = 0_usize;
   let cnt = take_inline_count(body, &mut at)?;
   let mut found = None;
-  for _ in 0..cnt {
+  let mut prev_ord: Option<[u8; 8]> = None;
+  let mut prev_member: &[u8] = &[];
+  let mut seen_members: [&[u8]; INLINE_MAX_LEN] = [&[]; INLINE_MAX_LEN];
+  for slot in &mut seen_members[..cnt] {
     let member = take_bytes(body, &mut at)?;
     let end = at.checked_add(8).ok_or(Failure::Storage)?;
     let score_raw = body.get(at..end).ok_or(Failure::Storage)?;
     at = end;
     let score = decode_score_val(score_raw)?;
+    let ord = encode_ord_score(score)?;
+    if let Some(po) = prev_ord
+      && (po, prev_member) >= (ord, member)
+    {
+      return Err(Failure::Storage);
+    }
+    prev_ord = Some(ord);
+    prev_member = member;
+    *slot = member;
     if member == target {
       found = Some(score);
     }
   }
   if at != body.len() {
     return Err(Failure::Storage);
+  }
+  if cnt > 1 {
+    let active = &mut seen_members[..cnt];
+    active.sort_unstable();
+    if active.windows(2).any(|w| w[0] == w[1]) {
+      return Err(Failure::Storage);
+    }
   }
   Ok(found)
 }

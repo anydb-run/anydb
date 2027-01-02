@@ -32,8 +32,9 @@ impl RdbWriter {
     if score.is_nan() {
       return Err(Error::Rdb("sorted-set score is NaN"));
     }
+    let canonical = if score == 0.0 { 0.0 } else { score };
     self.raw_string(member);
-    self.emit_le_u64(score.to_bits());
+    self.emit_le_u64(canonical.to_bits());
     Ok(())
   }
 
@@ -66,16 +67,23 @@ where
   E: Borrow<SnapshotEntry>,
   F: FnMut(Vec<u8>) -> Result<()>,
 {
+  if expires_size > db_size {
+    return Err(Error::Rdb("expires_size exceeds db_size"));
+  }
   let threshold = chunk_bytes.max(1);
   let mut writer = RdbWriter::new(version);
   writer.aux(b"valkey-ver", version.valkey_ver());
   writer.aux(b"redis-bits", b"64");
   let mut current_db = None;
+  let mut resize_emitted = false;
   for item in entries {
     let entry = item.borrow();
     if current_db != Some(entry.db_id) {
       writer.select_db(entry.db_id)?;
-      writer.resize_db(db_size, expires_size)?;
+      if !resize_emitted {
+        writer.resize_db(db_size, expires_size)?;
+        resize_emitted = true;
+      }
       current_db = Some(entry.db_id);
     }
     writer.entry(entry)?;
@@ -101,18 +109,21 @@ pub fn encode_snapshot(
   db_size: u64,
   expires_size: u64,
 ) -> Result<Vec<u8>> {
-  let mut writer = RdbWriter::new(version);
-  writer.aux(b"valkey-ver", version.valkey_ver());
-  writer.aux(b"redis-bits", b"64");
-  let mut current_db = None;
-  for entry in entry_li {
-    if current_db != Some(entry.db_id) {
-      writer.select_db(entry.db_id)?;
-      writer.resize_db(db_size, expires_size)?;
-      current_db = Some(entry.db_id);
-    }
-    writer.entry(entry)?;
-  }
-  writer.finish();
-  Ok(writer.take_chunk())
+  let mut out = Vec::new();
+  encode_snapshot_stream(
+    entry_li,
+    version,
+    db_size,
+    expires_size,
+    usize::MAX,
+    |chunk| {
+      if out.is_empty() {
+        out = chunk;
+      } else {
+        out.extend_from_slice(&chunk);
+      }
+      Ok(())
+    },
+  )?;
+  Ok(out)
 }

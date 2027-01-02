@@ -12,6 +12,7 @@ homepage.workspace = true
 [features]
 # Control builds measure the metering overhead with recording compiled out.
 no-metering = []
+test-support = []
 
 [dependencies]
 anydb_base = { version = "0.1.4", path = "../../../type/core/base" }
@@ -54,3 +55,15 @@ workspace = true
 anydb_mock_kv = { path = "../../../mock/kv" }
 anydb_tenant = { path = "../../../tenant/core" }
 hio = { path = "../../../hio", features = ["mock", "chan"] }
+
+[[test]]
+name = "meter_overhead"
+required-features = ["test-support"]
+
+[[test]]
+name = "meter_backpressure"
+required-features = ["test-support"]
+
+[[example]]
+name = "meter_bench"
+required-features = ["test-support"]

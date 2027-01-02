@@ -489,8 +489,9 @@ impl RdbWriter {
       SnapshotValue::ZSet(item_li) => {
         self.encoded_len(item_li.len() as u64);
         for item in item_li {
+          let canonical = if item.score == 0.0 { 0.0 } else { item.score };
           self.raw_string(&item.member);
-          self.emit_le_u64(item.score.to_bits());
+          self.emit_le_u64(canonical.to_bits());
         }
       }
       SnapshotValue::List(element_li) => {

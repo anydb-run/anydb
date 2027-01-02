@@ -4,6 +4,7 @@ mod body;
 mod crc64;
 mod decode;
 mod dump;
+mod item;
 mod listpack;
 mod lzf;
 mod model;

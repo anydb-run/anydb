@@ -4,7 +4,7 @@
 //! module decodes the container body of one key record, rejecting every length,
 //! element count or stream identifier that does not fit the configured bound.
 
-use core::str::from_utf8;
+use core::{mem::size_of, str::from_utf8};
 use std::collections::BTreeMap;
 
 use crate::{
@@ -418,6 +418,47 @@ fn read_path_hash(
   Ok(Decoded::Done(SnapshotValue::PathHash(path_li), cursor))
 }
 
+struct StreamGroupBudget {
+  pending_rem: u64,
+  consumer_rem: u64,
+  pel_rem: u64,
+  group_pel_rem: usize,
+}
+
+impl StreamGroupBudget {
+  const fn new(element_cnt: u64) -> Self {
+    Self {
+      pending_rem: element_cnt,
+      consumer_rem: element_cnt,
+      pel_rem: element_cnt,
+      group_pel_rem: 0,
+    }
+  }
+
+  fn begin_group(&mut self, pending_cnt: usize) -> Result<()> {
+    let n = u64::try_from(pending_cnt).map_err(|_| Error::Corrupt)?;
+    self.pending_rem = self.pending_rem.checked_sub(n).ok_or(Error::Corrupt)?;
+    self.group_pel_rem = pending_cnt;
+    Ok(())
+  }
+
+  fn take_consumers(&mut self, count: usize) -> Result<()> {
+    let n = u64::try_from(count).map_err(|_| Error::Corrupt)?;
+    self.consumer_rem = self.consumer_rem.checked_sub(n).ok_or(Error::Corrupt)?;
+    Ok(())
+  }
+
+  fn take_pel_ids(&mut self, count: usize) -> Result<()> {
+    let n = u64::try_from(count).map_err(|_| Error::Corrupt)?;
+    self.pel_rem = self.pel_rem.checked_sub(n).ok_or(Error::Corrupt)?;
+    self.group_pel_rem = self
+      .group_pel_rem
+      .checked_sub(count)
+      .ok_or(Error::Corrupt)?;
+    Ok(())
+  }
+}
+
 /// Decodes one stream body and validates listpacks, counts, uniqueness, and PEL bijection.
 fn read_stream(
   raw: &[u8],
@@ -446,6 +487,9 @@ fn read_stream(
     total_live = total_live
       .checked_add(u64::try_from(entries.len()).map_err(|_| Error::Corrupt)?)
       .ok_or(Error::Corrupt)?;
+    if total_live > limit.element_cnt {
+      return Err(Error::Corrupt);
+    }
     cursor = body_next;
     listpack_li.push(StreamListpack { id: lp_id, body });
   }
@@ -473,9 +517,10 @@ fn read_stream(
   };
   cursor = group_next;
   let mut group_li = Vec::with_capacity(group_cnt.min(PREALLOC_CAP));
+  let mut stream_budget = StreamGroupBudget::new(limit.element_cnt);
   for _ in 0..group_cnt {
     let Decoded::Done((group, group_end), _) =
-      read_stream_group(raw, cursor, limit, budget, active_time)?
+      read_stream_group(raw, cursor, limit, budget, &mut stream_budget, active_time)?
     else {
       return Ok(Decoded::Incomplete);
     };
@@ -531,6 +576,7 @@ fn read_stream_group(
   at: usize,
   limit: &RdbLimit,
   budget: &mut DecodeBudget,
+  stream_budget: &mut StreamGroupBudget,
   active_time: bool,
 ) -> Attempt<(StreamGroup, usize)> {
   let Decoded::Done(name, mut cursor) = read_string(raw, at, limit, budget)? else {
@@ -545,6 +591,7 @@ fn read_stream_group(
   let Decoded::Done((pending_cnt, pending_next), _) = element_cnt(raw, read_next, limit)? else {
     return Ok(Decoded::Incomplete);
   };
+  stream_budget.begin_group(pending_cnt)?;
   cursor = pending_next;
   let mut pending_li = Vec::with_capacity(pending_cnt.min(PREALLOC_CAP));
   let mut pel_owners = BTreeMap::new();
@@ -564,6 +611,7 @@ fn read_stream_group(
     };
     cursor = count_next;
     let id = stream_id_of(raw_id)?;
+    budget.charge(size_of::<StreamPending>() + size_of::<StreamId>())?;
     if pel_owners.insert(id, false).is_some() {
       return Err(Error::Corrupt);
     }
@@ -576,11 +624,12 @@ fn read_stream_group(
   let Decoded::Done((consumer_cnt, consumer_next), _) = element_cnt(raw, cursor, limit)? else {
     return Ok(Decoded::Incomplete);
   };
+  stream_budget.take_consumers(consumer_cnt)?;
   cursor = consumer_next;
   let mut consumer_li = Vec::with_capacity(consumer_cnt.min(PREALLOC_CAP));
   for _ in 0..consumer_cnt {
     let Decoded::Done((consumer, consumer_end), _) =
-      read_stream_consumer(raw, cursor, limit, budget, active_time)?
+      read_stream_consumer(raw, cursor, limit, budget, stream_budget, active_time)?
     else {
       return Ok(Decoded::Incomplete);
     };
@@ -621,6 +670,7 @@ fn read_stream_consumer(
   at: usize,
   limit: &RdbLimit,
   budget: &mut DecodeBudget,
+  stream_budget: &mut StreamGroupBudget,
   active_time: bool,
 ) -> Attempt<(StreamConsumer, usize)> {
   let Decoded::Done(name, mut cursor) = read_string(raw, at, limit, budget)? else {
@@ -645,9 +695,11 @@ fn read_stream_consumer(
   } else {
     0
   };
+  budget.charge(size_of::<StreamConsumer>())?;
   let Decoded::Done((pel_cnt, pel_next), _) = element_cnt(raw, cursor, limit)? else {
     return Ok(Decoded::Incomplete);
   };
+  stream_budget.take_pel_ids(pel_cnt)?;
   cursor = pel_next;
   let mut pel_id_li = Vec::with_capacity(pel_cnt.min(PREALLOC_CAP));
   for _ in 0..pel_cnt {
@@ -655,6 +707,7 @@ fn read_stream_consumer(
       return Ok(Decoded::Incomplete);
     };
     cursor += 16;
+    budget.charge(size_of::<StreamId>())?;
     pel_id_li.push(stream_id_of(raw_id)?);
   }
   Ok(Decoded::Done(

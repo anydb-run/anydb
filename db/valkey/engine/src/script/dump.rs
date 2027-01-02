@@ -9,9 +9,9 @@ use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_valkey_lua::{
   self as lua, CompiledLibrary, FunctionRegistry, LuaVm, ScriptReply as Reply,
 };
-use anydb_valkey_proto::CmdArg;
+use anydb_valkey_proto::{CmdArg, MAX_BULK_LEN};
 use anydb_valkey_repl::{
-  DEFAULT_RDB_STRING_BYTES, RDB_OPCODE_FUNCTION2, read_rdb_string_exact, seal_dump,
+  DUMP_CHECKSUM_LEN, DUMP_VERSION_LEN, RDB_OPCODE_FUNCTION2, read_rdb_string_exact, seal_dump,
   verify_dump_trailer, write_rdb_len,
 };
 use anyframe::{FrameSpec, INCOMPAT_CANONICAL_STRICT, decode_frame, encode_frame};
@@ -28,12 +28,15 @@ use crate::{
 const FUNCTION_DIRECTORY_TAG: u8 = b'F';
 const FUNCTION_DIRECTORY_MAGIC: [u8; 4] = *b"VFD1";
 const FUNCTION_DIRECTORY_VER: u16 = 1;
-const MAX_FUNCTION_DIRECTORY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_FUNCTION_DIRECTORY_BYTES: usize = MAX_BULK_LEN;
 const FUNCTION_SYNC_RETRY_LIMIT: usize = 4;
+const DUMP_TRAILER_LEN: usize = DUMP_VERSION_LEN + DUMP_CHECKSUM_LEN;
 
 /// Upstream Valkey error for a corrupt, truncated or incompatible dump payload.
 pub(crate) const DUMP_PAYLOAD_ERR: Failure =
   Failure::Command("ERR DUMP payload version or checksum are wrong");
+const FUNCTION_DUMP_TOO_LARGE: Failure =
+  Failure::Command("ERR FUNCTION DUMP payload exceeds size limit");
 
 /// One persisted library record: name, source and the version that last changed it.
 #[derive(Clone)]
@@ -142,7 +145,11 @@ fn encode_function_directory(dir: &FunctionDirectory) -> Result<Vec<u8>> {
     incompat_flags: INCOMPAT_CANONICAL_STRICT,
     ..FrameSpec::raw(FUNCTION_DIRECTORY_MAGIC, FUNCTION_DIRECTORY_VER)
   };
-  encode_frame(spec, &body).map_err(|_| Failure::Storage)
+  let encoded = encode_frame(spec, &body).map_err(|_| Failure::Storage)?;
+  if encoded.len() > MAX_FUNCTION_DIRECTORY_BYTES {
+    return Err(FUNCTION_DUMP_TOO_LARGE);
+  }
+  Ok(encoded)
 }
 
 fn decode_function_directory(raw: Option<&[u8]>) -> Result<FunctionDirectory> {
@@ -443,6 +450,18 @@ pub(crate) fn parse_restore_mode<'a>(params: &'a [CmdArg<'_>]) -> Result<(&'a [u
   }
 }
 
+const fn rdb_len_bytes(len: u64) -> usize {
+  if len < (1 << 6) {
+    1
+  } else if len < (1 << 14) {
+    2
+  } else if len <= u32::MAX as u64 {
+    5
+  } else {
+    9
+  }
+}
+
 /// Encodes one resource's library source payloads as a Valkey `FUNCTION DUMP` blob.
 ///
 /// Format: repeated `(RDB_OPCODE_FUNCTION2, rdb_raw_string(source))` followed by
@@ -450,10 +469,18 @@ pub(crate) fn parse_restore_mode<'a>(params: &'a [CmdArg<'_>]) -> Result<(&'a [u
 pub(crate) fn encode_function_dump<'a>(
   src_li: impl IntoIterator<Item = &'a [u8]>,
 ) -> Result<Vec<u8>> {
+  let mut total = DUMP_TRAILER_LEN;
   let mut out = Vec::new();
   for src in src_li {
-    if src.len() > DEFAULT_RDB_STRING_BYTES {
-      return Err(Failure::Storage);
+    let entry_bytes = 1_usize
+      .checked_add(rdb_len_bytes(src.len() as u64))
+      .and_then(|n| n.checked_add(src.len()))
+      .ok_or(FUNCTION_DUMP_TOO_LARGE)?;
+    total = total
+      .checked_add(entry_bytes)
+      .ok_or(FUNCTION_DUMP_TOO_LARGE)?;
+    if total > MAX_BULK_LEN {
+      return Err(FUNCTION_DUMP_TOO_LARGE);
     }
     out.push(RDB_OPCODE_FUNCTION2);
     write_rdb_len(&mut out, src.len() as u64);
@@ -464,6 +491,9 @@ pub(crate) fn encode_function_dump<'a>(
 
 /// Validates the dump trailer and decodes every `RDB_OPCODE_FUNCTION2` source entry.
 pub(crate) fn decode_function_dump(payload: &[u8]) -> Result<Vec<Vec<u8>>> {
+  if payload.len() > MAX_BULK_LEN {
+    return Err(FUNCTION_DUMP_TOO_LARGE);
+  }
   let (body, _) = verify_dump_trailer(payload).map_err(|_| DUMP_PAYLOAD_ERR)?;
   let mut at = 0usize;
   let mut src_li = Vec::new();

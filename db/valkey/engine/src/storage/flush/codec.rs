@@ -17,7 +17,11 @@ use anydb_base::OrgId;
 use anydb_ddl::{SYS_VALKEY_DOMAIN_PREFIX, ValkeyDbHead, valkey_db_end, valkey_db_head};
 use anydb_valkey_proto::CmdArg;
 
-use crate::{Access, Failure, Result, storage::SYNTAX};
+use crate::{
+  Access, Failure, Result,
+  replica::{open_control_frame_raw, seal_control_frame_raw},
+  storage::SYNTAX,
+};
 
 /// Per-database published generation slot tag (`b'd'`).
 pub(super) const DB_SLOT_TAG: u8 = b'd';
@@ -38,9 +42,13 @@ pub(super) const READER_TAG: u8 = b'r';
 /// Exclusive end tag immediately following `READER_TAG`.
 pub(super) const READER_END_TAG: u8 = b's';
 
+const FLUSH_GEN_MAGIC: [u8; 4] = *b"VKFG";
+const DB_SLOT_MAGIC: [u8; 4] = *b"VKDS";
+const FLUSH_TASK_MAGIC: [u8; 4] = *b"VKFT";
+
 const FLUSH_GEN_VAL_LEN: usize = 8;
 const DB_SLOT_VAL_LEN: usize = 16;
-const FLUSH_TASK_HEAD_LEN: usize = 8;
+const FLUSH_TASK_HEAD_LEN: usize = 12;
 const FLUSH_TASK_SUFFIX_LEN: usize = 16;
 const READER_EDGE_LEN: usize = 8;
 
@@ -143,10 +151,19 @@ pub(super) fn flush_gen_alloc_key(org: OrgId) -> Vec<u8> {
   control_key(org, FLUSH_GEN_ALLOC_TAG)
 }
 
+/// Encodes the persisted `FLUSHDB` generation allocator counter inside `AnyFrame v1`.
+pub(super) fn encode_flush_gen(generation: u64) -> Result<Vec<u8>> {
+  if generation <= FLUSH_GEN_BASE || generation == u64::MAX {
+    return Err(Failure::Storage);
+  }
+  seal_control_frame_raw(FLUSH_GEN_MAGIC, &generation.to_le_bytes()).map_err(|()| Failure::Storage)
+}
+
 /// Decodes and validates the persisted `FLUSHDB` generation allocator counter.
 pub(super) fn decode_flush_gen(raw: &[u8]) -> Result<u64> {
-  let word: [u8; FLUSH_GEN_VAL_LEN] = raw.try_into().map_err(|_| Failure::Storage)?;
-  let last = u64::from_be_bytes(word);
+  let payload = open_control_frame_raw(FLUSH_GEN_MAGIC, raw).map_err(|()| Failure::Storage)?;
+  let word: [u8; FLUSH_GEN_VAL_LEN] = payload.try_into().map_err(|_| Failure::Storage)?;
+  let last = u64::from_le_bytes(word);
   if last < FLUSH_GEN_BASE || last == u64::MAX {
     return Err(Failure::Storage);
   }
@@ -218,38 +235,51 @@ pub(super) fn reader_resource_end(org: OrgId, resource: u64) -> Vec<u8> {
   }
 }
 
-/// Encodes one published database slot into 16 big-endian bytes.
-pub(super) fn encode_db_slot(slot: DbSlot) -> Vec<u8> {
-  let mut out = Vec::with_capacity(DB_SLOT_VAL_LEN);
-  out.extend_from_slice(&slot.active_gen.to_be_bytes());
-  out.extend_from_slice(&slot.epoch.to_be_bytes());
-  out
+/// Encodes one published database slot into `AnyFrame v1` with little-endian payload.
+pub(super) fn encode_db_slot(slot: DbSlot) -> Result<Vec<u8>> {
+  validate_gen(slot.active_gen)?;
+  let mut body = Vec::with_capacity(DB_SLOT_VAL_LEN);
+  body.extend_from_slice(&slot.active_gen.to_le_bytes());
+  body.extend_from_slice(&slot.epoch.to_le_bytes());
+  seal_control_frame_raw(DB_SLOT_MAGIC, &body).map_err(|()| Failure::Storage)
 }
 
 /// Decodes and validates one published database slot payload.
 pub(super) fn decode_db_slot(raw: &[u8]) -> Result<DbSlot> {
-  let body: [u8; DB_SLOT_VAL_LEN] = raw.try_into().map_err(|_| Failure::Storage)?;
-  let active_gen = u64::from_be_bytes(body[..8].try_into().map_err(|_| Failure::Storage)?);
-  let epoch = u64::from_be_bytes(body[8..].try_into().map_err(|_| Failure::Storage)?);
+  let payload = open_control_frame_raw(DB_SLOT_MAGIC, raw).map_err(|()| Failure::Storage)?;
+  let body: [u8; DB_SLOT_VAL_LEN] = payload.try_into().map_err(|_| Failure::Storage)?;
+  let active_gen = u64::from_le_bytes(body[..8].try_into().map_err(|_| Failure::Storage)?);
+  let epoch = u64::from_le_bytes(body[8..].try_into().map_err(|_| Failure::Storage)?);
   validate_gen(active_gen)?;
   Ok(DbSlot { active_gen, epoch })
 }
 
-/// Encodes one durable flush reclaim task payload.
-pub(super) fn encode_flush_task(task: &FlushTask) -> Vec<u8> {
-  let mut out = Vec::with_capacity(FLUSH_TASK_HEAD_LEN + task.cursor.len());
-  out.extend_from_slice(&task.deleted.to_be_bytes());
-  out.extend_from_slice(&task.cursor);
-  out
+/// Encodes one durable flush reclaim task payload inside `AnyFrame v1`.
+pub(super) fn encode_flush_task(task: &FlushTask) -> Result<Vec<u8>> {
+  validate_gen(task.retired_gen)?;
+  let cursor_len = u32::try_from(task.cursor.len()).map_err(|_| Failure::Storage)?;
+  let mut body = Vec::with_capacity(FLUSH_TASK_HEAD_LEN + task.cursor.len());
+  body.extend_from_slice(&task.deleted.to_le_bytes());
+  body.extend_from_slice(&cursor_len.to_le_bytes());
+  body.extend_from_slice(&task.cursor);
+  seal_control_frame_raw(FLUSH_TASK_MAGIC, &body).map_err(|()| Failure::Storage)
 }
 
 /// Decodes and validates one durable flush reclaim task payload.
 pub(super) fn decode_flush_task(db_id: u64, retired_gen: u64, raw: &[u8]) -> Result<FlushTask> {
   validate_gen(retired_gen)?;
-  let (head, cursor) = raw
+  let payload = open_control_frame_raw(FLUSH_TASK_MAGIC, raw).map_err(|()| Failure::Storage)?;
+  let (head, cursor) = payload
     .split_first_chunk::<FLUSH_TASK_HEAD_LEN>()
     .ok_or(Failure::Storage)?;
-  let deleted = u64::from_be_bytes(*head);
+  let deleted = u64::from_le_bytes(head[..8].try_into().map_err(|_| Failure::Storage)?);
+  let cursor_len = usize::try_from(u32::from_le_bytes(
+    head[8..12].try_into().map_err(|_| Failure::Storage)?,
+  ))
+  .map_err(|_| Failure::Storage)?;
+  if cursor.len() != cursor_len {
+    return Err(Failure::Storage);
+  }
   Ok(FlushTask {
     db_id,
     retired_gen,

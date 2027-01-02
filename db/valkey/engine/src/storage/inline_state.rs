@@ -103,7 +103,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
     Ok(())
   }
 
-  fn promote_hash_entries(
+  pub(super) fn promote_hash_entries(
     &mut self,
     k: Vec<u8>,
     expiry: u64,
@@ -132,17 +132,6 @@ impl<'a, K: KvStore> Batch<'a, K> {
     )?;
     self.put_instance_head(k, TAG_HASH, &head)?;
     Ok(head)
-  }
-
-  pub(super) async fn ensure_hash_outline(&mut self, k: &[u8]) -> Result<Option<InstanceHead>> {
-    match self.load_hash_state(k).await? {
-      None => Ok(None),
-      Some(HashState::Outline(head)) => Ok(Some(head)),
-      Some(HashState::Inline { expiry, entries }) => {
-        let head = self.promote_hash_entries(k.to_vec(), expiry, entries)?;
-        Ok(Some(head))
-      }
-    }
   }
 
   pub(super) async fn load_set_state(&self, k: &[u8]) -> Result<Option<SetState>> {

@@ -1,5 +1,8 @@
 //! A pipeline contributes one delta per `(org, resource, user, hour)` bucket.
-use core::{cell::Cell, future::poll_fn, pin::pin};
+#[cfg(feature = "test-support")]
+use core::cell::Cell;
+use core::{future::poll_fn, pin::pin};
+#[cfg(feature = "test-support")]
 use std::rc::Rc;
 #[cfg(not(unix))]
 use std::time::Instant;
@@ -21,6 +24,7 @@ pub const METERING_ENABLED: bool = !cfg!(feature = "no-metering");
 pub struct Meter<const MANUAL: bool = false> {
   buffer: UsageBuffer,
   sink: UsageSink,
+  #[cfg(feature = "test-support")]
   clock: Option<Rc<Cell<u64>>>,
 }
 
@@ -29,11 +33,13 @@ impl Meter<false> {
     Self {
       buffer: UsageBuffer::default(),
       sink,
+      #[cfg(feature = "test-support")]
       clock: None,
     }
   }
 
   /// Builds a meter with explicit worker batch thresholds for controlled tests.
+  #[cfg(feature = "test-support")]
   #[must_use]
   pub fn with_limits(sink: UsageSink, flush_threshold: usize, hard_cap: usize) -> Self {
     Self {
@@ -47,6 +53,7 @@ impl Meter<false> {
   ///
   /// The injected clock is read only on the `MANUAL = true` monomorphization; the
   /// production meter keeps the caller timestamp exactly as before.
+  #[cfg(feature = "test-support")]
   #[must_use]
   pub fn with_clock(sink: UsageSink, now_ms: Rc<Cell<u64>>) -> Meter<true> {
     Meter {
@@ -60,11 +67,11 @@ impl Meter<false> {
 impl<const MANUAL: bool> Meter<MANUAL> {
   #[inline]
   fn resolve_ms(&self, recorded_ms: u64) -> u64 {
+    #[cfg(feature = "test-support")]
     if MANUAL {
-      self.clock.as_ref().map_or(recorded_ms, |clock| clock.get())
-    } else {
-      recorded_ms
+      return self.clock.as_ref().map_or(recorded_ms, |clock| clock.get());
     }
+    recorded_ms
   }
 
   /// Resolves the metering hour of one timestamp.

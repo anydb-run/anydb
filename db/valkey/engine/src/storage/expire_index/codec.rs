@@ -1,7 +1,7 @@
 //! Segmented expiry index key and value codecs scoped to one physical database.
 //!
 //! Layout inside one physical database (`v{org}{gen}{space}{db}`):
-//! - Key: `[db_head, b'X', bucket_be8, expire_at_ms_be8, k_suffix]`
+//! - Key: `[db_head, b'X', expire_at_ms_be8, k_suffix]`
 //!   where `k_suffix = &meta_key[VALKEY_META_PREFIX_LEN..]` (`hash8 || raw_key`).
 //! - Value:
 //!   - Empty (`b""`) for string keys (`TAG_STRING`).
@@ -39,8 +39,8 @@ pub const EXPIRE_BUCKET_MS: u64 = 1_000;
 /// Encoded width of `[db_head, b'X']`.
 pub(super) const EXPIRE_INDEX_PREFIX_LEN: usize = VALKEY_DB_HEAD_LEN + 1;
 
-/// Encoded width of `[db_head, b'X', bucket_be8, expire_at_ms_be8]`.
-pub(super) const EXPIRE_INDEX_ENTRY_HEAD_LEN: usize = EXPIRE_INDEX_PREFIX_LEN + 16;
+/// Encoded width of `[db_head, b'X', expire_at_ms_be8]`.
+pub(super) const EXPIRE_INDEX_ENTRY_HEAD_LEN: usize = EXPIRE_INDEX_PREFIX_LEN + 8;
 
 /// Minimum width of a metadata key suffix (`fnv1a64` 8-byte prefix).
 const MIN_META_SUFFIX_LEN: usize = 8;
@@ -84,15 +84,8 @@ impl IndexTarget {
     if !is_collection_tag(tag) {
       return Err(ExpireReclaimErr::Storage);
     }
-    if supports_inline_tag(tag) {
-      let (&enc, rest) = body.split_first().ok_or(ExpireReclaimErr::Storage)?;
-      if enc == ENC_INLINE {
-        return Ok(Self::Inline { tag });
-      }
-      if enc != ENC_OUTLINE {
-        return Err(ExpireReclaimErr::Storage);
-      }
-      let bytes = rest
+    if tag == TAG_STREAM {
+      let bytes = body
         .get(..INSTANCE_ID_LEN)
         .ok_or(ExpireReclaimErr::Storage)?;
       let arr: [u8; INSTANCE_ID_LEN] = bytes.try_into().map_err(|_| ExpireReclaimErr::Storage)?;
@@ -101,7 +94,17 @@ impl IndexTarget {
         instance: u128::from_le_bytes(arr),
       });
     }
-    let bytes = body
+    let (&enc, rest) = body.split_first().ok_or(ExpireReclaimErr::Storage)?;
+    if enc == ENC_INLINE {
+      if !supports_inline_tag(tag) {
+        return Err(ExpireReclaimErr::Storage);
+      }
+      return Ok(Self::Inline { tag });
+    }
+    if enc != ENC_OUTLINE {
+      return Err(ExpireReclaimErr::Storage);
+    }
+    let bytes = rest
       .get(..INSTANCE_ID_LEN)
       .ok_or(ExpireReclaimErr::Storage)?;
     let arr: [u8; INSTANCE_ID_LEN] = bytes.try_into().map_err(|_| ExpireReclaimErr::Storage)?;
@@ -129,8 +132,6 @@ impl IndexTarget {
 /// Borrowed components decoded from one expiry index key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct DecodedIndexKey<'a> {
-  /// Segment identifier `expire_at_ms / EXPIRE_BUCKET_MS`.
-  pub bucket: u64,
   /// Absolute Unix deadline in milliseconds (`1..=i64::MAX`).
   pub expire_at_ms: u64,
   /// Metadata key suffix following `[db_head, b'M']` (`hash8 || raw_key`).
@@ -186,25 +187,30 @@ pub fn expire_scan_end(head: ValkeyDbHead, now_ms: u64) -> Vec<u8> {
     return expire_index_end(head).to_vec();
   }
   let next_ts = now_ms + 1;
-  let next_bucket = expire_bucket(next_ts);
   let mut out = Vec::with_capacity(EXPIRE_INDEX_ENTRY_HEAD_LEN);
   out.extend_from_slice(&expire_index_prefix(head));
-  out.extend_from_slice(&next_bucket.to_be_bytes());
   out.extend_from_slice(&next_ts.to_be_bytes());
   out
 }
 
 /// Builds the half-open `[start, end)` key interval covering one time bucket.
 pub fn expire_bucket_bounds(head: ValkeyDbHead, bucket: u64) -> (Vec<u8>, Vec<u8>) {
+  let Some(start_ts) = bucket.checked_mul(EXPIRE_BUCKET_MS) else {
+    let end = expire_index_end(head).to_vec();
+    return (end.clone(), end);
+  };
   let prefix = expire_index_prefix(head);
-  let mut start = Vec::with_capacity(EXPIRE_INDEX_PREFIX_LEN + 8);
+  let mut start = Vec::with_capacity(EXPIRE_INDEX_ENTRY_HEAD_LEN);
   start.extend_from_slice(&prefix);
-  start.extend_from_slice(&bucket.to_be_bytes());
-  let end = match bucket.checked_add(1) {
-    Some(next) => {
-      let mut out = Vec::with_capacity(EXPIRE_INDEX_PREFIX_LEN + 8);
+  start.extend_from_slice(&start_ts.to_be_bytes());
+  let end = match bucket
+    .checked_add(1)
+    .and_then(|next| next.checked_mul(EXPIRE_BUCKET_MS))
+  {
+    Some(end_ts) => {
+      let mut out = Vec::with_capacity(EXPIRE_INDEX_ENTRY_HEAD_LEN);
       out.extend_from_slice(&prefix);
-      out.extend_from_slice(&next.to_be_bytes());
+      out.extend_from_slice(&end_ts.to_be_bytes());
       out
     }
     None => expire_index_end(head).to_vec(),
@@ -245,10 +251,8 @@ pub fn encode_index_key(
     return Err(ExpireReclaimErr::Storage);
   }
   let (head, k_suffix) = parse_meta_key(meta_key)?;
-  let bucket = expire_bucket(expire_at_ms);
   let mut out = Vec::with_capacity(EXPIRE_INDEX_ENTRY_HEAD_LEN + k_suffix.len());
   out.extend_from_slice(&expire_index_prefix(head));
-  out.extend_from_slice(&bucket.to_be_bytes());
   out.extend_from_slice(&expire_at_ms.to_be_bytes());
   out.extend_from_slice(k_suffix);
   Ok(out)
@@ -262,25 +266,14 @@ pub(super) fn decode_index_key<'a>(
   let rest = index_key
     .strip_prefix(prefix)
     .ok_or(ExpireReclaimErr::Storage)?;
-  let (head, k_suffix) = rest
-    .split_first_chunk::<16>()
+  let (ts_bytes, k_suffix) = rest
+    .split_first_chunk::<8>()
     .ok_or(ExpireReclaimErr::Storage)?;
-  let bucket_bytes: [u8; 8] = head[..8]
-    .try_into()
-    .map_err(|_| ExpireReclaimErr::Storage)?;
-  let ts_bytes: [u8; 8] = head[8..]
-    .try_into()
-    .map_err(|_| ExpireReclaimErr::Storage)?;
-  let bucket = u64::from_be_bytes(bucket_bytes);
-  let expire_at_ms = u64::from_be_bytes(ts_bytes);
-  if !is_valid_deadline(expire_at_ms)
-    || bucket != expire_bucket(expire_at_ms)
-    || k_suffix.len() < MIN_META_SUFFIX_LEN
-  {
+  let expire_at_ms = u64::from_be_bytes(*ts_bytes);
+  if !is_valid_deadline(expire_at_ms) || k_suffix.len() < MIN_META_SUFFIX_LEN {
     return Err(ExpireReclaimErr::Storage);
   }
   Ok(DecodedIndexKey {
-    bucket,
     expire_at_ms,
     k_suffix,
   })

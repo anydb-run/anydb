@@ -33,9 +33,9 @@ pub use codec::{
 use codec::{
   FLUSH_BLOCKED, FLUSH_BUSY, FLUSH_CANCELED, FLUSH_GEN_BASE, decode_db_slot, decode_flush_gen,
   decode_flush_task, decode_reader_lease_pins, decode_task_identity, encode_db_slot,
-  encode_flush_task, flush_gen_alloc_key, flush_task_prefix, flush_task_prefix_end,
-  next_available_flush_gen, next_scan_cursor, reader_resource_end, reader_resource_prefix,
-  reclaim_db_bounds, validate_flush_resource, validate_gen, validate_org,
+  encode_flush_gen, encode_flush_task, flush_gen_alloc_key, flush_task_prefix,
+  flush_task_prefix_end, next_available_flush_gen, next_scan_cursor, reader_resource_end,
+  reader_resource_prefix, reclaim_db_bounds, validate_flush_resource, validate_gen, validate_org,
 };
 use hio_sync::AbortToken;
 
@@ -232,17 +232,17 @@ pub async fn publish_flush_db<K: KvStore>(
     };
     let mut fences = Vec::new();
     push_unique_fence(store, &mut fences, &alloc_k)?;
-    txn.put(alloc_k, new_gen.to_be_bytes().to_vec())?;
+    txn.put(alloc_k, encode_flush_gen(new_gen)?)?;
     push_unique_fence(store, &mut fences, &slot_k)?;
     txn.put(
       slot_k,
       encode_db_slot(DbSlot {
         active_gen: new_gen,
         epoch: new_epoch,
-      }),
+      })?,
     )?;
     push_unique_fence(store, &mut fences, &task_k)?;
-    txn.put(task_k, encode_flush_task(&task))?;
+    txn.put(task_k, encode_flush_task(&task)?)?;
     Ok((
       FlushPublishOutcome {
         db,
@@ -442,7 +442,7 @@ async fn run_reclaim_batch<K: KvStore>(
       txn.delete(task_k)?;
       Ok((BatchOutcome::Done { deleted: removed }, fences))
     } else {
-      txn.put(task_k, encode_flush_task(&task))?;
+      txn.put(task_k, encode_flush_task(&task)?)?;
       Ok((BatchOutcome::Continue { deleted: removed }, fences))
     }
   }

@@ -12,8 +12,8 @@ use super::{
   control_key,
   gc_codec::{
     GenerationInfo, GenerationState, ReclaimBlock, ReclaimProgress, decode_lifecycle,
-    decode_position_generation, decode_progress, encode_lifecycle, encode_progress, lifecycle_key,
-    progress_key,
+    decode_position_generation, decode_progress, decode_staging, encode_lifecycle, encode_progress,
+    lifecycle_key, progress_key,
   },
   gc_tracker::GenerationTracker,
   lease::lease_live_in_txn,
@@ -262,8 +262,7 @@ async fn staging_active_in_txn<T: KvTxn>(
   let Some(raw) = txn.get(&key, None).await.map_err(storage)? else {
     return Ok(false);
   };
-  let marker: [u8; 8] = raw.try_into().map_err(|_| Error::Corrupt)?;
-  if u64::from_be_bytes(marker) != generation {
+  if decode_staging(&raw)? != generation {
     return Ok(false);
   }
   lease_live_in_txn(txn, org, resource, now).await

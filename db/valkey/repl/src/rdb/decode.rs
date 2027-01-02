@@ -8,22 +8,23 @@
 //! truncated or oversized frame fails with [`Error::Corrupt`] instead of growing
 //! memory.
 
-use anydb_valkey_proto::{Error as ProtoError, RespDecoder};
-use zerocopy::{FromBytes, byteorder::little_endian::I32 as LeI32Wire};
+use zerocopy::FromBytes;
 
 use crate::{
   error::{Error, Result},
-  inbound::command_arg_li,
   rdb::{
-    body::read_body,
     crc64::Crc64,
+    item::{
+      aux_item, entry_item, expire_item, module_aux_header, parse_resp_command, resize_item,
+      slot_info_len,
+    },
     model::{SnapshotEntry, SnapshotValue},
-    str_codec::{Attempt, DecodeBudget, plain_len, read_string},
+    str_codec::plain_len,
     write::{
-      RDB_CHECKSUM_LEN, RDB_MAGIC_LEN, RDB_MODULE_OPCODE_UINT, RDB_OPCODE_AUX, RDB_OPCODE_EOF,
-      RDB_OPCODE_EXPIRETIME, RDB_OPCODE_EXPIRETIME_MS, RDB_OPCODE_FREQ, RDB_OPCODE_FUNCTION2,
-      RDB_OPCODE_IDLE, RDB_OPCODE_MODULE_AUX, RDB_OPCODE_RESIZEDB, RDB_OPCODE_SELECTDB,
-      RDB_OPCODE_SLOT_INFO, RDB_OPCODE_UPDATE, RdbMagic, RdbVersion, read_le_u64,
+      RDB_CHECKSUM_LEN, RDB_MAGIC_LEN, RDB_OPCODE_AUX, RDB_OPCODE_EOF, RDB_OPCODE_EXPIRETIME,
+      RDB_OPCODE_EXPIRETIME_MS, RDB_OPCODE_FREQ, RDB_OPCODE_FUNCTION2, RDB_OPCODE_IDLE,
+      RDB_OPCODE_MODULE_AUX, RDB_OPCODE_RESIZEDB, RDB_OPCODE_SELECTDB, RDB_OPCODE_SLOT_INFO,
+      RDB_OPCODE_UPDATE, RdbMagic, RdbVersion, read_le_u64,
     },
   },
 };
@@ -34,11 +35,15 @@ pub const DEFAULT_RDB_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 pub const DEFAULT_RDB_STRING_BYTES: usize = 64 * 1024 * 1024;
 /// Default cap of one container element count.
 pub const DEFAULT_RDB_ELEMENT_CNT: u64 = 1 << 24;
+/// Default cap of retained AUX pairs per stream.
+pub const DEFAULT_RDB_MAX_AUX_CNT: usize = 256;
+/// Default cap of retained `RESIZEDB` hints per stream.
+pub const DEFAULT_RDB_MAX_RESIZE_CNT: usize = 256;
 /// Idle buffer capacity ceiling before shrinking after a large record drains.
 const RDB_IDLE_CAP: usize = 64 * 1024;
 
 /// Cluster slot ceiling enforced on `RDB_OPCODE_SLOT_INFO`.
-const CLUSTER_SLOTS: u64 = 16_384;
+pub(super) const CLUSTER_SLOTS: u64 = 16_384;
 
 /// Element slots preallocated before the payload proves its count.
 pub(super) const PREALLOC_CAP: usize = 64;
@@ -54,6 +59,10 @@ pub struct RdbLimit {
   pub element_cnt: u64,
   /// Maximum decoded/decompressed bytes permitted inside one record.
   pub decompressed_bytes: usize,
+  /// Maximum AUX pairs retained by [`RdbDecoder`].
+  pub max_aux_cnt: usize,
+  /// Maximum `RESIZEDB` hints retained by [`RdbDecoder`].
+  pub max_resize_cnt: usize,
   /// Whether an all-zero trailing CRC-64 disables checksum verification.
   pub allow_zero_checksum: bool,
 }
@@ -66,6 +75,8 @@ impl Default for RdbLimit {
       string_bytes: DEFAULT_RDB_STRING_BYTES,
       element_cnt: DEFAULT_RDB_ELEMENT_CNT,
       decompressed_bytes: DEFAULT_RDB_BUFFER_BYTES,
+      max_aux_cnt: DEFAULT_RDB_MAX_AUX_CNT,
+      max_resize_cnt: DEFAULT_RDB_MAX_RESIZE_CNT,
       allow_zero_checksum: false,
     }
   }
@@ -312,6 +323,9 @@ impl RdbParser {
           continue;
         }
         RDB_OPCODE_SLOT_INFO => {
+          if self.pending_evict {
+            return Err(Error::Corrupt);
+          }
           let Decoded::Done((_, next), _) = slot_info_len(raw)? else {
             return self.stall();
           };
@@ -319,6 +333,9 @@ impl RdbParser {
           continue;
         }
         RDB_OPCODE_UPDATE => {
+          if self.pending_evict {
+            return Err(Error::Corrupt);
+          }
           // Inline replication commands are only defined from version 81 on.
           if self.version.is_none_or(|version| version.number() < 81) {
             return Err(Error::Corrupt);
@@ -406,6 +423,7 @@ pub struct RdbDecoder {
   db_id: u64,
   expire_at_ms: Option<u64>,
   aux_li: Vec<RdbAux>,
+  aux_bytes: usize,
   resize_li: Vec<RdbResize>,
   checksum: Option<u64>,
   finished: bool,
@@ -433,6 +451,7 @@ impl RdbDecoder {
       db_id: 0,
       expire_at_ms: None,
       aux_li: Vec::new(),
+      aux_bytes: 0,
       resize_li: Vec::new(),
       checksum: None,
       finished: false,
@@ -502,6 +521,18 @@ impl RdbDecoder {
           if self.expire_at_ms.is_some() {
             return Err(Error::Corrupt);
           }
+          if self.aux_li.len() >= self.parser.limit.max_aux_cnt {
+            return Err(Error::Corrupt);
+          }
+          let pair_bytes = aux.key.len().saturating_add(aux.value.len());
+          let next_bytes = self
+            .aux_bytes
+            .checked_add(pair_bytes)
+            .ok_or(Error::Corrupt)?;
+          if next_bytes > self.parser.limit.decompressed_bytes {
+            return Err(Error::Corrupt);
+          }
+          self.aux_bytes = next_bytes;
           self.aux_li.push(aux);
         }
         RdbItem::SelectDb(db_id) => {
@@ -512,6 +543,9 @@ impl RdbDecoder {
         }
         RdbItem::ResizeDb(resize) => {
           if self.expire_at_ms.is_some() {
+            return Err(Error::Corrupt);
+          }
+          if self.resize_li.len() >= self.parser.limit.max_resize_cnt {
             return Err(Error::Corrupt);
           }
           self.resize_li.push(resize);
@@ -590,134 +624,4 @@ pub fn decode_snapshot(raw: &[u8]) -> Result<Vec<SnapshotEntry>> {
 /// Borrows `len` bytes at `at`.
 pub(super) fn slice_at(raw: &[u8], at: usize, len: usize) -> Option<&[u8]> {
   at.checked_add(len).and_then(|end| raw.get(at..end))
-}
-
-/// Validates the framing header of `RDB_OPCODE_MODULE_AUX`.
-fn module_aux_header(raw: &[u8]) -> Attempt<()> {
-  let Decoded::Done((_, after_id), _) = plain_len(raw, 0)? else {
-    return Ok(Decoded::Incomplete);
-  };
-  let Decoded::Done((when_opcode, after_op), _) = plain_len(raw, after_id)? else {
-    return Ok(Decoded::Incomplete);
-  };
-  if when_opcode != u64::from(RDB_MODULE_OPCODE_UINT) {
-    return Err(Error::Corrupt);
-  }
-  let Decoded::Done((_, after_when), _) = plain_len(raw, after_op)? else {
-    return Ok(Decoded::Incomplete);
-  };
-  Ok(Decoded::Done((), after_when))
-}
-
-/// Decodes one AUX pair.
-fn aux_item(raw: &[u8], limit: &RdbLimit) -> Attempt<RdbItem> {
-  let mut budget = DecodeBudget::new(limit.decompressed_bytes);
-  let Decoded::Done(key, key_next) = read_string(raw, 0, limit, &mut budget)? else {
-    return Ok(Decoded::Incomplete);
-  };
-  let Decoded::Done(value, value_next) = read_string(raw, key_next, limit, &mut budget)? else {
-    return Ok(Decoded::Incomplete);
-  };
-  Ok(Decoded::Done(
-    RdbItem::Aux(RdbAux { key, value }),
-    value_next,
-  ))
-}
-
-/// Decodes one `RESIZEDB` hint.
-fn resize_item(raw: &[u8]) -> Attempt<RdbItem> {
-  let Decoded::Done((db_size, db_next), _) = plain_len(raw, 0)? else {
-    return Ok(Decoded::Incomplete);
-  };
-  let Decoded::Done((expires_size, expires_next), _) = plain_len(raw, db_next)? else {
-    return Ok(Decoded::Incomplete);
-  };
-  if expires_size > db_size {
-    return Err(Error::Corrupt);
-  }
-  Ok(Decoded::Done(
-    RdbItem::ResizeDb(RdbResize {
-      db_size,
-      expires_size,
-    }),
-    expires_next,
-  ))
-}
-
-/// Consumes the slot id, key count and expiring count of a `SLOT_INFO` record.
-fn slot_info_len(raw: &[u8]) -> Attempt<(u64, usize)> {
-  let Decoded::Done((slot_id, first), _) = plain_len(raw, 0)? else {
-    return Ok(Decoded::Incomplete);
-  };
-  if slot_id >= CLUSTER_SLOTS {
-    return Err(Error::Corrupt);
-  }
-  let Decoded::Done((slot_size, second), _) = plain_len(raw, first)? else {
-    return Ok(Decoded::Incomplete);
-  };
-  let Decoded::Done((expires_slot_size, third), _) = plain_len(raw, second)? else {
-    return Ok(Decoded::Incomplete);
-  };
-  if expires_slot_size > slot_size {
-    return Err(Error::Corrupt);
-  }
-  Ok(Decoded::Done((slot_id, third), third))
-}
-
-/// Parses one complete RESP command embedded by the `UPDATE` opcode.
-fn parse_resp_command(raw: &[u8], limit: &RdbLimit) -> Attempt<Vec<Vec<u8>>> {
-  let mut decoder = RespDecoder::new(raw);
-  let frame = match decoder.next_frame() {
-    Ok(Some(frame)) => frame,
-    Ok(None) | Err(ProtoError::Incomplete) => return Ok(Decoded::Incomplete),
-    Err(_) => return Err(Error::Corrupt),
-  };
-  let used = decoder.position();
-  if used == 0 || used > limit.buffer_bytes {
-    return Err(Error::Corrupt);
-  }
-  Ok(Decoded::Done(command_arg_li(&frame)?, used))
-}
-
-/// Decodes one millisecond or legacy second expiry.
-fn expire_item(raw: &[u8], millisecond: bool) -> Attempt<RdbItem> {
-  if millisecond {
-    let Some((value, used)) = read_le_u64(raw) else {
-      return Ok(Decoded::Incomplete);
-    };
-    if value > i64::MAX as u64 {
-      return Err(Error::Corrupt);
-    }
-    Ok(Decoded::Done(RdbItem::ExpireAtMs(value), used))
-  } else {
-    let Some(bytes) = slice_at(raw, 0, 4) else {
-      return Ok(Decoded::Incomplete);
-    };
-    let (sec, _) = LeI32Wire::ref_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
-    let sec_i64 = i64::from(sec.get());
-    if sec_i64 < 0 {
-      return Err(Error::Corrupt);
-    }
-    let value = (sec_i64 as u64).checked_mul(1000).ok_or(Error::Corrupt)?;
-    Ok(Decoded::Done(RdbItem::ExpireAtSec(value), 4))
-  }
-}
-
-/// Decodes one key record of the given RDB type.
-fn entry_item(
-  raw: &[u8],
-  value_type: u8,
-  version: RdbVersion,
-  limit: &RdbLimit,
-) -> Attempt<RdbItem> {
-  let mut budget = DecodeBudget::new(limit.decompressed_bytes);
-  let Decoded::Done(key, key_next) = read_string(raw, 0, limit, &mut budget)? else {
-    return Ok(Decoded::Incomplete);
-  };
-  let Decoded::Done(value, body_next) =
-    read_body(raw, key_next, value_type, version, limit, &mut budget)?
-  else {
-    return Ok(Decoded::Incomplete);
-  };
-  Ok(Decoded::Done(RdbItem::Entry { key, value }, body_next))
 }

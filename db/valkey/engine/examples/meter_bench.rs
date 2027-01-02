@@ -6,8 +6,9 @@
 //! separate scheduling-noise summary.
 //!
 //! ```text
-//! cargo run --release -p anydb_valkey_engine --example meter_bench -- --out meter-on.json
-//! cargo run --release -p anydb_valkey_engine --features no-metering \
+//! cargo run --release -p anydb_valkey_engine --features test-support \
+//!   --example meter_bench -- --out meter-on.json
+//! cargo run --release -p anydb_valkey_engine --features no-metering,test-support \
 //!   --example meter_bench -- --out meter-off.json
 //! ```
 
