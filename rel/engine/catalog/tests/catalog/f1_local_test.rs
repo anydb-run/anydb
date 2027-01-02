@@ -449,13 +449,13 @@ fn advisory_manager_covers_named_and_user_modes() -> TestResult {
     );
     assert!(
       manager
-        .try_acquire_named(1, 2, "queue:report", 11, false, TimeoutBudget::empty())
+        .try_acquire_named((1, 2), "queue:report", 11, false, TimeoutBudget::empty())
         .await?
     );
     assert_eq!(manager.held_cnt(), 1);
     assert!(
       manager
-        .release_named(1, 2, "queue:report", 11, false, TimeoutBudget::empty())
+        .release_named((1, 2), "queue:report", 11, false, TimeoutBudget::empty())
         .await?
     );
     assert_eq!(manager.held_cnt(), 0);

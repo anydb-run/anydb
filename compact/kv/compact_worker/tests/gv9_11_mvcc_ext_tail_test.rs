@@ -178,7 +178,7 @@ fn gv9_11_compaction_gc_and_usage_meter_handle_ext_tags_0x04_and_0x05() -> TestR
       fence: CompactionManifestFence {
         compactor_epoch: Epoch(1),
         manifest_ver: 10,
-        min_l0_ulid_ms: 0,
+        min_l0_ulid_ms: 10,
       },
       tier_spec: None,
       key_range: CompactionRange::full(),
@@ -226,7 +226,7 @@ fn gv9_11_compaction_gc_and_usage_meter_handle_ext_tags_0x04_and_0x05() -> TestR
       fence: CompactionManifestFence {
         compactor_epoch: Epoch(1),
         manifest_ver: 10,
-        min_l0_ulid_ms: 0,
+        min_l0_ulid_ms: 10,
       },
       tier_spec: None,
       key_range: CompactionRange::full(),

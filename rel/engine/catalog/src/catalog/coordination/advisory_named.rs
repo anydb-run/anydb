@@ -81,9 +81,8 @@ pub(super) fn parse_advisory_named_holder_key(key: &[u8]) -> Option<NamedHolderR
   let Ok(name) = str::from_utf8(tail.get(name_start..name_end)?) else {
     return None;
   };
-  let Ok(owner_raw): core::result::Result<[u8; ADVISORY_OWNER_LEN], _> = tail
-    .get(name_end..name_end + ADVISORY_OWNER_LEN)?
-    .try_into()
+  let Ok(owner_raw) =
+    <[u8; ADVISORY_OWNER_LEN]>::try_from(tail.get(name_end..name_end + ADVISORY_OWNER_LEN)?)
   else {
     return None;
   };
@@ -102,11 +101,11 @@ impl<B: KvStore> Catalog<B> {
     scope: (u64, u64),
     name: &str,
     template: AdvisoryLock,
-    shared: bool,
-    ttl_ms: u64,
+    lease: (bool, u64),
     budget: TimeoutBudget,
   ) -> Result<Option<AdvisoryLock>> {
     let (org_id, db_id) = scope;
+    let (shared, ttl_ms) = lease;
     check_ttl(ttl_ms)?;
     let guard_key = crate::advisory_named_lock_key(org_id, db_id, name);
     let begin = advisory_named_holder_prefix(org_id, db_id, name)?;
@@ -188,11 +187,11 @@ impl<B: KvStore> Catalog<B> {
     scope: (u64, u64),
     name: &str,
     template: AdvisoryLock,
-    shared: bool,
-    ttl_ms: u64,
+    lease: (bool, u64),
     budget: TimeoutBudget,
   ) -> Result<Option<AdvisoryLock>> {
     let (org_id, db_id) = scope;
+    let (shared, ttl_ms) = lease;
     check_ttl(ttl_ms)?;
     let guard_key = crate::advisory_named_lock_key(org_id, db_id, name);
     let holder_key = advisory_named_holder_key(org_id, db_id, name, template.owner_id, shared)?;
@@ -314,13 +313,13 @@ impl<B: KvStore> Catalog<B> {
   /// Releases one specific shared/exclusive named advisory holder row owned by `owner_id`.
   pub async fn release_advisory_named_holder(
     &self,
-    org_id: u64,
-    db_id: u64,
+    scope: (u64, u64),
     name: &str,
     owner_id: LeaseOwnerId,
     shared: bool,
     budget: TimeoutBudget,
   ) -> Result<bool> {
+    let (org_id, db_id) = scope;
     let guard_key = crate::advisory_named_lock_key(org_id, db_id, name);
     let holder_key = advisory_named_holder_key(org_id, db_id, name, owner_id, shared)?;
     let begin = advisory_named_holder_prefix(org_id, db_id, name)?;

@@ -22,7 +22,7 @@ fn named_advisory_locks_never_collide_with_big_hash64_or_distinct_names() -> Res
 
     assert!(
       manager
-        .try_acquire_named(1, 2, "queue:report", 11, false, budget)
+        .try_acquire_named((1, 2), "queue:report", 11, false, budget)
         .await?
     );
     let big_collision_probe =
@@ -37,18 +37,18 @@ fn named_advisory_locks_never_collide_with_big_hash64_or_distinct_names() -> Res
     );
     assert!(
       manager
-        .try_acquire_named(1, 2, "queue:report2", 13, false, budget)
+        .try_acquire_named((1, 2), "queue:report2", 13, false, budget)
         .await?
     );
     assert_eq!(manager.held_cnt(), 3);
     assert!(
       manager
-        .release_named(1, 2, "queue:report", 11, false, budget)
+        .release_named((1, 2), "queue:report", 11, false, budget)
         .await?
     );
     assert!(
       manager
-        .release_named(1, 2, "queue:report2", 13, false, budget)
+        .release_named((1, 2), "queue:report2", 13, false, budget)
         .await?
     );
     manager.release_transaction(1, 2, 12, budget).await?;
@@ -96,24 +96,24 @@ fn named_advisory_sweep_reclaims_six_byte_and_variable_names_with_guard_cleanup(
     // Dead node acquires 6-byte name (same key width as numeric holder), 1-byte, and >6-byte names.
     assert!(
       dead_mgr
-        .try_acquire_named(1, 2, "sixbyt", 1, false, budget)
+        .try_acquire_named((1, 2), "sixbyt", 1, false, budget)
         .await?
     );
     assert!(
       dead_mgr
-        .try_acquire_named(1, 2, "a", 1, true, budget)
+        .try_acquire_named((1, 2), "a", 1, true, budget)
         .await?
     );
     assert!(
       dead_mgr
-        .try_acquire_named(1, 2, "long_named_lock", 1, false, budget)
+        .try_acquire_named((1, 2), "long_named_lock", 1, false, budget)
         .await?
     );
 
     // Live node holds a 6-byte named lock and a numeric Big lock that must survive sweep.
     assert!(
       live_mgr
-        .try_acquire_named(1, 2, "alive6", 2, false, budget)
+        .try_acquire_named((1, 2), "alive6", 2, false, budget)
         .await?
     );
     let numeric_id = AdvisoryLockId::new(AdvisoryKind::Big, 42);
@@ -180,12 +180,12 @@ fn named_advisory_lifecycle_renew_release_stage_and_session_cap() -> Result<()> 
     //    release_session and release_all drop named locks from memory and durable KV.
     assert!(
       mgr
-        .try_acquire_named(1, 2, "sess:lock1", 50, false, budget)
+        .try_acquire_named((1, 2), "sess:lock1", 50, false, budget)
         .await?
     );
     assert!(
       mgr
-        .try_acquire_named(1, 2, "sess:lock2", 50, true, budget)
+        .try_acquire_named((1, 2), "sess:lock2", 50, true, budget)
         .await?
     );
     assert!(mgr.session_holds(1, 2, 50));
@@ -228,7 +228,7 @@ fn named_advisory_lifecycle_renew_release_stage_and_session_cap() -> Result<()> 
     // 2. stage_release_all + flush_pending clears named locks synchronously and deletes durable rows.
     assert!(
       mgr
-        .try_acquire_named(1, 2, "stage:lock", 51, false, budget)
+        .try_acquire_named((1, 2), "stage:lock", 51, false, budget)
         .await?
     );
     assert!(mgr.session_holds(1, 2, 51));
@@ -252,7 +252,7 @@ fn named_advisory_lifecycle_renew_release_stage_and_session_cap() -> Result<()> 
     // 3. release_all clears mixed numeric + named locks for a session.
     assert!(
       mgr
-        .try_acquire_named(1, 2, "all:named", 52, false, budget)
+        .try_acquire_named((1, 2), "all:named", 52, false, budget)
         .await?
     );
     assert!(
@@ -279,12 +279,12 @@ fn named_advisory_lifecycle_renew_release_stage_and_session_cap() -> Result<()> 
       let name = format!("cap:{idx}");
       assert!(
         mgr
-          .try_acquire_named(1, 2, &name, 60, false, budget)
+          .try_acquire_named((1, 2), &name, 60, false, budget)
           .await?
       );
     }
     let err = mgr
-      .try_acquire_named(1, 2, "cap:overflow", 60, false, budget)
+      .try_acquire_named((1, 2), "cap:overflow", 60, false, budget)
       .await
       .expect_err("4097th named lock in same session must exceed quota");
     assert!(matches!(err, Error::Wire(BaseError::LimitExceeded(_))));

@@ -17,16 +17,13 @@ fn table_aad_crc(
   payload: &[u8],
   tag_pos: usize,
   keyspace_id: KeyspaceId,
-  org_id: u64,
-  db_id: u64,
-  schema_id: u64,
-  table_id: u64,
+  ids: [u64; 4],
 ) -> Result<u32> {
   let mut aad_bytes = [0_u8; 32];
-  aad_bytes[0..8].copy_from_slice(&org_id.to_le_bytes());
-  aad_bytes[8..16].copy_from_slice(&db_id.to_le_bytes());
-  aad_bytes[16..24].copy_from_slice(&schema_id.to_le_bytes());
-  aad_bytes[24..32].copy_from_slice(&table_id.to_le_bytes());
+  aad_bytes[0..8].copy_from_slice(&ids[0].to_le_bytes());
+  aad_bytes[8..16].copy_from_slice(&ids[1].to_le_bytes());
+  aad_bytes[16..24].copy_from_slice(&ids[2].to_le_bytes());
+  aad_bytes[24..32].copy_from_slice(&ids[3].to_le_bytes());
   let aad = RowKeyAad::new(keyspace_id, &aad_bytes);
   row_frame_crc32(payload, tag_pos, aad).map_err(|_| Error::CorruptValue)
 }
@@ -128,10 +125,12 @@ fn encode_table_body(
     &frame_payload[OBJ_HEADER_EXT_LEN..],
     tag_pos,
     keyspace_id,
-    meta.org_id.get(),
-    meta.db_id.get(),
-    meta.schema_id.get(),
-    meta.table_id.get(),
+    [
+      meta.org_id.get(),
+      meta.db_id.get(),
+      meta.schema_id.get(),
+      meta.table_id.get(),
+    ],
   )?;
   frame_payload[OBJ_HEADER_EXT_LEN + tag_pos..].copy_from_slice(&aad_crc.to_le_bytes());
   encode_frame(
@@ -267,10 +266,7 @@ fn decode_table_meta_inner(
     body_and_tag,
     tag_pos,
     keyspace_id,
-    w.org_id,
-    w.db_id,
-    w.schema_id,
-    w.table_id,
+    [w.org_id, w.db_id, w.schema_id, w.table_id],
   )?;
   if actual_tag != stored_tag {
     return Err(Error::CorruptValue);

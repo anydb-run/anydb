@@ -27,14 +27,14 @@ impl<B: KvStore> AdvisoryLockManager<B> {
     if mask & 1 != 0 {
       result = self
         .catalog
-        .release_advisory_named_holder(key.0, key.1, key.2.as_str(), owner, true, budget)
+        .release_advisory_named_holder((key.0, key.1), key.2.as_str(), owner, true, budget)
         .await
         .map(|_| ());
     }
     if result.is_ok() && mask & 2 != 0 {
       result = self
         .catalog
-        .release_advisory_named_holder(key.0, key.1, key.2.as_str(), owner, false, budget)
+        .release_advisory_named_holder((key.0, key.1), key.2.as_str(), owner, false, budget)
         .await
         .map(|_| ());
     }
@@ -67,13 +67,13 @@ impl<B: KvStore> AdvisoryLockManager<B> {
   /// [`AdvisoryKind::Big`], so named locks never collide with numeric locks or distinct names.
   pub async fn try_acquire_named(
     &self,
-    org_id: u64,
-    db_id: u64,
+    scope: (u64, u64),
     name: &str,
     session: u64,
     shared: bool,
     budget: TimeoutBudget,
   ) -> Result<bool> {
+    let (org_id, db_id) = scope;
     if name.is_empty() || u16::try_from(name.len()).is_err() {
       return Err(Error::CorruptKey);
     }
@@ -126,7 +126,13 @@ impl<B: KvStore> AdvisoryLockManager<B> {
     for _ in 0..2 {
       if let Some(lock) = self
         .catalog
-        .acquire_advisory_named_holder((org_id, db_id), name, template, shared, self.ttl_ms, budget)
+        .acquire_advisory_named_holder(
+          (org_id, db_id),
+          name,
+          template,
+          (shared, self.ttl_ms),
+          budget,
+        )
         .await?
       {
         return Ok(Some(lock.owner_id));
@@ -179,13 +185,13 @@ impl<B: KvStore> AdvisoryLockManager<B> {
     if before.0 && !after.0 {
       self
         .catalog
-        .release_advisory_named_holder(key.0, key.1, key.2.as_str(), owner, true, budget)
+        .release_advisory_named_holder((key.0, key.1), key.2.as_str(), owner, true, budget)
         .await?;
     }
     if before.1 && !after.1 {
       self
         .catalog
-        .release_advisory_named_holder(key.0, key.1, key.2.as_str(), owner, false, budget)
+        .release_advisory_named_holder((key.0, key.1), key.2.as_str(), owner, false, budget)
         .await?;
     }
     let template = AdvisoryLock {
@@ -202,8 +208,7 @@ impl<B: KvStore> AdvisoryLockManager<B> {
           (key.0, key.1),
           key.2.as_str(),
           template,
-          true,
-          self.ttl_ms,
+          (true, self.ttl_ms),
           budget,
         )
         .await?
@@ -215,8 +220,7 @@ impl<B: KvStore> AdvisoryLockManager<B> {
           (key.0, key.1),
           key.2.as_str(),
           template,
-          false,
-          self.ttl_ms,
+          (false, self.ttl_ms),
           budget,
         )
         .await?
@@ -227,13 +231,13 @@ impl<B: KvStore> AdvisoryLockManager<B> {
   /// Releases one acquisition of a named advisory lock held by `session`.
   pub async fn release_named(
     &self,
-    org_id: u64,
-    db_id: u64,
+    scope: (u64, u64),
     name: &str,
     session: u64,
     shared: bool,
     budget: TimeoutBudget,
   ) -> Result<bool> {
+    let (org_id, db_id) = scope;
     if name.is_empty() || u16::try_from(name.len()).is_err() {
       return Err(Error::CorruptKey);
     }
@@ -356,8 +360,7 @@ impl<B: KvStore> AdvisoryLockManager<B> {
             (key.0, key.1),
             key.2.as_str(),
             template,
-            true,
-            self.ttl_ms,
+            (true, self.ttl_ms),
             budget,
           )
           .await?
@@ -369,8 +372,7 @@ impl<B: KvStore> AdvisoryLockManager<B> {
             (key.0, key.1),
             key.2.as_str(),
             template,
-            false,
-            self.ttl_ms,
+            (false, self.ttl_ms),
             budget,
           )
           .await?
