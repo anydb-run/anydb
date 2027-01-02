@@ -151,6 +151,16 @@ pub trait SpillDevice {
     }
   }
 
+  /// Reads one byte range already bounds-checked against the run's verified length.
+  fn read_range_verified(
+    &self,
+    id: u64,
+    offset: usize,
+    len: usize,
+  ) -> impl Future<Output = Result<Vec<u8>>> {
+    self.read_range(id, offset, len)
+  }
+
   /// Drops one run without awaiting, used by `Drop` cleanup.
   fn discard(&mut self, id: u64);
 
@@ -182,6 +192,7 @@ pub struct HioSpillDevice {
   io_class: IoClass,
   open_cnt: Cell<u64>,
   close_cnt: Cell<u64>,
+  stat_cnt: Cell<u64>,
   discard_tracker: SpillDiscardTracker,
 }
 
@@ -203,6 +214,7 @@ impl HioSpillDevice {
       io_class: IoClass::BACKGROUND,
       open_cnt: Cell::new(0),
       close_cnt: Cell::new(0),
+      stat_cnt: Cell::new(0),
       discard_tracker: SpillDiscardTracker::new(),
     }
   }
@@ -271,6 +283,12 @@ impl HioSpillDevice {
     self.close_cnt.get()
   }
 
+  /// Number of fallback path `driver.metadata()` syscalls issued when `byte_map` misses.
+  #[inline]
+  pub fn stat_cnt(&self) -> u64 {
+    self.stat_cnt.get()
+  }
+
   /// Number of persistent run handles currently cached open.
   #[inline]
   pub fn open_file_cnt(&self) -> usize {
@@ -286,6 +304,53 @@ impl HioSpillDevice {
   /// Waits until all asynchronous discard tasks spawned by this device finish.
   pub async fn drain_discards(&self) {
     self.discard_tracker.wait_empty().await;
+  }
+
+  async fn read_range_inner(
+    &self,
+    id: u64,
+    offset: usize,
+    len: usize,
+    check_len: bool,
+  ) -> Result<Vec<u8>> {
+    let offset_u64 =
+      u64::try_from(offset).map_err(|_| Error::CorruptSpill("run range overflows"))?;
+    if len == 0 {
+      return Ok(Vec::new());
+    }
+    let len_u64 = u64::try_from(len).map_err(|_| Error::CorruptSpill("run range overflows"))?;
+    if len_u64 > MAX_SPILL_READ_PREALLOC {
+      return Err(Error::CorruptSpill("run range exceeds maximum"));
+    }
+    let end = offset
+      .checked_add(len)
+      .ok_or(Error::CorruptSpill("run range overflows"))?;
+    if check_len {
+      let actual_len = self.run_len(id).await?;
+      if end > actual_len {
+        return Err(Error::CorruptSpill("run range is truncated"));
+      }
+    }
+    let file = self.get_or_open_file(id).await?;
+    let guard = BorrowedFileGuard {
+      device: self,
+      id,
+      file: Some(Rc::clone(&file)),
+    };
+    let _permit = self
+      .io_sched
+      .acquire(self.io_class, IoOpKind::Read, len)
+      .await;
+    let mut buf = Vec::with_capacity(len);
+    if buf.capacity() != len {
+      buf.resize(len, 0);
+    }
+    let (result, buf) = file.read_exact_at(buf, offset_u64).await;
+    drop(file);
+    let finish_res = guard.finish().await;
+    result?;
+    finish_res?;
+    Ok(buf)
   }
 
   /// Builds an independent empty device over the same storage configuration.
@@ -503,57 +568,26 @@ impl SpillDevice for HioSpillDevice {
   }
 
   async fn run_len(&self, id: u64) -> Result<usize> {
+    if let Some(&cached_len) = self.byte_map.get(&id) {
+      return Ok(cached_len);
+    }
     let Some(path) = self.path_li.get(&id).cloned() else {
       return Err(Error::CorruptSpill("run is missing"));
     };
     if let Some(driver) = hio_fs::try_active_driver() {
+      self.stat_cnt.set(self.stat_cnt.get().saturating_add(1));
       let stat = driver.metadata(path).await?;
       return usize::try_from(stat.size).map_err(|_| Error::CorruptSpill("run length overflows"));
     }
-    self
-      .byte_map
-      .get(&id)
-      .copied()
-      .ok_or(Error::CorruptSpill("run is missing"))
+    Err(Error::CorruptSpill("run is missing"))
   }
 
   async fn read_range(&self, id: u64, offset: usize, len: usize) -> Result<Vec<u8>> {
-    let offset_u64 =
-      u64::try_from(offset).map_err(|_| Error::CorruptSpill("run range overflows"))?;
-    if len == 0 {
-      return Ok(Vec::new());
-    }
-    let len_u64 = u64::try_from(len).map_err(|_| Error::CorruptSpill("run range overflows"))?;
-    if len_u64 > MAX_SPILL_READ_PREALLOC {
-      return Err(Error::CorruptSpill("run range exceeds maximum"));
-    }
-    let end = offset
-      .checked_add(len)
-      .ok_or(Error::CorruptSpill("run range overflows"))?;
-    let actual_len = self.run_len(id).await?;
-    if end > actual_len {
-      return Err(Error::CorruptSpill("run range is truncated"));
-    }
-    let file = self.get_or_open_file(id).await?;
-    let guard = BorrowedFileGuard {
-      device: self,
-      id,
-      file: Some(Rc::clone(&file)),
-    };
-    let _permit = self
-      .io_sched
-      .acquire(self.io_class, IoOpKind::Read, len)
-      .await;
-    let mut buf = Vec::with_capacity(len);
-    if buf.capacity() != len {
-      buf.resize(len, 0);
-    }
-    let (result, buf) = file.read_exact_at(buf, offset_u64).await;
-    drop(file);
-    let finish_res = guard.finish().await;
-    result?;
-    finish_res?;
-    Ok(buf)
+    self.read_range_inner(id, offset, len, true).await
+  }
+
+  async fn read_range_verified(&self, id: u64, offset: usize, len: usize) -> Result<Vec<u8>> {
+    self.read_range_inner(id, offset, len, false).await
   }
 
   fn discard(&mut self, id: u64) {

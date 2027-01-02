@@ -314,3 +314,35 @@ fn gv8_13_string_array_jsonb_agg_enforces_incremental_heap_bytes() -> TestResult
   }))?;
   Ok(())
 }
+
+#[test]
+fn gv11_16_hio_spill_multi_block_scan_avoids_metadata_syscalls() -> TestResult {
+  let dir = TempDir::new("gv11-16-stat")?;
+  let rt = Runtime::new()?;
+  rt.block_on(Box::pin(async {
+    let mut manager = SpillManager::new(HioSpillDevice::new(&dir.0), 64 * 1024);
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
+    let rows: Vec<Vec<OwnedDatum>> = (0..2_500_i64).map(|i| vec![OwnedDatum::Int8(i)]).collect();
+    let chunk = DataChunk::from_row_iter(vec![SqlType::Int8], rows)?;
+    let run_id = manager
+      .write_run(0, &chunk, RunFilterKind::None, &mut ctx)
+      .await?;
+
+    let mut reader = SpillRunReader::open(&manager, run_id, &[SqlType::Int8], None, &mut ctx)
+      .await?
+      .ok_or("expected open spill run")?;
+    let mut read_cnt = 0_usize;
+    while reader.next_row(&mut ctx).await?.is_some() {
+      read_cnt = read_cnt.saturating_add(1);
+    }
+    assert_eq!(read_cnt, 2_500);
+    assert_eq!(
+      manager.device().ok_or("device busy")?.stat_cnt(),
+      0,
+      "sealed HioSpillDevice multi-block scan must use byte_map cache with zero metadata syscalls"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}

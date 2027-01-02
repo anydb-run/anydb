@@ -24,11 +24,9 @@ use anydb_trigger::{
   TransitionCapture, TriggerSet,
 };
 use catalog::*;
-use crc32c_simd::crc32c;
 use hio_sync::AbortSource;
 use hipstr::{LocalHipByt, LocalHipStr};
 use support::*;
-use tier_codec::CodecKind;
 
 #[test]
 fn statement_transition_capture_streams_spilled_row() {
@@ -413,12 +411,8 @@ fn sealed_segment_uses_tcf2_columnar_layout_and_null_bitmaps() {
     // col 2: all NULL -> bitmap 0b11, COL_MODE_ALL_NULL(0)
     0x03, 0,
   ];
-  let mut expected = Vec::with_capacity(5 + expected_body.len() + 4);
-  expected.extend_from_slice(b"TCF2");
-  expected.push(CodecKind::Raw.tag());
-  expected.extend_from_slice(&expected_body);
-  let sum = crc32c(&expected);
-  expected.extend_from_slice(&sum.to_le_bytes());
+  let expected = anyframe::encode_frame(anyframe::FrameSpec::raw(*b"TCF2", 1), &expected_body)
+    .expect("encode expected AnyFrame TCF2");
   assert_eq!(spill.segment_li[0], expected);
 
   let decoded = block_on(Box::pin(async {
@@ -565,13 +559,8 @@ fn tcf2_wide_260_plus_columns_preserve_all_null_and_sparse_alignment() {
 #[test]
 fn tcf2_rejects_oom_bounds_with_zero_or_inflated_col_cnt() {
   let make_frame = |body: &[u8]| {
-    let mut frame = Vec::with_capacity(5 + body.len() + 4);
-    frame.extend_from_slice(b"TCF2");
-    frame.push(CodecKind::Raw.tag());
-    frame.extend_from_slice(body);
-    let sum = crc32c(&frame);
-    frame.extend_from_slice(&sum.to_le_bytes());
-    frame
+    anyframe::encode_frame(anyframe::FrameSpec::raw(*b"TCF2", 1), body)
+      .expect("encode AnyFrame TCF2")
   };
 
   // 1. 18-byte TCF2 frame with row_cnt = u32::MAX, SEG_FLAG_COLUMNAR(1), col_cnt = 0.
@@ -604,7 +593,7 @@ fn tcf2_rejects_oom_bounds_with_zero_or_inflated_col_cnt() {
 
 #[test]
 fn gv9_09_rejects_all_null_columnar_and_ragged_oom_amplification() {
-  use tier_codec::{DefaultCodecPolicy, TierProfile, pack_crc_frame};
+  use tier_codec::{DefaultCodecPolicy, TierProfile, pack_anyframe};
 
   let policy = DefaultCodecPolicy::new();
 
@@ -620,7 +609,7 @@ fn gv9_09_rejects_all_null_columnar_and_ragged_oom_amplification() {
     col_body.extend_from_slice(&[0xFF_u8; 8]);
     col_body.push(0); // COL_MODE_ALL_NULL
   }
-  let col_frame = pack_crc_frame(b"TCF2", TierProfile::Hot, &col_body, &policy, crc32c)
+  let col_frame = pack_anyframe(*b"TCF2", 1, TierProfile::Hot, &col_body, &policy)
     .expect("pack compressed all-null matrix");
   let err = TransitionBuffer::decode_segment_raw(&col_frame)
     .expect_err("all-null wide columnar frame must fail decoded slot budget");
@@ -635,7 +624,7 @@ fn gv9_09_rejects_all_null_columnar_and_ragged_oom_amplification() {
   rag_body.push(0); // SEG_FLAG_RAGGED
   rag_body.extend_from_slice(&width.to_le_bytes());
   rag_body.resize(rag_body.len() + bitmap_len, 0xFF);
-  let rag_frame = pack_crc_frame(b"TCF2", TierProfile::Hot, &rag_body, &policy, crc32c)
+  let rag_frame = pack_anyframe(*b"TCF2", 1, TierProfile::Hot, &rag_body, &policy)
     .expect("pack compressed all-null ragged row");
   let err = TransitionBuffer::decode_segment_raw(&rag_frame)
     .expect_err("all-null wide ragged frame must fail decoded slot budget");

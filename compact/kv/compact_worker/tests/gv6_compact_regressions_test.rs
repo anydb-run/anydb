@@ -627,3 +627,61 @@ fn gv6_55_gc_pending_single_pass_bound_and_roundtrip() -> TestResult {
     Ok(())
   }))
 }
+
+#[test]
+fn gv11_18_incompressible_gc_pending_encodes_in_single_pass_and_put() -> TestResult {
+  Runtime::new()?.block_on(Box::pin(async {
+    let obj = CountingPendingObjStore::default();
+    let scope = "1118";
+    let manifest = Manifest {
+      shard_id: 1118,
+      epoch: 1,
+      edit_seq: 1,
+      next_sst_id: 1,
+      wal_flushed_seq: 0,
+      low_watermark_seq: 0,
+      sst_li: Vec::new(),
+      checkpoints: Vec::new(),
+      reserved_sst_floor: 0,
+      wal_replay_seq: 0,
+    };
+    obj
+      .put(
+        &ObjKey::parse(&shard_manifest_key(1118))?,
+        &encode_manifest(&manifest)?,
+        PutCond::overwrite(),
+      )
+      .await?;
+
+    let mut tracker = ScopeGcTracker::new(20_000).with_scope_quota(20_000);
+    // 17,000 high-entropy 64-bit SST IDs + distinct first_seen_ms that defeat planar compression
+    // and previously triggered a 14-iteration binary-search re-encode loop.
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut orphan_li = Vec::with_capacity(17_000);
+    for idx in 0..17_000_u64 {
+      state ^= state >> 12;
+      state ^= state << 25;
+      state ^= state >> 27;
+      let raw = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+      let id = (raw & !(1_u64 << 63)) | 1;
+      orphan_li.push((SstId(id), 100 + idx * 97));
+    }
+    tracker.sync_scope_candidates(scope, &orphan_li, 0);
+
+    let store = CompactionsStore::new(obj.clone(), scope).with_manifest_fence(1, 1);
+    let gc = SafeGc::new(store);
+    let _ = gc
+      .sweep_scope_if_manifest(100, 1_000_000, &mut tracker)
+      .await?;
+    assert_eq!(obj.pending_put_cnt.get(), 1);
+    let pending_bytes = obj
+      .get(&ObjKey::parse(&format!(
+        "compactions/{scope}/gc_pending.acmp"
+      ))?)
+      .await?
+      .data;
+    assert!(pending_bytes.len() <= 256 * 1024);
+    assert_eq!(&pending_bytes[..4], b"AGCP");
+    Ok(())
+  }))
+}

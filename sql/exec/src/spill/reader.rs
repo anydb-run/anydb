@@ -15,6 +15,23 @@ async fn fetch_range<D: SpillDevice, E: SqlDialect, P: SysViewHostSpi, B: ExecBa
   result?
 }
 
+/// Reads one already bounds-checked byte range of `id` without redundant metadata checks.
+async fn fetch_range_verified<D: SpillDevice, E: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
+  core: &RefCell<SpillCore<D>>,
+  id: u64,
+  offset: usize,
+  len: usize,
+  ctx: &mut ExecContext<E, P, B>,
+) -> Result<Vec<u8>> {
+  ctx.checkpoint().await?;
+  let mut guard = DeviceGuard::take(core)?;
+  let result = ctx
+    .race(guard.device_mut()?.read_range_verified(id, offset, len))
+    .await;
+  drop(guard);
+  result?
+}
+
 /// Reads the physical byte length of `id` while restoring the device on cancellation.
 async fn fetch_run_len<D: SpillDevice, E: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
   core: &RefCell<SpillCore<D>>,
@@ -127,7 +144,7 @@ impl<D: SpillDevice + 'static> SpillRunReader<D> {
       return Err(Error::CorruptSpill("run header exceeds file length"));
     }
     if has_filter && let Some(probe) = probe {
-      let filter = fetch_range(&core, id, filter_off, filter_len, ctx).await?;
+      let filter = fetch_range_verified(&core, id, filter_off, filter_len, ctx).await?;
       if crc32c(&filter) != filter_crc {
         return Err(Error::CorruptSpill("run filter checksum mismatch"));
       }
@@ -135,7 +152,7 @@ impl<D: SpillDevice + 'static> SpillRunReader<D> {
         return Ok(None);
       }
     }
-    let index_raw = fetch_range(&core, id, index_off, index_byte, ctx).await?;
+    let index_raw = fetch_range_verified(&core, id, index_off, index_byte, ctx).await?;
     let max_block_bytes = DEFAULT_MAX_FRAME_RAW_BYTES
       .saturating_mul(col_ty.len().max(1))
       .min(MAX_SPILL_READ_PREALLOC as usize)
@@ -243,7 +260,7 @@ impl<D: SpillDevice + 'static> SpillRunReader<D> {
     let Some(&len) = self.block_len_li.get(self.block_idx) else {
       return Ok(());
     };
-    let raw = fetch_range(&self.core, self.id, self.block_off, len as usize, ctx).await?;
+    let raw = fetch_range_verified(&self.core, self.id, self.block_off, len as usize, ctx).await?;
     let skip = self.block_idx.saturating_mul(SPILL_BLOCK_ROW_CNT);
     let expected = self.row_cnt.saturating_sub(skip).min(SPILL_BLOCK_ROW_CNT);
     let chunk = unpack_spill_block(&self.col_ty, &raw, expected)?;

@@ -3,19 +3,20 @@
 //! Uniform-width batches are encoded column-major with a per-column null bitmap
 //! (`1 bit/row`) and tag-elided fixed-width payloads so NULLs cost 1 bit and
 //! homogeneous fixed-width columns omit per-cell type tags. Ragged-width batches
-//! use a compact per-row null bitmap fallback. [`tier_codec::pack_crc_frame`] +
-//! [`crc32c_simd`] add the CRC32C trailer and adaptive compression.
+//! use a compact per-row null bitmap fallback. [`tier_codec::pack_anyframe`] +
+//! [`tier_codec::unpack_anyframe_exact`] provide the `AnyFrame v1` CRC32C envelope
+//! and adaptive compression.
 
 use anydb_base::{Error as BaseError, OwnedDatum, decode_datum, encode_datum};
-use crc32c_simd::crc32c;
 use tier_codec::{
-  CodecError, DEFAULT_MAX_FRAME_RAW_BYTES, DefaultCodecPolicy, TierProfile, pack_crc_frame,
-  unpack_crc_frame,
+  CodecError, DEFAULT_MAX_FRAME_RAW_BYTES, DefaultCodecPolicy, TierProfile, pack_anyframe,
+  unpack_anyframe_exact,
 };
 
 use crate::{after::AfterEvent, error::EngineError, meta::Event, row::RowImage};
 
 const FRAME_MAGIC: [u8; 4] = *b"TCF2";
+const FRAME_VER: u16 = 1;
 const SEG_FLAG_COLUMNAR: u8 = 0x01;
 const SEG_FLAG_RAGGED: u8 = 0x00;
 const COL_MODE_ALL_NULL: u8 = 0;
@@ -24,7 +25,7 @@ const COL_MODE_TAGGED: u8 = 2;
 
 fn pack_frame(raw: &[u8], err_msg: &'static str) -> Result<Vec<u8>, EngineError> {
   let policy = DefaultCodecPolicy::new();
-  pack_crc_frame(&FRAME_MAGIC, TierProfile::Hot, raw, &policy, crc32c).map_err(|err| match err {
+  pack_anyframe(FRAME_MAGIC, FRAME_VER, TierProfile::Hot, raw, &policy).map_err(|err| match err {
     CodecError::RawLenExceeded { .. } => {
       EngineError::SpillCodec("transition segment exceeds max frame size")
     }
@@ -33,7 +34,8 @@ fn pack_frame(raw: &[u8], err_msg: &'static str) -> Result<Vec<u8>, EngineError>
 }
 
 fn unpack_frame(raw: &[u8]) -> Result<Vec<u8>, EngineError> {
-  unpack_crc_frame(&FRAME_MAGIC, raw, DEFAULT_MAX_FRAME_RAW_BYTES, crc32c).map_err(|_| corrupt())
+  unpack_anyframe_exact(FRAME_MAGIC, FRAME_VER, raw, DEFAULT_MAX_FRAME_RAW_BYTES)
+    .map_err(|_| corrupt())
 }
 
 /// Capacity hint ceiling for a decoded segment, in rows.

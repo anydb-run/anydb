@@ -17,8 +17,9 @@ const GC_PENDING_VER: u16 = 1;
 
 const GC_PENDING_MAX_BYTES: usize = 256 * 1024;
 const GC_PENDING_ENTRY_LEN: usize = 16;
+const GC_PENDING_ICODE_OVERHEAD_MAX: usize = 64;
 const GC_PENDING_MAX_ENTRIES: usize =
-  (GC_PENDING_MAX_BYTES - ANYFRAME_HDR_LEN) / GC_PENDING_ENTRY_LEN;
+  (GC_PENDING_MAX_BYTES - ANYFRAME_HDR_LEN - GC_PENDING_ICODE_OVERHEAD_MAX) / GC_PENDING_ENTRY_LEN;
 pub(crate) const DEFAULT_GC_MAX_ENTRIES: usize = 65_536;
 pub(crate) const DEFAULT_GC_SCOPE_QUOTA: usize = 4_096;
 
@@ -468,8 +469,8 @@ fn encode_gc_pending_slice(entries: &[GcPendingEntryWire]) -> CompactResult<Vec<
 }
 
 fn encode_gc_pending_bounded(entries: &[(u64, u64)]) -> CompactResult<Vec<u8>> {
-  let cap = entries.len().min(GC_PENDING_MAX_ENTRIES);
-  let wire_li: Vec<GcPendingEntryWire> = entries[..cap]
+  let fit_cnt = entries.len().min(GC_PENDING_MAX_ENTRIES);
+  let wire_li: Vec<GcPendingEntryWire> = entries[..fit_cnt]
     .iter()
     .map(|&(sst_id, first_seen_ms)| GcPendingEntryWire {
       sst_id,
@@ -480,20 +481,10 @@ fn encode_gc_pending_bounded(entries: &[(u64, u64)]) -> CompactResult<Vec<u8>> {
   if frame.len() <= GC_PENDING_MAX_BYTES {
     return Ok(frame);
   }
-  let mut lo = 0_usize;
-  let mut hi = wire_li.len();
-  let mut best = encode_gc_pending_slice(&[])?;
-  while lo < hi {
-    let mid = lo + (hi - lo).div_ceil(2);
-    let cand = encode_gc_pending_slice(&wire_li[..mid])?;
-    if cand.len() <= GC_PENDING_MAX_BYTES {
-      best = cand;
-      lo = mid;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  Ok(best)
+  let excess = frame.len() - GC_PENDING_MAX_BYTES;
+  let drop_cnt = excess.div_ceil(GC_PENDING_ENTRY_LEN).min(wire_li.len());
+  let trimmed = wire_li.len().saturating_sub(drop_cnt);
+  encode_gc_pending_slice(&wire_li[..trimmed])
 }
 
 fn decode_gc_pending(raw: &[u8]) -> CompactResult<Vec<(u64, u64)>> {

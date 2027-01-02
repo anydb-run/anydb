@@ -21,7 +21,6 @@ anydb_catalog.workspace = true
 anydb_spi_type.workspace = true
 anydb_sql_dialect.workspace = true
 anyframe.workspace = true
-crc32c_simd.workspace = true
 thiserror.workspace = true
 tier_codec.workspace = true
 hio_sync.workspace = true
