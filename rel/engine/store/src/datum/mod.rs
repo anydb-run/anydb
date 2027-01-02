@@ -336,7 +336,7 @@ pub fn decode_v2_col_borrowed<'a>(raw: &'a [u8], column: &ColumnMeta) -> Result<
 fn decode_v2_col_shared<'a>(
   raw: &'a [u8],
   pg_type: SqlType,
-  numeric_scale: Option<i16>,
+  numeric_scale: Option<u16>,
 ) -> Result<DecodedCell<'a>> {
   if pg_type.is_array() || pg_type == SqlType::AnyArray {
     return Ok(DecodedCell::Owned(OwnedDatum::Array(
