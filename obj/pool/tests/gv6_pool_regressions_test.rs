@@ -72,6 +72,9 @@ fn make_4p2_pool<B: Clone>(
 struct ControlledMeta {
   inner: MemObjStore,
   fail_gc_and_handoff: Rc<Cell<bool>>,
+  fail_pool_idx: Rc<Cell<bool>>,
+  fail_keylist_invalid_arg: Rc<Cell<bool>>,
+  max_keylist_chunk: Rc<Cell<usize>>,
   scan_prefixes: Rc<RefCell<Vec<String>>>,
   get_cnt: Rc<Cell<usize>>,
 }
@@ -81,6 +84,9 @@ impl ControlledMeta {
     Self {
       inner: MemObjStore::new(),
       fail_gc_and_handoff: Rc::new(Cell::new(false)),
+      fail_pool_idx: Rc::new(Cell::new(false)),
+      fail_keylist_invalid_arg: Rc::new(Cell::new(false)),
+      max_keylist_chunk: Rc::new(Cell::new(0)),
       scan_prefixes: Rc::new(RefCell::new(Vec::new())),
       get_cnt: Rc::new(Cell::new(0)),
     }
@@ -94,6 +100,9 @@ impl ObjStore for ControlledMeta {
       && (raw.starts_with("sys/pool/gc/") || raw.starts_with("sys/pool/handoff/"))
     {
       return Err(ObjErr::Backend("injected gc/handoff meta error".into()));
+    }
+    if self.fail_pool_idx.get() && raw.starts_with("sys/pool/idx/") {
+      return Err(ObjErr::Backend("injected pool idx meta error".into()));
     }
     self.inner.put(key, data, cond).await
   }
@@ -124,11 +133,21 @@ impl ObjStore for ControlledMeta {
   }
 
   async fn read_page(&self, req: ReadPageReq<'_>) -> ObjResult<ReadPage> {
-    if let ReadPageReq::Scan(scan) = req {
-      self
-        .scan_prefixes
-        .borrow_mut()
-        .push(scan.prefix.as_ref().to_owned());
+    match req {
+      ReadPageReq::Scan(scan) => {
+        self
+          .scan_prefixes
+          .borrow_mut()
+          .push(scan.prefix.as_ref().to_owned());
+      }
+      ReadPageReq::KeyList(keys) => {
+        if keys.len() > self.max_keylist_chunk.get() {
+          self.max_keylist_chunk.set(keys.len());
+        }
+        if self.fail_keylist_invalid_arg.get() {
+          return Err(ObjErr::InvalidArg("simulated page budget exceeded".into()));
+        }
+      }
     }
     self.inner.read_page(req).await
   }
@@ -614,6 +633,38 @@ fn gv6_47_reverse_index_and_capacity_latency_aware_placement() -> TestResult {
       p2_cnt > p1_cnt * 4,
       "empty Pool 2 ({p2_cnt}) should receive overwhelmingly more writes than full Pool 1 ({p1_cnt})"
     );
+
+    // Secondary pool-index write failure must not abort committed put_ec and must bump counter.
+    meta.fail_pool_idx.set(true);
+    let idx_err_key = k("gv6_47/idx-err")?;
+    cluster
+      .put_ec(&idx_err_key, b"ok-data", raw_absent())
+      .await?;
+    assert_eq!(cluster.get_ec(&idx_err_key).await?, b"ok-data");
+    assert_eq!(cluster.pool_idx_err_cnt(), 1);
+    meta.fail_pool_idx.set(false);
+
+    // `KeyList` returning `InvalidArg` (e.g. PageBudget exceeded) must fall back to `meta.get`.
+    meta.fail_keylist_invalid_arg.set(true);
+    meta.get_cnt.set(0);
+    let fallback_page = cluster
+      .list_page_in_pool(PoolId(2), &ListPageReq::prefix("gv6_47/p2-", 64))
+      .await?;
+    assert_eq!(fallback_page.item_li.len(), 30);
+    assert!(meta.get_cnt.get() >= 30);
+    meta.fail_keylist_invalid_arg.set(false);
+
+    // Large page (> ReadPageReq::MAX_ITEM = 256) chunks KeyList cleanly <= 256.
+    meta.max_keylist_chunk.set(0);
+    for i in 0..270_u32 {
+      let idx_key = k(&format!("sys/pool/idx/00000001/bulk/{i:04}"))?;
+      meta.put(&idx_key, &[0_u8; 20], raw_absent()).await?;
+    }
+    let cleaned = cluster
+      .list_page_in_pool(PoolId(1), &ListPageReq::prefix("bulk/", 300))
+      .await?;
+    assert!(cleaned.item_li.is_empty());
+    assert!(meta.max_keylist_chunk.get() <= ReadPageReq::MAX_ITEM);
     Ok(())
   })
 }

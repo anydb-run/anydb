@@ -105,25 +105,6 @@ pub(crate) fn encode_pool_idx_val(val: PoolIdxVal) -> [u8; 20] {
   out
 }
 
-pub(crate) fn decode_pool_idx_val(raw: &[u8]) -> Option<PoolIdxVal> {
-  if raw.len() != 20 {
-    return None;
-  }
-  let mut b4 = [0_u8; 4];
-  let mut b8 = [0_u8; 8];
-  b4.copy_from_slice(&raw[..4]);
-  let set_id = u32::from_le_bytes(b4);
-  b8.copy_from_slice(&raw[4..12]);
-  let version = u64::from_le_bytes(b8);
-  b8.copy_from_slice(&raw[12..20]);
-  let orig_len = u64::from_le_bytes(b8);
-  Some(PoolIdxVal {
-    set_id,
-    version,
-    orig_len,
-  })
-}
-
 pub(crate) fn obj_gc_handoff_prefix(key: &ObjKey) -> String {
   let key_hash = hash128(key.as_str().as_bytes());
   format!("{OBJ_GC_HANDOFF_PREFIX}{key_hash:032x}/")

@@ -138,9 +138,6 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         true,
       )?;
     }
-    if !repair_enqueued && repair.needed(true) {
-      self.enqueue_repair_durable_or_mem(key).await;
-    }
 
     Ok(out)
   }

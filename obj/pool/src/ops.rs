@@ -267,7 +267,13 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
             )
             .await?;
           let idx_key = obj_pool_idx_key(existing.loc.pool_id, key)?;
-          let _ = meta.delete(&idx_key, DeleteCond::any()).await;
+          match meta.delete(&idx_key, DeleteCond::any()).await {
+            Ok(_) | Err(ObjErr::NotFound) => {}
+            Err(_) => {
+              let mut st = self.state.borrow_mut();
+              st.pool_idx_err_cnt = st.pool_idx_err_cnt.saturating_add(1);
+            }
+          }
           drop(key_guard);
           if !matches!(reclaim, PackDeleteReclaim::None) {
             self.flush_aux_if_dirty().await?;

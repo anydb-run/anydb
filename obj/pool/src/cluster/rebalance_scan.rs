@@ -8,9 +8,7 @@ use anydb_spi_type::PoolId;
 use ihash::HashMap;
 
 use crate::{
-  catalog::{
-    EntryKind, PersistedObjEntry, decode_pool_idx_val, obj_entry_key, obj_pool_idx_prefix,
-  },
+  catalog::{EntryKind, PersistedObjEntry, obj_entry_key, obj_pool_idx_prefix},
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
   io::loc_to_meta,
@@ -26,26 +24,28 @@ async fn fetch_authoritative_entries<M: ObjStore>(
   if ekey_li.is_empty() {
     return Ok(out);
   }
-  match meta.read_page(ReadPageReq::KeyList(ekey_li)).await {
-    Ok(rp) => {
-      for row in rp.item_li {
-        let entry = PersistedObjEntry::decode(&row.data)?;
-        out.insert(row.meta.key.as_str().into(), entry);
-      }
-    }
-    Err(ObjErr::Protocol(_)) => {
-      for ekey in ekey_li {
-        match meta.get(ekey).await {
-          Ok(row) => {
-            let entry = PersistedObjEntry::decode(&row.data)?;
-            out.insert(ekey.as_str().into(), entry);
-          }
-          Err(ObjErr::NotFound) => {}
-          Err(err) => return Err(err.into()),
+  for chunk in ekey_li.chunks(ReadPageReq::MAX_ITEM) {
+    match meta.read_page(ReadPageReq::KeyList(chunk)).await {
+      Ok(rp) => {
+        for row in rp.item_li {
+          let entry = PersistedObjEntry::decode(&row.data)?;
+          out.insert(row.meta.key.as_str().into(), entry);
         }
       }
+      Err(ObjErr::Protocol(_) | ObjErr::InvalidArg(_)) => {
+        for ekey in chunk {
+          match meta.get(ekey).await {
+            Ok(row) => {
+              let entry = PersistedObjEntry::decode(&row.data)?;
+              out.insert(ekey.as_str().into(), entry);
+            }
+            Err(ObjErr::NotFound) => {}
+            Err(err) => return Err(err.into()),
+          }
+        }
+      }
+      Err(err) => return Err(err.into()),
     }
-    Err(err) => return Err(err.into()),
   }
   Ok(out)
 }
@@ -98,27 +98,31 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         let key = ObjKey::parse(logical_raw)?;
         let ekey = obj_entry_key(&key)?;
         ekeys.push(ekey.clone());
-        page_cands.push((row.meta.key.clone(), key, ekey, row.data.as_slice()));
+        page_cands.push((row.meta.key.clone(), row.meta.version, key, ekey));
       }
       let live_map = fetch_authoritative_entries(&meta, &ekeys).await?;
       let mut stopped_mid_page = false;
-      for (row_idx, (idx_key, key, ekey, idx_raw)) in page_cands.iter().enumerate() {
+      for (row_idx, (idx_key, idx_ver, key, ekey)) in page_cands.iter().enumerate() {
         scanned = scanned.saturating_add(1);
         last_logical = Some(ListCursor::new(key.as_str()));
-        let idx_val = decode_pool_idx_val(idx_raw);
         let live_entry = live_map
           .get(ekey.as_str())
           .filter(|e| e.kind == EntryKind::Live && e.loc.pool_id == pool_id);
         if let Some(entry) = live_entry {
-          let _ = idx_val;
           item_li.push(loc_to_meta(key.clone(), entry.loc));
           if item_li.len() == want {
             stopped_mid_page = row_idx + 1 < page_cands.len();
             break;
           }
         } else {
-          // Best-effort cleanup of stale reverse-index row from interrupted commit/delete.
-          let _ = meta.delete(idx_key, DeleteCond::any()).await;
+          // Version-matched CAS delete avoids removing an entry overwritten in the scan-delete gap.
+          match meta.delete(idx_key, DeleteCond::if_version(*idx_ver)).await {
+            Ok(_) | Err(ObjErr::NotFound | ObjErr::VersionConflict { .. }) => {}
+            Err(_) => {
+              let mut st = self.state.borrow_mut();
+              st.pool_idx_err_cnt = st.pool_idx_err_cnt.saturating_add(1);
+            }
+          }
         }
         if scanned >= scan_cap {
           stopped_mid_page = row_idx + 1 < page_cands.len();

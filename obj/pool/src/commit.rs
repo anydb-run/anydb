@@ -653,9 +653,6 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     }
 
     gc_guard.disarm();
-    self
-      .sync_pool_idx_on_publish(&meta, key, base.live.map(|(l, _)| l.pool_id), loc)
-      .await?;
     {
       let mut st = self.state.borrow_mut();
       if let Some(needle_bytes) = input.pack_needle_bytes {
@@ -663,6 +660,15 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       } else {
         st.record_ordinary_put(base.metrics, loc.orig_len, new_stored, new_phys);
       }
+    }
+    // Primary catalog CAS already committed; count secondary-index failures without aborting commit.
+    if self
+      .sync_pool_idx_on_publish(&meta, key, base.live.map(|(l, _)| l.pool_id), loc)
+      .await
+      .is_err()
+    {
+      let mut st = self.state.borrow_mut();
+      st.pool_idx_err_cnt = st.pool_idx_err_cnt.saturating_add(1);
     }
     let gc_res = self.replay_key_gc_handoff(key, Some(loc.version)).await;
     drop(key_guard);

@@ -453,17 +453,19 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     match meta.put(&ekey, &encoded, put_cond).await {
       Ok(_) => {
         staged.gc_guard.disarm();
-        if let Err(err) = self
-          .sync_pool_idx_on_publish(&meta, key, Some(existing.loc.pool_id), new_loc)
-          .await
-        {
-          drop(key_guard);
-          return Err(err);
-        }
         if staged.needs_repair || staged.tail_cancel.has_failed() {
           self.enqueue_repair_durable_or_mem(key).await;
         }
         self.finish_relocate_stats(Some(prev_metrics), next_metrics);
+        // Primary catalog CAS already committed; count secondary-index failures without aborting.
+        if self
+          .sync_pool_idx_on_publish(&meta, key, Some(existing.loc.pool_id), new_loc)
+          .await
+          .is_err()
+        {
+          let mut st = self.state.borrow_mut();
+          st.pool_idx_err_cnt = st.pool_idx_err_cnt.saturating_add(1);
+        }
         let gc_res = self.replay_key_gc_handoff(key, Some(new_loc.version)).await;
         drop(key_guard);
         gc_res?;
@@ -486,17 +488,18 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         {
           // A peer may have committed our CAS before the transport returned an error.
           staged.gc_guard.disarm();
-          if let Err(idx_err) = self
-            .sync_pool_idx_on_publish(&meta, key, Some(existing.loc.pool_id), new_loc)
-            .await
-          {
-            drop(key_guard);
-            return Err(idx_err);
-          }
           if staged.needs_repair || staged.tail_cancel.has_failed() {
             self.enqueue_repair_durable_or_mem(key).await;
           }
           self.finish_relocate_stats(Some(prev_metrics), next_metrics);
+          if self
+            .sync_pool_idx_on_publish(&meta, key, Some(existing.loc.pool_id), new_loc)
+            .await
+            .is_err()
+          {
+            let mut st = self.state.borrow_mut();
+            st.pool_idx_err_cnt = st.pool_idx_err_cnt.saturating_add(1);
+          }
           let gc_res = self.replay_key_gc_handoff(key, Some(new_loc.version)).await;
           drop(key_guard);
           gc_res?;

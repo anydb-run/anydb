@@ -98,6 +98,7 @@ pub(crate) struct ClusterState<B, M> {
   pub(crate) stats_flush_err_cnt: u64,
   pub(crate) last_stats_flush_err: Option<Box<str>>,
   pub(crate) corrupt_handoff_cnt: u64,
+  pub(crate) pool_idx_err_cnt: u64,
   pub(crate) key_locks: KeyGate,
   pub(crate) repair_queue: RepairQueue,
   pub(crate) shard_pool: LocalShardPool,
@@ -157,6 +158,7 @@ impl<B, M> PoolCluster<B, M> {
         stats_flush_err_cnt: 0,
         last_stats_flush_err: None,
         corrupt_handoff_cnt: 0,
+        pool_idx_err_cnt: 0,
         key_locks: KeyGate::default(),
         repair_queue: RepairQueue::default(),
         shard_pool: LocalShardPool::default(),
@@ -212,6 +214,12 @@ impl<B, M> PoolCluster<B, M> {
   #[must_use]
   pub fn corrupt_handoff_cnt(&self) -> u64 {
     self.state.borrow().corrupt_handoff_cnt
+  }
+
+  /// Returns the cumulative count of secondary pool-index sync/cleanup failures.
+  #[must_use]
+  pub fn pool_idx_err_cnt(&self) -> u64 {
+    self.state.borrow().pool_idx_err_cnt
   }
 
   /// Applies an incremental signed byte delta to pack volume and live needle statistics.
