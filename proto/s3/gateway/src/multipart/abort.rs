@@ -1,7 +1,7 @@
 //! S3 `AbortMultipartUpload` handler (`DELETE /{bucket}/{key}?uploadId={id}`).
 
 use anydb_obj_s3::key::cleanup_upload_key;
-use anydb_spi_kv::{CdcSource, KvStore};
+use anydb_spi_kv::{CdcSource, KvStore, KvTxn};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask};
 use hio::srv::{Response, StatusCode};

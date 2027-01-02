@@ -13,7 +13,7 @@ use byte_hex::decode_hex_array;
 use chunk_aead::{
   AeadAlg, ChunkHeader, DEFAULT_CHUNK_PLAIN_LEN, Dek, Error as ChunkAeadError, seal_chunked_into,
 };
-use ihash::{HashMap, HashMapExt};
+use ihash::HashMap;
 use kwp::{aes256_kwp_unwrap_dek, aes256_kwp_wrap_dek};
 pub use kwp::{aes256_kwp_unwrap_slice, aes256_kwp_wrap_slice};
 
@@ -516,11 +516,21 @@ impl SseKeyProvider {
     ring.get(kek_id)
   }
 
-  /// Generates a fresh 256-bit DEK and resolves the effective KMS key id.
-  pub fn generate_dek(&self, alg: SseAlg, requested_kms_id: &str) -> S3Result<(Dek, String)> {
-    let (eff_kms_id, ..) = self.resolve_ring_for_wrap(0, 0, alg, requested_kms_id)?;
+  /// Generates a fresh 256-bit DEK and resolves the effective KMS key id for `tenant_id`.
+  pub fn generate_dek_for_tenant(
+    &self,
+    tenant_id: u64,
+    alg: SseAlg,
+    requested_kms_id: &str,
+  ) -> S3Result<(Dek, String)> {
+    let (eff_kms_id, ..) = self.resolve_ring_for_wrap(tenant_id, 0, alg, requested_kms_id)?;
     let dek = Dek::generate().map_err(map_chunk_err)?;
     Ok((dek, eff_kms_id))
+  }
+
+  /// Generates a fresh 256-bit DEK and resolves the effective KMS key id.
+  pub fn generate_dek(&self, alg: SseAlg, requested_kms_id: &str) -> S3Result<(Dek, String)> {
+    self.generate_dek_for_tenant(0, alg, requested_kms_id)
   }
 
   /// Wraps `dek` into a compact 60-byte CENV v2 AES-KWP envelope bound to `tenant_id` and `kek_id`.
@@ -572,7 +582,7 @@ impl SseKeyProvider {
     requested_kms_id: &str,
     scope: SseEnvScope<'_>,
   ) -> S3Result<(Dek, String, Vec<u8>)> {
-    let (dek, eff_kms_id) = self.generate_dek(alg, requested_kms_id)?;
+    let (dek, eff_kms_id) = self.generate_dek_for_tenant(tenant_id, alg, requested_kms_id)?;
     let encoded = self.wrap_dek_for_tenant(
       tenant_id,
       preferred_kek_id,

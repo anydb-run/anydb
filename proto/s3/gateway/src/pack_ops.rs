@@ -298,6 +298,7 @@ where
     ex_opt: Option<&ObjectExtraMeta>,
     src_bucket_id: u64,
     src_key: &str,
+    src_version_id: Option<&str>,
     src_cipher: Option<&([u8; 32], Vec<u8>)>,
   ) -> S3Result<Vec<u8>> {
     let Some(bref) = cur.blob_ref.clone().filter(|b| b.packed) else {
@@ -321,7 +322,7 @@ where
             .reload_packed_bref(PackedReloadReq {
               bucket_id: src_bucket_id,
               key: src_key,
-              version_id: None,
+              version_id: src_version_id,
               version_seq: cur.version_seq,
               old_pack_id: bref.pack_id,
               fallback_crc: ex_opt.map_or(0, |e| e.crc32c),

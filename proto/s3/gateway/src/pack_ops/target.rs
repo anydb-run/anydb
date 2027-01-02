@@ -6,7 +6,7 @@ use anydb_obj_s3::{
   key::{OBJ_CLEANUP_PENDING, OBJ_PREFIX, pack_catalog_key, pack_obj_ref_pack_range},
 };
 use anydb_spi_kv::{
-  CdcSource, KeyRange, KvErr, KvStore, ShardFence, WriteCond, WriteItem, WriteOp,
+  CdcSource, KeyRange, KvErr, KvStore, KvTxn, ShardFence, WriteCond, WriteItem, WriteOp,
 };
 use anydb_spi_obj::{DeleteCond, ObjErr, ObjStore, ObjStreamStore};
 use icode::{Decode, Encode};
@@ -21,7 +21,6 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   keys::pack_obj_key,
   meta::{S3Store, push_unique_fence},
-  pack::pack_writer_known_dropped,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
 
@@ -122,8 +121,7 @@ where
 
   /// Returns whether another writer's claim has lost its ownership lease.
   fn compact_target_stale(&self, rec: &PackCompactTargetRecord) -> bool {
-    pack_writer_known_dropped(rec.writer_id)
-      || now_ms().saturating_sub(rec.created_ms) >= RETIRED_PACK_GRACE_MS
+    now_ms().saturating_sub(rec.created_ms) >= RETIRED_PACK_GRACE_MS
   }
 
   /// Adopts an existing target record when this writer still owns it or its lease expired.
@@ -533,12 +531,6 @@ where
           return Ok(SweepTombstone::Skipped);
         }
         TargetPackOccupancy::Free => {}
-      }
-      if !is_target_pack_free_in_txn(&mut txn, cur.target_pack_id).await? {
-        if let Err(err) = txn.rollback().await {
-          log::warn!("compact tombstone pack busy rollback failed: {err}");
-        }
-        return Ok(None);
       }
       cur.writer_id = 0;
       cur.generation = cur.generation.saturating_add(1);

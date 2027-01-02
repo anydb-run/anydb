@@ -11,7 +11,11 @@ use icode::{Decode, Encode};
 use sha2::{Digest, Sha256};
 
 pub use self::manifest::{ManifestPartEntry, PartManifest};
-use crate::{checksum::base64_encode, error::S3Result, version_id::StoredVersionId};
+use crate::{
+  checksum::base64_encode,
+  error::{S3Error, S3Result},
+  version_id::StoredVersionId,
+};
 
 /// `ScopedBlobCoord::kind` for single-object payloads (`"o"`).
 pub const BLOB_KIND_OBJECT: u8 = 0;

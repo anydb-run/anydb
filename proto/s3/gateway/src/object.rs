@@ -249,6 +249,7 @@ impl<
       None => (SseCAlg::None, None),
     };
     let (write_cipher, eff_kms_key_id) = self.prepare_write_sse(
+      res.tenant_id,
       bucket_id,
       key,
       hdrs.sse_c.as_ref(),

@@ -185,6 +185,7 @@ impl<
 
   pub(crate) fn prepare_write_sse(
     &self,
+    tenant_id: u64,
     bucket_id: u64,
     key: &str,
     ssec: Option<&SseCustomerKey>,
@@ -198,10 +199,11 @@ impl<
       ));
     }
     if !sse_alg.is_none() {
-      let (dek, eff_kms_id) = self
-        .sse_provider
-        .borrow()
-        .generate_dek(sse_alg, requested_kms_id)?;
+      let (dek, eff_kms_id) =
+        self
+          .sse_provider
+          .borrow()
+          .generate_dek_for_tenant(tenant_id, sse_alg, requested_kms_id)?;
       let aad = sse_object_aad(bucket_id, key, sse_alg, &eff_kms_id);
       return Ok((Some((*dek.as_bytes(), aad)), eff_kms_id));
     }

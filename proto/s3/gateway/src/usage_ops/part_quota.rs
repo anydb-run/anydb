@@ -125,7 +125,7 @@ impl<
       ));
     }
 
-    let versioning = self.load_bucket_versioning(req.res.resource_id).await?;
+    let versioning = self.load_versioning_state(req.res.resource_id).await?;
     let prev_size = if versioning == BucketVersioningState::Unversioned {
       self
         .load_current_record_only(req.res.resource_id, req.key)

@@ -144,7 +144,7 @@ fn gv8_04_and_gv7_58_strict_xml_and_binary_decoding() {
       blob_coord: Some(coord),
       content_type: String::from("text/plain"),
       opt: None,
-      checksum: Some(ChecksumDigest::Crc32(7)),
+      checksum: Some(ChecksumDigest::Crc32([0, 0, 0, 7])),
       sse: Default::default(),
       ext_flags: 0,
       hlc_logical: 1,
@@ -677,8 +677,9 @@ async fn gv6_98_and_gv7_58_multipart_quota_and_fail_closed_intent_sweep()
   let bad_intent_key = write_intent_key(&active_coord);
   let bad_intent = WriteIntentRecord {
     coord: active_coord,
-    state: WriteIntentState::Pending,
-    target: WriteIntentTarget::Object,
+    state: WriteIntentState::Armed,
+    target: WriteIntentTarget::NewBlob,
+    writer_id: 1,
     ref_key: Vec::new(),
     paired_key: Vec::new(),
     created_ms: 0,
@@ -700,6 +701,7 @@ async fn gv6_98_and_gv7_58_multipart_quota_and_fail_closed_intent_sweep()
     coord: active_coord,
     state: WriteIntentState::Revoked,
     target: WriteIntentTarget::RetiredBlob,
+    writer_id: 0,
     ref_key: Vec::new(),
     paired_key: Vec::new(),
     created_ms: 0,

@@ -18,6 +18,7 @@ use anydb_tenant::{TenantPlane, is_grant_active};
 use hio_exec::try_join;
 use icode::{Decode, Encode};
 
+pub(crate) use self::helpers::validate_blob_placement;
 pub use self::helpers::validate_current_extra_pair;
 use crate::{
   auth::{CAP_S3_WRITE, check_gate_fresh_synced, refresh_tenant_state},
@@ -219,7 +220,7 @@ pub struct BucketNotificationBinding {
   pub decl_li: Vec<BucketNotifyDecl>,
 }
 
-pub(super) fn internal_err(msg: &'static str) -> S3Error {
+pub(crate) fn internal_err(msg: &'static str) -> S3Error {
   S3Error::new(S3ErrCode::InternalError, msg)
 }
 

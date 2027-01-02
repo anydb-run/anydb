@@ -3,7 +3,7 @@
 use anydb_base::now_ms;
 use anydb_obj_s3::{
   PackCatalogRecord,
-  key::{OBJ_CLEANUP_PENDING, OBJ_PREFIX, pack_catalog_key},
+  key::{OBJ_CLEANUP_PENDING, OBJ_PREFIX, pack_catalog_key, pack_obj_ref_pack_range},
 };
 use anydb_spi_kv::{
   CdcSource, KeyRange, KvErr, KvPair, KvStore, KvTxn, ShardFence, WriteCond, WriteItem, WriteOp,
@@ -111,7 +111,7 @@ where
     Ok(())
   }
 
-  pub(super) async fn delete_cleanup_key(&self, key: &[u8]) -> S3Result<()> {
+  pub(crate) async fn delete_cleanup_key(&self, key: &[u8]) -> S3Result<()> {
     let kv = self.plane.store();
     let fence = kv.shard_fence(key)?;
     let item = WriteItem {
@@ -147,6 +147,33 @@ where
     now_ms().saturating_sub(rec.created_ms) >= RETIRED_PACK_GRACE_MS
   }
 
+  /// Verifies that `pack_id` has neither a non-empty catalog row nor any `PackObjRef` rows.
+  async fn verify_retired_pack_empty(&self, pack_id: u64) -> S3Result<()> {
+    let kv = self.plane.store();
+    if let Some(cat_raw) = kv.get(&pack_catalog_key(pack_id), None, None).await? {
+      let cat: PackCatalogRecord = icode::decode(&cat_raw)
+        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt PackCatalogRecord"))?;
+      if cat.live_byte > 0 {
+        return Err(S3Error::new(
+          S3ErrCode::InternalError,
+          "cannot reclaim retired pack with non-zero catalog live_byte",
+        ));
+      }
+    }
+    let (rs, re) = pack_obj_ref_pack_range(pack_id);
+    if !kv
+      .scan(&KeyRange::forward(rs, re, 1), None, None)
+      .await?
+      .is_empty()
+    {
+      return Err(S3Error::new(
+        S3ErrCode::InternalError,
+        "cannot reclaim retired pack with active PackObjRef rows",
+      ));
+    }
+    Ok(())
+  }
+
   /// Reclaims an empty retired pack volume once its read leases and grace window clear.
   pub(crate) async fn reclaim_empty_pack(&self, pack_id: u64, pack_key: &ObjKey) -> S3Result<()> {
     self.defer_retired_pack_gc(pack_id).await?;
@@ -167,13 +194,7 @@ where
         "invalid retired pack intent target",
       ));
     }
-    if let Some(cat_raw) = kv.get(&pack_catalog_key(pack_id), None, None).await? {
-      let cat: PackCatalogRecord = icode::decode(&cat_raw)
-        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt PackCatalogRecord"))?;
-      if cat.live_byte > 0 {
-        return self.delete_cleanup_key(&intent_key).await;
-      }
-    }
+    self.verify_retired_pack_empty(pack_id).await?;
     if !self.retired_pack_reclaimable(&rec, pack_id) {
       return Ok(());
     }
@@ -299,6 +320,12 @@ where
         };
         let pack_id = rec.coord.ver;
         if !self.retired_pack_reclaimable(&rec, pack_id) {
+          continue;
+        }
+        if let Err(err) = self.verify_retired_pack_empty(pack_id).await {
+          if first_err.is_none() {
+            first_err = Some(err);
+          }
           continue;
         }
         let key = match pack_obj_key(pack_id) {

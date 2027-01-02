@@ -5,6 +5,7 @@ use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{
   DEFAULT_CHUNK_BYTE, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE, ObjStore, ObjStreamStore,
 };
+use anydb_spi_type::TenantId;
 use anydb_tenant::ResourceRecord;
 use chunk_aead::{CHUNK_HDR_LEN, ChunkHeader};
 use crc32c_simd::{crc32c, crc32c_append};
@@ -21,7 +22,7 @@ use crate::{
     open_chunked_stored_checked, sse_part_aad,
   },
   error::{S3ErrCode, S3Error, S3Result},
-  meta::{ManifestPartEntry, ObjectExtraMeta, PartManifest, S3Store, SseAlg, format_upload_id},
+  meta::{ManifestPartEntry, ObjectExtraMeta, PartManifest, S3Store, format_upload_id},
   object::apply_object_headers,
   ssec_mp::{
     SsecChunkSpanReq, read_range_checked_with, read_range_checked_with_session,
@@ -435,7 +436,13 @@ impl<
         content_range_header(rs, re, total_plain_len),
       );
     }
-    self.record_read_usage(res.tenant_id.into(), res, slice_len, now_ms());
+    let Some(tid) = TenantId::new(res.tenant_id) else {
+      return Err(S3Error::new(
+        S3ErrCode::InternalError,
+        "invalid bucket tenant_id",
+      ));
+    };
+    self.record_read_usage(tid, res, slice_len, now_ms());
     Ok(apply_object_headers(
       resp,
       query,

@@ -427,10 +427,17 @@ impl<
       size_byte
     };
 
+    let src_ver_id = src_vid.as_deref().map(str::to_owned).or_else(|| {
+      src_ex_opt.as_ref().and_then(|e| {
+        e.stored_version(src_cur.updated_ms, src_cur.version_seq)
+          .format_http()
+      })
+    });
     let mut source = self
       .prepare_reencrypt_source_range(ReencryptSourceReq {
         src_bucket_id: src_res.resource_id,
         src_key: &src_key,
+        src_version_id: src_ver_id.as_deref(),
         src_cur: &src_cur,
         src_ex: src_ex_opt.as_ref(),
         src_cipher,

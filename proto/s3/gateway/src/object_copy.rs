@@ -186,6 +186,7 @@ impl<
       src_ssec.as_ref(),
     )?;
     let (dst_cipher, eff_dst_kms_id) = self.prepare_write_sse(
+      dst_res.tenant_id,
       dst_res.resource_id,
       dst_key,
       dst_hdrs.sse_c.as_ref(),
@@ -219,10 +220,17 @@ impl<
         sse_c_key_md5,
         intent_guard,
       ) = if needs_reencrypt {
+        let src_ver_id = src_ver.as_deref().map(str::to_owned).or_else(|| {
+          src_ex_opt.as_ref().and_then(|e| {
+            e.stored_version(src_cur.updated_ms, src_cur.version_seq)
+              .format_http()
+          })
+        });
         let mut source = self
           .prepare_reencrypt_source(
             src_res.resource_id,
             &src_key,
+            src_ver_id.as_deref(),
             &src_cur,
             src_ex_opt.as_ref(),
             src_cipher,

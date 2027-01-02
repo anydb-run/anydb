@@ -4,6 +4,8 @@ mod quota;
 
 use core::fmt::Write as _;
 
+use itoa::Buffer;
+
 pub use self::quota::{parse_quota_xml, render_quota_xml};
 use crate::{
   auth::percent_decode,
@@ -16,8 +18,8 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   meta::{RETENTION_COMPLIANCE, RETENTION_GOVERNANCE, RETENTION_NONE, SseAlg},
   xml::{
-    S3_XMLNS, escape_xml, first_tag_text, format_iso8601_ms, iter_tag_blocks, parse_xml_root,
-    unescape_xml,
+    S3_XMLNS, direct_child_tags, escape_xml, first_tag_text, format_iso8601_ms, iter_tag_blocks,
+    parse_xml_root, unescape_xml,
   },
 };
 

@@ -20,7 +20,6 @@ use anydb_spi_obj::{DeleteCond, ObjErr, ObjStore, ObjStreamStore};
 
 pub(crate) use crate::bucket_cleanup_obj::RetiredLockCheck;
 use crate::{
-  auth::now_ms,
   bucket_cfg::{CFG_CORS_ROUTE, CFG_NOTIFICATION},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{

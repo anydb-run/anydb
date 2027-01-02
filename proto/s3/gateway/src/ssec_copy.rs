@@ -7,7 +7,9 @@ use core::cell::RefCell;
 use anydb_base::crypto::Md5;
 use anydb_obj_s3::{ObjectCurrentRecord, Placement};
 use anydb_spi_kv::{CdcSource, KvStore};
-use anydb_spi_obj::{ChecksumAlg, ObjErr, ObjResult, ObjStore, ObjStreamStore, StreamPutInit};
+use anydb_spi_obj::{
+  ChecksumAlg, ObjErr, ObjKey, ObjResult, ObjStore, ObjStreamStore, StreamPutInit,
+};
 use chunk_aead::{ChunkCfg, ChunkCoalescer};
 use crc32c_simd::{Crc32cHasher, crc32c};
 
@@ -25,6 +27,7 @@ use crate::{
 pub(crate) struct ReencryptSourceReq<'a> {
   pub(crate) src_bucket_id: u64,
   pub(crate) src_key: &'a str,
+  pub(crate) src_version_id: Option<&'a str>,
   pub(crate) src_cur: &'a ObjectCurrentRecord,
   pub(crate) src_ex: Option<&'a ObjectExtraMeta>,
   pub(crate) src_cipher: Option<([u8; 32], Vec<u8>)>,
@@ -69,6 +72,7 @@ impl<
     &self,
     src_bucket_id: u64,
     src_key: &str,
+    src_version_id: Option<&str>,
     src_cur: &ObjectCurrentRecord,
     src_ex: Option<&ObjectExtraMeta>,
     src_cipher: Option<([u8; 32], Vec<u8>)>,
@@ -77,6 +81,7 @@ impl<
       .prepare_reencrypt_source_range(ReencryptSourceReq {
         src_bucket_id,
         src_key,
+        src_version_id,
         src_cur,
         src_ex,
         src_cipher,
@@ -92,6 +97,7 @@ impl<
     let ReencryptSourceReq {
       src_bucket_id,
       src_key,
+      src_version_id,
       src_cur,
       src_ex,
       src_cipher,
@@ -115,7 +121,14 @@ impl<
     };
     if src_cur.blob_ref.as_ref().is_some_and(|b| b.packed) {
       let plain = self
-        .read_packed_plain_for_copy(src_cur, src_ex, src_bucket_id, src_key, src_cipher.as_ref())
+        .read_packed_plain_for_copy(
+          src_cur,
+          src_ex,
+          src_bucket_id,
+          src_key,
+          src_version_id,
+          src_cipher.as_ref(),
+        )
         .await?;
       return slice_plain(plain);
     }

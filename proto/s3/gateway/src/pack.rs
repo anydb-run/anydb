@@ -144,10 +144,6 @@ pub(crate) fn pack_unregister_writer(writer_id: u64) {
   PACK_WRITERS.with(|cell| cell.borrow_mut().unregister(writer_id));
 }
 
-pub(crate) fn pack_writer_known_dropped(writer_id: u64) -> bool {
-  PACK_WRITERS.with(|cell| cell.borrow().is_known_dropped(writer_id))
-}
-
 impl PackBatchState {
   /// Queues one aborted release, skipping duplicate durable marker keys.
   fn push_aborted_release(&mut self, pack_id: u64, len: u64, key: Option<Vec<u8>>) -> bool {
@@ -644,10 +640,10 @@ where
     let intent_key = retired_pack_intent_key(pack_id);
     let mut fence_li = FenceSet::new();
     if let Err(err) = fence_li.push(kv, &key) {
-      return Err((err, false));
+      return Err((err.into(), false));
     }
     if let Err(err) = fence_li.push(kv, &intent_key) {
-      return Err((err, false));
+      return Err((err.into(), false));
     }
     let items = [
       WriteItem {

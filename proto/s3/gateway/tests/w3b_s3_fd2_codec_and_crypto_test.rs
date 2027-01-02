@@ -139,9 +139,9 @@ fn fd2_22_ak2_full_u64_tamper_and_rfc5649_kwp_vectors() {
   // Single bit flip in KWP ciphertext or truncated ciphertext must reject with ICV failure.
   let mut bad_ct = wrapped_40.clone();
   bad_ct[0] ^= 0x01;
-  assert!(aes256_kwp_unwrap_slice(&nist_kek, &bad_ct).is_err());
-  assert!(aes256_kwp_unwrap_slice(&kek_arr, &wrapped_40).is_err());
-  assert!(aes256_kwp_unwrap_slice(&nist_kek, &wrapped_40[..24]).is_err());
+  assert!(aes256_kwp_unwrap_slice(&nist_kek, &bad_ct).is_none());
+  assert!(aes256_kwp_unwrap_slice(&kek_arr, &wrapped_40).is_none());
+  assert!(aes256_kwp_unwrap_slice(&nist_kek, &wrapped_40[..24]).is_none());
 }
 
 #[hio::test]
@@ -340,8 +340,24 @@ async fn fd2_44_cenv2_aad_isolation_and_tenant_kek_rotation() -> Result<(), Box<
     hlc_ms: 1_760_000_000_000,
     ver_seq: 1,
   };
-  let (dek_101, env_101) =
+  let (dek_101, _kms_id, env_101) =
     provider.generate_and_wrap_dek_for_tenant(tid_a.get(), 0, 10, SseAlg::Aes256, "", scope_a)?;
+  let mut tenant_only_provider = SseKeyProvider::default();
+  tenant_only_provider.register_tenant_kek(tid_a, 501, [0x55_u8; 32], true)?;
+  let (t_dek, _, t_env) = tenant_only_provider.generate_and_wrap_dek_for_tenant(
+    tid_a.get(),
+    0,
+    10,
+    SseAlg::Aes256,
+    "",
+    scope_a,
+  )?;
+  assert_eq!(
+    tenant_only_provider
+      .unwrap_dek_for_tenant(tid_a.get(), 10, SseAlg::Aes256, "", scope_a, &t_env)?
+      .as_bytes(),
+    t_dek.as_bytes()
+  );
   assert_eq!(env_101.len(), 60);
   let hdr_101 = CenvV2Header::decode(&env_101)?;
   assert_eq!(hdr_101.kek_id, 101);

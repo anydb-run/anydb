@@ -3,8 +3,8 @@
 use core::fmt::Debug;
 
 use anydb_obj_s3::{
-  BlobRef, BucketRecord, ObjectCurrentRecord, ObjectVersionRecord, PackCatalogRecord, Placement,
-  S3ObjectEventV2,
+  BlobRef, BucketRecord, Error as S3ObjError, ObjectCurrentRecord, ObjectVersionRecord,
+  PackCatalogRecord, Placement, S3ObjectEventV2,
   key::{
     OBJ_PREFIX, ObjKey, decode_obj_key, object_current_key, object_prefix_bounds,
     object_version_key,
@@ -40,7 +40,7 @@ fn key_roundtrip_and_placement_boundaries() {
   bogus_backref.extend_from_slice(&42u64.to_be_bytes());
   bogus_backref.extend_from_slice(&7u64.to_be_bytes());
   bogus_backref.extend_from_slice(&9u64.to_be_bytes());
-  assert_eq!(decode_obj_key(&bogus_backref), Err(Error::InvalidKey));
+  assert_eq!(decode_obj_key(&bogus_backref), Err(S3ObjError::InvalidKey));
 
   let ev = S3ObjectEventV2 {
     version: S3ObjectEventV2::VERSION_V2,

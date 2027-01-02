@@ -4,7 +4,7 @@ mod manifest_serve;
 mod mp_serve;
 mod range_win;
 
-use core::{cell::Cell, future::ready};
+use core::cell::Cell;
 use std::rc::Rc;
 
 use anydb_obj_s3::Placement;
@@ -18,7 +18,7 @@ use crc32c_simd::{crc32c, crc32c_append};
 use hio::{
   buf::LocalBuf,
   spawn_local,
-  srv::{ChunkSendErr, ChunkTx, Ctx, Response, StatusCode, StreamBody},
+  srv::{ChunkSendErr, Ctx, Response, StatusCode, StreamBody},
 };
 
 use self::{

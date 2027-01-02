@@ -20,7 +20,7 @@ use crate::{
     sse_part_aad,
   },
   epoch_alloc::{begin_locked_txn, jitter_backoff_sleep, should_retry_after_rollback},
-  error::{S3ErrCode, S3Error, S3Result, is_retryable_kv_err, retry_s3_kv},
+  error::{S3ErrCode, S3Error, S3Result, is_retryable_kv_err},
   meta::{
     HttpStdHeaders, MultipartPartRecord, MultipartUploadRecord, ObjectExtraMeta, ObjectLockMeta,
     ObjectUserAttrs, OrphanBlob, S3Store, ScopedBlobCoord, SseAlg, SseCAlg, SseMeta,

@@ -160,7 +160,7 @@ fn aes256_decrypt_block(rk: &[u32; 60], mut state: [u8; 16]) -> [u8; 16] {
 }
 
 /// Wraps an arbitrary plaintext (`1..=u32::MAX` bytes) under RFC 5649 AES-256-KWP.
-pub(crate) fn aes256_kwp_wrap_slice(kek: &[u8; 32], plain: &[u8]) -> Option<Vec<u8>> {
+pub fn aes256_kwp_wrap_slice(kek: &[u8; 32], plain: &[u8]) -> Option<Vec<u8>> {
   let Ok(mli) = u32::try_from(plain.len()) else {
     return None;
   };
@@ -212,7 +212,7 @@ pub(crate) fn aes256_kwp_wrap_slice(kek: &[u8; 32], plain: &[u8]) -> Option<Vec<
 }
 
 /// Unwraps RFC 5649 AES-256-KWP ciphertext, verifying AIV prefix, length, and zero padding.
-pub(crate) fn aes256_kwp_unwrap_slice(kek: &[u8; 32], wrapped: &[u8]) -> Option<Vec<u8>> {
+pub fn aes256_kwp_unwrap_slice(kek: &[u8; 32], wrapped: &[u8]) -> Option<Vec<u8>> {
   if wrapped.len() < 16 || wrapped.len() % 8 != 0 {
     return None;
   }
