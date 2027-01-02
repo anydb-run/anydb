@@ -180,6 +180,10 @@ path = "../../driver/win"
 version = "0.2.2"
 features = ["tcp", "udp", "uds", "signal", "fs"]
 
+[dev-dependencies.hio_chan]
+path = "../../core/chan"
+version = "0.2.2"
+
 [dev-dependencies.hio_mock]
 path = "../../core/mock"
 version = "0.2.2"

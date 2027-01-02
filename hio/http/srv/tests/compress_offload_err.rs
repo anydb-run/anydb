@@ -8,9 +8,9 @@ use core::{
   pin::pin,
   task::{Context, Poll, Waker},
 };
-use std::sync::mpsc;
 
 use hio_buf::LocalBuf;
+use hio_chan::oneshot;
 use hio_compress::{BuiltinCodec, Encoding, OneShotEncoder};
 use hio_exec::{BlockingCfg, CoreContext};
 use hio_srv::{
@@ -37,8 +37,8 @@ fn offload_error_keeps_original_body_without_truncation() {
   let mut header_li = HeaderLi::new();
   let mut cx = Context::from_waker(Waker::noop());
 
-  let (start_tx, start_rx) = mpsc::channel::<()>();
-  let (gate_tx, gate_rx) = mpsc::channel::<()>();
+  let (start_tx, start_rx) = oneshot::channel::<()>();
+  let (gate_tx, gate_rx) = oneshot::channel::<()>();
   let mut enc_fut = pin!(encode_buf_async_for_test(raw.clone(), encoding, cfg));
   let out = {
     let mut body_fut = pin!(compress_body_async_for_test(
@@ -143,8 +143,8 @@ fn request_decompress_offload_error_maps_to_service_unavailable_503() {
   // must also return 503 Service Unavailable, never 400 Bad Request.
   let ctx = CoreContext::new();
   assert!(ctx.set_blocking_cfg(BlockingCfg::new().with_max_thread(NonZeroUsize::MIN)));
-  let (start_tx, start_rx) = mpsc::channel::<()>();
-  let (gate_tx, gate_rx) = mpsc::channel::<()>();
+  let (start_tx, start_rx) = oneshot::channel::<()>();
+  let (gate_tx, gate_rx) = oneshot::channel::<()>();
   let mut fut_large = pin!(decompress_layer_for_test(
     LocalBuf::from_vec(large_coded),
     Encoding::Zstd,
