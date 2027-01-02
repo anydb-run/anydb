@@ -47,8 +47,8 @@ impl FetchDir {
 
 /// Restores a cursor extracted across an async `FETCH`/`MOVE` even when cancelled.
 struct CursorRestoreGuard<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> {
-  map: Rc<RefCell<HashMap<String, SqlCursor<B, P>>>>,
-  slot: Option<(String, SqlCursor<B, P>)>,
+  map: Rc<RefCell<CursorMap<B, P>>>,
+  slot: Option<CursorSlot<B, P>>,
 }
 
 impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> Drop for CursorRestoreGuard<B, P> {

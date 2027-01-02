@@ -98,7 +98,7 @@ pub(crate) use auth_lookup::{
 pub use auth_lookup::{PgRoleMember, PgRoleRecord};
 pub(crate) use catalog_view::{CatalogSnapKey, EmbedCatalog, SysViewSnapKey};
 use core_state::CoreState;
-pub(crate) use directory::DdlTouchGuard;
+pub(crate) use directory::{DdlTouchGuard, DdlTouchSnapshot};
 use hio_chan::{MAsyncTx, mpmc};
 use hio_sync::{AbortSource, AbortToken, Notify};
 use hipstr::LocalHipStr;
@@ -386,7 +386,7 @@ pub struct OrgCatalog {
   org_dbs_epoch: HashMap<OrgId, u64>,
   /// Pre-DDL `(table_id, table_version)` pairs touched while an active DDL
   /// touch guard scopes schema-fence refreshes.
-  ddl_touch_log: Option<(OrgId, DatabaseId, Vec<(TableId, u64)>)>,
+  ddl_touch_log: DdlTouchSnapshot,
 }
 
 /// Catalog descriptor of one embedded `CREATE TABLE`.

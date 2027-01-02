@@ -5,7 +5,7 @@ use super::*;
 mod catalog;
 mod object;
 
-pub(crate) use catalog::DdlTouchGuard;
+pub(crate) use catalog::{DdlTouchGuard, DdlTouchSnapshot};
 
 impl DbCatalogDomain {
   /// Inserts or replaces one schema row in this domain.

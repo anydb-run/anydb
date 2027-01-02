@@ -280,27 +280,17 @@ impl OrgCatalog {
   }
 
   /// Starts tracking touched `(table_id, pre_version)` pairs for one DDL.
-  pub(crate) fn begin_ddl_touch(
-    &mut self,
-    org_id: OrgId,
-    db_id: DatabaseId,
-  ) -> Option<(OrgId, DatabaseId, Vec<(TableId, u64)>)> {
+  pub(crate) fn begin_ddl_touch(&mut self, org_id: OrgId, db_id: DatabaseId) -> DdlTouchSnapshot {
     self.ddl_touch_log.replace((org_id, db_id, Vec::new()))
   }
 
   /// Restores a previous touch log on early return or cancellation.
-  pub(crate) fn restore_ddl_touch(
-    &mut self,
-    prev: Option<(OrgId, DatabaseId, Vec<(TableId, u64)>)>,
-  ) {
+  pub(crate) fn restore_ddl_touch(&mut self, prev: DdlTouchSnapshot) {
     self.ddl_touch_log = prev;
   }
 
   /// Finishes the current DDL touch log and merges into any nested outer log.
-  pub(crate) fn finish_ddl_touch(
-    &mut self,
-    prev: Option<(OrgId, DatabaseId, Vec<(TableId, u64)>)>,
-  ) -> Vec<(TableId, u64)> {
+  pub(crate) fn finish_ddl_touch(&mut self, prev: DdlTouchSnapshot) -> Vec<(TableId, u64)> {
     let cur = self
       .ddl_touch_log
       .take()
@@ -618,10 +608,13 @@ impl OrgCatalog {
   }
 }
 
+/// Saved `(org_id, db_id, [(table_id, pre_version)])` snapshot captured across one DDL guard.
+pub(crate) type DdlTouchSnapshot = Option<(OrgId, DatabaseId, Vec<(TableId, u64)>)>;
+
 /// RAII guard recording tables touched inside one DDL invocation.
 pub(crate) struct DdlTouchGuard<'a> {
   dir: &'a RefCell<OrgCatalog>,
-  prev: Option<(OrgId, DatabaseId, Vec<(TableId, u64)>)>,
+  prev: DdlTouchSnapshot,
   active: bool,
 }
 

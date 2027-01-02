@@ -131,7 +131,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     org_id: OrgId,
     db_id: DatabaseId,
   ) -> bool {
-    let hit = !self.txn.host_batch
+    !self.txn.host_batch
       && self.txn.state != TransactionStatus::FailedTransaction
       && self.guc.map.get(SQL_MODE_VAR).is_none()
       && self.plan.cached_catalog.is_some()
@@ -143,8 +143,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           && slot.trimmed_sql.as_ref() == text
           && prepared_params_match(slot, param_oid_li)
           && self.cached_plan_entry(slot).is_some()
-      });
-    hit
+      })
   }
 
   /// Parses `text` outside the async generator frame so `Parsed` never inflates

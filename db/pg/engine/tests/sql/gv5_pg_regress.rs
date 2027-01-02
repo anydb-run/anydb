@@ -3,10 +3,10 @@
 use core::{future::poll_fn, task::Poll};
 use std::{error, rc::Rc};
 
-use anydb_base::TimeoutCeiling;
+use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::try_auth_lookup};
 use anydb_pg_err::{SQLSTATE_DUPLICATE_PSTATEMENT, SQLSTATE_PROGRAM_LIMIT_EXCEEDED};
-use anydb_pg_proto::{SimpleStreamStart, SqlSessionSpi};
+use anydb_pg_proto::{ExecOutput, RowBatch, SimpleStreamStart, SqlSessionSpi};
 use anydb_spi_tenant::SessionIdentity;
 use hio::MockRuntime;
 use hio_exec::{Either, select};
@@ -56,6 +56,19 @@ fn cell(out: &QueryOutcome, row: usize, col: usize) -> String {
     )
 }
 
+fn batch_cell(batch: &RowBatch<'_>, row: usize, col: usize) -> String {
+  batch
+    .row_li
+    .get(row)
+    .and_then(|r| r.get(col))
+    .copied()
+    .flatten()
+    .map_or_else(
+      || String::from("NULL"),
+      |raw| String::from_utf8_lossy(raw).into_owned(),
+    )
+}
+
 #[test]
 fn gv5_76_vector_typmod_over_max_dim_rejected_and_commented_select_runs() -> TestResult {
   let rt = MockRuntime::new()?;
@@ -85,7 +98,7 @@ fn gv5_08_wire_parse_does_not_overwrite_sql_prepare() -> TestResult {
         "s_sql",
         "SELECT 1",
         &[],
-        s.timeout_cfg().statement_budget(),
+        TimeoutBudget::empty(),
         &abort.token(),
       )
       .await
@@ -114,7 +127,7 @@ fn gv5_43_cursor_preserved_when_fetch_cancelled() -> TestResult {
     assert_eq!(cell(&first, 0, 0), "1");
 
     let abort = AbortSource::new();
-    let budget = s.timeout_cfg().statement_budget();
+    let budget = TimeoutBudget::empty();
     let tok = abort.token();
     let mut yielded = false;
     let outcome = select(
@@ -134,8 +147,11 @@ fn gv5_43_cursor_preserved_when_fetch_cancelled() -> TestResult {
     // cursor `c` must remain registered and continue fetching cleanly.
     let expected = match outcome {
       Either::Left(res) => {
-        let fetched = res?;
-        assert_eq!(cell(&fetched, 0, 0), "2");
+        let mut out = res.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))?;
+        let Some(ExecOutput::RowSet(batch)) = out.pop() else {
+          return Err("expected RowSet from FETCH 1".into());
+        };
+        assert_eq!(batch_cell(&batch, 0, 0), "2");
         "3"
       }
       Either::Right(()) => "2",
@@ -170,7 +186,7 @@ fn gv5_41_simple_stream_reap_releases_table_locks() -> TestResult {
     }
 
     let abort = AbortSource::new();
-    let budget = s1.timeout_cfg().statement_budget();
+    let budget = TimeoutBudget::empty();
     let tok = abort.token();
     let started = s1
       .execute_simple_stream("SELECT id, pad FROM stream_lock_t", budget, &tok)
