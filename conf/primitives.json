@@ -4338,7 +4338,7 @@
         "test-support"
       ],
       "src_files": 49,
-      "src_lines": 14720,
+      "src_lines": 14717,
       "is_micro_crate": false,
       "prod_callers_count": 71,
       "dev_callers_count": 18,
@@ -6102,7 +6102,7 @@
         "quic-mtls"
       ],
       "src_files": 17,
-      "src_lines": 5629,
+      "src_lines": 5603,
       "is_micro_crate": false,
       "prod_callers_count": 6,
       "dev_callers_count": 1,
