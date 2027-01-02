@@ -136,7 +136,7 @@ fn decode_vol_binding(raw: &[u8]) -> ObjResult<VolBinding> {
 }
 
 async fn read_vol_binding(path: &Path) -> ObjResult<Option<VolBinding>> {
-  match hio_read(&hio::current_driver(), path).await {
+  match hio_read(&crate::current_driver_obj()?, path).await {
     Ok(bytes) => decode_vol_binding(&bytes).map(Some),
     Err(err) => {
       let io: StdIoError = err.into();
@@ -152,7 +152,7 @@ async fn read_vol_binding(path: &Path) -> ObjResult<Option<VolBinding>> {
 async fn write_vol_binding(catalog_dir: &Path, bind: &VolBinding) -> ObjResult<()> {
   let encoded = encode_vol_binding(bind)?;
   let dst_path = catalog_dir.join(CATALOG_VOL_BIND_FILE);
-  let driver = hio::current_driver();
+  let driver = crate::current_driver_obj()?;
   write_atomic_with(
     &driver,
     &dst_path,
@@ -165,7 +165,7 @@ async fn write_vol_binding(catalog_dir: &Path, bind: &VolBinding) -> ObjResult<(
 }
 
 async fn path_exists_async(path: &Path) -> ObjResult<bool> {
-  match hio_metadata(&*hio::current_driver(), path).await {
+  match hio_metadata(&*crate::current_driver_obj()?, path).await {
     Ok(_) => Ok(true),
     Err(err) => {
       let io: StdIoError = err.into();
@@ -179,7 +179,7 @@ async fn path_exists_async(path: &Path) -> ObjResult<bool> {
 }
 
 async fn try_read_sb_at_file(path: &Path, off: u64) -> ObjResult<Option<Superblock>> {
-  let file = match OpenOpt::new(hio::current_driver())
+  let file = match OpenOpt::new(crate::current_driver_obj()?)
     .read(true)
     .open(path)
     .await

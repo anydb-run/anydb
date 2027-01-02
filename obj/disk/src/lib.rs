@@ -55,4 +55,41 @@ pub use vol_bind::{
   repair_raw_offline,
 };
 
-pub(crate) type HioFile = hio_fs::File<hio::PlatDriver>;
+#[cfg(target_os = "linux")]
+pub(crate) type PlatDriver = hio_linux::LinuxDriver;
+#[cfg(target_os = "macos")]
+pub(crate) type PlatDriver = hio_mac::MacDriver;
+#[cfg(target_os = "windows")]
+pub(crate) type PlatDriver = hio_win::WinDriver;
+
+pub(crate) type HioFile = hio_fs::File<PlatDriver>;
+
+#[inline]
+pub(crate) fn try_current_driver() -> Option<std::rc::Rc<PlatDriver>> {
+  hio_exec::try_current_driver::<PlatDriver>()
+}
+
+#[inline]
+pub(crate) fn current_driver_obj() -> anydb_spi_obj::ObjResult<std::rc::Rc<PlatDriver>> {
+  try_current_driver().ok_or_else(|| {
+    anydb_spi_obj::ObjErr::Backend("anydb_obj_disk called outside a hio runtime".into())
+  })
+}
+
+#[inline]
+pub(crate) fn current_driver_vol() -> anydb_spi_obj::VolResult<std::rc::Rc<PlatDriver>> {
+  try_current_driver().ok_or_else(|| {
+    anydb_spi_obj::VolErr::Io(Box::new(std::io::Error::other(
+      "anydb_obj_disk called outside a hio runtime",
+    )))
+  })
+}
+
+#[inline]
+pub(crate) fn current_driver_io() -> hio_trait::IoResult<std::rc::Rc<PlatDriver>> {
+  try_current_driver().ok_or_else(|| {
+    hio_trait::IoError::from(std::io::Error::other(
+      "anydb_obj_disk called outside a hio runtime",
+    ))
+  })
+}

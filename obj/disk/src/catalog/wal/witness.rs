@@ -19,7 +19,7 @@ use super::{corrupt, map_io};
 use crate::{HioFile as File, cfg::SyncPolicy, nocow::try_set_nocow};
 
 /// Public file type used by the witness filesystem substitute contract.
-pub type WitnessFile = hio_fs::File<hio::PlatDriver>;
+pub type WitnessFile = hio_fs::File<crate::PlatDriver>;
 
 /// Boxed result future for witness filesystem operations.
 pub type WitnessIoFuture<'a> = Pin<Box<dyn Future<Output = ObjResult<()>> + 'a>>;
@@ -60,7 +60,7 @@ impl WitnessFs for RealWitnessFs {
     sync_policy: SyncPolicy,
   ) -> WitnessIoFuture<'a> {
     Box::pin(async move {
-      let driver = hio::current_driver();
+      let driver = crate::current_driver_obj()?;
       write_atomic_stream_with(
         &driver,
         dst_path,
@@ -216,7 +216,7 @@ pub(crate) async fn run_checkpoint_hook(stage: &'static str) -> ObjResult<()> {
 
 /// Opens an existing fixed-size witness slot for reading, rejecting truncated files.
 async fn open_existing_witness(path: &Path) -> ObjResult<Option<File>> {
-  let file = match OpenOpt::new(hio::current_driver())
+  let file = match OpenOpt::new(crate::current_driver_obj()?)
     .read(true)
     .open(path)
     .await

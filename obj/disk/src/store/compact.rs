@@ -167,7 +167,11 @@ async fn bg_compact_loop<V: VolStore + 'static>(
       }
       let _permit = store
         .io_sched
-        .acquire(IoClass::BACKGROUND, IoOpKind::Write, L1_TARGET_BYTES)
+        .acquire(
+          IoClass::BACKGROUND,
+          IoOpKind::Write,
+          L1_TARGET_BYTES as usize,
+        )
         .await;
       let res = store
         .compact_catalog_step_inner(L1_TARGET_BYTES, Some(&state.stopped))
@@ -391,7 +395,7 @@ impl<V: VolStore> DiskObjStore<V> {
       return Ok(false);
     }
 
-    let driver = hio::current_driver();
+    let driver = crate::current_driver_obj()?;
     let mut published_guard = TempFilesGuard::new();
     let committed = published_guard.committed_flag();
     let mut outputs = Vec::with_capacity(staged_outputs.len());

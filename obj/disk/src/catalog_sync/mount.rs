@@ -81,7 +81,7 @@ async fn load_catalog_state_inner(
   next.seg_lsm = SegLsmState::from_lsm(&lsm, &seg_entries);
   next.lsm = lsm;
 
-  let wal_meta = match hio_metadata(&*hio::current_driver(), wal_path).await {
+  let wal_meta = match hio_metadata(&*crate::current_driver_obj()?, wal_path).await {
     Ok(meta) => meta,
     Err(err) => {
       let io: StdIoError = err.into();
@@ -139,7 +139,7 @@ async fn load_catalog_state_inner(
         let mut writer = WalWriter::new(wal_path.to_path_buf());
         writer.truncate_init_only(0, SyncPolicy::SyncAll).await?;
         if let Some(parent) = wal_path.parent() {
-          sync_dir(&*hio::current_driver(), parent)
+          sync_dir(&*crate::current_driver_obj()?, parent)
             .await
             .map_err(|e| {
               let io: StdIoError = e.into();

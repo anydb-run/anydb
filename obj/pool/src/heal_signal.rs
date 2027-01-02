@@ -223,6 +223,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           st.repair_queue.notify_sweep();
           return Ok(false);
         }
+        // reason: wake on either freed MRF slot or periodic resync poll
         let _ = select(self.wait_repair_mrf_slot(), sleep(REPAIR_MRF_RESYNC_POLL)).await;
         continue;
       }

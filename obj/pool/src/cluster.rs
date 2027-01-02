@@ -287,7 +287,7 @@ impl<B, M> PoolCluster<B, M> {
       .read_cost_map
       .get(endpoint)
       .copied()
-      .unwrap_or_default()
+      .map_or(ShardReadCost::Unknown, |c| c)
   }
 
   /// Forces `endpoint` into [`DriveHealth::CircuitOpen`] for degraded cold-start recovery.

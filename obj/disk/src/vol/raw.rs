@@ -63,7 +63,7 @@ impl RawBlockVol {
   pub async fn open(path: impl AsRef<Path>) -> VolResult<Self> {
     let path_buf = path.as_ref().to_path_buf();
 
-    let (file, direct_io, direct_err) = match OpenOpt::new(hio::current_driver())
+    let (file, direct_io, direct_err) = match OpenOpt::new(crate::current_driver_vol()?)
       .read(true)
       .write(true)
       .direct(true)
@@ -72,7 +72,7 @@ impl RawBlockVol {
     {
       Ok(f) => (f, true, None),
       Err(err) if matches!(err.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput) => {
-        match OpenOpt::new(hio::current_driver())
+        match OpenOpt::new(crate::current_driver_vol()?)
           .read(true)
           .write(true)
           .no_cache(true)
@@ -86,7 +86,7 @@ impl RawBlockVol {
               ErrorKind::Unsupported | ErrorKind::InvalidInput
             ) =>
           {
-            let f = OpenOpt::new(hio::current_driver())
+            let f = OpenOpt::new(crate::current_driver_vol()?)
               .read(true)
               .write(true)
               .open(&path_buf)
@@ -138,7 +138,7 @@ impl RawBlockVol {
   /// Opens strictly with `O_DIRECT` without silent buffered fallback (production Linux LV guard).
   pub async fn open_strict_direct(path: impl AsRef<Path>) -> VolResult<Self> {
     let path_buf = path.as_ref().to_path_buf();
-    let file = OpenOpt::new(hio::current_driver())
+    let file = OpenOpt::new(crate::current_driver_vol()?)
       .read(true)
       .write(true)
       .direct(true)
@@ -176,7 +176,7 @@ impl RawBlockVol {
   // exclusive open description for all reads and the eventual mount.
   #[cfg(target_os = "linux")]
   pub(crate) async fn open_new_block(path: &Path, dev: u64, capacity: u64) -> VolResult<Self> {
-    let driver = hio::current_driver();
+    let driver = crate::current_driver_vol()?;
     let raw = driver.open_block_exclusive(path, dev).map_err(map_vol_io)?;
     let file = File::from_raw(driver, raw);
     let sector = match file.logical_sector_byte().await {

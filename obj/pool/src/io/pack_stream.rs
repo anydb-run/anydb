@@ -19,12 +19,12 @@ use hio_sync::Notify;
 
 use super::{
   CasCommitInput, ChunkWriteReq, LocalShardPool, PreparedCasWrite,
+  codec::shard_len_within_small_limit,
   stripe_queue::{
     QueueDispatcher, ShardQueue, ShardRxGuard, StripeStreamEncoder, abort_all_queues,
     recv_shard_chunk,
   },
   tail::{TailHandoffReq, settle_write_quorum_outcome},
-  write::shard_len_within_small_limit,
 };
 use crate::{
   catalog::make_chunk_shard_key,

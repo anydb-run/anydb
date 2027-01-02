@@ -12,8 +12,8 @@ use std::{
 };
 
 use anydb_spi_obj::{ObjErr, ObjResult};
-pub(crate) use cleanup::clean_catalog_leftovers;
 use cleanup::parse_lsm_seg_name;
+pub(crate) use cleanup::{clean_catalog_leftovers, remove_segment_files_best_effort};
 use hio_fs::{OpenOpt, read as hio_read, read_dir, remove_file, rename, sync_dir};
 use icode::{Decode, Encode};
 use ihash::{HashMap, HashSet};
@@ -24,7 +24,7 @@ use crate::{
     CatalogScanStats, CheckpointMeta, DeltaOp, SegMetaEntry, SegTableRef,
     compact::{L1_TARGET_BYTES, plan_compaction},
     format::{CatalogSlot, decode_frame, encode_frame},
-    seg_log::{load_seg_table, parse_seg_table_gen},
+    seg_log::load_seg_table,
   },
   cfg::SyncPolicy,
 };
@@ -184,7 +184,7 @@ async fn write_manifest_atomic(
   let encoded = encode_manifest(body)?;
   let tmp_path = catalog_dir.join(CATALOG_MAN_TMP_FILE);
   let dst_path = catalog_dir.join(CATALOG_MAN_FILE);
-  let driver = hio::current_driver();
+  let driver = crate::current_driver_obj()?;
   let file = OpenOpt::new(Rc::clone(&driver))
     .write(true)
     .create(true)
@@ -297,7 +297,7 @@ impl CatalogLsm {
   // A checkpoint may have emptied the WAL. Its immutable index files must
   // survive loss of the manifest until an operator restores the catalog.
   pub(crate) async fn check_unmanifested(catalog_dir: &Path) -> ObjResult<()> {
-    let entries = read_dir(&*hio::current_driver(), catalog_dir)
+    let entries = read_dir(&*crate::current_driver_obj()?, catalog_dir)
       .await
       .map_err(map_io)?;
     if entries.iter().any(|entry| {
@@ -313,7 +313,12 @@ impl CatalogLsm {
   }
 
   async fn read_manifest(catalog_dir: &Path) -> ObjResult<Option<ManifestBody>> {
-    match hio_read(&hio::current_driver(), &catalog_dir.join(CATALOG_MAN_FILE)).await {
+    match hio_read(
+      &crate::current_driver_obj()?,
+      &catalog_dir.join(CATALOG_MAN_FILE),
+    )
+    .await
+    {
       Ok(raw) => decode_manifest(&raw).map(Some),
       Err(err) => {
         let io: StdIoError = err.into();

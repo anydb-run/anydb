@@ -72,7 +72,7 @@ impl<V: VolStore> DiskObjStore<V> {
     let active_seg_id = self.vol_meta.borrow().active_seg_id;
 
     let disk_gen = CatalogLsm::peek_gen(&catalog_dir).await?;
-    let mut wal_len = match hio_metadata(&*hio::current_driver(), &wal_path).await {
+    let mut wal_len = match hio_metadata(&*crate::current_driver_obj()?, &wal_path).await {
       Ok(meta) => meta.size,
       Err(err) => {
         let io: StdIoError = err.into();

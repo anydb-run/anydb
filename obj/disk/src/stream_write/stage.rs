@@ -25,7 +25,7 @@ const STREAM_STAGE_TOTAL_QUOTA_MAX: u64 = 8 * 1024 * 1024 * 1024;
 /// Removes uncommitted streaming upload spills left by a crashed process during mount.
 pub(crate) async fn clean_stream_stage_leftovers(root: &Path) -> ObjResult<()> {
   let dir = root.join(STREAM_STAGE_DIR);
-  let entries = match read_dir(&*hio::current_driver(), &dir).await {
+  let entries = match read_dir(&*crate::current_driver_obj()?, &dir).await {
     Ok(entries) => entries,
     Err(err) if StdIoError::from(err).kind() == StdErrorKind::NotFound => return Ok(()),
     Err(err) => return Err(map_io(err)),
@@ -40,7 +40,7 @@ pub(crate) async fn clean_stream_stage_leftovers(root: &Path) -> ObjResult<()> {
     if !name.ends_with(STREAM_STAGE_SUFFIX) {
       continue;
     }
-    match remove_file(&*hio::current_driver(), &dir.join(name)).await {
+    match remove_file(&*crate::current_driver_obj()?, &dir.join(name)).await {
       Ok(()) => {}
       Err(err) if StdIoError::from(err).kind() == StdErrorKind::NotFound => {}
       Err(err) => return Err(map_io(err)),
@@ -100,10 +100,10 @@ impl<'a, V: VolStore> StreamStage<'a, V> {
       return Ok(());
     }
     let dir = self.store.cfg.root.join(STREAM_STAGE_DIR);
-    create_dir_all(&*hio::current_driver(), &dir)
+    create_dir_all(&*crate::current_driver_obj()?, &dir)
       .await
       .map_err(map_io)?;
-    let file = OpenOpt::new(hio::current_driver())
+    let file = OpenOpt::new(crate::current_driver_obj()?)
       .create(true)
       .read(true)
       .write(true)
@@ -172,7 +172,10 @@ impl<'a, V: VolStore> StreamStage<'a, V> {
     if let Some(file) = self.file.take() {
       let _ = file.close().await;
     }
-    let _ = remove_file(&*hio::current_driver(), &self.path).await;
+    if let Some(driver) = crate::try_current_driver() {
+      // reason: best-effort cleanup on stage discard
+      let _ = remove_file(&*driver, &self.path).await;
+    }
     self.release_quota();
     self.finished = true;
   }

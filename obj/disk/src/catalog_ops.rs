@@ -265,7 +265,7 @@ impl<V: VolStore> DiskObjStore<V> {
     drop(overlay);
     let sync_start_ns = try_now_ns().ok();
     let wal_dst = catalog_dir.join(CATALOG_WAL_FILE);
-    let driver = hio::current_driver();
+    let driver = crate::current_driver_obj()?;
     let (wal_atomic, wal_file) = AtomicWrite::create(&driver, &wal_dst, Some(CATALOG_WAL_TMP_FILE))
       .await
       .map_err(map_io)?;

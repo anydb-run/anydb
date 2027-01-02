@@ -569,14 +569,15 @@ pub(crate) async fn execute_one_job<O: ObjStore + ObjStreamStore>(
   if is_released(opts.released) {
     return Ok(None);
   }
-  if is_bottommost && resume_after.is_some() && !flushed_li.is_empty() {
-    if let Err(err) = observe_output_sst_usage(store, &flushed_li, |key, val| {
+  if is_bottommost
+    && resume_after.is_some()
+    && !flushed_li.is_empty()
+    && let Err(err) = observe_output_sst_usage(store, &flushed_li, |key, val| {
       space_acc.observe_live(key, val);
     })
     .await
-    {
-      return Err(abort_with_fail(store, job, worker_id, err, opts).await);
-    }
+  {
+    return Err(abort_with_fail(store, job, worker_id, err, opts).await);
   }
   space_acc.finish();
   if is_bottommost && !space_deltas.is_empty() {

@@ -27,7 +27,7 @@ const INTERNAL_MAX_ENTRIES: usize = 128;
 enum WriterTarget {
   Atomic {
     dst_path: PathBuf,
-    atomic: AtomicWrite<hio::PlatDriver>,
+    atomic: AtomicWrite<crate::PlatDriver>,
   },
   Staged,
 }
@@ -153,7 +153,7 @@ impl SortedSegmentWriter {
       .file_name()
       .and_then(|name| name.to_str())
       .ok_or_else(|| ObjErr::InvalidArg("catalog temporary file name must be utf-8".into()))?;
-    let driver = hio::current_driver();
+    let driver = crate::current_driver_obj()?;
     let (atomic, raw_file) = AtomicWrite::create(&driver, &dst_path, Some(tmp_name))
       .await
       .map_err(map_io)?;
@@ -165,7 +165,7 @@ impl SortedSegmentWriter {
 
   /// Creates an exclusively owned staged segment file that is not renamed until locked Phase 3.
   pub(crate) async fn create_staged(staged_path: PathBuf) -> ObjResult<Self> {
-    let raw_file = OpenOpt::new(hio::current_driver())
+    let raw_file = OpenOpt::new(crate::current_driver_obj()?)
       .write(true)
       .create_new(true)
       .open(&staged_path)
@@ -355,7 +355,7 @@ impl SortedSegmentWriter {
       .await
       .map_err(map_io)?;
 
-    let file = OpenOpt::new(hio::current_driver())
+    let file = OpenOpt::new(crate::current_driver_obj()?)
       .read(true)
       .open(&dst_path)
       .await

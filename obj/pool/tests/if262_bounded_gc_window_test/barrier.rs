@@ -3,14 +3,63 @@
 use core::future::ready;
 use std::{cell::Cell, rc::Rc};
 
+use anydb_mock_obj::MemObjStore;
 use anydb_obj_pool::DEFAULT_HOT_CHUNK_BYTE;
-use anydb_spi_obj::{ObjStreamStore, StreamPutInit};
+use anydb_spi_obj::{ObjKey, ObjStore, ObjStreamStore, StreamPutInit};
+use crc32c_simd::crc32c;
 use hio::yield_now;
+use icode::Encode;
 
 use super::{
   CountingDrive, TestCluster, WriteBarrier, assert_all_drive_shards, count_drive_shards, gc_cnt, k,
   open_cluster, raw_absent, run_test, setup_with_live, st, try_put_absent,
 };
+
+// Wire variant indices must match `GcOrigin` in `obj/pool/src/gc/intent.rs`.
+#[derive(Default, Encode)]
+pub(super) enum TestGcOrigin {
+  #[default]
+  Unpublished,
+  Obsolete,
+}
+
+#[derive(Encode)]
+struct TestGcIntent {
+  pool_id: u32,
+  set_id: u32,
+  version: u64,
+  chunk_cnt: u32,
+  key: String,
+  origin: TestGcOrigin,
+  next_chunk_idx: u32,
+}
+
+pub(super) async fn insert_gc_intent(
+  meta: &MemObjStore,
+  key: &ObjKey,
+  version: u64,
+  chunk_cnt: u32,
+  origin: TestGcOrigin,
+) -> ObjKey {
+  let bucket = u8::from(matches!(origin, TestGcOrigin::Obsolete));
+  let mut raw = b"PGCI\x02\x00".to_vec();
+  raw.extend(icode::encode(&TestGcIntent {
+    pool_id: 1,
+    set_id: 0,
+    version,
+    chunk_cnt,
+    key: key.as_str().to_owned(),
+    origin,
+    next_chunk_idx: 0,
+  }));
+  raw.extend_from_slice(&crc32c(&raw).to_le_bytes());
+  let gkey = k(&format!(
+    "sys/pool/gc/{bucket}/{version:016x}/{}",
+    key.as_str()
+  ));
+  meta.put(&gkey, &raw, raw_absent()).await.unwrap();
+  gkey
+}
 
 async fn gc_pass(cluster: &TestCluster) -> (usize, usize, usize, usize) {
   st(cluster.run_gc_pass(64).await.unwrap())

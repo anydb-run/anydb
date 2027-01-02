@@ -311,7 +311,8 @@ pub(crate) async fn open_seg_io_with_mode(
   cache_mode: DirCacheMode,
   direct_io: &Cell<bool>,
 ) -> IoResult<File> {
-  let opt = OpenOpt::new(hio::current_driver())
+  let driver = crate::current_driver_io()?;
+  let opt = OpenOpt::new(Rc::clone(&driver))
     .read(true)
     .write(write)
     .create(create);
@@ -329,7 +330,7 @@ pub(crate) async fn open_seg_io_with_mode(
           Err(err) => return Err(err),
         }
       }
-      match OpenOpt::new(hio::current_driver())
+      match OpenOpt::new(Rc::clone(&driver))
         .read(true)
         .write(write)
         .create(create)
@@ -339,7 +340,7 @@ pub(crate) async fn open_seg_io_with_mode(
       {
         Ok(file) => Ok(file),
         Err(err) if matches!(err.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput) => {
-          OpenOpt::new(hio::current_driver())
+          OpenOpt::new(driver)
             .read(true)
             .write(write)
             .create(create)
@@ -385,7 +386,7 @@ pub(crate) async fn zero_fill_discard_range(
 }
 
 pub(crate) async fn scan_max_seg_cap_async(dir: &Path, seg_bytes: u64) -> VolResult<u64> {
-  let entries = read_dir(&*hio::current_driver(), dir)
+  let entries = read_dir(&*crate::current_driver_vol()?, dir)
     .await
     .map_err(map_vol_io)?;
   let mut top1: Option<u64> = None;
@@ -413,7 +414,7 @@ pub(crate) async fn scan_max_seg_cap_async(dir: &Path, seg_bytes: u64) -> VolRes
   let mut max_end = 0u64;
   for idx in [top1, top2].into_iter().flatten() {
     let path = seg_file_path(dir, idx);
-    match metadata(&*hio::current_driver(), &path).await {
+    match metadata(&*crate::current_driver_vol()?, &path).await {
       Ok(st) => {
         let end = idx.saturating_mul(seg_bytes).saturating_add(st.size);
         max_end = max_end.max(end);

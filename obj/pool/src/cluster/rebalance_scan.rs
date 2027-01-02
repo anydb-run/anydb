@@ -118,7 +118,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           // Version-matched CAS delete avoids removing an entry overwritten in the scan-delete gap.
           match meta.delete(idx_key, DeleteCond::if_version(*idx_ver)).await {
             Ok(_) | Err(ObjErr::NotFound | ObjErr::VersionConflict { .. }) => {}
-            Err(_) => {
+            Err(_err) => {
               let mut st = self.state.borrow_mut();
               st.pool_idx_err_cnt = st.pool_idx_err_cnt.saturating_add(1);
             }

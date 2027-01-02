@@ -45,30 +45,6 @@ pub(crate) struct PreparedInlineWrite {
   new_ver: u64,
 }
 
-pub(crate) fn shard_len_within_small_limit(codec: &PoolCodec, len: usize) -> bool {
-  let profile = codec.profile();
-  if profile.parity_cnt == 0 {
-    len <= MAX_SMALL_OBJ_BYTE
-  } else {
-    profile.shard_len(len as u64) <= MAX_SMALL_OBJ_BYTE as u64
-  }
-}
-
-pub(crate) fn unary_pack_chunk_limit(codec: &PoolCodec) -> usize {
-  let profile = codec.profile();
-  if profile.parity_cnt == 0 {
-    return MAX_SMALL_OBJ_BYTE;
-  }
-  let stripe = (profile.stripe_byte as usize).max(1);
-  let data_cnt = usize::from(profile.data_cnt).max(1);
-  let stripe_shard = (stripe / data_cnt).max(1);
-  let mut limit = (MAX_SMALL_OBJ_BYTE / stripe_shard).saturating_mul(stripe);
-  while limit > stripe && profile.shard_len(limit as u64) > MAX_SMALL_OBJ_BYTE as u64 {
-    limit -= stripe;
-  }
-  limit.max(stripe)
-}
-
 impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   pub(crate) async fn verify_fence_precheck(
     &self,

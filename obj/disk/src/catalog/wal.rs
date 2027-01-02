@@ -147,7 +147,7 @@ impl WalWriter {
 
   async fn ensure_file(&mut self, sync_policy: SyncPolicy) -> ObjResult<&File> {
     if self.file.is_none() {
-      let f = OpenOpt::new(hio::current_driver())
+      let f = OpenOpt::new(crate::current_driver_obj()?)
         .create(true)
         .write(true)
         .open(&self.path)
@@ -164,7 +164,7 @@ impl WalWriter {
         try_set_nocow(&f);
       }
       if sync_policy != SyncPolicy::Buffered && !self.dir_synced {
-        if let Err(err) = sync_dir(&*hio::current_driver(), &self.catalog_dir).await {
+        if let Err(err) = sync_dir(&*crate::current_driver_obj()?, &self.catalog_dir).await {
           let _ = f.close().await;
           return Err(map_io(err));
         }

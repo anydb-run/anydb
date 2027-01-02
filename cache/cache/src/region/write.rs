@@ -27,6 +27,24 @@ pub(super) struct DirectGuardSlot {
   pub(super) slot: Slot,
 }
 
+#[derive(Default)]
+pub(super) struct RegionBatchScratch {
+  pub(super) collected: Vec<(usize, CacheBytes)>,
+  pub(super) guard_li: Vec<DirectGuardSlot>,
+  pub(super) hdr_li: Vec<EntryHdr>,
+}
+
+impl RegionBatchScratch {
+  pub(super) fn reset_and_trim(&mut self) {
+    self.collected.clear();
+    self.guard_li.clear();
+    self.hdr_li.clear();
+    trim_vec_cap(&mut self.collected, REGION_SCRATCH_HIGH_WATER_CAP);
+    trim_vec_cap(&mut self.guard_li, REGION_SCRATCH_HIGH_WATER_CAP);
+    trim_vec_cap(&mut self.hdr_li, REGION_SCRATCH_HIGH_WATER_CAP);
+  }
+}
+
 #[inline]
 pub(super) fn clear_stage_buf<D: FsExtDriver>(
   state: &mut CacheState<D>,

@@ -19,11 +19,10 @@ use anydb_spi_obj::{
   ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
+use barrier::{TestGcOrigin, insert_gc_intent};
 use byte_b64::B64_ORD;
-use crc32c_simd::crc32c;
 use ec_stripe::EcProfile;
 use hio::{Runtime, spawn_local, yield_now};
-use icode::Encode;
 
 // Matches `CONCURRENT_BATCH_MAX` (`INLINE_SLOTS = 16`) in `obj/pool/src/hedged.rs`.
 const EXPECTED_WINDOW_MAX: usize = 16;
@@ -87,52 +86,6 @@ fn shard_key(ver: u64, chunk: usize, key: &ObjKey, shard: usize) -> ObjKey {
   raw.push('/');
   push_u64(&mut raw, shard as u64);
   k(&raw)
-}
-
-// Wire variant indices must match `GcOrigin` in `obj/pool/src/gc/intent.rs`.
-#[derive(Default, Encode)]
-enum TestGcOrigin {
-  #[default]
-  Unpublished,
-  Obsolete,
-}
-
-#[derive(Encode)]
-struct TestGcIntent {
-  pool_id: u32,
-  set_id: u32,
-  version: u64,
-  chunk_cnt: u32,
-  key: String,
-  origin: TestGcOrigin,
-  next_chunk_idx: u32,
-}
-
-async fn insert_gc_intent(
-  meta: &MemObjStore,
-  key: &ObjKey,
-  version: u64,
-  chunk_cnt: u32,
-  origin: TestGcOrigin,
-) -> ObjKey {
-  let bucket = u8::from(matches!(origin, TestGcOrigin::Obsolete));
-  let mut raw = b"PGCI\x02\x00".to_vec();
-  raw.extend(icode::encode(&TestGcIntent {
-    pool_id: 1,
-    set_id: 0,
-    version,
-    chunk_cnt,
-    key: key.as_str().to_owned(),
-    origin,
-    next_chunk_idx: 0,
-  }));
-  raw.extend_from_slice(&crc32c(&raw).to_le_bytes());
-  let gkey = k(&format!(
-    "sys/pool/gc/{bucket}/{version:016x}/{}",
-    key.as_str()
-  ));
-  meta.put(&gkey, &raw, raw_absent()).await.unwrap();
-  gkey
 }
 
 #[derive(Default)]
@@ -679,9 +632,12 @@ fn st1_18_reader_and_repair_pins_block_gc_and_corrupt_intent_does_not_stall() {
       .map(|_| out)
     });
     chunk_seen.wait().await;
-    let over = PutCond::overwrite().with_codec(CodecKind::Raw);
-    cluster
-      .put_ec(&k_read, &vec![0x32_u8; 20 * 1024], over)
+    let _ = cluster
+      .put_ec(
+        &k_read,
+        &vec![0x32_u8; 20 * 1024],
+        PutCond::overwrite().with_codec(CodecKind::Raw),
+      )
       .await
       .unwrap();
 

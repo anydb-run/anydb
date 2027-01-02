@@ -8,9 +8,9 @@ use anydb_kv_compact_spi::{
 };
 use anydb_kv_compact_worker::{
   CompactStreamCfg, CompactionWorker, SafeGc, ScopeGcTracker, SpaceEntryKind, SpaceKey,
-  SpaceKeyClassifier, SpaceUsageDelta, TierCompactCfg, WorkerCfg, WorkerOutcome,
-  bottommost_usage_key, decode_bottommost_usage_report, encode_bottommost_usage_report,
-  encode_ord_space_key, sst_obj_key, stream_compact_with_tier_and_usage,
+  SpaceKeyClassifier, SpaceUsageDelta, WorkerCfg, WorkerOutcome, bottommost_usage_key,
+  decode_bottommost_usage_report, encode_bottommost_usage_report, encode_ord_space_key,
+  sst_obj_key, stream_compact_with_tier_and_usage,
 };
 use anydb_kv_format::{
   EntryKind, FilterKeyDomain, MIN_BLOCK_SIZE, Manifest, SstBuilder, encode_manifest,

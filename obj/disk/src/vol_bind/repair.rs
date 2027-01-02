@@ -123,7 +123,7 @@ async fn try_lock_existing_catalog(catalog_dir: &Path) -> ObjResult<OfflineLockG
 
 async fn check_handle_matches_path(vol: &RawBlockVol, expected: FileStat) -> ObjResult<()> {
   let current = vol.opened_stat().await.map_err(map_vol_err)?;
-  let named = hio_metadata(&*hio::current_driver(), vol.path())
+  let named = hio_metadata(&*crate::current_driver_obj()?, vol.path())
     .await
     .map_err(map_io)?;
   if current.ino != expected.ino
@@ -177,7 +177,7 @@ async fn inspect_catalog_wal(
       ))
     };
   }
-  let stat_size = hio_metadata(&*hio::current_driver(), &wal_path)
+  let stat_size = hio_metadata(&*crate::current_driver_obj()?, &wal_path)
     .await
     .map_err(map_io)?
     .size;
@@ -293,7 +293,7 @@ async fn truncate_wal_and_sync(catalog_dir: &Path, plan: &WalPlan) -> ObjResult<
   if plan.valid_len >= plan.stat_size {
     return Ok(0);
   }
-  let file = OpenOpt::new(hio::current_driver())
+  let file = OpenOpt::new(crate::current_driver_obj()?)
     .write(true)
     .open(&plan.path)
     .await
@@ -306,7 +306,7 @@ async fn truncate_wal_and_sync(catalog_dir: &Path, plan: &WalPlan) -> ObjResult<
   let close_res = file.close().await;
   res?;
   close_res.map_err(map_io)?;
-  sync_dir(&*hio::current_driver(), catalog_dir)
+  sync_dir(&*crate::current_driver_obj()?, catalog_dir)
     .await
     .map_err(map_io)?;
   Ok(plan.stat_size - plan.valid_len)

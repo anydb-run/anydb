@@ -96,6 +96,18 @@ fn make_4_plus_2_pool(pool_id: u32, stripe_byte: u32) -> Result<FaultPoolSetup, 
   Ok((cfg, stores))
 }
 
+async fn put_raw(
+  cluster: &PoolCluster<FaultDrive, MemObjStore>,
+  key: &ObjKey,
+  data: &[u8],
+) -> TestRes {
+  cluster
+    .put_ec(key, data, PutCond::if_absent().with_codec(CodecKind::Raw))
+    .await
+    .map_err(|e| e.to_string())?;
+  Ok(())
+}
+
 async fn sole_shard_key(drive: &FaultDrive) -> Result<ObjKey, String> {
   let page = drive
     .list_page(&ListPageReq::prefix("", 16))
@@ -157,14 +169,7 @@ fn sy1_43_degraded_read_and_range_read_signal_repair_plan() -> TestRes {
     let payload: Vec<u8> = (0..1024_usize)
       .map(|idx| ((idx * 31 + 5) & 0xff) as u8)
       .collect();
-    cluster
-      .put_ec(
-        &key,
-        &payload,
-        PutCond::if_absent().with_codec(CodecKind::Raw),
-      )
-      .await
-      .map_err(|e| e.to_string())?;
+    put_raw(&cluster, &key, &payload).await?;
     assert_eq!(cluster.pending_repair_cnt(), 0);
 
     // Corrupt drive 0 shard; get_ec recovers payload and signals key for repair.
@@ -247,10 +252,7 @@ fn sy1_43_partial_write_and_drive_recovery_wake_repair_loop() -> TestRes {
     assert!(cluster.set_drive_online("p1-d0", false));
     let key = ObjKey::parse("sy1_43/partial-write").map_err(|e| e.to_string())?;
     let data = vec![0x5Au8; 1024];
-    cluster
-      .put_ec(&key, &data, PutCond::if_absent().with_codec(CodecKind::Raw))
-      .await
-      .map_err(|e| e.to_string())?;
+    put_raw(&cluster, &key, &data).await?;
     assert_eq!(cluster.drain_repair_keys(8), vec![key.clone()]);
     assert!(!cluster.take_recovery_sweep());
 
@@ -309,14 +311,7 @@ fn sy1_43_partial_write_and_drive_recovery_wake_repair_loop() -> TestRes {
     drives[2].fail.set(true);
     for idx in 0..2 {
       let cb_key = ObjKey::parse(&format!("sy1_43/cb-trip-{idx}")).map_err(|e| e.to_string())?;
-      cluster
-        .put_ec(
-          &cb_key,
-          &data,
-          PutCond::if_absent().with_codec(CodecKind::Raw),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+      put_raw(&cluster, &cb_key, &data).await?;
     }
     assert_eq!(cluster.drain_repair_keys(8).len(), 2);
     assert_eq!(cluster.drive_health("p1-d2"), DriveHealth::CircuitOpen);
@@ -324,26 +319,12 @@ fn sy1_43_partial_write_and_drive_recovery_wake_repair_loop() -> TestRes {
     sleep(Duration::from_millis(30)).await;
     drives[2].fail.set(false);
     let probe_key = ObjKey::parse("sy1_43/cb-recover").map_err(|e| e.to_string())?;
-    cluster
-      .put_ec(
-        &probe_key,
-        &data,
-        PutCond::if_absent().with_codec(CodecKind::Raw),
-      )
-      .await
-      .map_err(|e| e.to_string())?;
+    put_raw(&cluster, &probe_key, &data).await?;
     assert_eq!(cluster.drive_health("p1-d2"), DriveHealth::Returning);
     for idx in 1..3_u32 {
       let next_key =
         ObjKey::parse(&format!("sy1_43/cb-recover-{idx}")).map_err(|e| e.to_string())?;
-      cluster
-        .put_ec(
-          &next_key,
-          &data,
-          PutCond::if_absent().with_codec(CodecKind::Raw),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+      put_raw(&cluster, &next_key, &data).await?;
     }
     assert_eq!(cluster.drive_health("p1-d2"), DriveHealth::Healthy);
     assert!(cluster.take_recovery_sweep());
@@ -364,14 +345,7 @@ fn gv1_16_durable_repair_queue_persists_across_reopen_and_silent_corrupt_read() 
     let payload: Vec<u8> = (0..1024_usize)
       .map(|i: usize| (i.wrapping_mul(29) & 0xff) as u8)
       .collect();
-    cluster
-      .put_ec(
-        &key,
-        &payload,
-        PutCond::if_absent().with_codec(CodecKind::Raw),
-      )
-      .await
-      .map_err(|e| e.to_string())?;
+    put_raw(&cluster, &key, &payload).await?;
 
     // Corrupt shard 0 payload in place (preserving length) to trigger subset probe recovery.
     let sk0 = sole_shard_key(&drives[0]).await?;
@@ -504,14 +478,7 @@ fn gv1_16_silent_corruption_probe_flags_only_corrupt_drives_and_keeps_serving() 
     let payload: Vec<u8> = (0..1024_usize)
       .map(|idx| (idx.wrapping_mul(37) & 0xff) as u8)
       .collect();
-    cluster
-      .put_ec(
-        &key,
-        &payload,
-        PutCond::if_absent().with_codec(CodecKind::Raw),
-      )
-      .await
-      .map_err(|e| e.to_string())?;
+    put_raw(&cluster, &key, &payload).await?;
 
     // Corrupt shards on one data drive and one parity drive while keeping their lengths.
     for drive_idx in [0_usize, 4_usize] {

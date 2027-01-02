@@ -1,5 +1,7 @@
 //! Read-only and mutating `ObjStore` trait surface for `DiskObjStore`.
 
+use std::rc::Rc;
+
 use anydb_spi_obj::{
   Checksum, DeleteCond, DeleteMatch, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjData, ObjErr,
   ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec, ReadPage, ReadPageReq, VolStore,
@@ -7,10 +9,14 @@ use anydb_spi_obj::{
 use anydb_spi_type::Epoch;
 use hio_fs::{IoClass, IoOpKind};
 
+use super::pin::bg_reclaim_high_water;
 use crate::{
+  catalog_sync::collect_active_seg_entries,
   cfg::{SyncPolicy, acquire_cached_lock_file},
   seal::SEAL_RESERVE_BYTES,
-  seg_io::{FRAME_HEADER_LEN, SEGMENT_HEADER_LEN, read_frame_header_at},
+  seg_io::{
+    FRAME_HEADER_LEN, SEGMENT_HEADER_LEN, map_vol_err, read_frame_header_at, usable_seg_count,
+  },
   seg_proto::BITROT_BLOCK_BYTES,
   store::{DiskObjStore, map_io},
 };
@@ -58,6 +64,7 @@ impl<V: VolStore> DiskObjStore<V> {
       .lock_acquire_cnt
       .set(self.lock_acquire_cnt.get().saturating_add(1));
     let _file = acquire_cached_lock_file(&self.lock_file, map_io).await?;
+    // reason: reload return flag unused; fence check reads refreshed state
     let _ = self.reload_catalog_state_only().await?;
     Ok(())
   }
@@ -116,6 +123,74 @@ impl<V: VolStore> DiskObjStore<V> {
       });
     }
     Ok(false)
+  }
+
+  /// Re-probes volume capacity after online device/LV expansion and updates superblock.
+  pub async fn refresh_capacity(&self) -> ObjResult<u64> {
+    let _guard = self.acquire_write_lock_and_refresh().await?;
+    let new_cap = self.vol.refresh_capacity().await.map_err(map_vol_err)?;
+    let mut vm = *self.vol_meta.borrow();
+    Self::sync_superblock_from_disk(&self.vol, &mut vm).await?;
+    if new_cap > vm.sb.vol_bytes.get() {
+      vm.sb.vol_bytes.set(new_cap);
+      self.persist_superblock_state(&mut vm).await?;
+    }
+    let usable_segs = usable_seg_count(new_cap, vm.seg_bytes);
+    self
+      .catalog
+      .borrow_mut()
+      .seg_lsm
+      .set_usable_segs(usable_segs);
+    self
+      .bg_reclaim
+      .high_water
+      .set(bg_reclaim_high_water(usable_segs));
+    *self.vol_meta.borrow_mut() = vm;
+    Ok(new_cap)
+  }
+
+  /// Seals the currently active segment (writing `SealMetaExt` + `SealFooter`) and
+  /// rotates to a fresh segment, returning the sealed segment identifier.
+  pub async fn seal_active_segment(&self) -> ObjResult<u64> {
+    let _guard = self.acquire_write_lock_and_refresh().await?;
+    self.seal_and_rotate_locked().await
+  }
+
+  /// Explicitly cross-checks active boundary & entries against a full catalog scan offline.
+  pub async fn verify_active_boundary_offline(&self) -> ObjResult<usize> {
+    let _guard = self.acquire_write_lock_and_refresh().await?;
+    let vm = *self.vol_meta.borrow();
+    let (lsm, overlay, boundary, entries, live_cnt) = {
+      let cat = self.catalog.borrow();
+      let cnt = u32::try_from(vm.active_seg_id)
+        .ok()
+        .and_then(|id| cat.seg_lsm.seg_table.get(&id))
+        .map(|m| m.live_count);
+      (
+        cat.lsm.clone(),
+        Rc::clone(&cat.overlay),
+        cat.seg_lsm.active_boundary,
+        cat.active_seg_entries.clone(),
+        cnt,
+      )
+    };
+    let (collected, max_end) = collect_active_seg_entries(&lsm, &overlay, vm.active_seg_id).await?;
+    if collected != entries || live_cnt.is_some_and(|c| c != collected.len() as u64) {
+      return Err(ObjErr::Corrupt {
+        expected: collected.len() as u32,
+        actual: entries.len() as u32,
+      });
+    }
+    if let Some(b) = boundary
+      && (u64::from(b.seg_id) != vm.active_seg_id
+        || max_end.is_some_and(|e| b.commit_off < e || vm.active_seg_off < e))
+    {
+      return Err(ObjErr::Corrupt {
+        expected: vm.active_seg_id as u32,
+        actual: b.seg_id,
+      });
+    }
+    Ok(collected.len())
   }
 }
 

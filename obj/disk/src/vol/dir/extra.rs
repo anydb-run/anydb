@@ -13,7 +13,10 @@ use anydb_spi_obj::{PinnedClone, PinnedSource, VolErr, VolResult};
 use hio_buf::AlignedBuf;
 
 use super::DirSegVol;
-use crate::{HioFile as File, vol::AlignedVolStore};
+use crate::{
+  HioFile as File,
+  vol::{AlignedVolStore, map_vol_io},
+};
 
 impl AlignedVolStore for DirSegVol {
   async fn read_aligned(
@@ -36,6 +39,47 @@ impl AlignedVolStore for DirSegVol {
 }
 
 impl DirSegVol {
+  /// Returns whether any retained scratch buffer is still eligible for idle reclamation.
+  #[cfg(feature = "test-support")]
+  #[must_use]
+  pub fn scratch_has_reclaim(&self) -> bool {
+    self.scratch_reclaim.has_reclaim()
+  }
+
+  /// Returns `(read_cap, write_cap)` of retained aligned scratch buffers.
+  #[cfg(feature = "test-support")]
+  #[must_use]
+  pub fn scratch_caps(&self) -> (usize, usize) {
+    (
+      self
+        .read_scratch
+        .borrow()
+        .as_ref()
+        .map_or(0, AlignedBuf::cap),
+      self
+        .write_scratch
+        .borrow()
+        .as_ref()
+        .map_or(0, AlignedBuf::cap),
+    )
+  }
+
+  /// Drives the volume scratch reclaim hook at `now_ns` for tests.
+  #[cfg(feature = "test-support")]
+  pub fn reclaim_scratch_at(&self, now_ns: u64) {
+    self.scratch_reclaim.on_reclaim(now_ns);
+  }
+
+  pub(super) async fn evict_seg_fd(&self, seg_idx: u64) -> VolResult<()> {
+    let taken = self.fd_cache.borrow_mut().take(seg_idx);
+    if let Some(rc) = taken
+      && let Ok(file) = Rc::try_unwrap(rc)
+    {
+      file.close().await.map_err(map_vol_io)?;
+    }
+    Ok(())
+  }
+
   /// Resolves a contiguous byte span `[offset, offset + len)` to a pinned cached segment
   /// [`Rc<File>`] handle and byte offset within that file, returning `Ok(None)` for empty or
   /// multi-segment spans.

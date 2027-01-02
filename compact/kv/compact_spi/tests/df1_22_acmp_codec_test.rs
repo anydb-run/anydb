@@ -305,8 +305,8 @@ fn df1_22_gv7_70_rejects_truncated_wire_schemas_without_default_fallback() -> Te
       part_idx: 0,
       part_cnt: 1,
       key_range: KeyRangeWire {
-        start_key: Some(b"b".to_vec()),
-        end_key: Some(b"z".to_vec()),
+        start_key: Some([b"b".as_slice(), &[0_u8; 13]].concat()),
+        end_key: Some([b"z".as_slice(), &[0_u8; 13]].concat()),
       },
       tier_spec: Some(TierSpecWire {
         block_size_byte: 16 * 1024,

@@ -79,7 +79,7 @@ async fn verify_catalog(catalog: &Path, vol: &RawBlockVol, sb: &Superblock) -> O
   CatalogLsm::open(catalog).await?;
   let wal = catalog.join(CATALOG_WAL_FILE);
   if path_exists_async(&wal).await? {
-    let expected = metadata(&*hio::current_driver(), &wal)
+    let expected = metadata(&*crate::current_driver_obj()?, &wal)
       .await
       .map_err(map_io)?
       .size;
@@ -114,7 +114,7 @@ pub(super) async fn catalog_location(root: &Path) -> ObjResult<(u64, PathBuf)> {
   } else {
     anchor
   };
-  let stat = metadata(&*hio::current_driver(), parent)
+  let stat = metadata(&*crate::current_driver_obj()?, parent)
     .await
     .map_err(map_io)?;
   if !stat.is_dir || stat.ino == 0 {
@@ -140,7 +140,7 @@ async fn require_unused_root(root: &Path) -> ObjResult<()> {
     Err(err) => return Err(map_io(err)),
     Ok(stat)
       if stat.is_dir()
-        && read_dir(&*hio::current_driver(), root)
+        && read_dir(&*crate::current_driver_obj()?, root)
           .await
           .map_err(map_io)?
           .is_empty() =>
@@ -166,7 +166,7 @@ impl PreparedRawVolume {
 
   async fn check_open_handle_and_mount(&self) -> ObjResult<Option<SuperblockQuorum>> {
     let current = self.vol.opened_stat().await.map_err(map_vol_err)?;
-    let named = metadata(&*hio::current_driver(), self.vol.path())
+    let named = metadata(&*crate::current_driver_obj()?, self.vol.path())
       .await
       .map_err(map_io)?;
     if current.ino != self.stat.ino

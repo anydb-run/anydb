@@ -153,7 +153,7 @@ impl DirSegVol {
     let (align, direct_io) = validate_dir_vol_open(align, seg_bytes, min_cap_bytes, cache_mode)?;
 
     let dir_path = dir.as_ref().to_path_buf();
-    create_dir_all(&*hio::current_driver(), &dir_path)
+    create_dir_all(&*crate::current_driver_vol()?, &dir_path)
       .await
       .map_err(map_vol_io)?;
 
@@ -232,47 +232,6 @@ impl DirSegVol {
     self.dirty.borrow().dir_dirty_seq.is_some()
   }
 
-  /// Returns whether any retained scratch buffer is still eligible for idle reclamation.
-  #[cfg(feature = "test-support")]
-  #[must_use]
-  pub fn scratch_has_reclaim(&self) -> bool {
-    self.scratch_reclaim.has_reclaim()
-  }
-
-  /// Returns `(read_cap, write_cap)` of retained aligned scratch buffers.
-  #[cfg(feature = "test-support")]
-  #[must_use]
-  pub fn scratch_caps(&self) -> (usize, usize) {
-    (
-      self
-        .read_scratch
-        .borrow()
-        .as_ref()
-        .map_or(0, AlignedBuf::cap),
-      self
-        .write_scratch
-        .borrow()
-        .as_ref()
-        .map_or(0, AlignedBuf::cap),
-    )
-  }
-
-  /// Drives the volume scratch reclaim hook at `now_ns` for tests.
-  #[cfg(feature = "test-support")]
-  pub fn reclaim_scratch_at(&self, now_ns: u64) {
-    self.scratch_reclaim.on_reclaim(now_ns);
-  }
-
-  async fn evict_seg_fd(&self, seg_idx: u64) -> VolResult<()> {
-    let taken = self.fd_cache.borrow_mut().take(seg_idx);
-    if let Some(rc) = taken
-      && let Ok(file) = Rc::try_unwrap(rc)
-    {
-      file.close().await.map_err(map_vol_io)?;
-    }
-    Ok(())
-  }
-
   async fn acquire_seg_for_read(&self, seg_idx: u64) -> VolResult<Option<(Rc<File>, u64)>> {
     if let Some(hit) = self.fd_cache.borrow_mut().get(seg_idx, false) {
       return Ok(Some(hit));
@@ -345,7 +304,8 @@ impl DirSegVol {
         && let Err(err) = file.preallocate(seg_cap).await
       {
         let _ = file.close().await;
-        let _ = remove_file(&*hio::current_driver(), &path).await;
+        // reason: best-effort unlink of segment whose preallocate failed
+        let _ = remove_file(&*crate::current_driver_vol()?, &path).await;
         return Err(map_vol_io(err));
       }
       seg_cap
@@ -692,7 +652,7 @@ impl VolStore for DirSegVol {
     }
 
     if need_dir_sync {
-      sync_dir(&*hio::current_driver(), &self.dir)
+      sync_dir(&*crate::current_driver_vol()?, &self.dir)
         .await
         .map_err(map_vol_io)?;
       self
@@ -723,7 +683,7 @@ impl VolStore for DirSegVol {
       let path = seg_file_path(&self.dir, seg_idx);
       if local_off == 0 && take == self.seg_bytes {
         self.evict_seg_fd(seg_idx).await?;
-        match remove_file(&*hio::current_driver(), &path).await {
+        match remove_file(&*crate::current_driver_vol()?, &path).await {
           Ok(()) => self.mark_seg_removed(seg_idx),
           Err(e) if e.kind() == ErrorKind::NotFound => {
             self.dirty.borrow_mut().seg_map.remove(&seg_idx);

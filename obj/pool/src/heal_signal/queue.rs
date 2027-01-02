@@ -40,6 +40,7 @@ pub(super) fn encode_repair_record(key: &ObjKey) -> Vec<u8> {
   out.extend_from_slice(&REPAIR_VERSION.to_le_bytes());
   out.extend_from_slice(raw);
   out.extend_from_slice(&0_u32.to_le_bytes());
+  // reason: frame buffer is at least 10 bytes (magic + version + crc32c)
   let _ = seal_tagged_frame(&mut out);
   out
 }

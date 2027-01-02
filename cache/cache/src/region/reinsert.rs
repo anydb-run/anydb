@@ -277,7 +277,7 @@ impl<D: FsExtDriver> RegionCache<D> {
 
     let mut idx = 0_usize;
     while idx < selected.len() {
-      let first = selected[idx];
+      let first = &selected[idx];
       let first_off = u64::from(first.slot.off());
       let first_aligned = first_off & !mask;
       let first_end = first_aligned
@@ -291,7 +291,7 @@ impl<D: FsExtDriver> RegionCache<D> {
       idx += 1;
 
       while idx < selected.len() {
-        let next = selected[idx];
+        let next = &selected[idx];
         let next_off = u64::from(next.slot.off());
         let next_aligned = next_off & !mask;
         let next_end = next_aligned
@@ -316,7 +316,7 @@ impl<D: FsExtDriver> RegionCache<D> {
         if !state.region_li[victim_id].quarantined
           && state.region_li[victim_id].epoch == victim_epoch
         {
-          for &cand in group {
+          for cand in group {
             if state
               .index
               .get(&cand.kh)
@@ -643,6 +643,7 @@ impl<D: FsExtDriver> RegionCache<D> {
           && let Ok(old_file) = Rc::try_unwrap(old_rc)
           && let Err(io_err) = old_file.close().await
         {
+          // reason: preserve original close error after best-effort tmp cleanup
           let _ = io::abort_tmp_region(&self.driver, req, tmp_file).await;
           tmp_guard.tmp_pending = false;
           return Err(map_io(io_err));

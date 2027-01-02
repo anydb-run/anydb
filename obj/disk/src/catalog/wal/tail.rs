@@ -10,14 +10,21 @@ use zerocopy::{FromBytes, little_endian::U32};
 
 use super::{
   MAX_WAL_FRAME, WAL_FLAGS, WAL_HEAD_LEN, WAL_MAGIC, WAL_STREAM_WINDOW, WAL_TAIL_CRC_LEN,
-  WAL_VERSION, WalFrameHeader, WalWriter, close_err, corrupt, header_checksum, map_io,
+  WAL_VERSION, WalFrameHeader, WalWriter, corrupt, header_checksum, map_io,
 };
 use crate::{
   HioFile as File,
   catalog::{CommitOp, CommitRecord, format::verify_crc32c_tail},
   cfg::SyncPolicy,
+  current_driver_obj,
   format::unpack_meta_flags,
 };
+
+async fn close_err(file: File, err: ObjErr) -> ObjErr {
+  // reason: preserve original failure after best-effort close
+  let _ = file.close().await;
+  err
+}
 
 fn validate_torn_header_prefix(prefix: &[u8]) -> ObjResult<()> {
   let magic_len = prefix.len().min(WAL_MAGIC.len());
@@ -90,7 +97,7 @@ pub(crate) struct WalTailReader {
 
 impl WalTailReader {
   pub(crate) async fn open(path: &Path, from_off: u64, repair_torn_tail: bool) -> ObjResult<Self> {
-    let file = OpenOpt::new(hio::current_driver())
+    let file = OpenOpt::new(current_driver_obj()?)
       .read(true)
       .open(path)
       .await

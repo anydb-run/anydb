@@ -19,7 +19,6 @@ anydb_spi_type.workspace = true
 crc32c_simd.workspace = true
 eliasfano.workspace = true
 getrandom.workspace = true
-hio = { workspace = true, default-features = false, features = ["fs"] }
 hio_buf.workspace = true
 hio_ctrl.workspace = true
 hio_exec.workspace = true
@@ -34,6 +33,19 @@ thiserror.workspace = true
 tier_codec.workspace = true
 wsieve.workspace = true
 zerocopy.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+hio_linux = { path = "../../hio/driver/linux", version = "0.2.2", default-features = false, features = [
+  "uring",
+  "poll",
+  "fs"
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+hio_mac = { path = "../../hio/driver/mac", version = "0.2.3", default-features = false, features = ["fs"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+hio_win = { path = "../../hio/driver/win", version = "0.2.2", default-features = false, features = ["fs"] }
 
 [dev-dependencies]
 anydb_mock_obj.workspace = true

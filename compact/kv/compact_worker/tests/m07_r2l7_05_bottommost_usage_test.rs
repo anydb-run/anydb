@@ -2,6 +2,9 @@
 //! `execute_one_job`, verifying zero extra SST I/O, fenced `.ausg` persistence, and exact
 //! space-ledger reconciliation across `OrdSpaceClassifier` and `KeyspacePrefixClassifier` keys.
 
+#[path = "m07_r2l7_05_bottommost_usage_test/fixture.rs"]
+mod fixture;
+
 use core::{cell::Cell, fmt::Display, future::Future};
 use std::{collections::BTreeMap, rc::Rc, time::Duration};
 
@@ -11,12 +14,10 @@ use anydb_kv_compact_spi::{
 use anydb_kv_compact_worker::{
   CompactionWorker, GcLoopCfg, LocalNotify, LoopCfg, SpaceEntryKind, SpaceKey, SpaceUsageDelta,
   USAGE_REPORT_MAGIC, USAGE_REPORT_VER, WorkerCfg, WorkerOutcome, bottommost_usage_key,
-  decode_bottommost_usage_report, decode_ord_space_key, encode_bottommost_usage_report,
-  encode_ord_space_key, run_worker_and_gc_loop, sst_obj_key,
+  decode_bottommost_usage_report, encode_bottommost_usage_report, encode_ord_space_key,
+  run_worker_and_gc_loop, sst_obj_key,
 };
-use anydb_kv_format::{
-  EntryKind, FilterKeyDomain, Manifest, SstBuilder, SstMeta, encode_manifest, shard_manifest_key,
-};
+use anydb_kv_format::{FilterKeyDomain, Manifest, SstMeta, encode_manifest, shard_manifest_key};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_compact::{
   CompactErr, CompactProgress, CompactScheduler, CompactionJobState, CompactionManifestFence,
@@ -28,12 +29,13 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{Epoch, JobId, KeyspaceId, ShardId};
 use crc32c_simd::crc32c;
+use fixture::{BuiltSst, build_space_sst, expected_usage};
 use hio::{
   Runtime, spawn_local,
   time::{sleep, timeout},
 };
 
-trait ErrCtx<T> {
+pub(super) trait ErrCtx<T> {
   fn ctx(self, what: &str) -> Result<T, String>;
 }
 
@@ -139,6 +141,28 @@ fn usage_key(scope: &str, job_id: JobId) -> Result<ObjKey, String> {
   bottommost_usage_key(scope, job_id).ctx("usage key")
 }
 
+async fn put_sst<O: ObjStore>(obj: &O, scope: &str, sst: &BuiltSst) -> Result<(), String> {
+  let key = sst_obj_key(scope, sst.id).ctx("sst key")?;
+  obj
+    .put(&key, &sst.bytes, PutCond::if_absent())
+    .await
+    .ctx("put sst")?;
+  Ok(())
+}
+
+async fn put_manifest<O: ObjStore>(
+  obj: &O,
+  key: &ObjKey,
+  manifest: &Manifest,
+) -> Result<(), String> {
+  let bytes = encode_manifest(manifest).ctx("encode manifest")?;
+  obj
+    .put(key, &bytes, PutCond::overwrite())
+    .await
+    .ctx("put manifest")?;
+  Ok(())
+}
+
 #[test]
 fn m07_r2l7_05_worker_bottommost_persists_exact_usage_without_extra_sst_io() {
   let res: Result<(), String> = (|| {
@@ -153,11 +177,7 @@ fn m07_r2l7_05_worker_bottommost_persists_exact_usage_without_extra_sst_io() {
       // Overlapping L0 SSTs with OrdSpace and `b'x' || u24_be` KeyspacePrefix keys.
       for way in 1_u64..=3 {
         let sst = build_space_sst(way, &spaces, Some(ks), 140, 180, &mut live_map)?;
-        let key = sst_obj_key(scope, sst.id).ctx("sst key")?;
-        obj
-          .put(&key, &sst.bytes, PutCond::if_absent())
-          .await
-          .ctx("put sst")?;
+        put_sst(&obj, scope, &sst).await?;
         input_ids.push(sst.id);
       }
       let expected = expected_usage(&live_map)?;
@@ -259,143 +279,6 @@ fn bottommost_opts(
   }
 }
 
-struct BuiltSst {
-  id: SstId,
-  bytes: Vec<u8>,
-  min_key: Vec<u8>,
-  max_key: Vec<u8>,
-  entry_cnt: u64,
-}
-
-/// Deterministic per-entry seed: identical `(way, space, entry)` always yields the same stream.
-fn entry_seed(way: u64, sk: u8, org: u64, sid: u64, i: u32) -> u64 {
-  let h = way ^ (u64::from(sk) << 56) ^ (u64::from(i) << 32);
-  let h = (h ^ org.wrapping_mul(0x9e37_79b9_7f4a_7c15)).rotate_left(23);
-  (h ^ sid.wrapping_mul(0xbf58_476d_1ce4_e5b9)).rotate_left(41)
-}
-
-/// Deterministic `SplitMix64` byte stream: incompressible enough that default `SstBuilder`
-/// block compression cannot shrink the SST below its raw KV size.
-fn pseudo_random_val(mut state: u64, len: usize) -> Vec<u8> {
-  let mut out = Vec::with_capacity(len + 8);
-  while out.len() < len {
-    state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut z = state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^= z >> 31;
-    out.extend_from_slice(&z.to_le_bytes());
-  }
-  out.truncate(len);
-  out
-}
-
-fn build_space_sst(
-  way: u64,
-  spaces: &[(u8, u64, u64)],
-  ks: Option<KeyspaceId>,
-  row_cnt: u32,
-  val_len: usize,
-  live: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-) -> Result<BuiltSst, String> {
-  let mut rows: Vec<(Vec<u8>, EntryKind, Vec<u8>)> = Vec::new();
-  for &(sk, org, sid) in spaces {
-    for i in 0..row_cnt {
-      let kind = if i.is_multiple_of(8) {
-        SpaceEntryKind::Meta
-      } else {
-        SpaceEntryKind::Data
-      };
-      let key = encode_ord_space_key(sk, org, sid, kind, format!("r:{i:04}").as_bytes());
-      let del = (i + way as u32).is_multiple_of(5);
-      let val = pseudo_random_val(entry_seed(way, sk, org, sid, i), val_len);
-      live.insert(key.clone(), (!del).then_some(val.clone()));
-      let ek = if del {
-        EntryKind::Delete
-      } else {
-        EntryKind::Put
-      };
-      let val = if del { Vec::new() } else { val };
-      rows.push((key, ek, val));
-    }
-  }
-  if let Some(ks) = ks {
-    for j in 0_u32..24 {
-      let mut key = ks.prefix_bytes().to_vec();
-      key.extend_from_slice(format!("k:{j:03}").as_bytes());
-      let del = (j + way as u32).is_multiple_of(6);
-      let val = pseudo_random_val(entry_seed(way, b'x', 0, u64::from(j), 0), val_len / 2 + 1);
-      live.insert(key.clone(), (!del).then_some(val.clone()));
-      let ek = if del {
-        EntryKind::Delete
-      } else {
-        EntryKind::Put
-      };
-      let val = if del { Vec::new() } else { val };
-      rows.push((key, ek, val));
-    }
-  }
-  rows.sort_by(|a, b| a.0.cmp(&b.0));
-  let min_key = rows.first().ok_or("empty sst")?.0.clone();
-  let max_key = rows.last().ok_or("empty sst")?.0.clone();
-  let entry_cnt = rows.len() as u64;
-  let mut builder = SstBuilder::new(4096).with_level(0).ctx("builder")?;
-  for (k, ek, v) in rows {
-    builder.push(&k, ek, &v).ctx("push")?;
-  }
-  let built = builder.finish().ctx("finish")?;
-  Ok(BuiltSst {
-    id: SstId(way),
-    bytes: built.bytes,
-    min_key,
-    max_key,
-    entry_cnt,
-  })
-}
-
-fn expected_usage(
-  live: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-) -> Result<BTreeMap<SpaceKey, SpaceUsageDelta>, String> {
-  let mut expected: BTreeMap<SpaceKey, SpaceUsageDelta> = BTreeMap::new();
-  for (k, opt_v) in live {
-    let Some(v) = opt_v else {
-      continue;
-    };
-    let (sk, kind) = if k.first() == Some(&b'x') {
-      let raw: [u8; 4] = k
-        .get(..4)
-        .and_then(|s| s.try_into().ok())
-        .ok_or("short keyspace key")?;
-      let [_, b1, b2, b3] = raw;
-      (
-        SpaceKey {
-          space_kind: b'x',
-          org_id: 0,
-          space_id: u64::from(u32::from_be_bytes([0, b1, b2, b3])),
-        },
-        SpaceEntryKind::Data,
-      )
-    } else {
-      decode_ord_space_key(k).ok_or("unclassified live key")?
-    };
-    let entry = expected.entry(sk).or_insert(SpaceUsageDelta {
-      space: sk,
-      data_byte: 0,
-      meta_byte: 0,
-      obj_cnt: 0,
-    });
-    let sz = (k.len() + v.len()) as u64;
-    match kind {
-      SpaceEntryKind::Data => {
-        entry.data_byte += sz;
-        entry.obj_cnt += 1;
-      }
-      SpaceEntryKind::Meta => entry.meta_byte += sz,
-    }
-  }
-  Ok(expected)
-}
-
 async fn verify_usage_report<O: ObjStore>(
   obj: &O,
   scope: &str,
@@ -437,11 +320,7 @@ fn m07_r2l7_05_multipart_bottommost_emits_combined_ausg_while_resumed_skips_part
         if sst.bytes.len() <= 16 * 1024 {
           return test_fail("input SST must exceed 16 KiB raw KV");
         }
-        let key = sst_obj_key(scope, sst.id).ctx("sst key")?;
-        obj
-          .put(&key, &sst.bytes, PutCond::if_absent())
-          .await
-          .ctx("put sst")?;
+        put_sst(&obj, scope, &sst).await?;
       }
       let expected = expected_usage(&live_map)?;
       let store = CompactionsStore::new(obj.clone(), scope).with_manifest_fence(1, 50);
@@ -546,14 +425,15 @@ fn m07_r2l7_05_run_worker_and_gc_loop_emits_ausg_and_sweeps_retired_sst() {
       let mut meta_li = Vec::new();
       for way in 1_u64..=2 {
         let sst = build_space_sst(way, &spaces, Some(ks), 40, 64, &mut live_map)?;
-        let key = sst_obj_key(scope, sst.id).ctx("sst key")?;
-        obj
-          .put(&key, &sst.bytes, PutCond::if_absent())
-          .await
-          .ctx("put sst")?;
-        let sz = sst.bytes.len() as u64;
-        let meta = full_meta(sst.id.0, 0, sst.min_key, sst.max_key, sz, sst.entry_cnt);
-        meta_li.push(meta);
+        put_sst(&obj, scope, &sst).await?;
+        meta_li.push(full_meta(
+          sst.id.0,
+          0,
+          sst.min_key,
+          sst.max_key,
+          sst.bytes.len() as u64,
+          sst.entry_cnt,
+        ));
       }
       let expected = expected_usage(&live_map)?;
       let min_key = live_map.keys().next().cloned().ok_or("no live keys")?;
@@ -571,11 +451,7 @@ fn m07_r2l7_05_run_worker_and_gc_loop_emits_ausg_and_sweeps_retired_sst() {
         wal_replay_seq: 0,
       };
       let manifest_key = ObjKey::parse(&shard_manifest_key(91)).ctx("manifest key")?;
-      let manifest_bytes = encode_manifest(&manifest).ctx("encode manifest")?;
-      obj
-        .put(&manifest_key, &manifest_bytes, PutCond::overwrite())
-        .await
-        .ctx("put manifest")?;
+      put_manifest(&obj, &manifest_key, &manifest).await?;
 
       let store = CompactionsStore::new(obj.clone(), scope).with_manifest_fence(1, 0);
       let job = store
@@ -643,11 +519,7 @@ fn m07_r2l7_05_run_worker_and_gc_loop_emits_ausg_and_sweeps_retired_sst() {
         sst_li: vec![full_meta(out_id.0, 6, min_key, max_key, 0, 0)],
         ..manifest
       };
-      let next_bytes = encode_manifest(&next_manifest).ctx("encode manifest")?;
-      obj
-        .put(&manifest_key, &next_bytes, PutCond::overwrite())
-        .await
-        .ctx("put manifest v2")?;
+      put_manifest(&obj, &manifest_key, &next_manifest).await?;
       store
         .commit_job(
           PublishedManifestProof {
@@ -748,7 +620,7 @@ fn m07_r2l7_05_decode_usage_report_rejects_malformed_payloads() {
     bad_crc[tail] ^= 0xff;
     let mut bad_cnt = raw.clone();
     bad_cnt[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
-    let cases = vec![
+    for (name, payload) in [
       ("truncated", raw[..tail].to_vec()),
       ("empty payload", Vec::new()),
       ("bad magic", bad_magic),
@@ -757,8 +629,7 @@ fn m07_r2l7_05_decode_usage_report_rejects_malformed_payloads() {
       ("zero job id", zero_job),
       ("corrupted crc32c", bad_crc),
       ("overflowing entry count", bad_cnt),
-    ];
-    for (name, payload) in cases {
+    ] {
       if !matches!(
         decode_bottommost_usage_report(&payload),
         Err(CompactErr::CorruptFormat)

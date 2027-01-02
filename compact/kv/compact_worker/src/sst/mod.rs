@@ -13,7 +13,7 @@ use core::{
 use anydb_kv_compact_spi::{CompactionRange, CompactionsStore, JobTierSpec, map_obj_err};
 use anydb_kv_format::{BlockEntry, ChunkQueue, EntryKind, FilterKeyDomain, SstStreamBuilder};
 use anydb_spi_compact::{CompactErr, CompactProgress, CompactResult, CompactionJob, SstId};
-use anydb_spi_obj::{DEFAULT_CHUNK_BYTE, ObjErr, ObjKey, ObjStore};
+use anydb_spi_obj::{ObjErr, ObjKey, ObjStore};
 use anydb_spi_type::tso_to_hlc_u64;
 use cursor::StreamCursor;
 pub(crate) use cursor::resolve_input_sst_sizes;
@@ -21,6 +21,7 @@ use hio_exec::sleep;
 use loser_tree::LoserTree;
 use usage::LiveUsageObserver;
 pub(crate) use usage::observe_output_sst_usage;
+pub use usage::stream_compact_with_tier_and_usage;
 
 use crate::{
   runner_exec::{
@@ -30,7 +31,6 @@ use crate::{
     TierCompactCfg, TierSstReport, build_sst_builder, is_mvcc_delete_val, parse_mvcc_key_parts,
     record_output_entry,
   },
-  usage_acc::{BottommostSpaceAcc, SpaceKeyClassifier, SpaceUsageDelta},
 };
 
 /// Builds the canonical object storage key for one SST ID under `scope`.
@@ -692,87 +692,4 @@ impl PartStreamState {
     }
     Ok(self.chunks.pop_chunk())
   }
-}
-
-/// Executes a streaming merge with explicit [`CompactStreamCfg`] and single-pass `O(1)`
-/// bottommost [`BottommostSpaceAcc`] reporting.
-pub async fn stream_compact_with_tier_and_usage<O, C, F>(
-  store: &CompactionsStore<O>,
-  job: &CompactionJob,
-  cfg: CompactStreamCfg<'_>,
-  classifier: &C,
-  mut space_sink: F,
-) -> CompactResult<Option<(Vec<u8>, TierSstReport)>>
-where
-  O: ObjStore,
-  C: SpaceKeyClassifier,
-  F: FnMut(SpaceUsageDelta),
-{
-  let ext = store.load_job_ext(job.id).await?;
-  let can_drop_tombstones = ext.as_ref().is_some_and(|e| e.can_drop_tombstones);
-  let input_level_li = ext
-    .as_ref()
-    .map_or(&[][..], |e| e.input_level_li.as_slice());
-  let is_bottommost = job.target_level >= cfg.bottommost_level && can_drop_tombstones;
-  let mvcc_safe_point_ts = ext
-    .as_ref()
-    .and_then(|meta| meta.mvcc_safe_point(store.epoch()));
-  let input_size_li =
-    resolve_input_sst_sizes(store.inner(), store.scope(), &job.input_sst_li).await?;
-  let ctx = StreamCtx {
-    job,
-    worker_id: cfg.worker_id,
-    bottommost_level: cfg.bottommost_level,
-    can_drop_tombstones,
-    mvcc_safe_point_ts,
-    input_level_li,
-    input_size_li: &input_size_li,
-    heartbeat_ms: 0,
-    clock_override: ClockOverride::default(),
-    released: None,
-    retry_cas: false,
-    heartbeat_outputs: &[],
-  };
-  let Some(mut stream) = MergeStream::open(store, &ctx, cfg.key_range, None).await? else {
-    return Ok(None);
-  };
-  let mut acc = BottommostSpaceAcc::new(classifier, &mut space_sink);
-  let mut observe = |key: &[u8], val: &[u8]| acc.observe_live(key, val);
-  let opts = PartBuildOpts {
-    tier_spec: None,
-    tier_cfg: cfg.tier_cfg,
-    max_output_bytes: 0,
-    hard_max_bytes: None,
-  };
-  let prep = stream
-    .prepare_next_part(
-      store,
-      &ctx,
-      opts,
-      is_bottommost.then_some(&mut observe),
-      DEFAULT_CHUNK_BYTE,
-    )
-    .await?;
-  let mut state = match prep {
-    PartPrepare::Aborted | PartPrepare::EmptyDone => {
-      acc.finish();
-      return Ok(None);
-    }
-    PartPrepare::Ready(s) => *s,
-  };
-  let mut bytes = Vec::new();
-  while let Some(chunk) = state
-    .next_chunk(
-      &mut stream,
-      store,
-      &ctx,
-      opts,
-      is_bottommost.then_some(&mut observe),
-    )
-    .await?
-  {
-    bytes.extend_from_slice(&chunk);
-  }
-  acc.finish();
-  Ok(Some((bytes, state.report)))
 }

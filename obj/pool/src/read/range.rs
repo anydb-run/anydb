@@ -1,6 +1,6 @@
 //! Chunk-mapped `Raw` range reads and compressed-chunk slice extraction for `PoolCluster`.
 
-use core::{cell::RefCell, time::Duration};
+use core::cell::RefCell;
 
 use anydb_spi_obj::{CodecKind, ObjErr, ObjKey, ObjStore, RangeSpec};
 use ec_stripe::{ByteRange, map_range};
@@ -11,7 +11,7 @@ use crate::{
   catalog::make_chunk_shard_key,
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
-  health::ShardReadRepair,
+  health::{ShardReadCost, ShardReadRepair},
   hedged::{
     CONCURRENT_BATCH_MAX, ClockMark, HedgeCandidate, HedgeOpts, ReadQuorumOpts,
     read_quorum_hedged_opts, read_with_timeout,
@@ -203,6 +203,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let is_hedge_slice =
       avail_drives > quorum && !slice_hedge.is_zero() && slice_timeout < read_timeout;
     let repair = ShardReadRepair::default();
+    let repair_ref = &repair;
     let mut out = vec![0_u8; range.len as usize];
     let mut chunk_failed = vec![false; total_slots];
     let spans = merge_shard_spans(&plan_li);
@@ -263,7 +264,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           Err(err) => Err(err),
         };
         if let Err(ref err) = res {
-          repair.observe_err(err);
+          repair_ref.observe_err(err);
         }
         res
       },
@@ -311,9 +312,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           let rank = st
             .read_cost_map
             .get(ep.as_ref())
-            .copied()
-            .unwrap_or_default()
-            .rank();
+            .map_or(ShardReadCost::Unknown.rank(), |c| c.rank());
           stripe_with_cost.push((
             rank,
             HedgeCandidate {

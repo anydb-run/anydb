@@ -25,14 +25,11 @@ use crate::{
     CatalogScanStats, DeltaOp, SegLifecycleState, WalWriter, alloc_store_cache_id,
     clean_catalog_leftovers, invalidate_store_pages,
   },
-  catalog_sync::{
-    CatalogState, OpenTailCtx, collect_active_seg_entries, load_catalog_state,
-    recover_active_segment_on_open,
-  },
+  catalog_sync::{CatalogState, OpenTailCtx, load_catalog_state, recover_active_segment_on_open},
   cfg::{
     CatalogHandleLease, DiskCfg, SyncGroup, SyncPolicy, acquire_cached_lock_file, open_lock_file,
   },
-  seg_io::{DEFAULT_SEG_BYTES, SEGMENT_HEADER_LEN, TailPageBuf, map_vol_err, usable_seg_count},
+  seg_io::{DEFAULT_SEG_BYTES, SEGMENT_HEADER_LEN, TailPageBuf, usable_seg_count},
   seg_pin::SegPinTable,
   seg_proto::Superblock,
   stream::StreamReadStats,
@@ -242,7 +239,7 @@ impl<V: VolStore> DiskObjStore<V> {
     cfg.validate()?;
     let catalog_dir = cfg.root.join(CATALOG_DIR);
     preflight_mount(&catalog_dir, &vol, &mut ident).await?;
-    create_dir_all(&*hio::current_driver(), &catalog_dir)
+    create_dir_all(&*crate::current_driver_obj()?, &catalog_dir)
       .await
       .map_err(map_io)?;
 
@@ -529,74 +526,6 @@ impl<V: VolStore> DiskObjStore<V> {
     invalidate_store_pages(self.store_cache_id);
   }
 
-  /// Re-probes volume capacity after online device/LV expansion and updates superblock.
-  pub async fn refresh_capacity(&self) -> ObjResult<u64> {
-    let _guard = self.acquire_write_lock_and_refresh().await?;
-    let new_cap = self.vol.refresh_capacity().await.map_err(map_vol_err)?;
-    let mut vm = *self.vol_meta.borrow();
-    Self::sync_superblock_from_disk(&self.vol, &mut vm).await?;
-    if new_cap > vm.sb.vol_bytes.get() {
-      vm.sb.vol_bytes.set(new_cap);
-      self.persist_superblock_state(&mut vm).await?;
-    }
-    let usable_segs = usable_seg_count(new_cap, vm.seg_bytes);
-    self
-      .catalog
-      .borrow_mut()
-      .seg_lsm
-      .set_usable_segs(usable_segs);
-    self
-      .bg_reclaim
-      .high_water
-      .set(bg_reclaim_high_water(usable_segs));
-    *self.vol_meta.borrow_mut() = vm;
-    Ok(new_cap)
-  }
-
-  /// Seals the currently active segment (writing `SealMetaExt` + `SealFooter`) and
-  /// rotates to a fresh segment, returning the sealed segment identifier.
-  pub async fn seal_active_segment(&self) -> ObjResult<u64> {
-    let _guard = self.acquire_write_lock_and_refresh().await?;
-    self.seal_and_rotate_locked().await
-  }
-
-  /// Explicitly cross-checks active boundary & entries against a full catalog scan offline.
-  pub async fn verify_active_boundary_offline(&self) -> ObjResult<usize> {
-    let _guard = self.acquire_write_lock_and_refresh().await?;
-    let vm = *self.vol_meta.borrow();
-    let (lsm, overlay, boundary, entries, live_cnt) = {
-      let cat = self.catalog.borrow();
-      let cnt = u32::try_from(vm.active_seg_id)
-        .ok()
-        .and_then(|id| cat.seg_lsm.seg_table.get(&id))
-        .map(|m| m.live_count);
-      (
-        cat.lsm.clone(),
-        Rc::clone(&cat.overlay),
-        cat.seg_lsm.active_boundary,
-        cat.active_seg_entries.clone(),
-        cnt,
-      )
-    };
-    let (collected, max_end) = collect_active_seg_entries(&lsm, &overlay, vm.active_seg_id).await?;
-    if collected != entries || live_cnt.is_some_and(|c| c != collected.len() as u64) {
-      return Err(ObjErr::Corrupt {
-        expected: collected.len() as u32,
-        actual: entries.len() as u32,
-      });
-    }
-    if let Some(b) = boundary
-      && (u64::from(b.seg_id) != vm.active_seg_id
-        || max_end.is_some_and(|e| b.commit_off < e || vm.active_seg_off < e))
-    {
-      return Err(ObjErr::Corrupt {
-        expected: vm.active_seg_id as u32,
-        actual: b.seg_id,
-      });
-    }
-    Ok(collected.len())
-  }
-
   /// Stores `data` under `key` while verifying it matches `expected_checksum` before publish.
   pub async fn put_verified(
     &self,
@@ -706,7 +635,7 @@ impl<V: AlignedVolStore> DiskObjStore<V> {
     cfg.validate()?;
     let catalog_dir = cfg.root.join(CATALOG_DIR);
     preflight_mount_aligned(&catalog_dir, &vol, &mut ident).await?;
-    create_dir_all(&*hio::current_driver(), &catalog_dir)
+    create_dir_all(&*crate::current_driver_obj()?, &catalog_dir)
       .await
       .map_err(map_io)?;
 

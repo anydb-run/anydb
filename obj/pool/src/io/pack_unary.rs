@@ -9,8 +9,8 @@ use anydb_spi_obj::{
 use crc32c_simd::Crc32cHasher;
 
 use super::{
-  CasCommitInput, ChunkWriteReq, PreparedCasWrite,
-  write::{ShardDispatchBatch, unary_pack_chunk_limit},
+  CasCommitInput, ChunkWriteReq, PreparedCasWrite, codec::unary_pack_chunk_limit,
+  write::ShardDispatchBatch,
 };
 use crate::{
   cluster::PoolCluster,

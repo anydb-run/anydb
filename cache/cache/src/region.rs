@@ -32,6 +32,7 @@ mod write;
 
 pub use cfg::{DatasetIdentity, DiskCacheErr, DiskCacheResult, RecoverMode, RegionCfg};
 use index::{CacheState, KeyHash, MAX_REGION_CNT};
+use write::RegionBatchScratch;
 
 const MIN_REGION_CNT: usize = 2;
 pub(super) const REGION_SCRATCH_HIGH_WATER_CAP: usize = 128;
@@ -44,24 +45,6 @@ const DEFAULT_SCHED_COST: NonZeroU64 = match NonZeroU64::new(DEFAULT_MAX_INFLIGH
 pub(super) fn trim_vec_cap<T>(buf: &mut Vec<T>, high_water: usize) {
   if buf.capacity() > high_water {
     buf.shrink_to(high_water);
-  }
-}
-
-#[derive(Default)]
-struct RegionBatchScratch {
-  collected: Vec<(usize, CacheBytes)>,
-  guard_li: Vec<write::DirectGuardSlot>,
-  hdr_li: Vec<EntryHdr>,
-}
-
-impl RegionBatchScratch {
-  fn reset_and_trim(&mut self) {
-    self.collected.clear();
-    self.guard_li.clear();
-    self.hdr_li.clear();
-    trim_vec_cap(&mut self.collected, REGION_SCRATCH_HIGH_WATER_CAP);
-    trim_vec_cap(&mut self.guard_li, REGION_SCRATCH_HIGH_WATER_CAP);
-    trim_vec_cap(&mut self.hdr_li, REGION_SCRATCH_HIGH_WATER_CAP);
   }
 }
 

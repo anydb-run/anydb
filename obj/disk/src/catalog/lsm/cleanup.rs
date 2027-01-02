@@ -6,12 +6,11 @@ use std::{
 };
 
 use anydb_spi_obj::ObjResult;
-use hio::current_driver;
 use hio_fs::{read_dir, remove_file};
 use ihash::HashSet;
 
 use super::{CatalogLsm, map_io};
-use crate::catalog::seg_log::parse_seg_table_gen;
+use crate::{catalog::seg_log::parse_seg_table_gen, current_driver_obj, try_current_driver};
 
 #[inline]
 pub(super) fn parse_lsm_seg_name(name: &str) -> Option<u64> {
@@ -56,7 +55,7 @@ pub(crate) async fn clean_catalog_leftovers(
   pinned_seg_gens: &HashSet<u64>,
   remove_orphan_lsm: bool,
 ) -> ObjResult<()> {
-  let entries = read_dir(&*current_driver(), catalog_dir)
+  let entries = read_dir(&*current_driver_obj()?, catalog_dir)
     .await
     .map_err(map_io)?;
   let keep_seg_snap = lsm.seg_snap_gen();
@@ -82,11 +81,24 @@ pub(crate) async fn clean_catalog_leftovers(
     if !should_remove {
       continue;
     }
-    match remove_file(&*current_driver(), &catalog_dir.join(name)).await {
+    match remove_file(&*current_driver_obj()?, &catalog_dir.join(name)).await {
       Ok(()) => {}
       Err(err) if StdIoError::from(err).kind() == ErrorKind::NotFound => {}
       Err(err) => return Err(map_io(err)),
     }
   }
   Ok(())
+}
+
+pub(crate) async fn remove_segment_files_best_effort(paths: &[PathBuf]) {
+  let Some(driver) = try_current_driver() else {
+    return;
+  };
+  for path in paths {
+    match remove_file(&*driver, path).await {
+      Ok(()) => {}
+      Err(err) if StdIoError::from(err).kind() == ErrorKind::NotFound => {}
+      Err(_err) => {}
+    }
+  }
 }

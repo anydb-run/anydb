@@ -146,9 +146,9 @@ impl ShardReadRepair {
 }
 
 const fn classify_offline_duration(duration: Duration) -> DriveRecoveryClass {
-  if duration <= OFFLINE_SHORT_MAX {
+  if duration.as_nanos() <= OFFLINE_SHORT_MAX.as_nanos() {
     DriveRecoveryClass::Short
-  } else if duration >= OFFLINE_LONG_MIN {
+  } else if duration.as_nanos() >= OFFLINE_LONG_MIN.as_nanos() {
     DriveRecoveryClass::Long
   } else {
     DriveRecoveryClass::Medium

@@ -194,7 +194,7 @@ pub(crate) async fn load_seg_table(
   }
 
   let snap_path = catalog_dir.join(seg_snap_name(seg_ref.snap_gen));
-  let snap_raw = hio_fs::read(&hio::current_driver(), &snap_path)
+  let snap_raw = hio_fs::read(&crate::current_driver_obj()?, &snap_path)
     .await
     .map_err(|err| {
       let io: StdIoError = err.into();
@@ -227,7 +227,7 @@ pub(crate) async fn load_seg_table(
   }
 
   let log_path = catalog_dir.join(seg_log_name(seg_ref.snap_gen));
-  let file = OpenOpt::new(hio::current_driver())
+  let file = OpenOpt::new(crate::current_driver_obj()?)
     .read(true)
     .open(&log_path)
     .await
@@ -307,7 +307,7 @@ pub(crate) async fn write_seg_snapshot(
   let encoded = encode_frame(SEG_SNAP_MAGIC, SEG_SNAP_VERSION, &payload)?;
   let dst_path = catalog_dir.join(seg_snap_name(new_gen));
   let tmp_name = seg_snap_tmp_name(new_gen);
-  let driver = hio::current_driver();
+  let driver = crate::current_driver_obj()?;
   write_atomic_with(
     &driver,
     &dst_path,
@@ -364,7 +364,7 @@ pub(crate) async fn append_seg_log(
   let new_crc = crc32c_append(cur.log_crc, &buf);
 
   let log_path = catalog_dir.join(seg_log_name(cur.snap_gen));
-  let file = OpenOpt::new(hio::current_driver())
+  let file = OpenOpt::new(crate::current_driver_obj()?)
     .create(true)
     .write(true)
     .open(&log_path)
@@ -401,7 +401,7 @@ pub(crate) async fn append_seg_log(
   }
   file.close().await.map_err(map_cat_io)?;
   if cur.log_len == 0 && sync_policy != SyncPolicy::Buffered {
-    sync_dir(&*hio::current_driver(), catalog_dir)
+    sync_dir(&*crate::current_driver_obj()?, catalog_dir)
       .await
       .map_err(map_cat_io)?;
   }
@@ -425,7 +425,7 @@ pub(crate) async fn remove_obsolete_seg_files(
   }
   let mut unlinked = false;
   for name in [seg_snap_name(old_snap_gen), seg_log_name(old_snap_gen)] {
-    match remove_file(&*hio::current_driver(), &catalog_dir.join(name)).await {
+    match remove_file(&*crate::current_driver_obj()?, &catalog_dir.join(name)).await {
       Ok(()) => unlinked = true,
       Err(err) if StdIoError::from(err).kind() == ErrorKind::NotFound => {}
       Err(err) => return Err(map_cat_io(err)),
@@ -439,7 +439,11 @@ pub(crate) async fn remove_seg_gen_files(catalog_dir: &Path, snap_gen: u64) {
   if snap_gen == 0 {
     return;
   }
+  let Some(driver) = crate::try_current_driver() else {
+    return;
+  };
   for name in [seg_snap_name(snap_gen), seg_log_name(snap_gen)] {
-    let _ = remove_file(&*hio::current_driver(), &catalog_dir.join(name)).await;
+    // reason: best-effort cleanup of uncommitted segment snapshot
+    let _ = remove_file(&*driver, &catalog_dir.join(name)).await;
   }
 }

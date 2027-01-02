@@ -2,7 +2,7 @@
 
 mod prefetch;
 
-use core::{future::Future, mem, ops::Range, time::Duration};
+use core::{future::Future, mem, time::Duration};
 use std::{rc::Rc, time::Instant};
 
 use anydb_spi_obj::{
@@ -16,7 +16,7 @@ use prefetch::{PrefetchRing, deliver_buf_with_ring};
 use crate::{
   catalog::make_chunk_shard_key,
   cluster::PoolCluster,
-  error::{PoolErr, PoolResult},
+  error::PoolErr,
   io::{
     CasCommitInput, ChunkSlot, ChunkWriteOut, ChunkWriteOwnedReq, ReadTarget,
     WRITE_PIPELINE_WINDOW, drain_chunk_window, pull_while_driving,

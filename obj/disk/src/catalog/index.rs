@@ -154,7 +154,7 @@ pub struct CatalogIndex {
 impl CatalogIndex {
   /// Opens an existing catalog index file, validating its 64-byte footer, tail CRC32C, and `EliasFano` table.
   pub async fn open(path: PathBuf) -> ObjResult<Self> {
-    let file = OpenOpt::new(hio::current_driver())
+    let file = OpenOpt::new(crate::current_driver_obj()?)
       .read(true)
       .open(&path)
       .await

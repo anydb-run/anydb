@@ -5,7 +5,6 @@ use std::{
   cmp::Ordering,
   collections::VecDeque,
   fs,
-  io::{Error as StdIoError, ErrorKind},
   mem::take,
   path::{Path, PathBuf},
   process,
@@ -14,7 +13,6 @@ use std::{
 
 use anydb_spi_obj::ObjResult;
 use hio_exec::yield_now;
-use hio_fs::remove_file;
 use loser_tree::LoserTree;
 
 use crate::{
@@ -22,7 +20,7 @@ use crate::{
     CatalogIndex, CatalogScanStats, CheckpointMeta,
     format::CatalogSlot,
     index::SortedSegmentWriter,
-    lsm::{LsmSegment, seg_file_name, seg_staged_tmp_file_name},
+    lsm::{LsmSegment, remove_segment_files_best_effort, seg_file_name, seg_staged_tmp_file_name},
   },
   cfg::SyncPolicy,
 };
@@ -571,17 +569,6 @@ impl Drop for TempFilesGuard {
 }
 
 type InitLeafItem = Option<(Vec<u8>, CatalogSlot)>;
-
-pub(crate) async fn remove_segment_files_best_effort(paths: &[PathBuf]) {
-  let driver = hio::current_driver();
-  for path in paths {
-    match remove_file(&*driver, path).await {
-      Ok(()) => {}
-      Err(err) if StdIoError::from(err).kind() == ErrorKind::NotFound => {}
-      Err(_) => {}
-    }
-  }
-}
 
 struct ActiveStagedWriter {
   seg_gen: u64,

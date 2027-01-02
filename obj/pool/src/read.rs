@@ -16,7 +16,7 @@ use crate::{
   catalog::make_chunk_shard_key,
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
-  health::{DriveHealth, ShardReadRepair},
+  health::{DriveHealth, ShardReadCost, ShardReadRepair},
   hedged::{
     CONCURRENT_BATCH_MAX, HedgeCandidate, HedgeOpts, merge_shard_slots, read_quorum_hedged,
   },
@@ -86,7 +86,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   pub(super) async fn fetch_shard_candidates(
     &self,
     req: ShardReadReq<'_>,
-    mut opts: HedgeOpts,
+    opts: HedgeOpts,
     candidates: &[HedgeCandidate<'_, &B>],
     tried: Option<&RefCell<Vec<bool>>>,
   ) -> Vec<Option<Vec<u8>>> {
@@ -235,9 +235,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         let cost_rank = st
           .read_cost_map
           .get(ep.as_ref())
-          .copied()
-          .unwrap_or_default()
-          .rank();
+          .map_or(ShardReadCost::Unknown.rank(), |c| c.rank());
         match st.health_map.get(ep.as_ref()) {
           Some(tracker) if tracker.health() == DriveHealth::CircuitOpen => {
             circuit_open.push((cost_rank, cand));

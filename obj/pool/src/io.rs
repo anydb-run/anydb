@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use anydb_spi_obj::{Checksum, CodecKind, ObjKey, ObjMeta, PutCond};
 use anydb_spi_type::Epoch;
-pub(crate) use codec::{to_tier_codec, verify_chunk_crc_and_raw_len};
+pub(crate) use codec::{shard_len_within_small_limit, to_tier_codec, verify_chunk_crc_and_raw_len};
 use ec_stripe::StripePlan;
 use hio_sync::KeySlotGuard;
 pub(crate) use pack_stream::COMPACT_UNARY_INLINE_CAP;
@@ -21,7 +21,6 @@ pub(crate) use pack_unary::{PreencodedPackCommit, ShardSliceEncoder, UnaryPackCh
 pub(crate) use pipeline::{
   ChunkSlot, LocalShardPool, WRITE_PIPELINE_WINDOW, drain_chunk_window, pull_while_driving,
 };
-pub(crate) use write::shard_len_within_small_limit;
 
 use crate::{
   cluster::{DriveSnapshot, WriteTarget},
