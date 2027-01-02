@@ -16,6 +16,7 @@ use zerocopy::{FromBytes, byteorder::little_endian::U32 as LeU32Wire};
 
 use crate::{
   error::{Error, Result},
+  inbound::command_arg_li,
   rdb::{
     body::read_body,
     crc64::Crc64,
@@ -720,7 +721,7 @@ fn parse_resp_command(raw: &[u8], limit: &RdbLimit) -> Attempt<Vec<Vec<u8>>> {
   if used == 0 || used > limit.buffer_bytes {
     return Err(Error::Corrupt);
   }
-  Ok(Decoded::Done(crate::inbound::command_arg_li(&frame)?, used))
+  Ok(Decoded::Done(command_arg_li(&frame)?, used))
 }
 
 /// Decodes one millisecond or legacy second expiry.

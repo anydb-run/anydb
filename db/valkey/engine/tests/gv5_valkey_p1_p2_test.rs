@@ -263,6 +263,7 @@ fn gv5_49_auth_and_hello_honor_reply_gate_and_meter_bytes() -> TestResult {
     let fixture = wire_fixture().await?;
     let client_fix = fixture.clone();
     let auth_req = format!("AUTH {} {}\r\n", client_fix.resource, client_fix.token);
+    let auth_req_len = auth_req.len();
     let skip_batch = b"CLIENT REPLY SKIP\r\nHELLO 3\r\nPING\r\n";
     let hset = b"HSET p:h f v\r\n";
     let hgetall = b"HGETALL p:h\r\n";
@@ -285,7 +286,7 @@ fn gv5_49_auth_and_hello_honor_reply_gate_and_meter_bytes() -> TestResult {
     )
     .await?;
 
-    let expected_in = (auth_req.len()
+    let expected_in = (auth_req_len
       + skip_batch.len()
       + hset.len()
       + hgetall.len()

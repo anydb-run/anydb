@@ -128,10 +128,6 @@ impl TrackingQueue {
     self.ring.len()
   }
 
-  pub(super) const fn bytes(&self) -> usize {
-    self.bytes
-  }
-
   pub(super) const fn is_all_invalidated(&self) -> bool {
     self.all_invalidated
   }
