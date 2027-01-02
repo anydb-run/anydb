@@ -339,7 +339,7 @@ pub(crate) fn parse_verified_header(bytes: &[u8]) -> DriverResult<WalFrameHeader
   if bytes.len() < WAL_FRAME_HEADER_LEN {
     return Err(DriverErr::CorruptRecord("truncated frame header".into()));
   }
-  let _ = parse_verified_anyframe_prefix(bytes)?;
+  parse_verified_anyframe_prefix(bytes)?;
   let hdr = WalFrameHeader::read_from_bytes(&bytes[..WAL_FRAME_HEADER_LEN])
     .map_err(|_| DriverErr::CorruptRecord("invalid frame header layout".into()))?;
   if hdr.reserved != [0_u8; 3] || (hdr.wal_flags & !FLAG_CHECKPOINT) != 0 {
@@ -434,7 +434,7 @@ pub(crate) fn try_decode_wal_frame(
       return Ok(FrameStep::NeedMore);
     }
     if bytes.len() >= ANYFRAME_HDR_LEN {
-      let _ = parse_verified_anyframe_prefix(bytes)?;
+      parse_verified_anyframe_prefix(bytes)?;
       return Ok(FrameStep::NeedMore);
     }
     let cmp_len = bytes.len().min(FRAME_MAGIC.len());
