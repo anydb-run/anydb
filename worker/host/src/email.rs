@@ -14,6 +14,7 @@ use anydb_spi_worker::{
   WorkerResult,
 };
 use anydb_store::KvRelEngine;
+use anydb_worker_trigger::build_rel_engine;
 use hio_exec::try_wall_clock_ms;
 use smtp_codec::{
   collect_outbound_recipients as collect_recipients_codec, collect_raw_sender_domains,
@@ -21,12 +22,9 @@ use smtp_codec::{
   validate_raw_mime,
 };
 
-use crate::{
-  bridge::trigger_error_rel_engine,
-  email_mime::{
-    EmailAddress, EmailMessageBuilder, EmailReplyMessageBuilder, reject_ctl_or_nul,
-    validate_rfc5322_header_name,
-  },
+use crate::email_mime::{
+  EmailAddress, EmailMessageBuilder, EmailReplyMessageBuilder, reject_ctl_or_nul,
+  validate_rfc5322_header_name,
 };
 
 const LOOP_DEPTH_ERROR_CODE: u16 = 1001;
