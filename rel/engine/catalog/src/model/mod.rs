@@ -7,7 +7,7 @@
 mod database;
 mod ext;
 mod foreign;
-mod header;
+pub(crate) mod header;
 mod index;
 mod key;
 mod object;

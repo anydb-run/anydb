@@ -274,7 +274,7 @@ pub(super) struct HeldLock {
   /// Exclusive session counts; PostgreSQL allows one exclusive holder.
   excl: Option<(u64, SessionCount)>,
   /// Shared holders keyed by session.
-  shared: HashMap<u64, SessionCount>,
+  pub(super) shared: HashMap<u64, SessionCount>,
 }
 
 impl HeldLock {
@@ -611,10 +611,10 @@ impl HeldState {
     {
       return false;
     }
-    let entry = self.held.entry(key).or_default();
     if is_new_key {
       self.inc_org_count(key.0);
     }
+    let entry = self.held.entry(key).or_default();
     entry.owner_id = Some(owner);
     entry.record(req.session, req.shared, req.mode.is_transaction());
     self

@@ -1,7 +1,7 @@
 //! Per-core tracking and quota enforcement for exact UTF-8 named advisory locks.
 
 use anydb_base::{Error as BaseError, LeaseOwnerId};
-use ihash::{HashMap, HashSet};
+use ihash::HashMap;
 
 use super::{
   PendingRelease,
@@ -100,10 +100,10 @@ impl HeldState {
     }
     let org_id = key.0;
     let db_id = key.1;
-    let entry = self.named_held.entry(key.clone()).or_default();
     if is_new_key {
       self.inc_org_count(org_id);
     }
+    let entry = self.named_held.entry(key.clone()).or_default();
     entry.owner_id = Some(owner);
     entry.record(session, shared, false);
     self

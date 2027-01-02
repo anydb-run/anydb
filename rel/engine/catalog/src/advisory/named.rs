@@ -8,7 +8,7 @@ use super::AdvisoryLockManager;
 use crate::{AdvisoryKind, AdvisoryLock, Error, Result};
 
 /// In-memory key for an exact-name advisory lock under [`AdvisoryKind::Named`].
-pub(super) type NamedHeldKey = (u64, u64, LocalHipStr);
+pub(super) type NamedHeldKey = (u64, u64, LocalHipStr<'static>);
 
 impl<B: KvStore> AdvisoryLockManager<B> {
   /// Flushes a single pending disconnect release for `key` while holding its gate slot.

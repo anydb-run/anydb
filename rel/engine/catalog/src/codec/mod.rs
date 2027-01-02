@@ -17,9 +17,9 @@ use crate::{
   error::{Error, Result},
   model::{
     ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, FkAction, FkMatch, ForeignKeyMeta,
-    GeneratedKind, IndexKeyAttr, IndexKind, IndexMeta, MariaDbTableExt, MetaObject, OBJ_HEADER_LEN,
-    ObjHeader, OracleTableExt, PartitionMeta, PgTableExt, ReplicaIdentity, SchemaDiff,
-    SchemaDiffKind, SchemaState, TableExt, TableExtList, TableMeta,
+    GeneratedKind, IndexKeyAttr, IndexKind, IndexMeta, MariaDbTableExt, MetaObject, ObjHeader,
+    OracleTableExt, PartitionMeta, PgTableExt, ReplicaIdentity, SchemaDiff, SchemaDiffKind,
+    SchemaState, TableExt, TableExtList, TableMeta,
   },
   wire,
 };

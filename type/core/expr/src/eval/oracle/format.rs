@@ -691,9 +691,12 @@ impl<'a> Cursor<'a> {
   /// `FF7`..`FF9` parse up to nine input digits but keep only the six that fit
   /// a microsecond, so the result is always `0..=999_999`.
   fn read_fraction(&mut self, digit_max: u8) -> Result<i32> {
-    let raw = self
-      .read_digits(usize::from(digit_max.max(1)))
-      .ok_or_else(|| self.invalid())?;
+    let max_digits = if digit_max >= 7 {
+      9
+    } else {
+      usize::from(digit_max.max(1))
+    };
+    let raw = self.read_digits(max_digits).ok_or_else(|| self.invalid())?;
     let take = raw.len().min(6);
     let head = raw.get(..take).ok_or_else(|| self.invalid())?;
     let mut value = head.parse::<i32>().map_err(|_| self.invalid())?;

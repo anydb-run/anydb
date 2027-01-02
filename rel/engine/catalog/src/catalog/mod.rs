@@ -272,6 +272,7 @@ fn catalog_meta_delta_li(
 pub use database::{DatabasePhysTableAlloc, RenameDatabaseReq};
 mod backup;
 mod cancel;
+pub(crate) use coordination::AdvisorySweepKey;
 mod coordination;
 mod database;
 mod meta;

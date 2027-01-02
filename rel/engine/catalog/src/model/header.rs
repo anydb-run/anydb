@@ -20,7 +20,7 @@ pub(crate) const OBJ_INCOMPAT_FLAGS: u16 = INCOMPAT_HAS_EXT_HDR | INCOMPAT_CANON
 /// Width of the encoded versioned object header written before a table value.
 pub const OBJ_HEADER_LEN: usize = ANYFRAME_HDR_LEN + OBJ_HEADER_EXT_LEN;
 
-const _: () = assert!(usize::from(OBJ_EXT_HDR_WORDS) * 4 == OBJ_HEADER_EXT_LEN);
+const _: () = assert!(OBJ_EXT_HDR_WORDS == 4 && OBJ_HEADER_EXT_LEN == 16);
 const _: () = assert!(OBJ_HEADER_LEN == 40);
 
 /// Fixed 40-byte little-endian `AnyFrame v1` + extended header prefix of a stored table value.
