@@ -17,6 +17,7 @@ use crate::{
   error::{RouteErr, RouteResult},
   placement::{
     BucketTable, FaultDomainPlacer, MAX_BUCKET_TABLE_LEN, PlacementPolicy, PlacementReport,
+    WeightedPlacementCfg,
   },
 };
 
@@ -81,6 +82,62 @@ pub struct RouteTarget {
   pub is_local: bool,
   /// Resolution source tier.
   pub source: RouteSource,
+}
+
+impl RouteTarget {
+  /// Returns the effective fencing epoch (`Epoch(0)` when routed via default table without override).
+  #[inline]
+  pub const fn effective_epoch(&self) -> Epoch {
+    match self.shard_epoch {
+      Some(epoch) => epoch,
+      None => Epoch(0),
+    }
+  }
+}
+
+/// Unified non-optional route target for direct-lookup `bucket_table` hot paths (`FD2_33`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectRouteTarget {
+  /// Virtual shard bucket computed for the key (or isolated target shard for a prefix split).
+  pub shard: ShardId,
+  /// Authoritative owning node for this request.
+  pub owner: NodeId,
+  /// Topology commit version from which this route was resolved.
+  pub route_ver: TopoVer,
+  /// Shard fencing epoch (`Epoch(0)` when unpinned on default placement).
+  pub shard_epoch: Epoch,
+  /// `true` when `owner` is the local node (zero network forwarding).
+  pub is_local: bool,
+  /// Resolution source tier.
+  pub source: RouteSource,
+}
+
+impl DirectRouteTarget {
+  /// Converts into legacy [`RouteTarget`] for existing `Option<Epoch>` callers.
+  #[inline]
+  pub const fn into_route_target(self) -> RouteTarget {
+    let shard_epoch = match self.source {
+      RouteSource::DefaultHash => None,
+      RouteSource::PrefixOverride | RouteSource::ShardOverride | RouteSource::ShardHint => {
+        Some(self.shard_epoch)
+      }
+    };
+    RouteTarget {
+      shard: self.shard,
+      owner: self.owner,
+      route_ver: self.route_ver,
+      shard_epoch,
+      is_local: self.is_local,
+      source: self.source,
+    }
+  }
+}
+
+impl From<DirectRouteTarget> for RouteTarget {
+  #[inline]
+  fn from(value: DirectRouteTarget) -> Self {
+    value.into_route_target()
+  }
 }
 
 /// Any-node local router combining [`TopoView`], O(1) precomputed [`BucketTable`], and overrides.
@@ -149,6 +206,21 @@ impl ClusterRouter {
     })
   }
 
+  /// Constructs a pure ADSF v2 + [`FaultDomainPlacer`] router without `memento_hash` on the hot path.
+  pub fn with_adsf_v2_weighted(
+    self_node: NodeId,
+    bucket_map: VirtualBucketMap,
+    topo: TopoView,
+    cfg: WeightedPlacementCfg,
+  ) -> RouteResult<Self> {
+    Self::with_adsf_v2(
+      self_node,
+      bucket_map,
+      topo,
+      PlacementPolicy::FaultDomainWeighted(cfg),
+    )
+  }
+
   #[inline]
   pub(crate) fn invalidate_bucket_table(&mut self) {
     if let Some(prev) = self.bucket_table.take()
@@ -159,7 +231,11 @@ impl ClusterRouter {
   }
 
   fn build_bucket_table(&self) -> BucketTable {
-    let table_len = (self.shard_count as usize).min(MAX_BUCKET_TABLE_LEN);
+    let table_len = if let Ok(n) = usize::try_from(self.shard_count) {
+      n.min(MAX_BUCKET_TABLE_LEN)
+    } else {
+      MAX_BUCKET_TABLE_LEN
+    };
     match &self.placement {
       PlacementPolicy::DefaultMemento => match self.topo.ring() {
         Some(ring) => BucketTable::from_ring(ring, table_len),
@@ -278,20 +354,21 @@ impl ClusterRouter {
     }
   }
 
-  /// Resolves the owner for `shard` using precedence: hint -> shard override -> `bucket_table`.
-  ///
-  /// Authoritative overrides pointing to non-active or unready nodes return [`RouteErr::NotRoutable`]
-  /// without falling back to the default table.
-  pub fn route_shard(&self, shard: ShardId, now_ms: DeadlineMs) -> RouteResult<RouteTarget> {
+  #[inline]
+  fn route_shard_inner(
+    &self,
+    shard: ShardId,
+    now_ms: DeadlineMs,
+  ) -> RouteResult<DirectRouteTarget> {
     let route_ver = self.topo.ver();
     if let Some((hint_owner, hint_epoch)) = self.topo.match_shard_hint(shard, now_ms)
       && self.is_valid_override_hint(shard, None, hint_owner, hint_epoch)
     {
-      return Ok(RouteTarget {
+      return Ok(DirectRouteTarget {
         shard,
         owner: hint_owner,
         route_ver,
-        shard_epoch: Some(hint_epoch),
+        shard_epoch: hint_epoch,
         is_local: hint_owner == self.self_node,
         source: RouteSource::ShardHint,
       });
@@ -301,28 +378,72 @@ impl ClusterRouter {
       if !self.is_routable(owner) {
         return Err(RouteErr::NotRoutable(owner));
       }
-      return Ok(RouteTarget {
+      return Ok(DirectRouteTarget {
         shard,
         owner,
         route_ver,
-        shard_epoch: Some(epoch),
+        shard_epoch: epoch,
         is_local: owner == self.self_node,
         source: RouteSource::ShardOverride,
       });
     }
 
     let owner = self.default_owner_for_shard(shard)?;
-    if !self.is_routable(owner) {
-      return Err(RouteErr::NotRoutable(owner));
-    }
-    Ok(RouteTarget {
+    Ok(DirectRouteTarget {
       shard,
       owner,
       route_ver,
-      shard_epoch: None,
+      shard_epoch: Epoch(0),
       is_local: owner == self.self_node,
       source: RouteSource::DefaultHash,
     })
+  }
+
+  #[inline]
+  fn route_inner(&self, key: &[u8], now_ms: DeadlineMs) -> RouteResult<DirectRouteTarget> {
+    if let Some((target_shard, owner, epoch)) = self.topo.match_prefix_override(key, now_ms) {
+      if !self.is_routable(owner) {
+        return Err(RouteErr::NotRoutable(owner));
+      }
+      return Ok(DirectRouteTarget {
+        shard: target_shard,
+        owner,
+        route_ver: self.topo.ver(),
+        shard_epoch: epoch,
+        is_local: owner == self.self_node,
+        source: RouteSource::PrefixOverride,
+      });
+    }
+    let default_shard = self.shard_for_key(key)?;
+    self.route_shard_inner(default_shard, now_ms)
+  }
+
+  /// Resolves the owner for `shard` using precedence: hint -> shard override -> `bucket_table`,
+  /// returning a unified non-optional [`DirectRouteTarget`] (`Epoch(0)` when unpinned).
+  #[inline]
+  pub fn route_shard_direct(
+    &self,
+    shard: ShardId,
+    now_ms: DeadlineMs,
+  ) -> RouteResult<DirectRouteTarget> {
+    self.route_shard_inner(shard, now_ms)
+  }
+
+  /// Resolves the owner for `key` using precedence: prefix override -> shard override -> `bucket_table`,
+  /// returning a unified non-optional [`DirectRouteTarget`] (`Epoch(0)` when unpinned).
+  #[inline]
+  pub fn route_direct(&self, key: &[u8], now_ms: DeadlineMs) -> RouteResult<DirectRouteTarget> {
+    self.route_inner(key, now_ms)
+  }
+
+  /// Resolves the owner for `shard` using precedence: hint -> shard override -> `bucket_table`.
+  ///
+  /// Authoritative overrides pointing to non-active or unready nodes return [`RouteErr::NotRoutable`]
+  /// without falling back to the default table.
+  pub fn route_shard(&self, shard: ShardId, now_ms: DeadlineMs) -> RouteResult<RouteTarget> {
+    self
+      .route_shard_inner(shard, now_ms)
+      .map(DirectRouteTarget::into_route_target)
   }
 
   /// Resolves the owner for `key` using precedence: prefix override -> shard override -> `bucket_table`.
@@ -330,21 +451,9 @@ impl ClusterRouter {
   /// Authoritative overrides pointing to non-active or unready nodes return [`RouteErr::NotRoutable`]
   /// without falling back to the default table.
   pub fn route(&self, key: &[u8], now_ms: DeadlineMs) -> RouteResult<RouteTarget> {
-    if let Some((target_shard, owner, epoch)) = self.topo.match_prefix_override(key, now_ms) {
-      if !self.is_routable(owner) {
-        return Err(RouteErr::NotRoutable(owner));
-      }
-      return Ok(RouteTarget {
-        shard: target_shard,
-        owner,
-        route_ver: self.topo.ver(),
-        shard_epoch: Some(epoch),
-        is_local: owner == self.self_node,
-        source: RouteSource::PrefixOverride,
-      });
-    }
-    let default_shard = self.shard_for_key(key)?;
-    self.route_shard(default_shard, now_ms)
+    self
+      .route_inner(key, now_ms)
+      .map(DirectRouteTarget::into_route_target)
   }
 
   /// Applies a topology delta strictly in contiguous commit order, buffering gaps.

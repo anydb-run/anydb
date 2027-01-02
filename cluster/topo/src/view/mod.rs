@@ -6,7 +6,7 @@ mod spi;
 mod sync;
 
 use std::{
-  cell::{OnceCell, RefCell},
+  cell::{Cell, OnceCell, RefCell},
   cmp::Reverse,
   collections::{BTreeMap, BinaryHeap, VecDeque},
   rc::Rc,
@@ -175,6 +175,41 @@ impl ShardHintCache {
   }
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ShardHintStore {
+  len: Cell<usize>,
+  inner: RefCell<ShardHintCache>,
+}
+
+impl ShardHintStore {
+  #[inline]
+  pub(crate) fn len(&self) -> usize {
+    self.len.get()
+  }
+
+  #[inline]
+  pub(crate) fn is_empty(&self) -> bool {
+    self.len.get() == 0
+  }
+
+  #[inline]
+  pub(crate) fn with_mut<R>(&self, f: impl FnOnce(&mut ShardHintCache) -> R) -> R {
+    let mut cache = self.inner.borrow_mut();
+    let out = f(&mut cache);
+    self.len.set(cache.map.len());
+    out
+  }
+
+  #[inline]
+  pub(crate) fn clone_inner(&self) -> Self {
+    let cache = self.inner.borrow().clone();
+    Self {
+      len: Cell::new(cache.map.len()),
+      inner: RefCell::new(cache),
+    }
+  }
+}
+
 /// Cluster membership, incremental [`NodeRing`], and override view maintained on every node.
 #[derive(Debug, Clone)]
 pub struct TopoView {
@@ -192,7 +227,7 @@ pub struct TopoView {
   shard_max_epoch: HashMap<ShardId, ShardMaxEpochRecord>,
   retired_epoch_heap: BinaryHeap<Reverse<(TopoVer, ShardId)>>,
   // Ephemeral unverified failover hints; never exported in snapshots or deltas.
-  shard_hint: RefCell<ShardHintCache>,
+  shard_hint: ShardHintStore,
   delta_log: VecDeque<TopoDelta>,
   delta_log_bytes: usize,
   pending_deltas: BTreeMap<TopoVer, TopoDelta>,
@@ -224,7 +259,7 @@ impl TopoView {
       prefix_shard_refs: HashMap::new(),
       shard_max_epoch: HashMap::new(),
       retired_epoch_heap: BinaryHeap::new(),
-      shard_hint: RefCell::new(ShardHintCache::default()),
+      shard_hint: ShardHintStore::default(),
       delta_log: VecDeque::new(),
       delta_log_bytes: 0,
       pending_deltas: BTreeMap::new(),

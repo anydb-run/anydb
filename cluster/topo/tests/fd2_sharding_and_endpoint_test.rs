@@ -3,10 +3,13 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 use anydb_cluster_topo::{
-  ADSF_INCOMPAT_TWO_LEVEL_BUCKET_MAP, ADSF_V2_HEADER_LEN, AdsfV2Header, DEFAULT_VIRTUAL_SHARD_CNT,
-  DUAL_STACK_ENDPOINT_LEN, DualStackEndpoint, HashAlgId, ROUTE_ALG_ADSF_V2, ROUTE_ALG_MEMENTO_V1,
-  TopoDrainMember, TopoDrainPhase, TopoDrainSnapshot, TopoErr, TopoIncarnationHwm, TopoWitnessBlob,
-  VirtualBucketMap, WireTopoSnapshot, decode_endpoint_set_v2, encode_endpoint_set_v2,
+  ADSF_INCOMPAT_TWO_LEVEL_BUCKET_MAP, ADSF_V2_HEADER_LEN, ADSF_V2_MAX_SHARDS, AdsfV2Header,
+  DEFAULT_VIRTUAL_SHARD_CNT, DUAL_STACK_ENDPOINT_LEN, DualStackEndpoint, HashAlgId,
+  ROUTE_ALG_ADSF_V2, ROUTE_ALG_MEMENTO_V1, TOPO_WITNESS_BLOB_MAGIC, TopoDrainMember,
+  TopoDrainPhase, TopoDrainSnapshot, TopoErr, TopoIncarnationHwm, TopoWitnessBlob,
+  VirtualBucketMap, WireEndpoint, WireIp, WireTopoSnapshot, decode_endpoint_set_v2,
+  encode_endpoint_set_v2, from_dual_stack_endpoint_li, from_wire_endpoint_li,
+  normalize_socket_addr, to_dual_stack_endpoint_li, validate_shard_format,
 };
 use anydb_spi_type::{
   MAX_NODE_ENDPOINTS, NetClass, NodeEndpoint, NodeEndpointSet, PlaneMask, ShardId,
@@ -298,4 +301,124 @@ fn fd2_16_dual_stack_endpoint_v2_canonical_roundtrip_and_rejects() {
   let mut with_tail = framed;
   with_tail.push(0);
   assert!(TopoWitnessBlob::decode_frame(&with_tail).is_err());
+}
+
+#[test]
+fn fd2_08_validate_shard_format_and_witness_blob_bounds() {
+  assert!(validate_shard_format(1, ROUTE_ALG_MEMENTO_V1).is_ok());
+  assert!(validate_shard_format(ADSF_V2_MAX_SHARDS, ROUTE_ALG_ADSF_V2).is_ok());
+  assert!(validate_shard_format(ADSF_V2_MAX_SHARDS + 1, ROUTE_ALG_MEMENTO_V1).is_ok());
+  assert_eq!(
+    validate_shard_format(0, ROUTE_ALG_ADSF_V2).unwrap_err(),
+    TopoErr::Codec("shard_count must be greater than zero")
+  );
+  assert_eq!(
+    validate_shard_format(ADSF_V2_MAX_SHARDS + 1, ROUTE_ALG_ADSF_V2).unwrap_err(),
+    TopoErr::Codec("ADSF v2 shard_count exceeds max virtual buckets")
+  );
+  assert_eq!(
+    validate_shard_format(64, 99).unwrap_err(),
+    TopoErr::Codec("unsupported route_alg_ver")
+  );
+
+  let bad_alg_blob = TopoWitnessBlob {
+    shard_count: DEFAULT_VIRTUAL_SHARD_CNT,
+    route_alg_ver: 99,
+    snap: WireTopoSnapshot::default(),
+    hwm_li: Vec::new(),
+    retired_li: Vec::new(),
+    drain: None,
+  };
+  assert_eq!(
+    bad_alg_blob.encode_frame().unwrap_err(),
+    TopoErr::Codec("unsupported route_alg_ver")
+  );
+  let valid_blob = TopoWitnessBlob {
+    route_alg_ver: ROUTE_ALG_ADSF_V2,
+    ..bad_alg_blob
+  };
+  let framed = valid_blob.encode_frame().unwrap();
+  assert_eq!(&framed[..4], &TOPO_WITNESS_BLOB_MAGIC);
+  // Flip unknown incompat bit (bit 15) in AnyFrame header; decode_frame must fail closed.
+  let mut bad_incompat = framed;
+  bad_incompat[10] ^= 0x80;
+  assert!(TopoWitnessBlob::decode_frame(&bad_incompat).is_err());
+}
+
+#[test]
+fn fd2_16_dual_stack_ipv6_normalization_and_wire_endpoint_canonicalization() {
+  let v4_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 8080);
+  let mapped_v6_addr = SocketAddr::new(
+    IpAddr::V6(Ipv4Addr::new(192, 0, 2, 10).to_ipv6_mapped()),
+    8080,
+  );
+  let native_v6_addr = SocketAddr::V6(SocketAddrV6::new(
+    Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x42),
+    8443,
+    0,
+    0,
+  ));
+  assert_eq!(normalize_socket_addr(mapped_v6_addr), v4_addr);
+  assert_eq!(normalize_socket_addr(native_v6_addr), native_v6_addr);
+
+  assert_eq!(
+    DualStackEndpoint::parse_dual_stack_addr("[::ffff:192.0.2.10]:8080").unwrap(),
+    v4_addr
+  );
+  assert_eq!(
+    DualStackEndpoint::parse_dual_stack_addr("192.0.2.10:8080").unwrap(),
+    v4_addr
+  );
+  assert_eq!(
+    DualStackEndpoint::parse_dual_stack_addr("[2001:db8::42]:8443").unwrap(),
+    native_v6_addr
+  );
+  assert!(DualStackEndpoint::parse_dual_stack_addr("not-an-endpoint").is_err());
+
+  let ep_v4 = NodeEndpoint::new(
+    v4_addr,
+    NetClass::Private,
+    PlaneMask::CONTROL | PlaneMask::DATA,
+    0,
+    100,
+  )
+  .unwrap();
+  let ep_v6 = NodeEndpoint::new(native_v6_addr, NetClass::Public, PlaneMask::BULK, 1, 200).unwrap();
+  let set = NodeEndpointSet::new([ep_v4, ep_v6]).unwrap();
+
+  let ds_li = to_dual_stack_endpoint_li(&set);
+  assert_eq!(ds_li.len(), 2);
+  assert_eq!(ds_li[0].format_dual_stack(), "[::ffff:192.0.2.10]:8080");
+  assert_eq!(ds_li[1].format_dual_stack(), "[2001:db8::42]:8443");
+  assert_eq!(from_dual_stack_endpoint_li(ds_li).unwrap(), set);
+
+  // Legacy WireEndpoint with IPv4-mapped IPv6 must normalize identically and reject bad scope_id.
+  let wire_mapped = WireEndpoint {
+    addr: WireIp::V6 {
+      ip: Ipv4Addr::new(192, 0, 2, 10).to_ipv6_mapped().octets(),
+      port: 8080,
+      flowinfo: 0,
+      scope_id: 0,
+    },
+    net_class: NetClass::Private.raw(),
+    plane: (PlaneMask::CONTROL | PlaneMask::DATA).raw(),
+    nic_group: 0,
+    weight: 100,
+  };
+  let restored = from_wire_endpoint_li(vec![wire_mapped]).unwrap();
+  assert_eq!(restored.as_slice()[0].addr, v4_addr);
+
+  let bad_wire_mapped = WireEndpoint {
+    addr: WireIp::V6 {
+      ip: Ipv4Addr::new(192, 0, 2, 10).to_ipv6_mapped().octets(),
+      port: 8080,
+      flowinfo: 0,
+      scope_id: 9,
+    },
+    ..wire_mapped
+  };
+  assert_eq!(
+    from_wire_endpoint_li(vec![bad_wire_mapped]).unwrap_err(),
+    TopoErr::Codec("non-zero flowinfo or scope_id on IPv4-mapped endpoint")
+  );
 }

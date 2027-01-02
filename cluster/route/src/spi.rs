@@ -101,15 +101,7 @@ impl RouteOverrideSpi for ClusterRouter {
     lease: OverrideLease,
     expected_ver: TopoVer,
   ) -> DriverResult<TopoVer> {
-    let ver = RouteOverrideSpi::set_prefix_override(
-      &mut self.topo,
-      prefix,
-      target_shard,
-      lease,
-      expected_ver,
-    )?;
-    self.invalidate_bucket_table();
-    Ok(ver)
+    RouteOverrideSpi::set_prefix_override(&mut self.topo, prefix, target_shard, lease, expected_ver)
   }
 
   #[inline]
@@ -119,9 +111,7 @@ impl RouteOverrideSpi for ClusterRouter {
     lease: OverrideLease,
     expected_ver: TopoVer,
   ) -> DriverResult<TopoVer> {
-    let ver = RouteOverrideSpi::set_shard_override(&mut self.topo, shard, lease, expected_ver)?;
-    self.invalidate_bucket_table();
-    Ok(ver)
+    RouteOverrideSpi::set_shard_override(&mut self.topo, shard, lease, expected_ver)
   }
 
   #[inline]
@@ -130,8 +120,6 @@ impl RouteOverrideSpi for ClusterRouter {
     target: OverrideTarget<'_>,
     expected_ver: TopoVer,
   ) -> DriverResult<TopoVer> {
-    let ver = RouteOverrideSpi::clear_override(&mut self.topo, target, expected_ver)?;
-    self.invalidate_bucket_table();
-    Ok(ver)
+    RouteOverrideSpi::clear_override(&mut self.topo, target, expected_ver)
   }
 }

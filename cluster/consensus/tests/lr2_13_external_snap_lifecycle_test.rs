@@ -260,3 +260,59 @@ async fn lr2_13_single_external_snapshot_drain_preserves_through_slot() {
   Rc::try_unwrap(node).ok().unwrap().shutdown().await;
   let _ = fs::remove_dir_all(&dir);
 }
+
+#[hio::test]
+async fn fd2_16_external_snapshot_anyframe_rejects_corrupt_header_and_trailing_bytes() {
+  let payload = vec![0x3C_u8; 72 * 1024 + 5];
+  for case in ["magic", "hdr_crc", "incompat", "truncated", "trailing"] {
+    let dir = make_tmp_dir(&format!("fd2_16_ext_snap_{case}"));
+    let mut log = HioFsDurableLog::open(current_driver(), dir.clone())
+      .await
+      .unwrap();
+    let _ = log.load().await.unwrap();
+    let meta = write_external_epoch(&mut log, 0, &payload).await;
+    let epoch = log.epoch();
+    log.close().await.unwrap();
+
+    let sp = snap_path(&dir, epoch);
+    let mut raw = fs::read(&sp).unwrap();
+    assert_eq!(&raw[..4], b"QPXS");
+    match case {
+      "magic" => raw[0] = b'X',
+      "hdr_crc" => raw[20] ^= 0xFF,
+      "incompat" => raw[11] |= 0x80,
+      "truncated" => raw.truncate(16),
+      "trailing" => raw.push(0xAB),
+      _ => unreachable!(),
+    }
+    fs::write(&sp, &raw).unwrap();
+
+    let reopened = HioFsDurableLog::open(current_driver(), dir.clone())
+      .await
+      .unwrap();
+    assert!(
+      matches!(
+        reopened.snap_store().open_reader(epoch).await,
+        Err(DriverErr::CorruptSnapshot)
+      ),
+      "open_reader must reject {case} external snapshot frame"
+    );
+    assert!(
+      matches!(
+        reopened
+          .snap_store()
+          .read_snapshot_async(epoch, &meta)
+          .await,
+        Err(DriverErr::CorruptSnapshot)
+      ),
+      "read_snapshot_async must reject {case} external snapshot frame"
+    );
+    let mut load_log = reopened;
+    assert!(
+      matches!(load_log.load().await, Err(DriverErr::CorruptSnapshot)),
+      "load() must fail closed on {case} external snapshot frame"
+    );
+    load_log.close().await.unwrap();
+    let _ = fs::remove_dir_all(&dir);
+  }
+}

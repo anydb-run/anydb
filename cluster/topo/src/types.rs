@@ -1,6 +1,6 @@
 //! Override entry, delta broadcast, and `icode` wire serialization types.
 
-use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 
 use anydb_spi_cluster::{MemberInfo, MemberState, NodeRoleMask};
 use anydb_spi_type::{
@@ -9,7 +9,10 @@ use anydb_spi_type::{
 };
 use icode::{Decode, Encode};
 
-use crate::error::{TopoErr, TopoResult};
+use crate::{
+  endpoint_v2::canonicalize_v6_addr,
+  error::{TopoErr, TopoResult},
+};
 
 /// Reason why an override entry redirects traffic from default MementoHash ownership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -313,12 +316,7 @@ pub fn from_wire_endpoint_li(raw_li: Vec<WireEndpoint>) -> TopoResult<NodeEndpoi
         port,
         flowinfo,
         scope_id,
-      } => SocketAddr::V6(SocketAddrV6::new(
-        Ipv6Addr::from(ip),
-        port,
-        flowinfo,
-        scope_id,
-      )),
+      } => canonicalize_v6_addr(Ipv6Addr::from(ip), port, flowinfo, scope_id)?,
     };
     let net_class =
       NetClass::from_raw(item.net_class).map_err(|_| TopoErr::Codec("invalid net_class"))?;

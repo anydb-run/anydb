@@ -1,7 +1,7 @@
 //! Snapshot export, atomic installation, and peer catch-up for [`TopoView`].
 
 use std::{
-  cell::{OnceCell, RefCell},
+  cell::OnceCell,
   collections::{BTreeMap, BinaryHeap, VecDeque},
 };
 
@@ -262,7 +262,7 @@ impl TopoView {
       merge_epoch(&mut shard_max_epoch, *target_shard, entry.epoch, *ver);
     }
 
-    let shard_hint = self.shard_hint.borrow().clone();
+    let shard_hint = self.shard_hint.clone_inner();
     let mut staged = TopoView {
       ver: snap.ver,
       tombstone_gc_ver: gc_wm,
@@ -276,7 +276,7 @@ impl TopoView {
       prefix_shard_refs,
       shard_max_epoch,
       retired_epoch_heap: BinaryHeap::new(),
-      shard_hint: RefCell::new(shard_hint),
+      shard_hint,
       delta_log: VecDeque::new(),
       delta_log_bytes: 0,
       pending_deltas: BTreeMap::new(),
@@ -285,12 +285,16 @@ impl TopoView {
       members_sorted: OnceCell::new(),
       cached_topo: OnceCell::new(),
     };
-    staged.shard_hint.borrow_mut().retain(|shard, hint| {
-      staged
-        .shard_max_epoch
-        .get(shard)
-        .is_none_or(|c| hint.epoch > c.epoch)
-    });
+    if !staged.shard_hint.is_empty() {
+      staged.shard_hint.with_mut(|hints| {
+        hints.retain(|shard, hint| {
+          staged
+            .shard_max_epoch
+            .get(shard)
+            .is_none_or(|c| hint.epoch > c.epoch)
+        });
+      });
+    }
     staged.rebuild_retired_epoch_heap();
     staged.reclaim_retired_shard_max_epochs();
 

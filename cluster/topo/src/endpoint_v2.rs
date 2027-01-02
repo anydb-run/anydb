@@ -10,8 +10,46 @@ use icode::{Decode, Encode};
 
 use crate::{
   error::{TopoErr, TopoResult},
+  shard_fmt::validate_shard_format,
   snapshot::WireTopoSnapshot,
 };
+
+/// Canonicalizes an IPv6 socket address, collapsing IPv4-mapped `::ffff:a.b.c.d` into IPv4
+/// and rejecting non-zero `flowinfo`/`scope_id` on IPv4-mapped addresses.
+#[inline]
+pub(crate) fn canonicalize_v6_addr(
+  v6: Ipv6Addr,
+  port: u16,
+  flowinfo: u32,
+  scope_id: u32,
+) -> TopoResult<SocketAddr> {
+  match v6.to_ipv4_mapped() {
+    Some(v4) => {
+      if flowinfo != 0 || scope_id != 0 {
+        return Err(TopoErr::Codec(
+          "non-zero flowinfo or scope_id on IPv4-mapped endpoint",
+        ));
+      }
+      Ok(SocketAddr::V4(SocketAddrV4::new(v4, port)))
+    }
+    None => Ok(SocketAddr::V6(SocketAddrV6::new(
+      v6, port, flowinfo, scope_id,
+    ))),
+  }
+}
+
+/// Normalizes a [`SocketAddr`] by collapsing IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`)
+/// into canonical IPv4 socket addresses.
+#[inline]
+pub fn normalize_socket_addr(addr: SocketAddr) -> SocketAddr {
+  match addr {
+    SocketAddr::V4(v4) => SocketAddr::V4(v4),
+    SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+      Some(v4) => SocketAddr::V4(SocketAddrV4::new(v4, v6.port())),
+      None => SocketAddr::V6(v6),
+    },
+  }
+}
 
 /// Fixed little-endian byte width of one [`DualStackEndpoint`] wire record.
 pub const DUAL_STACK_ENDPOINT_LEN: usize = 32;
@@ -79,34 +117,52 @@ impl DualStackEndpoint {
     }
   }
 
-  /// Validates and restores a [`NodeEndpoint`], canonicalizing `::ffff:a.b.c.d` back to IPv4.
-  pub fn to_node_endpoint(&self) -> TopoResult<NodeEndpoint> {
+  /// Validates and restores the canonical [`SocketAddr`] (`::ffff:a.b.c.d` -> IPv4).
+  #[inline]
+  pub fn to_socket_addr(&self) -> TopoResult<SocketAddr> {
     if self.flags != 0 {
       return Err(TopoErr::Codec("unknown dual-stack endpoint flags"));
     }
-    let v6 = Ipv6Addr::from(self.addr_v6);
-    let addr = match v6.to_ipv4_mapped() {
-      Some(v4) => {
-        if self.flowinfo != 0 || self.scope_id != 0 {
-          return Err(TopoErr::Codec(
-            "non-zero flowinfo or scope_id on IPv4-mapped endpoint",
-          ));
-        }
-        SocketAddr::V4(SocketAddrV4::new(v4, self.port))
-      }
-      None => SocketAddr::V6(SocketAddrV6::new(
-        v6,
-        self.port,
-        self.flowinfo,
-        self.scope_id,
-      )),
-    };
+    canonicalize_v6_addr(
+      Ipv6Addr::from(self.addr_v6),
+      self.port,
+      self.flowinfo,
+      self.scope_id,
+    )
+  }
+
+  /// Validates and restores a [`NodeEndpoint`], canonicalizing `::ffff:a.b.c.d` back to IPv4.
+  pub fn to_node_endpoint(&self) -> TopoResult<NodeEndpoint> {
+    let addr = self.to_socket_addr()?;
     let net_class =
       NetClass::from_raw(self.net_class).map_err(|_| TopoErr::Codec("invalid net_class"))?;
     let plane =
       PlaneMask::try_from_raw(self.plane).map_err(|_| TopoErr::Codec("invalid plane mask"))?;
     NodeEndpoint::new(addr, net_class, plane, self.nic_group, self.weight)
       .map_err(|_| TopoErr::Codec("invalid endpoint"))
+  }
+
+  /// Formats this endpoint in canonical dual-stack IPv6 `[host]:port` notation.
+  pub fn format_dual_stack(&self) -> String {
+    let v6 = SocketAddrV6::new(
+      Ipv6Addr::from(self.addr_v6),
+      self.port,
+      self.flowinfo,
+      self.scope_id,
+    );
+    v6.to_string()
+  }
+
+  /// Parses an `ipv4:port` or `[ipv6]:port` endpoint string and normalizes IPv4-mapped IPv6
+  /// addresses (`[::ffff:a.b.c.d]:port`) into canonical IPv4 socket addresses.
+  pub fn parse_dual_stack_addr(raw: &str) -> TopoResult<SocketAddr> {
+    let addr: SocketAddr = raw
+      .parse()
+      .map_err(|_| TopoErr::InvalidEndpoint("invalid socket address syntax"))?;
+    match addr {
+      SocketAddr::V4(v4) => Ok(SocketAddr::V4(v4)),
+      SocketAddr::V6(v6) => canonicalize_v6_addr(*v6.ip(), v6.port(), v6.flowinfo(), v6.scope_id()),
+    }
   }
 
   /// Returns `true` when this endpoint represents an IPv6 address (not IPv4-mapped).
@@ -161,12 +217,36 @@ impl DualStackEndpoint {
   }
 }
 
+/// Converts a [`NodeEndpointSet`] into canonical [`DualStackEndpoint`] entries.
+pub fn to_dual_stack_endpoint_li(set: &NodeEndpointSet) -> Vec<DualStackEndpoint> {
+  set
+    .as_slice()
+    .iter()
+    .map(DualStackEndpoint::from_node_endpoint)
+    .collect()
+}
+
+/// Validates and restores a [`NodeEndpointSet`] from canonical [`DualStackEndpoint`] entries.
+pub fn from_dual_stack_endpoint_li(raw_li: Vec<DualStackEndpoint>) -> TopoResult<NodeEndpointSet> {
+  if raw_li.is_empty() || raw_li.len() > MAX_NODE_ENDPOINTS {
+    return Err(TopoErr::Codec("invalid DualStackEndpointSet count"));
+  }
+  let mut ep_li = Vec::with_capacity(raw_li.len());
+  for item in raw_li {
+    ep_li.push(item.to_node_endpoint()?);
+  }
+  NodeEndpointSet::new(ep_li).map_err(|_| TopoErr::Codec("invalid endpoint set"))
+}
+
 /// Encodes a [`NodeEndpointSet`] into fixed-width dual-stack v2 binary form (`u8(len) || N * 32 B`).
 pub fn encode_endpoint_set_v2(set: &NodeEndpointSet) -> Vec<u8> {
   let slice = set.as_slice();
   let count = slice.len().min(MAX_NODE_ENDPOINTS);
+  let Ok(count_u8) = u8::try_from(count) else {
+    return Vec::new();
+  };
   let mut out = Vec::with_capacity(1 + count * DUAL_STACK_ENDPOINT_LEN);
-  out.push(count as u8);
+  out.push(count_u8);
   let mut item = [0_u8; DUAL_STACK_ENDPOINT_LEN];
   for ep in &slice[..count] {
     DualStackEndpoint::from_node_endpoint(ep).encode_into(&mut item);
@@ -272,8 +352,15 @@ pub struct TopoWitnessBlob {
 }
 
 impl TopoWitnessBlob {
+  /// Validates single-source shard format bounds carried by this witness blob.
+  #[inline]
+  pub fn validate(&self) -> TopoResult<()> {
+    validate_shard_format(self.shard_count, self.route_alg_ver)
+  }
+
   /// Encodes this witness snapshot payload inside an `AnyFrame v1` envelope (`TOPO`, v1).
   pub fn encode_frame(&self) -> TopoResult<Vec<u8>> {
+    self.validate()?;
     let body = icode::encode(self);
     let spec = FrameSpec {
       magic: TOPO_WITNESS_BLOB_MAGIC,
@@ -300,6 +387,9 @@ impl TopoWitnessBlob {
     if frame.hdr.format_ver != TOPO_WITNESS_BLOB_VER {
       return Err(TopoErr::Codec("unsupported TopoWitnessBlob format version"));
     }
-    icode::decode_exact(frame.payload).map_err(|_| TopoErr::Codec("corrupt TopoWitnessBlob body"))
+    let blob: Self = icode::decode_exact(frame.payload)
+      .map_err(|_| TopoErr::Codec("corrupt TopoWitnessBlob body"))?;
+    blob.validate()?;
+    Ok(blob)
   }
 }

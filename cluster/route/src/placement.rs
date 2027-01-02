@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use anydb_cluster_topo::{TopoView, hash64_seeded};
 use anydb_spi_cluster::{MemberInfo, NodeRoleMask};
 use anydb_spi_type::{DcId, Jurisdiction, NodeId, PlaneMask, RackId, RegionId, ShardId};
+use ihash::{HashMap, HashMapExt};
 use memento_hash::ShardId as RingShardId;
 
 /// Maximum precomputed flat `BucketTable` length kept resident in L1/L2 cache.
@@ -68,11 +69,20 @@ impl BucketTable {
     }
   }
 
+  /// Creates a table directly from an explicit owner slice.
+  #[inline]
+  pub fn from_owners(owners: Box<[NodeId]>) -> Self {
+    Self { owners }
+  }
+
   /// Precomputes an O(1) flat table from an active `NodeRing`.
   pub fn from_ring(ring: &memento_hash::NodeRing, table_len: usize) -> Self {
     let mut owners = Vec::with_capacity(table_len);
     for idx in 0..table_len {
-      let owner = ring.route_shard(RingShardId(idx as u64));
+      let Ok(sid) = u64::try_from(idx) else {
+        break;
+      };
+      let owner = ring.route_shard(RingShardId(sid));
       owners.push(NodeId(owner.0));
     }
     Self {
@@ -95,10 +105,10 @@ impl BucketTable {
   /// Resolves the default owner for `shard` in O(1) with a single slice bounds check.
   #[inline]
   pub fn owner_of(&self, shard: ShardId) -> Option<NodeId> {
-    if shard.0 >= self.owners.len() as u64 {
+    let Ok(idx) = usize::try_from(shard.0) else {
       return None;
-    }
-    Some(self.owners[shard.0 as usize])
+    };
+    self.owners.get(idx).copied()
   }
 
   /// Borrows the underlying dense owner array.
@@ -128,9 +138,8 @@ pub struct PlacementReport {
 #[derive(Clone, Copy)]
 struct Candidate {
   id: NodeId,
-  region: RegionId,
-  dc: DcId,
-  rack: RackId,
+  dc_idx: usize,
+  rack_idx: usize,
   weight: u64,
   quota: usize,
   assigned: usize,
@@ -180,25 +189,32 @@ impl FaultDomainPlacer {
       return BucketTable::empty();
     }
     let cluster = topo.cluster_topo();
-    let mut cands: Vec<Candidate> = cluster
-      .member_li
-      .iter()
-      .filter(|m| {
-        m.is_role_routable(NodeRoleMask::DATA)
-          && cfg
-            .required_jurisdiction
-            .is_none_or(|req| m.locality.jurisdiction == req)
-      })
-      .map(|m| Candidate {
+    let mut dc_map: HashMap<(RegionId, DcId), usize> = HashMap::new();
+    let mut rack_map: HashMap<(RegionId, DcId, RackId), usize> = HashMap::new();
+    let mut cands: Vec<Candidate> = Vec::new();
+    for m in cluster.member_li.iter() {
+      if !m.is_role_routable(NodeRoleMask::DATA)
+        || !cfg
+          .required_jurisdiction
+          .is_none_or(|req| m.locality.jurisdiction == req)
+      {
+        continue;
+      }
+      let dc_key = (m.locality.region, m.locality.dc);
+      let next_dc = dc_map.len();
+      let dc_idx = *dc_map.entry(dc_key).or_insert(next_dc);
+      let rack_key = (m.locality.region, m.locality.dc, m.locality.rack);
+      let next_rack = rack_map.len();
+      let rack_idx = *rack_map.entry(rack_key).or_insert(next_rack);
+      cands.push(Candidate {
         id: m.id,
-        region: m.locality.region,
-        dc: m.locality.dc,
-        rack: m.locality.rack,
+        dc_idx,
+        rack_idx,
         weight: member_weight(m, &cfg.weight_source),
         quota: 0,
         assigned: 0,
-      })
-      .collect();
+      });
+    }
     if cands.is_empty() {
       return BucketTable::empty();
     }
@@ -206,11 +222,16 @@ impl FaultDomainPlacer {
 
     // 1. Apportion target bucket quotas strictly proportional to node weights.
     let total_weight: u128 = cands.iter().map(|c| u128::from(c.weight)).sum();
+    let Ok(table_len_u128) = u128::try_from(table_len) else {
+      return BucketTable::empty();
+    };
     let mut remainders: Vec<(u128, usize)> = Vec::with_capacity(cands.len());
     let mut assigned_quota = 0_usize;
     for (idx, c) in cands.iter_mut().enumerate() {
-      let scaled = u128::from(c.weight) * (table_len as u128);
-      let base = (scaled / total_weight) as usize;
+      let scaled = u128::from(c.weight) * table_len_u128;
+      let Ok(base) = usize::try_from(scaled / total_weight) else {
+        return BucketTable::empty();
+      };
       c.quota = base;
       assigned_quota += base;
       remainders.push((scaled % total_weight, idx));
@@ -225,18 +246,26 @@ impl FaultDomainPlacer {
       cands[idx].quota += 1;
     }
 
-    let mut id_to_idx: BTreeMap<NodeId, usize> = BTreeMap::new();
-    let mut dc_quota: BTreeMap<(RegionId, DcId), usize> = BTreeMap::new();
-    let mut rack_quota: BTreeMap<(RegionId, DcId, RackId), usize> = BTreeMap::new();
+    let mut id_to_idx: HashMap<NodeId, usize> = HashMap::with_capacity(cands.len());
+    let mut dc_quota = vec![0_usize; dc_map.len()];
+    let mut rack_quota = vec![0_usize; rack_map.len()];
     for (idx, c) in cands.iter().enumerate() {
       id_to_idx.insert(c.id, idx);
-      *dc_quota.entry((c.region, c.dc)).or_insert(0) += c.quota;
-      *rack_quota.entry((c.region, c.dc, c.rack)).or_insert(0) += c.quota;
+      dc_quota[c.dc_idx] += c.quota;
+      rack_quota[c.rack_idx] += c.quota;
+    }
+    for q in &mut dc_quota {
+      *q = (*q).max(1);
+    }
+    for q in &mut rack_quota {
+      *q = (*q).max(1);
     }
 
-    let mut owners: Vec<Option<NodeId>> = vec![None; table_len];
-    let mut dc_assigned: BTreeMap<(RegionId, DcId), usize> = BTreeMap::new();
-    let mut rack_assigned: BTreeMap<(RegionId, DcId, RackId), usize> = BTreeMap::new();
+    let fallback_node = cands[0].id;
+    let mut owners: Vec<NodeId> = vec![fallback_node; table_len];
+    let mut filled = vec![false; table_len];
+    let mut dc_assigned = vec![0_usize; dc_map.len()];
+    let mut rack_assigned = vec![0_usize; rack_map.len()];
 
     // 2. Preserve compatible prior assignments up to each node's updated quota for minimal churn.
     if let Some(old) = prev {
@@ -244,73 +273,68 @@ impl FaultDomainPlacer {
         if let Some(&idx) = id_to_idx.get(&old_node)
           && cands[idx].assigned < cands[idx].quota
         {
-          owners[shard] = Some(old_node);
+          owners[shard] = old_node;
+          filled[shard] = true;
           cands[idx].assigned += 1;
           let c = &cands[idx];
-          *dc_assigned.entry((c.region, c.dc)).or_insert(0) += 1;
-          *rack_assigned.entry((c.region, c.dc, c.rack)).or_insert(0) += 1;
+          dc_assigned[c.dc_idx] += 1;
+          rack_assigned[c.rack_idx] += 1;
         }
       }
     }
 
+    let mut active_cands: Vec<usize> = (0..cands.len())
+      .filter(|&idx| cands[idx].assigned < cands[idx].quota)
+      .collect();
+
     // 3. Assign remaining shards favoring the least-filled fault domain, breaking ties by HRW.
-    for (shard, slot) in owners.iter_mut().enumerate() {
-      if slot.is_some() {
+    for (shard, is_filled) in filled.iter().enumerate() {
+      if *is_filled || active_cands.is_empty() {
         continue;
       }
-      let shard_bytes = (shard as u64).to_le_bytes();
-      let mut best_idx = 0_usize;
-      let mut found = false;
-      let mut best_key = (u128::MAX, u128::MAX, 0_u64);
-      for (idx, c) in cands.iter().enumerate() {
-        if c.assigned >= c.quota {
+      let Ok(shard_u64) = u64::try_from(shard) else {
+        continue;
+      };
+      let shard_bytes = shard_u64.to_le_bytes();
+      let mut best_pos = 0_usize;
+      let mut best_key = (u128::MAX, u128::MAX, u64::MAX, u64::MAX);
+      for (pos, &idx) in active_cands.iter().enumerate() {
+        let c = &cands[idx];
+        let Ok(dc_q) = u128::try_from(dc_quota[c.dc_idx]) else {
           continue;
-        }
-        let dc_q = match dc_quota.get(&(c.region, c.dc)) {
-          Some(&v) => v.max(1) as u128,
-          None => 1,
         };
-        let dc_a = match dc_assigned.get(&(c.region, c.dc)) {
-          Some(&v) => v as u128,
-          None => 0,
+        let Ok(dc_a) = u128::try_from(dc_assigned[c.dc_idx]) else {
+          continue;
         };
-        let rack_q = match rack_quota.get(&(c.region, c.dc, c.rack)) {
-          Some(&v) => v.max(1) as u128,
-          None => 1,
+        let Ok(rack_q) = u128::try_from(rack_quota[c.rack_idx]) else {
+          continue;
         };
-        let rack_a = match rack_assigned.get(&(c.region, c.dc, c.rack)) {
-          Some(&v) => v as u128,
-          None => 0,
+        let Ok(rack_a) = u128::try_from(rack_assigned[c.rack_idx]) else {
+          continue;
         };
         let dc_ratio = (dc_a * 1_000_000) / dc_q;
         let rack_ratio = (rack_a * 1_000_000) / rack_q;
         let hrw = hash64_seeded(&shard_bytes, cfg.hash_seed ^ c.id.0);
-        // Minimize (dc_ratio, rack_ratio, !hrw) so higher HRW wins within equally loaded domains.
-        let key = (dc_ratio, rack_ratio, !hrw);
-        if !found || key < best_key {
+        // Minimize (dc_ratio, rack_ratio, !hrw, id) so higher HRW wins deterministically.
+        let key = (dc_ratio, rack_ratio, !hrw, c.id.0);
+        if key < best_key {
           best_key = key;
-          best_idx = idx;
-          found = true;
+          best_pos = pos;
         }
       }
+      let best_idx = active_cands[best_pos];
       let chosen = &mut cands[best_idx];
       chosen.assigned += 1;
-      *slot = Some(chosen.id);
-      *dc_assigned.entry((chosen.region, chosen.dc)).or_insert(0) += 1;
-      *rack_assigned
-        .entry((chosen.region, chosen.dc, chosen.rack))
-        .or_insert(0) += 1;
+      owners[shard] = chosen.id;
+      dc_assigned[chosen.dc_idx] += 1;
+      rack_assigned[chosen.rack_idx] += 1;
+      if chosen.assigned >= chosen.quota {
+        active_cands.swap_remove(best_pos);
+      }
     }
 
-    let resolved: Vec<NodeId> = owners
-      .into_iter()
-      .map(|opt| match opt {
-        Some(id) => id,
-        None => cands[0].id,
-      })
-      .collect();
     BucketTable {
-      owners: resolved.into_boxed_slice(),
+      owners: owners.into_boxed_slice(),
     }
   }
 

@@ -3,12 +3,13 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use anydb_cluster_route::{
-  ClusterRouter, PlacementPolicy, RouteErr, RouteSource, WeightSource, WeightedPlacementCfg,
+  ClusterRouter, DirectRouteTarget, FaultDomainPlacer, PlacementPolicy, RouteErr, RouteSource,
+  RouteTarget, WeightSource, WeightedPlacementCfg,
 };
 use anydb_cluster_topo::{TopoView, VirtualBucketMap};
-use anydb_spi_cluster::NodeRoleMask;
+use anydb_spi_cluster::{NodeRoleMask, OverrideLease, OverrideTarget, RouteOverrideSpi};
 use anydb_spi_type::{
-  DcId, DeadlineMs, Jurisdiction, Locality, NetClass, NodeEndpoint, NodeEndpointSet, NodeId,
+  DcId, DeadlineMs, Epoch, Jurisdiction, Locality, NetClass, NodeEndpoint, NodeEndpointSet, NodeId,
   PlaneMask, RackId, RegionId, ShardId,
 };
 use memento_hash::ShardId as RingShardId;
@@ -302,4 +303,114 @@ fn fd2_33_split_shard_preserves_existing_owners_on_asymmetric_non_divisible_coun
   assert_eq!(report.moved_buckets, 1);
   assert_eq!(report.per_node_counts[&NodeId(1)], 2);
   assert_eq!(report.per_node_counts[&NodeId(2)], 4);
+}
+
+#[test]
+fn fd2_33_direct_route_target_zero_memento_and_override_preserves_bucket_table() {
+  let mut topo = TopoView::default();
+  for id in 1..=3_u64 {
+    let oct = u8::try_from(id).unwrap();
+    let addr_data = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 20, 0, oct)), 9100);
+    let addr_ctrl = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 21, 0, oct)), 9101);
+    let ep_data = NodeEndpoint::new(
+      addr_data,
+      NetClass::Private,
+      PlaneMask::DATA,
+      0,
+      (id * 100) as u16,
+    )
+    .unwrap();
+    let ep_ctrl =
+      NodeEndpoint::new(addr_ctrl, NetClass::Private, PlaneMask::CONTROL, 1, 900).unwrap();
+    let ep_set = NodeEndpointSet::new([ep_data, ep_ctrl]).unwrap();
+    let loc = Locality::new(
+      RegionId(1),
+      DcId(id as u16),
+      RackId(1),
+      Jurisdiction::Global,
+    );
+    topo
+      .join_member_in_locality(
+        NodeId(id),
+        1,
+        (loc, ep_set),
+        NodeRoleMask::DATA,
+        DeadlineMs(id),
+      )
+      .unwrap();
+    topo
+      .activate_member(NodeId(id), 1, NodeRoleMask::DATA, DeadlineMs(id + 10))
+      .unwrap();
+  }
+
+  let map = VirtualBucketMap::default_folded(64, 0xFACE_B00C).unwrap();
+  let cfg = WeightedPlacementCfg {
+    weight_source: WeightSource::EndpointDataSum,
+    required_jurisdiction: None,
+    hash_seed: 0x4242,
+  };
+  let mut router = ClusterRouter::with_adsf_v2_weighted(NodeId(1), map, topo, cfg.clone()).unwrap();
+
+  // Direct route returns non-Option Epoch(0) on default placement and preserves pointer stability
+  // of BucketTable across RouteOverrideSpi mutations.
+  let table_ptr = router.bucket_table().as_slice().as_ptr();
+  let direct: DirectRouteTarget = router.route_direct(b"hot-key-1", DeadlineMs(50)).unwrap();
+  assert_eq!(direct.source, RouteSource::DefaultHash);
+  assert_eq!(direct.shard_epoch, Epoch(0));
+  let legacy: RouteTarget = direct.into();
+  assert_eq!(legacy.shard_epoch, None);
+  assert_eq!(legacy.effective_epoch(), Epoch(0));
+
+  let cur_ver = router.topo().ver();
+  let v_ov = router
+    .set_shard_override(
+      direct.shard,
+      OverrideLease {
+        owner: NodeId(2),
+        epoch: Epoch(7),
+        expire_ms: None,
+      },
+      cur_ver,
+    )
+    .unwrap();
+  assert_eq!(router.bucket_table().as_slice().as_ptr(), table_ptr);
+  let direct_ov = router
+    .route_shard_direct(direct.shard, DeadlineMs(60))
+    .unwrap();
+  assert_eq!(direct_ov.source, RouteSource::ShardOverride);
+  assert_eq!(direct_ov.owner, NodeId(2));
+  assert_eq!(direct_ov.shard_epoch, Epoch(7));
+  assert_eq!(RouteTarget::from(direct_ov).shard_epoch, Some(Epoch(7)));
+
+  // Hint fast-path activates and clears cleanly without breaking direct routing.
+  router
+    .apply_stale_hint(direct.shard, NodeId(3), Epoch(8), None)
+    .unwrap();
+  let direct_hint = router
+    .route_shard_direct(direct.shard, DeadlineMs(61))
+    .unwrap();
+  assert_eq!(direct_hint.source, RouteSource::ShardHint);
+  assert_eq!(direct_hint.owner, NodeId(3));
+  assert_eq!(direct_hint.shard_epoch, Epoch(8));
+  assert!(router.clear_shard_hint_if_match(direct.shard, NodeId(3), Epoch(8)));
+  assert_eq!(
+    router
+      .route_shard_direct(direct.shard, DeadlineMs(62))
+      .unwrap()
+      .owner,
+    NodeId(2)
+  );
+
+  router
+    .clear_override(OverrideTarget::Shard(direct.shard), v_ov)
+    .unwrap();
+  assert_eq!(router.bucket_table().as_slice().as_ptr(), table_ptr);
+
+  // EndpointDataSum weight ratio 100 : 200 : 300 -> Node 3 gets ~50% of buckets (not skewed by CTRL 900).
+  let report = router.placement_report();
+  assert_eq!(report.per_node_counts[&NodeId(3)], 32);
+
+  // Overflow shard beyond MAX_BUCKET_TABLE_LEN routes deterministically via weighted HRW.
+  let overflow_owner = FaultDomainPlacer::route_overflow(router.topo(), ShardId(70_000), &cfg);
+  assert!(overflow_owner.is_some());
 }

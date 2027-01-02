@@ -20,10 +20,33 @@ pub const ADSF_V2_DEFAULT_BUCKETS: u32 = 1 << ADSF_V2_DEFAULT_BUCKET_BITS;
 /// Maximum supported log2 virtual bucket count (`1 << 16 = 65536`).
 pub const ADSF_V2_MAX_BUCKET_BITS: u8 = 16;
 
+/// Maximum supported physical shard count for ADSF v2 (`1 << 16 = 65536`).
+pub const ADSF_V2_MAX_SHARDS: u32 = 1 << ADSF_V2_MAX_BUCKET_BITS;
+
 /// Legacy v1 MementoHash routing algorithm version.
 pub const ROUTE_ALG_MEMENTO_V1: u16 = 1;
 /// Two-level ADSF v2 virtual-bucket + direct lookup table routing algorithm version.
 pub const ROUTE_ALG_ADSF_V2: u16 = 2;
+
+/// Validates cluster `(shard_count, route_alg_ver)` parameters against single-source bounds (`FD2_08`).
+#[inline]
+pub fn validate_shard_format(shard_count: u32, route_alg_ver: u16) -> TopoResult<()> {
+  if shard_count == 0 {
+    return Err(TopoErr::Codec("shard_count must be greater than zero"));
+  }
+  match route_alg_ver {
+    ROUTE_ALG_MEMENTO_V1 => Ok(()),
+    ROUTE_ALG_ADSF_V2 => {
+      if shard_count > ADSF_V2_MAX_SHARDS {
+        return Err(TopoErr::Codec(
+          "ADSF v2 shard_count exceeds max virtual buckets",
+        ));
+      }
+      Ok(())
+    }
+    _ => Err(TopoErr::Codec("unsupported route_alg_ver")),
+  }
+}
 
 /// Fixed 4-byte magic prefix for persisted cluster shard format headers.
 pub const ADSF_MAGIC: [u8; 4] = *b"ADSF";
@@ -244,9 +267,12 @@ impl VirtualBucketMap {
     };
     header.validate()?;
     let bucket_cnt = 1_usize << bucket_bits;
+    let shard_cnt_usize =
+      usize::try_from(shard_count).map_err(|_| TopoErr::Codec("ADSF v2 shard_count overflow"))?;
     let mut table = Vec::with_capacity(bucket_cnt);
     for b in 0..bucket_cnt {
-      let sid = ((b * (shard_count as usize)) >> bucket_bits) as u16;
+      let sid = u16::try_from((b * shard_cnt_usize) >> bucket_bits)
+        .map_err(|_| TopoErr::Codec("ADSF v2 shard id exceeds u16"))?;
       table.push(sid);
     }
     Ok(Self {
@@ -291,13 +317,15 @@ impl VirtualBucketMap {
       HashAlgId::Ihash64 => seed::hash64(route_slice, self.header.hash_seed),
     };
     let mask = self.bucket_count() - 1;
-    Ok((h as u32) & mask)
+    let masked = h & u64::from(mask);
+    u32::try_from(masked).map_err(|_| TopoErr::Codec("virtual bucket overflow"))
   }
 
   /// Looks up the physical shard assigned to `bucket` in O(1).
   #[inline]
   pub fn shard_for_bucket(&self, bucket: u32) -> TopoResult<ShardId> {
-    let Some(&raw_sid) = self.bucket_to_shard.get(bucket as usize) else {
+    let idx = usize::try_from(bucket).map_err(|_| TopoErr::Codec("virtual bucket out of range"))?;
+    let Some(&raw_sid) = self.bucket_to_shard.get(idx) else {
       return Err(TopoErr::Codec("virtual bucket out of range"));
     };
     Ok(ShardId(u64::from(raw_sid)))
@@ -323,28 +351,36 @@ impl VirtualBucketMap {
     if from_shard.0 >= max_buckets || new_shard.0 >= max_buckets {
       return Err(TopoErr::InvalidOverride("shard id exceeds bucket space"));
     }
-    let from_u16 = from_shard.0 as u16;
-    let new_u16 = new_shard.0 as u16;
-    let mut from_buckets = Vec::new();
-    for (idx, &sid) in self.bucket_to_shard.iter().enumerate() {
+    let from_u16 =
+      u16::try_from(from_shard.0).map_err(|_| TopoErr::InvalidOverride("shard id overflow"))?;
+    let new_u16 =
+      u16::try_from(new_shard.0).map_err(|_| TopoErr::InvalidOverride("shard id overflow"))?;
+    let mut from_cnt = 0_usize;
+    for &sid in self.bucket_to_shard.iter() {
       if sid == new_u16 {
         return Err(TopoErr::InvalidOverride(
           "split destination shard already owns virtual buckets",
         ));
       }
       if sid == from_u16 {
-        from_buckets.push(idx);
+        from_cnt += 1;
       }
     }
-    if from_buckets.len() < 2 {
+    if from_cnt < 2 {
       return Err(TopoErr::InvalidOverride(
         "source shard needs at least 2 virtual buckets to split",
       ));
     }
-    let move_cnt = from_buckets.len() / 2;
-    let start = from_buckets.len() - move_cnt;
-    for &bucket_idx in &from_buckets[start..] {
-      self.bucket_to_shard[bucket_idx] = new_u16;
+    let move_cnt = from_cnt / 2;
+    let keep_cnt = from_cnt - move_cnt;
+    let mut seen_from = 0_usize;
+    for sid in self.bucket_to_shard.iter_mut() {
+      if *sid == from_u16 {
+        if seen_from >= keep_cnt {
+          *sid = new_u16;
+        }
+        seen_from += 1;
+      }
     }
     self.header.shard_count = self.header.shard_count.saturating_add(1);
     self.header.generation = self.header.generation.saturating_add(1);
@@ -380,17 +416,19 @@ impl VirtualBucketMap {
     if raw.len() != expected_len {
       return Err(TopoErr::Codec("invalid ADSF v2 bucket map length"));
     }
+    let shard_cnt_usize = usize::try_from(header.shard_count)
+      .map_err(|_| TopoErr::Codec("ADSF v2 shard_count overflow"))?;
     let mut table = Vec::with_capacity(bucket_cnt);
-    let mut unique_shards = HashSet::with_capacity(header.shard_count as usize);
+    let mut unique_shards = HashSet::with_capacity(shard_cnt_usize);
     for pair in raw[ADSF_V2_HEADER_LEN..].as_chunks::<2>().0 {
       let sid = u16::from_le_bytes(*pair);
-      if u32::from(sid) >= (bucket_cnt as u32) {
+      if usize::from(sid) >= bucket_cnt {
         return Err(TopoErr::Codec("ADSF v2 bucket entry exceeds bucket space"));
       }
       unique_shards.insert(sid);
       table.push(sid);
     }
-    if unique_shards.len() != header.shard_count as usize {
+    if unique_shards.len() != shard_cnt_usize {
       return Err(TopoErr::Codec(
         "ADSF v2 active shard count mismatches header shard_count",
       ));

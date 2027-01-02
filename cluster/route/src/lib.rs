@@ -12,4 +12,4 @@ pub use placement::{
   WeightSource, WeightedPlacementCfg,
 };
 pub use retry::{RetrySelector, RetryState, StaleInfo, StaleStep};
-pub use router::{ClusterRouter, RouteRetryErr, RouteSource, RouteTarget};
+pub use router::{ClusterRouter, DirectRouteTarget, RouteRetryErr, RouteSource, RouteTarget};

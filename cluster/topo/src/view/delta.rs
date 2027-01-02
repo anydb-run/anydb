@@ -174,15 +174,16 @@ impl TopoView {
               },
             );
             self.record_shard_max_epoch_at(*shard, entry.epoch, delta.ver);
-            {
-              let mut hints = self.shard_hint.borrow_mut();
-              if hints
-                .map
-                .get(shard)
-                .is_some_and(|hint| hint.epoch <= entry.epoch)
-              {
-                hints.remove(*shard);
-              }
+            if !self.shard_hint.is_empty() {
+              self.shard_hint.with_mut(|hints| {
+                if hints
+                  .map
+                  .get(shard)
+                  .is_some_and(|hint| hint.epoch <= entry.epoch)
+                {
+                  hints.remove(*shard);
+                }
+              });
             }
             changed = true;
           }
@@ -198,15 +199,16 @@ impl TopoView {
               },
             );
             self.record_shard_max_epoch_at(*shard, prev_epoch, delta.ver);
-            {
-              let mut hints = self.shard_hint.borrow_mut();
-              if hints
-                .map
-                .get(shard)
-                .is_some_and(|hint| hint.epoch <= prev_epoch)
-              {
-                hints.remove(*shard);
-              }
+            if !self.shard_hint.is_empty() {
+              self.shard_hint.with_mut(|hints| {
+                if hints
+                  .map
+                  .get(shard)
+                  .is_some_and(|hint| hint.epoch <= prev_epoch)
+                {
+                  hints.remove(*shard);
+                }
+              });
             }
             changed = true;
           }

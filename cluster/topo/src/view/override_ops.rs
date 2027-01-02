@@ -13,21 +13,28 @@ use crate::{
 impl TopoView {
   /// Clears any cached non-authoritative failover hint for `shard`, returning `true` if present.
   pub fn clear_shard_hint(&mut self, shard: ShardId) -> bool {
-    self.shard_hint.borrow_mut().remove(shard)
+    if self.shard_hint.is_empty() {
+      return false;
+    }
+    self.shard_hint.with_mut(|hints| hints.remove(shard))
   }
 
   /// Clears a cached failover hint for `shard` only when it matches `(owner, epoch)`.
   pub fn clear_shard_hint_if_match(&self, shard: ShardId, owner: NodeId, epoch: Epoch) -> bool {
-    let mut hints = self.shard_hint.borrow_mut();
-    if hints
-      .map
-      .get(&shard)
-      .is_some_and(|hint| hint.owner == owner && hint.epoch == epoch)
-    {
-      hints.remove(shard)
-    } else {
-      false
+    if self.shard_hint.is_empty() {
+      return false;
     }
+    self.shard_hint.with_mut(|hints| {
+      if hints
+        .map
+        .get(&shard)
+        .is_some_and(|hint| hint.owner == owner && hint.epoch == epoch)
+      {
+        hints.remove(shard)
+      } else {
+        false
+      }
+    })
   }
 
   /// Redirects an active shard override from `from_owner` to `to_owner` at `epoch`
@@ -311,7 +318,7 @@ impl TopoView {
   /// Returns the number of bounded non-authoritative shard failover hints currently cached.
   #[inline]
   pub fn shard_hint_len(&self) -> usize {
-    self.shard_hint.borrow().map.len()
+    self.shard_hint.len()
   }
 
   /// Applies a non-authoritative shard failover hint if its epoch advances past known state.
@@ -323,46 +330,52 @@ impl TopoView {
       return false;
     }
     let shard_max_epoch = &self.shard_max_epoch;
-    let mut hints = self.shard_hint.borrow_mut();
-    if hints
-      .map
-      .get(&shard)
-      .is_some_and(|cur| entry.epoch <= cur.epoch)
-    {
-      return false;
-    }
-    let already_present = hints.map.contains_key(&shard);
-    if !already_present && hints.map.len() >= super::MAX_SHARD_HINTS {
-      hints.retain(|s, hint| {
-        shard_max_epoch
-          .get(s)
-          .is_none_or(|cur| hint.epoch > cur.epoch)
-      });
-      if hints.map.len() >= super::MAX_SHARD_HINTS && hints.pop_lru().is_none() {
+    self.shard_hint.with_mut(|hints| {
+      if hints
+        .map
+        .get(&shard)
+        .is_some_and(|cur| entry.epoch <= cur.epoch)
+      {
         return false;
       }
-    }
-    hints.insert(shard, entry);
-    true
+      let already_present = hints.map.contains_key(&shard);
+      if !already_present && hints.map.len() >= super::MAX_SHARD_HINTS {
+        hints.retain(|s, hint| {
+          shard_max_epoch
+            .get(s)
+            .is_none_or(|cur| hint.epoch > cur.epoch)
+        });
+        if hints.map.len() >= super::MAX_SHARD_HINTS && hints.pop_lru().is_none() {
+          return false;
+        }
+      }
+      hints.insert(shard, entry);
+      true
+    })
   }
 
   /// Returns an active, non-expired ephemeral hint if it supersedes authoritative shard state.
+  #[inline]
   pub fn match_shard_hint(&self, shard: ShardId, now_ms: DeadlineMs) -> Option<(NodeId, Epoch)> {
-    let mut hints = self.shard_hint.borrow_mut();
-    let (owner, epoch, expired) = {
-      let hint = hints.map.get(&shard)?;
-      (hint.owner, hint.epoch, hint.is_expired(now_ms))
-    };
-    if expired
-      || self
-        .shard_max_epoch_get(shard)
-        .is_some_and(|cur| epoch <= cur)
-    {
-      hints.remove(shard);
+    if self.shard_hint.is_empty() {
       return None;
     }
-    hints.touch(shard);
-    Some((owner, epoch))
+    self.shard_hint.with_mut(|hints| {
+      let (owner, epoch, expired) = {
+        let hint = hints.map.get(&shard)?;
+        (hint.owner, hint.epoch, hint.is_expired(now_ms))
+      };
+      if expired
+        || self
+          .shard_max_epoch_get(shard)
+          .is_some_and(|cur| epoch <= cur)
+      {
+        hints.remove(shard);
+        return None;
+      }
+      hints.touch(shard);
+      Some((owner, epoch))
+    })
   }
 
   /// Returns `(target_shard, owner, epoch)` for the longest non-expired prefix override matching `key`.
@@ -392,11 +405,15 @@ impl TopoView {
   }
 
   /// Returns `(owner, epoch)` for the active non-expired authoritative override on `shard`.
+  #[inline]
   pub fn match_shard_override(
     &self,
     shard: ShardId,
     now_ms: DeadlineMs,
   ) -> Option<(NodeId, Epoch)> {
+    if self.shard_override.is_empty() {
+      return None;
+    }
     self
       .shard_override
       .get(&shard)
@@ -460,10 +477,11 @@ impl TopoView {
     for shard in prefix_retired_shards {
       self.dec_prefix_shard_ref(shard);
     }
-    self
-      .shard_hint
-      .borrow_mut()
-      .retain(|_, hint| !hint.is_expired(now_ms));
+    if !self.shard_hint.is_empty() {
+      self
+        .shard_hint
+        .with_mut(|hints| hints.retain(|_, hint| !hint.is_expired(now_ms)));
+    }
     let removed_prefix = before_prefix - self.prefix_override.len();
     (before_shard - self.shard_override.len()) + removed_prefix
   }

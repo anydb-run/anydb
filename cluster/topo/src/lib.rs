@@ -9,15 +9,18 @@ mod types;
 mod view;
 
 pub use endpoint_v2::{
-  DUAL_STACK_ENDPOINT_LEN, DualStackEndpoint, TopoDrainMember, TopoDrainPhase, TopoDrainSnapshot,
-  TopoIncarnationHwm, TopoWitnessBlob, decode_endpoint_set_v2, encode_endpoint_set_v2,
+  DUAL_STACK_ENDPOINT_LEN, DualStackEndpoint, TOPO_WITNESS_BLOB_MAGIC, TOPO_WITNESS_BLOB_VER,
+  TopoDrainMember, TopoDrainPhase, TopoDrainSnapshot, TopoIncarnationHwm, TopoWitnessBlob,
+  decode_endpoint_set_v2, encode_endpoint_set_v2, from_dual_stack_endpoint_li,
+  normalize_socket_addr, to_dual_stack_endpoint_li,
 };
 pub use error::{TopoErr, TopoResult};
 pub use shard_fmt::{
   ADSF_INCOMPAT_KNOWN_MASK, ADSF_INCOMPAT_TWO_LEVEL_BUCKET_MAP, ADSF_MAGIC,
   ADSF_V2_DEFAULT_BUCKET_BITS, ADSF_V2_DEFAULT_BUCKETS, ADSF_V2_HEADER_LEN,
-  ADSF_V2_MAX_BUCKET_BITS, ADSF_V2_VER, AdsfV2Header, DEFAULT_VIRTUAL_SHARD_CNT, HashAlgId,
-  ROUTE_ALG_ADSF_V2, ROUTE_ALG_MEMENTO_V1, VirtualBucketMap, hash64_seeded,
+  ADSF_V2_MAX_BUCKET_BITS, ADSF_V2_MAX_SHARDS, ADSF_V2_VER, AdsfV2Header,
+  DEFAULT_VIRTUAL_SHARD_CNT, HashAlgId, ROUTE_ALG_ADSF_V2, ROUTE_ALG_MEMENTO_V1, VirtualBucketMap,
+  hash64_seeded, validate_shard_format,
 };
 pub use snapshot::{
   SnapPrefixOverride, SnapPrefixTombstone, SnapShardOverride, SnapShardTombstone, TopoSnapshot,
