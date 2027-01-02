@@ -75,8 +75,9 @@ fn sub_word(w: u32) -> u32 {
 
 fn expand_key_256(key: &[u8; 32]) -> [u32; 60] {
   let mut w = [0_u32; 60];
-  for (i, chunk) in key.chunks_exact(4).enumerate() {
-    w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+  let (chunks, _) = key.as_chunks::<4>();
+  for (i, chunk) in chunks.iter().enumerate() {
+    w[i] = u32::from_be_bytes(*chunk);
   }
   for i in 8..60 {
     let mut temp = w[i - 1];

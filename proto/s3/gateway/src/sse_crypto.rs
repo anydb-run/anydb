@@ -1,6 +1,7 @@
 //! SSE-C, SSE-S3, and SSE-KMS CENV v2 envelope wrapping (`AES-KWP` 40B), tenant KEK rotation,
 //! version/key-bound AADv2, and chunked AEAD helpers (`FD2_44`).
 
+mod chunked;
 mod kwp;
 
 use std::env;
@@ -10,9 +11,9 @@ use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_type::TenantId;
 use byte_hex::decode_hex_array;
-use chunk_aead::{
-  AeadAlg, ChunkHeader, DEFAULT_CHUNK_PLAIN_LEN, Dek, Error as ChunkAeadError, seal_chunked_into,
-};
+use chunk_aead::{DEFAULT_CHUNK_PLAIN_LEN, Dek, Error as ChunkAeadError};
+pub(crate) use chunked::chunked_sealed_total_len;
+pub use chunked::{open_sse_c_stored, seal_sse_c_chunked};
 use ihash::HashMap;
 use kwp::{aes256_kwp_unwrap_dek, aes256_kwp_wrap_dek};
 pub use kwp::{aes256_kwp_unwrap_slice, aes256_kwp_wrap_slice};
@@ -21,7 +22,6 @@ use crate::{
   checksum::base64_decode,
   error::{S3ErrCode, S3Error, S3Result},
   meta::{S3Store, SseAlg},
-  ssec_mp::{ChunkedOpenReq, open_chunked_stored_checked},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
 
@@ -275,6 +275,23 @@ impl KekRing {
         )
       })
   }
+}
+
+/// Scoping parameters identifying tenant, KEK, bucket, SSE algorithm, and object scope.
+#[derive(Debug, Clone, Copy)]
+pub struct SseTargetScope<'a> {
+  /// Owning tenant identifier (`0` for unscoped global callers).
+  pub tenant_id: u64,
+  /// Preferred tenant/bucket KEK version (`0` resolves to the active KEK).
+  pub preferred_kek_id: u32,
+  /// Target bucket resource identifier.
+  pub bucket_id: u64,
+  /// Server-side encryption algorithm (`Aes256` or `AwsKms`).
+  pub alg: SseAlg,
+  /// KMS key identifier (`""` for `SSE-S3`).
+  pub kms_key_id: &'a str,
+  /// Object or multipart upload scope bound into `AADv2`.
+  pub scope: SseEnvScope<'a>,
 }
 
 /// Static-dispatched CENV v2 key-wrapping provider for `SSE-S3` (`AES256`) and `SSE-KMS` (`aws:kms`),
@@ -533,27 +550,33 @@ impl SseKeyProvider {
     self.generate_dek_for_tenant(0, alg, requested_kms_id)
   }
 
-  /// Wraps `dek` into a compact 60-byte CENV v2 AES-KWP envelope bound to `tenant_id` and `kek_id`.
+  /// Wraps `dek` into a compact 60-byte CENV v2 AES-KWP envelope bound to `target.tenant_id` and `kek_id`.
   pub fn wrap_dek_for_tenant(
     &self,
-    tenant_id: u64,
-    preferred_kek_id: u32,
-    bucket_id: u64,
-    alg: SseAlg,
-    kms_key_id: &str,
-    scope: SseEnvScope<'_>,
+    target: SseTargetScope<'_>,
     dek: &[u8; 32],
   ) -> S3Result<Vec<u8>> {
-    let (eff_kms_id, kek_id, kek) =
-      self.resolve_ring_for_wrap(tenant_id, preferred_kek_id, alg, kms_key_id)?;
-    let aad = sse_envelope_aad_v2(tenant_id, kek_id, bucket_id, alg, &eff_kms_id, scope);
+    let (eff_kms_id, kek_id, kek) = self.resolve_ring_for_wrap(
+      target.tenant_id,
+      target.preferred_kek_id,
+      target.alg,
+      target.kms_key_id,
+    )?;
+    let aad = sse_envelope_aad_v2(
+      target.tenant_id,
+      kek_id,
+      target.bucket_id,
+      target.alg,
+      &eff_kms_id,
+      target.scope,
+    );
     let wrap_key = hmac_sha256(kek, &aad);
     let wrapped_dek = aes256_kwp_wrap_dek(&wrap_key, dek)
       .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "CENV v2 AES-KWP wrap failed"))?;
     Ok(
       CenvV2Header {
         kek_id,
-        tenant_id,
+        tenant_id: target.tenant_id,
         wrapped_dek,
       }
       .encode(),
@@ -569,27 +592,31 @@ impl SseKeyProvider {
     scope: SseEnvScope<'_>,
     dek: &[u8; 32],
   ) -> S3Result<Vec<u8>> {
-    self.wrap_dek_for_tenant(0, 0, bucket_id, alg, kms_key_id, scope, dek)
+    self.wrap_dek_for_tenant(
+      SseTargetScope {
+        tenant_id: 0,
+        preferred_kek_id: 0,
+        bucket_id,
+        alg,
+        kms_key_id,
+        scope,
+      },
+      dek,
+    )
   }
 
-  /// Generates and wraps a fresh 256-bit DEK for `(tenant_id, preferred_kek_id)`.
+  /// Generates and wraps a fresh 256-bit DEK for `target`.
   pub fn generate_and_wrap_dek_for_tenant(
     &self,
-    tenant_id: u64,
-    preferred_kek_id: u32,
-    bucket_id: u64,
-    alg: SseAlg,
-    requested_kms_id: &str,
-    scope: SseEnvScope<'_>,
+    target: SseTargetScope<'_>,
   ) -> S3Result<(Dek, String, Vec<u8>)> {
-    let (dek, eff_kms_id) = self.generate_dek_for_tenant(tenant_id, alg, requested_kms_id)?;
+    let (dek, eff_kms_id) =
+      self.generate_dek_for_tenant(target.tenant_id, target.alg, target.kms_key_id)?;
     let encoded = self.wrap_dek_for_tenant(
-      tenant_id,
-      preferred_kek_id,
-      bucket_id,
-      alg,
-      &eff_kms_id,
-      scope,
+      SseTargetScope {
+        kms_key_id: &eff_kms_id,
+        ..target
+      },
       dek.as_bytes(),
     )?;
     Ok((dek, eff_kms_id, encoded))
@@ -603,7 +630,14 @@ impl SseKeyProvider {
     requested_kms_id: &str,
     scope: SseEnvScope<'_>,
   ) -> S3Result<(Dek, String, Vec<u8>)> {
-    self.generate_and_wrap_dek_for_tenant(0, 0, bucket_id, alg, requested_kms_id, scope)
+    self.generate_and_wrap_dek_for_tenant(SseTargetScope {
+      tenant_id: 0,
+      preferred_kek_id: 0,
+      bucket_id,
+      alg,
+      kms_key_id: requested_kms_id,
+      scope,
+    })
   }
 
   /// Unwraps a CENV v2 AES-KWP envelope while strictly verifying `tenant_id` and `AADv2`.
@@ -647,28 +681,21 @@ impl SseKeyProvider {
     self.unwrap_dek_for_tenant(0, bucket_id, alg, kms_key_id, scope, env_bytes)
   }
 
-  /// Re-wraps an existing CENV v2 DEK under `target_kek_id` without touching encrypted object data.
+  /// Re-wraps an existing CENV v2 DEK under `target.preferred_kek_id` without touching object data.
   pub fn rewrap_dek_for_tenant(
     &self,
-    tenant_id: u64,
-    target_kek_id: u32,
-    bucket_id: u64,
-    alg: SseAlg,
-    kms_key_id: &str,
-    scope: SseEnvScope<'_>,
+    target: SseTargetScope<'_>,
     old_env_bytes: &[u8],
   ) -> S3Result<Vec<u8>> {
-    let dek =
-      self.unwrap_dek_for_tenant(tenant_id, bucket_id, alg, kms_key_id, scope, old_env_bytes)?;
-    self.wrap_dek_for_tenant(
-      tenant_id,
-      target_kek_id,
-      bucket_id,
-      alg,
-      kms_key_id,
-      scope,
-      dek.as_bytes(),
-    )
+    let dek = self.unwrap_dek_for_tenant(
+      target.tenant_id,
+      target.bucket_id,
+      target.alg,
+      target.kms_key_id,
+      target.scope,
+      old_env_bytes,
+    )?;
+    self.wrap_dek_for_tenant(target, dek.as_bytes())
   }
 }
 
@@ -690,50 +717,4 @@ impl<
         .map_or(0, |meta| meta.default_kek_id)
     }
   }
-}
-
-/// Computes exact stored byte length for a `chunk_aead` chunked container of `plain_len` bytes.
-pub(crate) fn chunked_sealed_total_len(plain_len: u64, chunk_plain_len: u32) -> S3Result<u64> {
-  ChunkHeader::with_nonce_prefix(AeadAlg::Aes256Gcm, chunk_plain_len, plain_len, [0u8; 12])
-    .and_then(|h| h.total_sealed_len())
-    .map_err(map_chunk_err)
-}
-
-/// Encrypts `plain` as a `CHKAEAD1` chunked AEAD container enabling O(Range) chunk decryption.
-pub fn seal_sse_c_chunked(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> S3Result<Vec<u8>> {
-  let mut out = Vec::new();
-  seal_chunked_into(
-    AeadAlg::Aes256Gcm,
-    DEFAULT_CHUNK_PLAIN_LEN,
-    key,
-    aad,
-    plain,
-    &mut out,
-  )
-  .map_err(map_chunk_err)?;
-  Ok(out)
-}
-
-/// Decrypts either a `CHKAEAD1` container or a packed `CHKMP001` multipart container.
-pub fn open_sse_c_stored(
-  key: &[u8; 32],
-  bucket_id: u64,
-  obj_key: &str,
-  multipart_parts: u32,
-  raw: &[u8],
-) -> S3Result<Vec<u8>> {
-  let aad = ssec_object_aad(bucket_id, obj_key);
-  open_chunked_stored_checked(
-    &ChunkedOpenReq {
-      key,
-      bucket_id,
-      obj_key,
-      sse_alg: SseAlg::None,
-      kms_key_id: "",
-      aad: &aad,
-      multipart_parts,
-      expected_plain_len: None,
-    },
-    raw,
-  )
 }

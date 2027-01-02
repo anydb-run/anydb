@@ -5,7 +5,7 @@
 //! - `FD2_44`: RFC 5649 AES-256-KWP, CENV v2 60-byte header, AADv2 cross-scope tamper checks, KEK rotation
 
 mod common;
-#[path = "common/gw.rs"]
+#[path = "common/gw_base.rs"]
 mod gw;
 
 use core::{array::from_fn, error::Error};
@@ -27,7 +27,8 @@ use anydb_s3_gateway::{
   },
   bind_s3_gateway,
   checksum::{
-    CenvV2Header, SseEnvScope, SseKeyProvider, aes256_kwp_unwrap_slice, aes256_kwp_wrap_slice,
+    CenvV2Header, SseEnvScope, SseKeyProvider, SseTargetScope, aes256_kwp_unwrap_slice,
+    aes256_kwp_wrap_slice,
   },
   meta::{DEFAULT_BUCKET_NS, ObjectExtraMeta, SseAlg, SseMeta, parse_version_id},
 };
@@ -340,18 +341,18 @@ async fn fd2_44_cenv2_aad_isolation_and_tenant_kek_rotation() -> Result<(), Box<
     hlc_ms: 1_760_000_000_000,
     ver_seq: 1,
   };
-  let (dek_101, _kms_id, env_101) =
-    provider.generate_and_wrap_dek_for_tenant(tid_a.get(), 0, 10, SseAlg::Aes256, "", scope_a)?;
+  let target_101 = SseTargetScope {
+    tenant_id: tid_a.get(),
+    preferred_kek_id: 0,
+    bucket_id: 10,
+    alg: SseAlg::Aes256,
+    kms_key_id: "",
+    scope: scope_a,
+  };
+  let (dek_101, _kms_id, env_101) = provider.generate_and_wrap_dek_for_tenant(target_101)?;
   let mut tenant_only_provider = SseKeyProvider::default();
   tenant_only_provider.register_tenant_kek(tid_a, 501, [0x55_u8; 32], true)?;
-  let (t_dek, _, t_env) = tenant_only_provider.generate_and_wrap_dek_for_tenant(
-    tid_a.get(),
-    0,
-    10,
-    SseAlg::Aes256,
-    "",
-    scope_a,
-  )?;
+  let (t_dek, _, t_env) = tenant_only_provider.generate_and_wrap_dek_for_tenant(target_101)?;
   assert_eq!(
     tenant_only_provider
       .unwrap_dek_for_tenant(tid_a.get(), 10, SseAlg::Aes256, "", scope_a, &t_env)?
@@ -399,8 +400,13 @@ async fn fd2_44_cenv2_aad_isolation_and_tenant_kek_rotation() -> Result<(), Box<
 
   // Online KEK rotation to kek_id = 102 preserving payload and re-wrapping metadata only.
   provider.register_tenant_kek(tid_a, 102, [0x44_u8; 32], false)?;
-  let env_102 =
-    provider.rewrap_dek_for_tenant(tid_a.get(), 102, 10, SseAlg::Aes256, "", scope_a, &env_101)?;
+  let env_102 = provider.rewrap_dek_for_tenant(
+    SseTargetScope {
+      preferred_kek_id: 102,
+      ..target_101
+    },
+    &env_101,
+  )?;
   assert_eq!(CenvV2Header::decode(&env_102)?.kek_id, 102);
   let unwrapped_102 =
     provider.unwrap_dek_for_tenant(tid_a.get(), 10, SseAlg::Aes256, "", scope_a, &env_102)?;

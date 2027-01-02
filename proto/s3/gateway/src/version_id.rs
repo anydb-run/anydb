@@ -211,7 +211,7 @@ pub(crate) fn format_version_id(hlc_ms: u64, hlc_logical: u32, seq: u64) -> Stri
 
 /// Decodes a canonical v2 external S3 version id (`"v<28-b64url>"`), rejecting legacy or corrupt tokens.
 #[must_use]
-pub(crate) fn parse_version_id(raw: &str) -> Option<(u64, u32, u64)> {
+pub fn parse_version_id(raw: &str) -> Option<(u64, u32, u64)> {
   let body = raw.strip_prefix('v')?;
   if body.len() != VERSION_ID_B64_LEN {
     return None;

@@ -17,7 +17,7 @@ use crate::{
     BucketEncryptionConfig, BucketVersioningState, CFG_ENCRYPTION, CFG_OBJECT_LOCK, CFG_VERSIONING,
     ObjectLockConfig,
   },
-  checksum::{SseEnvScope, apply_checksum_header},
+  checksum::{SseEnvScope, SseTargetScope, apply_checksum_header},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
     BlobEntry, ChecksumDigest, GatewayTxnSink, ObjStatDelta, ObjectExtraMeta, ObjectVersionMeta,
@@ -417,15 +417,17 @@ impl<
       let kms_key_id = extra_rec.sse.kms_key_id().to_owned();
       let preferred_kek_id = self.effective_kek_id(session.tenant_id, bucket_kek_id);
       let wrapped = self.sse_provider.borrow().wrap_dek_for_tenant(
-        session.tenant_id.get(),
-        preferred_kek_id,
-        bucket_id,
-        sse_alg,
-        &kms_key_id,
-        SseEnvScope::Object {
-          key,
-          hlc_ms,
-          ver_seq: next_seq,
+        SseTargetScope {
+          tenant_id: session.tenant_id.get(),
+          preferred_kek_id,
+          bucket_id,
+          alg: sse_alg,
+          kms_key_id: &kms_key_id,
+          scope: SseEnvScope::Object {
+            key,
+            hlc_ms,
+            ver_seq: next_seq,
+          },
         },
         &dek_bytes,
       )?;

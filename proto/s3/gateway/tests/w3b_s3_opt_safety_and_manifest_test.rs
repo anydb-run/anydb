@@ -8,8 +8,8 @@
 //! - `GV8_05`: Complete removal of `0x30` extra-meta rows & fail-closed missing inline extra flag
 
 mod common;
-#[path = "common/gw_base.rs"]
-mod gw;
+#[path = "common/gw_plane.rs"]
+mod gw_plane;
 #[path = "os2_02_pack_e2e/pack_store.rs"]
 mod pack_store;
 
@@ -20,7 +20,7 @@ use anydb_base::crypto::sha256;
 use anydb_mock_kv::MemKvStore;
 use anydb_net::Shutdown;
 use anydb_obj_s3::{
-  BlobRef, ObjectCurrentRecord, ObjectVersionRecord, Placement,
+  ObjectCurrentRecord, ObjectVersionRecord,
   key::{OBJ_PREFIX, object_current_key},
 };
 use anydb_s3_gateway::{
@@ -41,7 +41,7 @@ use anydb_spi_type::EngineId;
 use anydb_tenant::TenantPlane;
 use common::{send_signed, setup_tenant_owner, xml_tag};
 use crc32c_simd::crc32c;
-use gw::init_plane;
+use gw_plane::init_plane;
 use hio::spawn_local;
 use icode::{Decode, Encode};
 use pack_store::PackMemObjStore;

@@ -16,8 +16,8 @@ use crate::{
   auth::{CAP_S3_WRITE, denied, now_ms},
   bucket_cfg::BucketVersioningState,
   checksum::{
-    S3ChecksumAlg, SseEnvScope, apply_checksum_header, base64_encode, parse_sse_c_headers,
-    sse_part_aad,
+    S3ChecksumAlg, SseEnvScope, SseTargetScope, apply_checksum_header, base64_encode,
+    parse_sse_c_headers, sse_part_aad,
   },
   epoch_alloc::{begin_locked_txn, jitter_backoff_sleep, should_retry_after_rollback},
   error::{S3ErrCode, S3Error, S3Result, is_retryable_kv_err},
@@ -382,14 +382,14 @@ impl<
       let (_, eff_id, env) = self
         .sse_provider
         .borrow()
-        .generate_and_wrap_dek_for_tenant(
-          res.tenant_id,
+        .generate_and_wrap_dek_for_tenant(SseTargetScope {
+          tenant_id: res.tenant_id,
           preferred_kek_id,
-          res.resource_id,
-          hdrs.sse_alg,
-          &hdrs.sse_kms_key_id,
-          SseEnvScope::MultipartUpload { key, upload_id },
-        )?;
+          bucket_id: res.resource_id,
+          alg: hdrs.sse_alg,
+          kms_key_id: &hdrs.sse_kms_key_id,
+          scope: SseEnvScope::MultipartUpload { key, upload_id },
+        })?;
       (eff_id, env)
     } else {
       (String::new(), Vec::new())

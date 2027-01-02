@@ -15,8 +15,8 @@ use crate::{
 };
 pub use crate::{
   sse_crypto::{
-    CenvV2Header, SseEnvScope, SseKeyProvider, aes256_kwp_unwrap_slice, aes256_kwp_wrap_slice,
-    open_sse_c_stored, seal_sse_c_chunked, sse_part_aad, ssec_object_aad,
+    CenvV2Header, SseEnvScope, SseKeyProvider, SseTargetScope, aes256_kwp_unwrap_slice,
+    aes256_kwp_wrap_slice, open_sse_c_stored, seal_sse_c_chunked, sse_part_aad, ssec_object_aad,
   },
   xml::parse_http_or_iso_secs,
 };

@@ -5,22 +5,25 @@
 //! - `GV6_110`: `seal_pack_chunk` pre-armed intent survives `Undetermined` & refuses non-empty pack delete
 
 mod common;
-#[path = "common/gw_base.rs"]
-mod gw;
+#[path = "common/gw_plane.rs"]
+mod gw_plane;
 #[path = "common/pack_intent.rs"]
 mod pack_intent;
 #[path = "os2_02_pack_e2e/pack_store.rs"]
 mod pack_store;
 
 use core::{cell::Cell, error::Error};
-use std::rc::Rc;
+use std::{net::SocketAddr, rc::Rc};
 
 use anydb_mock_kv::{MemKvStore, MemKvTxn};
+use anydb_net::Shutdown;
 use anydb_obj_s3::{
   PackCatalogRecord,
   key::{OBJ_CLEANUP_PENDING, OBJ_PACK_CATALOG, OBJ_PREFIX, OBJ_WRITE_INTENT, pack_catalog_key},
 };
-use anydb_s3_gateway::{S3ErrCode, S3Store, meta::WriteIntentRecord};
+use anydb_s3_gateway::{
+  S3ErrCode, S3GatewayCfg, S3Store, bind_s3_gateway, meta::WriteIntentRecord,
+};
 use anydb_spi_kv::{
   CdcCursor, CdcPage, CdcSource, CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore,
   KvTxn, LockMode, LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
@@ -28,9 +31,26 @@ use anydb_spi_kv::{
 use anydb_spi_obj::{ObjKey, ObjStore};
 use anydb_spi_type::{DeadlineMs, Epoch, HlcTs};
 use common::{send_signed, setup_tenant_owner};
-use gw::{init_plane, start_gateway_with_obj};
+use gw_plane::init_plane;
+use hio::spawn_local;
 use pack_intent::expire_retired_pack_intents;
 use pack_store::PackMemObjStore;
+
+async fn start_gw(
+  kv: PackFaultKv,
+  obj: PackMemObjStore,
+) -> Result<(SocketAddr, String, Shutdown, hio::JoinHandle<()>), Box<dyn Error>> {
+  let stop = Shutdown::new();
+  let mut cfg = S3GatewayCfg::default();
+  cfg.max_skew_secs = None;
+  let bound = bind_s3_gateway("127.0.0.1:0".parse()?, kv, obj, cfg, stop.clone())?;
+  let addr = bound.local_addr()?;
+  let host = addr.to_string();
+  let srv = spawn_local(async move {
+    bound.serve().await.expect("serve");
+  });
+  Ok((addr, host, stop, srv))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FaultKind {
@@ -279,7 +299,7 @@ async fn gv6_90_104_110_retired_grace_and_undetermined_pack_safety() -> Result<(
   // 2. GV6_104: Undetermined arm_packed_intent on HTTP PUT skips immediate live_byte deduction.
   let plane = init_plane(inner_kv.clone()).await;
   let (_tid, _sess, ak, sk) = setup_tenant_owner(&plane, "gvp", "gvp", b"gvp-sec").await;
-  let (addr, host, stop, srv) = start_gateway_with_obj(kv.clone(), obj.clone(), None).await;
+  let (addr, host, stop, srv) = start_gw(kv.clone(), obj.clone()).await?;
   let creds = (ak.as_str(), sk.as_slice());
   assert_eq!(
     send_signed((addr, &host), "PUT", "/p-bkt", creds, &[], b"")
@@ -333,7 +353,7 @@ async fn gv6_86_compaction_undetermined_retains_target_volume_and_claim()
   let inner_kv = kv.inner.clone();
   let plane = init_plane(inner_kv.clone()).await;
   let (_tid, _sess, ak, sk) = setup_tenant_owner(&plane, "gvc", "gvc", b"gvc-sec").await;
-  let (addr, host, stop, srv) = start_gateway_with_obj(kv.clone(), obj.clone(), None).await;
+  let (addr, host, stop, srv) = start_gw(kv.clone(), obj.clone()).await?;
   let creds = (ak.as_str(), sk.as_slice());
 
   assert_eq!(
