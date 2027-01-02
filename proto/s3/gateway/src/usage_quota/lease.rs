@@ -503,15 +503,12 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
             } else {
               i128::from(delta_bytes)
             };
-            let freed_raw_b = if net_bytes < 0 {
-              if let Ok(v) = u64::try_from(-net_bytes) {
-                v
-              } else {
-                u64::MAX
-              }
-            } else {
-              0
-            };
+            let mut freed_raw_b = u64::MAX;
+            if net_bytes >= 0 {
+              freed_raw_b = 0;
+            } else if let Ok(v) = u64::try_from(-net_bytes) {
+              freed_raw_b = v;
+            }
             let (freed_b, freed_o) = spec
               .cfg
               .credit(freed_raw_b, delta_objs.min(0).unsigned_abs());

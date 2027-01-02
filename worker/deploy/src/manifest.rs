@@ -562,11 +562,10 @@ impl BundleManifest {
 }
 
 fn hash_len(h: &mut Sha256Hasher, len: usize) {
-  let len_u64 = if let Ok(v) = u64::try_from(len) {
-    v
-  } else {
-    u64::MAX
-  };
+  let mut len_u64 = u64::MAX;
+  if let Ok(v) = u64::try_from(len) {
+    len_u64 = v;
+  }
   h.update(&len_u64.to_le_bytes());
 }
 

@@ -297,11 +297,10 @@ fn rule_depth(rule: &TriggerRuleRecord) -> u8 {
 }
 
 fn push_framed_bytes(dst: &mut Vec<u8>, bytes: &[u8]) {
-  let len = if let Ok(v) = u32::try_from(bytes.len()) {
-    v
-  } else {
-    u32::MAX
-  };
+  let mut len = u32::MAX;
+  if let Ok(v) = u32::try_from(bytes.len()) {
+    len = v;
+  }
   dst.extend_from_slice(&len.to_le_bytes());
   dst.extend_from_slice(bytes);
 }
@@ -313,11 +312,10 @@ fn encode_truncated_locator(
   occurrence_id: u64,
   trace_id: u64,
 ) -> Vec<u8> {
-  let payload_len = if let Ok(v) = u64::try_from(input.payload.len()) {
-    v
-  } else {
-    u64::MAX
-  };
+  let mut payload_len = u64::MAX;
+  if let Ok(v) = u64::try_from(input.payload.len()) {
+    payload_len = v;
+  }
   let loc = EventPayloadLocator {
     magic: EVENT_LOCATOR_MAGIC,
     version: EVENT_LOCATOR_VER,

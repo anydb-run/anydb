@@ -66,8 +66,9 @@ fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>> {
     return Err(Error::InvalidRow("odd hex length in s3k trigger filter"));
   }
   let mut out = Vec::with_capacity(raw.len() / 2);
-  for pair in raw.chunks_exact(2) {
-    let (Some(hi), Some(lo)) = (hex_digit(pair[0]), hex_digit(pair[1])) else {
+  let (pairs, _) = raw.as_chunks::<2>();
+  for &[hi_b, lo_b] in pairs {
+    let (Some(hi), Some(lo)) = (hex_digit(hi_b), hex_digit(lo_b)) else {
       return Err(Error::InvalidRow("invalid hex digit in s3k trigger filter"));
     };
     out.push((hi << 4) | lo);
@@ -189,13 +190,9 @@ impl SourceFilter {
         suffix,
         event_kind,
       } => {
-        let kind = match event_kind.as_deref() {
-          Some(k) => k,
-          None => "*",
-        };
-        let mut out = String::with_capacity(
-          6 + bucket.len() + prefix.len() * 2 + suffix.len() * 2 + kind.len(),
-        );
+        let kind_len = event_kind.as_deref().map_or(1, str::len);
+        let mut out =
+          String::with_capacity(6 + bucket.len() + prefix.len() * 2 + suffix.len() * 2 + kind_len);
         out.push_str("s3k/");
         out.push_str(bucket);
         out.push('/');
@@ -203,7 +200,11 @@ impl SourceFilter {
         out.push(':');
         append_hex(suffix, &mut out);
         out.push('#');
-        out.push_str(kind);
+        if let Some(kind) = event_kind.as_deref() {
+          out.push_str(kind);
+        } else {
+          out.push('*');
+        }
         out
       }
       Self::SysCert { domain, event_kind } => match event_kind {
