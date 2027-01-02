@@ -24,6 +24,9 @@ use crate::{
 /// Reused descriptor version, store and projection of one backfill.
 type BackfillCache = (u64, TableStore, Vec<ColId>);
 
+/// Prepared page scan length, next cursor, row/job mutations, and updated job.
+type BackfillPagePrep = Option<(usize, Vec<u8>, Vec<CatalogMutation>, Option<DdlJob>)>;
+
 impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
   /// Rewrites one column of every existing row in bounded batches.
   ///
@@ -156,92 +159,90 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
         driver.before_page().await?;
         let deadline = budget.effective_deadline_checked()?;
         let txn = self.backend().begin(deadline).await?;
-        let page_prep: Result<Option<(usize, Vec<u8>, Vec<CatalogMutation>, Option<DdlJob>)>> =
-          async {
-            let pair_li = txn
-              .scan(
-                &KeyRange::forward(cursor.to_vec(), task_end.to_vec(), used as usize),
-                deadline,
-              )
-              .await?;
-            let Some(last) = pair_li.last() else {
-              return Ok(None);
-            };
-            let page_len = pair_li.len();
-            let next_cursor = next_key(&last.key);
-            let (latest, _) = self
-              .read_table_in_txn(
-                &txn,
-                (
-                  job.table.org_id.get(),
-                  job.table.db_id.get(),
-                  job.table.schema_id.get(),
-                  job.table.table_id.get(),
-                ),
-                budget,
-              )
-              .await?
-              .ok_or_else(|| Error::TableNotFound(job.table.table_id.get()))?;
-            if latest.column(job.column.col_id).is_none() {
-              return Err(Error::InvalidTable(
-                "the column disappeared during backfill",
-              ));
-            }
-            if cached
-              .as_ref()
-              .is_none_or(|(version, ..)| *version != latest.table_version)
-            {
-              let store = TableStore::new(latest.clone(), job.handle_col)?;
-              let projection = store
-                .full_projection()
-                .into_iter()
-                .filter(|column| *column != job.column.col_id)
-                .collect();
-              cached = Some((latest.table_version, store, projection));
-            }
-            let Some((_, latest_store, projection)) = cached.as_ref() else {
-              return Err(Error::InvalidTable("backfill projection is unavailable"));
-            };
-            let base = scanned;
-            let next_scanned = scanned.saturating_add(page_len);
-            let keyspace_id = self.keyspace().id();
-            let mut mutation_li = Vec::with_capacity(page_len + 1);
-            let mut pending_pjob = None;
-            for (offset, pair) in pair_li.iter().enumerate() {
-              let aad = RowKeyAad::new(keyspace_id, &pair.key);
-              let prepared = latest_store.prepare_row(&pair.val, aad)?;
-              if prepared.has_col(job.column.col_id)? {
-                continue;
-              }
-              let mut value_li = prepared.decode_row_li(projection)?;
-              let val = next_value(base.saturating_add(offset), &value_li).await?;
-              let position =
-                value_li.partition_point(|(col_id, _)| col_id.get() < job.column.col_id.get());
-              value_li.insert(position, (job.column.col_id, val));
-              // Keep the writing transaction id of the original row; rewriting only
-              // one column must not make every row look freshly inserted to MVCC.
-              let new_raw = encode_row_xmin(&value_li, prepared.xmin(), aad)?;
-              mutation_li.push(CatalogMutation::put(&pair.key, &new_raw));
-            }
-            // Commit durable cursor progress in the same transaction as row writes so
-            // a crash or CAS conflict can never leave rows and job state diverged.
-            if let Some(pjob) = progress_job.as_ref() {
-              let mut updated = pjob.clone();
-              let mut spec = updated.add_column_spec()?;
-              spec.cursor = next_cursor.clone();
-              spec.applied_n = u64::try_from(next_scanned)
-                .map_err(|_| Error::InvalidTable("backfill applied_n overflows u64"))?;
-              updated.set_add_column_spec(&spec)?;
-              let encoded = updated.encode()?;
-              let shard = self.queue.shard_of(updated.org_id);
-              let key = active_key(shard, updated.job_id, updated.org_id);
-              mutation_li
-                .push(CatalogMutation::put(&key, &encoded).with_cond(WriteCond::IfPresent));
-              pending_pjob = Some(updated);
-            }
-            Ok(Some((page_len, next_cursor, mutation_li, pending_pjob)))
+        let page_prep: Result<BackfillPagePrep> = async {
+          let pair_li = txn
+            .scan(
+              &KeyRange::forward(cursor.to_vec(), task_end.to_vec(), used as usize),
+              deadline,
+            )
+            .await?;
+          let Some(last) = pair_li.last() else {
+            return Ok(None);
+          };
+          let page_len = pair_li.len();
+          let next_cursor = next_key(&last.key);
+          let (latest, _) = self
+            .read_table_in_txn(
+              &txn,
+              (
+                job.table.org_id.get(),
+                job.table.db_id.get(),
+                job.table.schema_id.get(),
+                job.table.table_id.get(),
+              ),
+              budget,
+            )
+            .await?
+            .ok_or_else(|| Error::TableNotFound(job.table.table_id.get()))?;
+          if latest.column(job.column.col_id).is_none() {
+            return Err(Error::InvalidTable(
+              "the column disappeared during backfill",
+            ));
           }
-          .await;
+          if cached
+            .as_ref()
+            .is_none_or(|(version, ..)| *version != latest.table_version)
+          {
+            let store = TableStore::new(latest.clone(), job.handle_col)?;
+            let projection = store
+              .full_projection()
+              .into_iter()
+              .filter(|column| *column != job.column.col_id)
+              .collect();
+            cached = Some((latest.table_version, store, projection));
+          }
+          let Some((_, latest_store, projection)) = cached.as_ref() else {
+            return Err(Error::InvalidTable("backfill projection is unavailable"));
+          };
+          let base = scanned;
+          let next_scanned = scanned.saturating_add(page_len);
+          let keyspace_id = self.keyspace().id();
+          let mut mutation_li = Vec::with_capacity(page_len + 1);
+          let mut pending_pjob = None;
+          for (offset, pair) in pair_li.iter().enumerate() {
+            let aad = RowKeyAad::new(keyspace_id, &pair.key);
+            let prepared = latest_store.prepare_row(&pair.val, aad)?;
+            if prepared.has_col(job.column.col_id)? {
+              continue;
+            }
+            let mut value_li = prepared.decode_row_li(projection)?;
+            let val = next_value(base.saturating_add(offset), &value_li).await?;
+            let position =
+              value_li.partition_point(|(col_id, _)| col_id.get() < job.column.col_id.get());
+            value_li.insert(position, (job.column.col_id, val));
+            // Keep the writing transaction id of the original row; rewriting only
+            // one column must not make every row look freshly inserted to MVCC.
+            let new_raw = encode_row_xmin(&value_li, prepared.xmin(), aad)?;
+            mutation_li.push(CatalogMutation::put(&pair.key, &new_raw));
+          }
+          // Commit durable cursor progress in the same transaction as row writes so
+          // a crash or CAS conflict can never leave rows and job state diverged.
+          if let Some(pjob) = progress_job.as_ref() {
+            let mut updated = pjob.clone();
+            let mut spec = updated.add_column_spec()?;
+            spec.cursor = next_cursor.clone();
+            spec.applied_n = u64::try_from(next_scanned)
+              .map_err(|_| Error::InvalidTable("backfill applied_n overflows u64"))?;
+            updated.set_add_column_spec(&spec)?;
+            let encoded = updated.encode()?;
+            let shard = self.queue.shard_of(updated.org_id);
+            let key = active_key(shard, updated.job_id, updated.org_id);
+            mutation_li.push(CatalogMutation::put(&key, &encoded).with_cond(WriteCond::IfPresent));
+            pending_pjob = Some(updated);
+          }
+          Ok(Some((page_len, next_cursor, mutation_li, pending_pjob)))
+        }
+        .await;
         let (page_len, next_cursor, mutation_li, pending_pjob) = match page_prep {
           Ok(Some(ready)) => ready,
           Ok(None) => {

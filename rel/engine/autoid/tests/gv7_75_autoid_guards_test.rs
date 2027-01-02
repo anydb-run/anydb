@@ -21,10 +21,13 @@ fn gv7_75_rejects_negative_reset_rebase_and_bit63_sub_id() -> TestResult {
     let cluster = MockKvCluster::new();
     let store = KvAutoIdStore::new(cluster.scoped_by_name("anydb")?);
     let key = AutoIdKey::column(1, 1, 0, 7);
-    let bad_sub = AutoIdKey {
-      sub_id: RESET_MARKER_BIT | 1,
-      ..key
-    };
+    let bad_sub = AutoIdKey::from_raw(
+      key.org_id(),
+      key.db_id(),
+      key.kind(),
+      key.object_id(),
+      RESET_MARKER_BIT | 1,
+    );
     let budget = TimeoutBudget::empty();
 
     assert!(matches!(

@@ -22,7 +22,7 @@ use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::{FrameExclusion, FrameUnit, NullOrder, SortDir};
 use hio::Runtime;
 
-type TestResult = Result<(), Box<dyn error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
 
 struct TempDir(PathBuf);
 
