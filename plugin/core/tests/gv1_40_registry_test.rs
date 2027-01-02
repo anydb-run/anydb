@@ -264,14 +264,16 @@ fn gv1_40_scoped_view_shares_preinstalled_and_isolates_mutations() {
 fn gv1_40_thousand_tenants_share_sixteen_hundred_function_descriptors() {
   let mut reg = PluginRegistry::new();
   reg.register_builtin(stress_plugin(1_600, 1_400));
-  let (shared_op, shared_sig) = {
+  let (shared_op, shared_op_li, shared_sig, shared_state) = {
     let entry = reg
       .builtin_catalog()
       .get("gv1_40_stress")
       .expect("stress extension catalog entry");
     (
       Rc::clone(&entry.op_li[0]),
+      Rc::clone(&entry.contribution.op_def_li),
       Rc::clone(&entry.contribution.func_sig_li),
+      Rc::clone(&entry.shared_state),
     )
   };
 
@@ -288,10 +290,10 @@ fn gv1_40_thousand_tenants_share_sixteen_hundred_function_descriptors() {
     latest_scope = scope;
   }
 
-  // Descriptor tables are shared by pointer: the catalog plus every retained
-  // tenant scope references the same 1600-signature and operator allocations.
+  // Descriptor tables and shared built-in state are shared by pointer across scopes.
   assert!(Rc::strong_count(&shared_sig) >= PluginRegistry::DEFAULT_MAX_SCOPE_CNT);
-  assert!(Rc::strong_count(&shared_op) >= PluginRegistry::DEFAULT_MAX_SCOPE_CNT);
+  assert!(Rc::strong_count(&shared_op_li) >= PluginRegistry::DEFAULT_MAX_SCOPE_CNT);
+  assert!(Rc::strong_count(&shared_state) >= PluginRegistry::DEFAULT_MAX_SCOPE_CNT);
   assert_eq!(shared_sig.len(), 1_600);
 
   let installed = reg

@@ -410,30 +410,6 @@ fn read_format_li_into(
   Ok(())
 }
 
-/// Clears `sv` and preserves its spilled heap buffer across lifetimes with a capacity bound.
-#[inline]
-pub fn recycle_bind_value_list<'src, 'dst>(
-  sv: &mut BindValueList<'src>,
-  max_cap: usize,
-  trim_cap: usize,
-) -> BindValueList<'dst> {
-  sv.clear();
-  if !sv.spilled() {
-    return BindValueList::default();
-  }
-  let mut vec = take(sv).into_vec();
-  if vec.capacity() > max_cap {
-    vec.shrink_to(trim_cap);
-  }
-  let mut vec = ManuallyDrop::new(vec);
-  let ptr = vec.as_mut_ptr().cast::<Option<&'dst [u8]>>();
-  let cap = vec.capacity();
-  // SAFETY: `sv.clear()` removed every element (`len == 0`) so no `'src` borrows remain,
-  // and `Option<&'src [u8]>` and `Option<&'dst [u8]>` have identical size and alignment.
-  let reused = unsafe { Vec::from_raw_parts(ptr, 0, cap) };
-  BindValueList::from_vec(reused)
-}
-
 fn decode_format_li_into(
   r: &mut Reader<'_>,
   format_li: &mut SmallVec<[FormatCode; FORMAT_INLINE]>,
@@ -448,28 +424,4 @@ fn encode_format_li(out: &mut Vec<u8>, format_li: &[FormatCode]) -> Result<()> {
     write::i16(out, format.as_i16());
   }
   Ok(())
-}
-
-/// Clears `sv` and preserves its spilled heap buffer across lifetimes with a capacity bound.
-#[inline]
-pub fn recycle_bind_value_list<'src, 'dst>(
-  sv: &mut BindValueList<'src>,
-  max_cap: usize,
-  trim_cap: usize,
-) -> BindValueList<'dst> {
-  sv.clear();
-  if !sv.spilled() {
-    return BindValueList::default();
-  }
-  let mut vec = take(sv).into_vec();
-  if vec.capacity() > max_cap {
-    vec.shrink_to(trim_cap);
-  }
-  let mut vec = ManuallyDrop::new(vec);
-  let ptr = vec.as_mut_ptr().cast::<Option<&'dst [u8]>>();
-  let cap = vec.capacity();
-  // SAFETY: `sv.clear()` removed every element (`len == 0`) so no `'src` borrows remain,
-  // and `Option<&'src [u8]>` and `Option<&'dst [u8]>` have identical size and alignment.
-  let reused = unsafe { Vec::from_raw_parts(ptr, 0, cap) };
-  BindValueList::from_vec(reused)
 }

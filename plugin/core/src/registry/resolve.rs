@@ -71,13 +71,28 @@ impl PluginRegistry {
     [self.state_in(scope), Some(&self.preinstalled)]
   }
 
-  fn func_cand_iter<'a>(
+  fn func_cand_iter<'a, 'k>(
     &'a self,
     scope: PluginScope,
-    key: &str,
-  ) -> impl Iterator<Item = &'a PluginFuncDef> + 'a {
+    key: &'k str,
+  ) -> impl Iterator<Item = &'a PluginFuncDef> + use<'a, 'k> {
     let explicit = self.state_in(scope);
     let explicit_map = explicit.and_then(|state| state.func_map.get(key));
+    let has_explicit_func = move |func: &PluginFuncDef| {
+      explicit_map.is_some_and(|existing_li| {
+        existing_li
+          .iter()
+          .any(|existing| same_overload(existing, func))
+      }) || explicit.is_some_and(|state| {
+        state.builtin_li.iter().any(|(_, b)| {
+          b.func_map.get(key).is_some_and(|existing_li| {
+            existing_li
+              .iter()
+              .any(|existing| same_overload(existing, func))
+          })
+        })
+      })
+    };
     let scope_builtins = explicit.into_iter().flat_map(move |state| {
       state
         .builtin_li
@@ -96,34 +111,37 @@ impl PluginRegistry {
       .into_iter()
       .flat_map(|cand_li| cand_li.iter().map(|func| func.as_ref()))
       .chain(scope_builtins)
-      .chain(preinstalled_map.into_iter().flat_map(move |cand_li| {
-        cand_li
-          .iter()
-          .map(|func| func.as_ref())
-          .filter(move |func| {
-            explicit_map.is_none_or(|existing_li| {
-              !existing_li
-                .iter()
-                .any(|existing| same_overload(existing, func))
-            })
-          })
-      }))
-      .chain(preinstalled_builtins.filter(move |func| {
-        explicit_map.is_none_or(|existing_li| {
-          !existing_li
-            .iter()
-            .any(|existing| same_overload(existing, func))
-        })
-      }))
+      .chain(
+        preinstalled_map
+          .into_iter()
+          .flat_map(|cand_li| cand_li.iter().map(|func| func.as_ref()))
+          .filter(move |func| !has_explicit_func(func)),
+      )
+      .chain(preinstalled_builtins.filter(move |func| !has_explicit_func(func)))
   }
 
-  fn op_cand_iter<'a>(
+  fn op_cand_iter<'a, 'k>(
     &'a self,
     scope: PluginScope,
-    symbol: &str,
-  ) -> impl Iterator<Item = &'a PluginOpDef> + 'a {
+    symbol: &'k str,
+  ) -> impl Iterator<Item = &'a PluginOpDef> + use<'a, 'k> {
     let explicit = self.state_in(scope);
     let explicit_map = explicit.and_then(|state| state.op_map.get(symbol));
+    let has_explicit_op = move |op: &PluginOpDef| {
+      explicit_map.is_some_and(|existing_li| {
+        existing_li
+          .iter()
+          .any(|existing| existing.left_ty == op.left_ty && existing.right_ty == op.right_ty)
+      }) || explicit.is_some_and(|state| {
+        state.builtin_li.iter().any(|(_, b)| {
+          b.op_map.get(symbol).is_some_and(|existing_li| {
+            existing_li
+              .iter()
+              .any(|existing| existing.left_ty == op.left_ty && existing.right_ty == op.right_ty)
+          })
+        })
+      })
+    };
     let scope_builtins = explicit.into_iter().flat_map(move |state| {
       state
         .builtin_li
@@ -142,22 +160,13 @@ impl PluginRegistry {
       .into_iter()
       .flat_map(|cand_li| cand_li.iter().map(|op| op.as_ref()))
       .chain(scope_builtins)
-      .chain(preinstalled_map.into_iter().flat_map(move |cand_li| {
-        cand_li.iter().map(|op| op.as_ref()).filter(move |op| {
-          explicit_map.is_none_or(|existing_li| {
-            !existing_li
-              .iter()
-              .any(|existing| existing.left_ty == op.left_ty && existing.right_ty == op.right_ty)
-          })
-        })
-      }))
-      .chain(preinstalled_builtins.filter(move |op| {
-        explicit_map.is_none_or(|existing_li| {
-          !existing_li
-            .iter()
-            .any(|existing| existing.left_ty == op.left_ty && existing.right_ty == op.right_ty)
-        })
-      }))
+      .chain(
+        preinstalled_map
+          .into_iter()
+          .flat_map(|cand_li| cand_li.iter().map(|op| op.as_ref()))
+          .filter(move |op| !has_explicit_op(op)),
+      )
+      .chain(preinstalled_builtins.filter(move |op| !has_explicit_op(op)))
   }
 
   /// Looks up a registered custom index access method in the active database.
@@ -447,11 +456,16 @@ impl PluginRegistry {
     for (key, cand_li) in preinstalled_iter {
       let existing_li = explicit.and_then(|state| state.func_map.get(key));
       for func in cand_li {
-        if existing_li.is_none_or(|existing_li| {
-          !existing_li
-            .iter()
-            .any(|existing| same_overload(existing, func))
-        }) {
+        let seen_explicit = existing_li
+          .is_some_and(|list| list.iter().any(|existing| same_overload(existing, func)))
+          || explicit.is_some_and(|state| {
+            state.builtin_li.iter().any(|(_, b)| {
+              b.func_map
+                .get(key)
+                .is_some_and(|list| list.iter().any(|existing| same_overload(existing, func)))
+            })
+          });
+        if !seen_explicit {
           out.push(func.as_ref().clone());
         }
       }

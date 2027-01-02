@@ -1,4 +1,4 @@
-//! Regression test for `GV5_47` `subvector` `i32` boundary clipping.
+//! Regression test for `GV5_42` `subvector` `i32` boundary clipping.
 
 use anydb_plugin::PgVectorPlugin;
 use anydb_plugin_core::{LocalPluginCallCtx, PluginRegistry, err_sqlstate};
