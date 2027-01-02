@@ -5,9 +5,7 @@ use core::{
   mem::take,
 };
 
-use anydb_obj_s3::{
-  BlobRef, ObjectCurrentRecord, Placement, S3ObjectEventV2, key::object_current_key,
-};
+use anydb_obj_s3::{BlobRef, ObjectCurrentRecord, S3ObjectEventV2, key::object_current_key};
 use anydb_spi_kv::{CdcSource, KeyVersion, KvErr, KvStore, KvTxn, WriteCond};
 use anydb_spi_obj::{
   ChecksumAlg, DEFAULT_CHUNK_BYTE, MAX_SMALL_OBJ_BYTE, ObjKey, ObjStore, ObjStreamStore,
@@ -319,11 +317,9 @@ impl<
     let etag_str = format_etag_bytes(&etag, 0);
     let new_coord = blob_entry.as_ref().map(|entry| entry.blob_coord);
 
-    // Inline and fast-path Pack uploads inherit the preflight gate check; only out-of-line
-    // streaming uploads that outlive the CDC freshness window refresh the tenant write gate.
-    if placement != Placement::Inline
-      && placement != Placement::Pack
-      && self.plane.gate_is_stale()
+    // Any upload whose preflight CDC freshness window expired (>50ms, e.g., slow bodies
+    // or 100-continue pauses) must refresh the tenant write gate before publishing metadata.
+    if self.plane.gate_is_stale()
       && let Err(err) = retry_s3_kv(8, || async {
         self.refresh_write_gate(session.tenant_id).await
       })

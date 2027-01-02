@@ -36,6 +36,6 @@ pub use hio_conn::{Error, OverlayReader, OverlayWriter, Result, Shutdown};
 pub use identity::SessionIdentityTable;
 pub use idle::{IdleConnPool, IdleResume, IdleSlotHandle, IdleSweep, IdleTake};
 pub use listener::NetListener;
-pub use server::{CoreHook, CoreServer, IdleParkReq, RawConn, ResumedConn};
+pub use server::{CoreHook, CoreServer, IdleParkReq, RawConn, ResumedConn, SpiTlsConv};
 pub use stream::{IdleTls, IdleTransport, NetConn, NetTcpStream, NetUdsStream};
 pub use tls::TlsAcceptorSlot;

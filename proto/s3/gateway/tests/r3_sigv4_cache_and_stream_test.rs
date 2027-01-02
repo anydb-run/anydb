@@ -6,21 +6,26 @@ mod common;
 #[path = "common/gw_base.rs"]
 mod gw;
 
+use core::time::Duration;
+
 use anydb_base::crypto::md5;
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_s3_gateway::{
-  SigV4SignReq, SigningKeyCache, presign_sigv4_query_with, sign_sigv4_headers,
+  SigV4SignReq, SigningKeyCache, presign_sigv4_query, presign_sigv4_query_with, sign_sigv4_headers,
   verify_request_with_cache,
 };
 use anydb_spi_obj::{ListPageReq, ObjStore};
+use anydb_spi_type::TenantId;
 use aws_sigv4::{
   CanonicalInput, Error as SigV4Error, UNSIGNED_PAYLOAD, derive_signing_key, parse_amz_date,
   parse_request, sha256_hex, split_raw_query, verify_request,
 };
 use byte_b64::encode as b64_encode;
-use common::{send_raw_http, send_signed, setup_tenant_owner};
+use common::{read_http_resp, send_raw_http, send_signed, setup_tenant_owner, write_all};
 use gw::{assert_s3_err, init_plane, ok_or_fail, start_gateway_with_obj};
+use hio::{current_net_core, tcp::TcpStream};
+use hio_exec::sleep;
 
 #[test]
 fn signing_key_cache_hits_rollover_and_wrong_secret_isolation() {
@@ -274,6 +279,94 @@ async fn gateway_single_pass_sha256_and_direct_large_put_without_mpsc() {
     "list obj",
   );
   assert_eq!(blobs.item_li.len(), 2);
+
+  stop.trigger();
+  let _ = srv.await;
+}
+
+#[hio::test]
+async fn slow_pack_put_crossing_cdc_window_refreshes_stale_write_gate() {
+  let kv = MemKvStore::new();
+  let obj = MemObjStore::new();
+  let plane = init_plane(kv.clone()).await;
+  let (tid, _sess, ak, sk) =
+    setup_tenant_owner(&plane, "r3pack-t", "r3pack", b"r3pack-secret-key").await;
+  let creds = (ak.as_str(), sk.as_slice());
+
+  let (addr, host, stop, srv) = start_gateway_with_obj(kv, obj.clone(), None).await;
+  let ep = (addr, host.as_str());
+  assert_eq!(
+    send_signed(ep, "PUT", "/r3p-bkt", creds, &[], b"")
+      .await
+      .status,
+    200
+  );
+
+  // Warm tenant state and wait past the 50ms CDC window on initial GET/HEAD before the slow Pack PUT.
+  let payload = vec![0x4B_u8; 128 * 1024];
+  let query = ok_or_fail(
+    presign_sigv4_query(
+      &SigV4SignReq {
+        method: "PUT",
+        host: &host,
+        path: "/r3p-bkt/slow-pack.bin",
+        raw_query: "",
+        access_key: &ak,
+        secret: &sk,
+        region: "us-east-1",
+        body: b"",
+      },
+      900,
+    ),
+    "presign pack put",
+  );
+  let mut stream = ok_or_fail(
+    TcpStream::connect(current_net_core(), addr).await,
+    "connect",
+  );
+  let head = format!(
+    "PUT /r3p-bkt/slow-pack.bin?{query} HTTP/1.1\r\nHost: {host}\r\nTransfer-Encoding: chunked\r\nx-amz-content-sha256: UNSIGNED-PAYLOAD\r\nConnection: close\r\n\r\n"
+  );
+  write_all(&mut stream, head.as_bytes()).await;
+
+  let first_half = &payload[..64 * 1024];
+  let c1 = format!("{:x}\r\n", first_half.len());
+  write_all(&mut stream, c1.as_bytes()).await;
+  write_all(&mut stream, first_half).await;
+  write_all(&mut stream, b"\r\n").await;
+
+  // Let preflight pass cleanly while quota_exceeded == false, then flip the gate and outlive 50ms.
+  sleep(Duration::from_millis(15)).await;
+  ok_or_fail(
+    plane
+      .mutate_tenant(TenantId::ROOT, tid, |m| m.quota_exceeded = true)
+      .await,
+    "mutate quota_exceeded",
+  );
+  sleep(Duration::from_millis(65)).await;
+
+  let second_half = &payload[64 * 1024..];
+  let c2 = format!("{:x}\r\n", second_half.len());
+  write_all(&mut stream, c2.as_bytes()).await;
+  write_all(&mut stream, second_half).await;
+  write_all(&mut stream, b"\r\n0\r\n\r\n").await;
+
+  let resp = read_http_resp(&mut stream, false).await;
+  assert_s3_err(
+    &resp,
+    507,
+    "QuotaExceeded",
+    "slow Pack PUT crossing 50ms CDC window must refresh write gate",
+  );
+  let blobs = ok_or_fail(
+    obj.list_page(&ListPageReq::prefix("", 64)).await,
+    "list obj",
+  );
+  assert_eq!(
+    blobs.item_li.len(),
+    0,
+    "rejected Pack PUT must leave no orphan blobs"
+  );
 
   stop.trigger();
   let _ = srv.await;

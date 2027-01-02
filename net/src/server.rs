@@ -43,8 +43,11 @@ pub type IdleParkReq<S> = SpiIdleParkReq<TcpStream, S, Box<TlsState>>;
 pub type ResumedConn<S> = SpiResumedConnGeneric<TcpStream, S, Box<TlsState>>;
 
 /// Internal adapter converting between SPI userspace TLS state and `hio_conn::IdleTls`.
+/// Converts between protocol-specific idle TLS payloads and `hio_conn::IdleTls`.
 pub trait SpiTlsConv: Sized {
+  /// Encodes a protocol handler's idle TLS payload into `hio_conn::IdleTls`.
   fn into_hio_tls(tls: SpiIdleTls<Self>) -> HioIdleTls;
+  /// Decodes `hio_conn::IdleTls` into a protocol handler's idle TLS payload, rejecting mismatched userspace TLS state.
   fn from_hio_tls(tls: HioIdleTls) -> HioResult<SpiIdleTls<Self>>;
 }
 
