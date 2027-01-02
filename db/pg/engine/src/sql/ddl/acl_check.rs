@@ -68,6 +68,71 @@ pub(super) async fn caller_effective_role_id_li<
   Ok(out)
 }
 
+/// Ensures non-superuser `auth` is allowed to `SET ROLE` / transfer ownership to `target_role_id`.
+pub(super) async fn require_can_set_role<
+  B: KvStore + Clone + 'static,
+  P: TenantPlaneSpi + 'static,
+>(
+  engine: &EngineCtx<B, P>,
+  auth: &SessionIdentity,
+  target_role_id: RoleId,
+  target_name: &str,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let caller_id = RoleId::new(auth.principal_id.get());
+  if auth.is_superuser || auth.is_system || target_role_id == caller_id {
+    return Ok(());
+  }
+  let org_id = engine::OrgId::new(auth.tenant_id.get());
+  let snapshot = engine
+    .org_snapshot(org_id, budget)
+    .await
+    .map_err(engine_diag)?;
+  let allowed = snapshot
+    .pg_role_of(caller_id)
+    .zip(snapshot.pg_role_of(target_role_id))
+    .is_some_and(|(caller, target)| {
+      !target.superuser
+        && resolve_role_member(
+          &snapshot.set_pair_li,
+          caller.name.as_str(),
+          target.name.as_str(),
+        )
+    });
+  if allowed {
+    return Ok(());
+  }
+  Err(pg_error(
+    SQLSTATE_INSUFFICIENT_PRIVILEGE,
+    format!("must be able to set role \"{target_name}\""),
+  ))
+}
+
+/// Ensures `auth` directly owns `owner_id`, inherits it via role membership, or is superuser.
+pub(super) async fn require_owner_or_inherited<
+  B: KvStore + Clone + 'static,
+  P: TenantPlaneSpi + 'static,
+>(
+  engine: &EngineCtx<B, P>,
+  auth: &SessionIdentity,
+  owner_id: RoleId,
+  kind: &str,
+  name: &str,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  if auth.is_superuser || auth.is_system || owner_id == RoleId::new(auth.principal_id.get()) {
+    return Ok(());
+  }
+  let caller_li = caller_effective_role_id_li(engine, auth, budget).await?;
+  if caller_li.contains(&owner_id) {
+    return Ok(());
+  }
+  Err(pg_error(
+    SQLSTATE_INSUFFICIENT_PRIVILEGE,
+    format!("must be owner of {kind} {name}"),
+  ))
+}
+
 /// Validates the database privilege required by a DDL statement.
 pub(super) async fn require_db_privilege<
   B: KvStore + Clone + 'static,

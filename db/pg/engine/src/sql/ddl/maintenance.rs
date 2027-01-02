@@ -46,11 +46,11 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         Ok(Some("VACUUM"))
       }
       Stmt::Reindex(_) => {
-        self.check_reindex(text)?;
+        self.check_reindex(text, budget).await?;
         Ok(Some("REINDEX"))
       }
       Stmt::Cluster(_) => {
-        self.check_cluster(text)?;
+        self.check_cluster(text, budget).await?;
         Ok(Some("CLUSTER"))
       }
       Stmt::Comment(_) => {
@@ -92,7 +92,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
   }
 
   /// Validates one `REINDEX` target.
-  fn check_reindex(&self, text: &str) -> PgResult<()> {
+  async fn check_reindex(&self, text: &str, budget: TimeoutBudget) -> PgResult<()> {
     let parsed = parse(text).map_err(|err| pg_error(SQLSTATE_SYNTAX_ERROR, err.to_string()))?;
     let Some(&stmt_id) = parsed.stmt_li.first() else {
       return Ok(());
@@ -102,17 +102,29 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     };
     let part_li = ident_name_li(&parsed.arena, reindex.target);
     match reindex.kind {
-      ReindexKind::Database => self.check_database_target(&part_li)?,
-      ReindexKind::Schema => self.check_schema_target(&part_li, "REINDEX")?,
-      ReindexKind::Table => self.check_table_target(&part_li, "REINDEX")?,
-      ReindexKind::Index => self.check_index_target(&part_li)?,
-      ReindexKind::System => {}
+      ReindexKind::Database => self.check_database_target(&part_li, budget).await?,
+      ReindexKind::Schema => {
+        self
+          .check_schema_target(&part_li, "REINDEX", budget)
+          .await?;
+      }
+      ReindexKind::Table => self.check_table_target(&part_li, "REINDEX", budget).await?,
+      ReindexKind::Index => self.check_index_target(&part_li, budget).await?,
+      ReindexKind::System => {
+        if !self.identity.auth.is_superuser && !self.identity.auth.is_system {
+          return Err(pg_error(
+            SQLSTATE_INSUFFICIENT_PRIVILEGE,
+            "permission denied to reindex system catalogs",
+          ));
+        }
+        self.check_database_target(&part_li, budget).await?;
+      }
     }
     Ok(())
   }
 
   /// Validates one `CLUSTER` target, if any.
-  fn check_cluster(&self, text: &str) -> PgResult<()> {
+  async fn check_cluster(&self, text: &str, budget: TimeoutBudget) -> PgResult<()> {
     let parsed = parse(text).map_err(|err| pg_error(SQLSTATE_SYNTAX_ERROR, err.to_string()))?;
     let Some(&stmt_id) = parsed.stmt_li.first() else {
       return Ok(());
@@ -132,7 +144,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         format!("relation \"{}\" does not exist", part_li.join(".")),
       ));
     };
-    self.require_owner(&meta)?;
+    self.require_owner(&meta, budget).await?;
     if let Some(index_list) = cluster.index {
       let index_part_li = ident_name_li(&parsed.arena, index_list);
       let index_name = index_part_li.last().map(String::as_str).unwrap_or_default();
@@ -301,53 +313,82 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
   }
 
   /// Validates a `REINDEX DATABASE` target.
-  fn check_database_target(&self, part_li: &[String]) -> PgResult<()> {
+  async fn check_database_target(&self, part_li: &[String], budget: TimeoutBudget) -> PgResult<()> {
     let Some(name) = part_li.last() else {
       return Ok(());
     };
-    let dir = self.engine.catalog.dir.borrow();
-    if !dir
-      .database_name(
-        OrgId::new(self.identity.auth.tenant_id.get()),
-        DatabaseId::new(self.identity.auth.db_id.get()),
-      )
-      .is_some_and(|db_name| db_name == name.as_str())
-    {
-      return Err(pg_error(
-        SQLSTATE_UNDEFINED_DATABASE,
-        format!("database \"{name}\" does not exist"),
-      ));
-    }
-    Ok(())
+    let org_id = OrgId::new(self.identity.auth.tenant_id.get());
+    let db_id = DatabaseId::new(self.identity.auth.db_id.get());
+    let db_owner = {
+      let dir = self.engine.catalog.dir.borrow();
+      if !dir
+        .database_name(org_id, db_id)
+        .is_some_and(|db_name| db_name == name.as_str())
+      {
+        return Err(pg_error(
+          SQLSTATE_UNDEFINED_DATABASE,
+          format!("database \"{name}\" does not exist"),
+        ));
+      }
+      dir.database_meta(org_id, db_id).map(|m| m.owner_role_id)
+    };
+    let owner_id = match db_owner {
+      Some(id) => id,
+      None => RoleId::new(0),
+    };
+    super::acl_check::require_owner_or_inherited(
+      &self.engine,
+      &self.identity.auth,
+      owner_id,
+      "database",
+      name,
+      budget,
+    )
+    .await
   }
 
   /// Validates a `REINDEX SCHEMA` target.
-  fn check_schema_target(&self, part_li: &[String], command: &str) -> PgResult<()> {
+  async fn check_schema_target(
+    &self,
+    part_li: &[String],
+    command: &str,
+    budget: TimeoutBudget,
+  ) -> PgResult<()> {
     let Some(schema) = part_li.last() else {
       return Err(pg_error(
         SQLSTATE_SYNTAX_ERROR,
         format!("{command} schema name is empty"),
       ));
     };
-    let dir = self.engine.catalog.dir.borrow();
-    if dir
-      .schema(
-        OrgId::new(self.identity.auth.tenant_id.get()),
-        DatabaseId::new(self.identity.auth.db_id.get()),
-        schema,
-      )
-      .is_none()
-    {
-      return Err(pg_error(
-        "3F000",
-        format!("schema \"{schema}\" does not exist"),
-      ));
+    let owner_id = {
+      let dir = self.engine.catalog.dir.borrow();
+      dir
+        .schema(
+          OrgId::new(self.identity.auth.tenant_id.get()),
+          DatabaseId::new(self.identity.auth.db_id.get()),
+          schema,
+        )
+        .map(|s| s.owner_role_id)
     }
-    Ok(())
+    .ok_or_else(|| PgDiag::new("3F000", format!("schema \"{schema}\" does not exist")))?;
+    super::acl_check::require_owner_or_inherited(
+      &self.engine,
+      &self.identity.auth,
+      owner_id,
+      "schema",
+      schema,
+      budget,
+    )
+    .await
   }
 
   /// Validates a `REINDEX TABLE` target.
-  fn check_table_target(&self, part_li: &[String], command: &str) -> PgResult<()> {
+  async fn check_table_target(
+    &self,
+    part_li: &[String],
+    command: &str,
+    budget: TimeoutBudget,
+  ) -> PgResult<()> {
     if part_li.is_empty() {
       return Err(pg_error(
         SQLSTATE_SYNTAX_ERROR,
@@ -362,38 +403,41 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         format!("relation \"{}\" does not exist", part_li.join(".")),
       ));
     };
-    self.require_owner(&meta)
+    self.require_owner(&meta, budget).await
   }
 
   /// Validates a `REINDEX INDEX` target.
-  fn check_index_target(&self, part_li: &[String]) -> PgResult<()> {
+  async fn check_index_target(&self, part_li: &[String], budget: TimeoutBudget) -> PgResult<()> {
     let Some(index_name) = part_li.last() else {
       return Err(pg_error(
         SQLSTATE_SYNTAX_ERROR,
         "REINDEX index name is empty",
       ));
     };
-    let dir = self.engine.catalog.dir.borrow();
-    let Some(owner_meta) = self.find_index_owner_table(&dir, part_li) else {
-      return Err(pg_error(
+    let owner_meta = {
+      let dir = self.engine.catalog.dir.borrow();
+      self.find_index_owner_table(&dir, part_li)
+    }
+    .ok_or_else(|| {
+      PgDiag::new(
         SQLSTATE_UNDEFINED_OBJECT,
         format!("index \"{index_name}\" does not exist"),
-      ));
-    };
-    self.require_owner(&owner_meta)
+      )
+    })?;
+    self.require_owner(&owner_meta, budget).await
   }
 
   /// Enforces superuser or table-owner privilege on a maintenance target.
-  fn require_owner(&self, meta: &TableMeta) -> PgResult<()> {
-    if !self.identity.auth.is_superuser
-      && meta.owner != RoleId::new(self.identity.auth.principal_id.get())
-    {
-      return Err(pg_error(
-        SQLSTATE_INSUFFICIENT_PRIVILEGE,
-        format!("must be owner of table {}", meta.name.as_str()),
-      ));
-    }
-    Ok(())
+  async fn require_owner(&self, meta: &TableMeta, budget: TimeoutBudget) -> PgResult<()> {
+    super::acl_check::require_owner_or_inherited(
+      &self.engine,
+      &self.identity.auth,
+      meta.owner,
+      "table",
+      meta.name.as_str(),
+      budget,
+    )
+    .await
   }
 
   /// Finds the owning table metadata for an index path in the table descriptor.

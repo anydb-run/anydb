@@ -591,7 +591,9 @@ pub(super) async fn resolve_owner_target<
   target: &str,
   budget: TimeoutBudget,
 ) -> PgResult<RoleId> {
-  resolve_role_by_name_or_session(engine, auth, target, budget).await
+  let target_id = resolve_role_by_name_or_session(engine, auth, target, budget).await?;
+  super::acl_check::require_can_set_role(engine, auth, target_id, target, budget).await?;
+  Ok(target_id)
 }
 
 pub(super) async fn resolve_role_by_name_or_session<

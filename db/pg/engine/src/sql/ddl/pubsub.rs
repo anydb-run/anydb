@@ -7,7 +7,9 @@ use anydb_spi_kv::KvStore;
 use hio_exec::cold_stack;
 
 use super::{
-  context::DdlCtx,
+  acl_check::{caller_effective_role_id_li, require_db_privilege},
+  context::{DdlCtx, resolve_object_schema},
+  database_role::{require_superuser, require_tenant_admin},
   parse_util::{
     apply_subscription_opt, collect_ident_list, collect_pub_table_name_li, node_list_name,
     reject_publication_clause,
@@ -15,8 +17,57 @@ use super::{
   prelude::*,
 };
 use crate::engine::{
-  OrgId, SubTablePhase, SubTableSyncState, SubscriptionSyncState, subscription_state_key,
+  OrgId, PRIV_DB_CREATE, SubTablePhase, SubTableSyncState, SubscriptionSyncState,
+  subscription_state_key,
 };
+
+/// Enforces ownership on every relation referenced by a publication statement.
+async fn require_pub_table_li_owner<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
+  engine: &EngineCtx<B, P>,
+  auth: &SessionIdentity,
+  table_li: &[String],
+  search_li: &[String],
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  if auth.is_superuser || auth.is_system || table_li.is_empty() {
+    return Ok(());
+  }
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let db_id = DatabaseId::new(auth.db_id.get());
+  let caller_li = caller_effective_role_id_li(engine, auth, budget).await?;
+  for table_spec in table_li {
+    let parts: Vec<String> = table_spec.split('.').map(str::to_owned).collect();
+    let owner_and_name = resolve_object_schema(engine, auth, &parts, search_li, |sid, tbl| {
+      engine
+        .catalog
+        .dir
+        .borrow()
+        .table_in(org_id, db_id, sid, tbl)
+        .is_some()
+    })
+    .and_then(|(sid, tbl)| {
+      engine
+        .catalog
+        .dir
+        .borrow()
+        .table_in(org_id, db_id, sid, &tbl)
+        .map(|embed| (embed.meta.owner, tbl))
+    });
+    let Some((owner, tbl_name)) = owner_and_name else {
+      return Err(pg_error(
+        SQLSTATE_UNDEFINED_TABLE,
+        format!("relation \"{table_spec}\" does not exist"),
+      ));
+    };
+    if !caller_li.contains(&owner) {
+      return Err(pg_error(
+        SQLSTATE_INSUFFICIENT_PRIVILEGE,
+        format!("must be owner of table {tbl_name}"),
+      ));
+    }
+  }
+  Ok(())
+}
 
 /// Creates one publication row and registers it in the directory.
 pub(super) async fn exec_create_publication<
@@ -30,12 +81,18 @@ pub(super) async fn exec_create_publication<
     engine,
     auth,
     arena,
+    search_li,
     budget,
     ..
   } = *ctx;
+  require_db_privilege(engine, auth, PRIV_DB_CREATE, budget).await?;
+  if def.all_relation {
+    require_superuser(auth, "create publication for all tables")?;
+  }
   let name = node_list_name(arena, def.name)?;
   reject_publication_clause(def.schema_li, def.except_li, def.option_li)?;
   let table_name_li = collect_pub_table_name_li(arena, def.table_li)?;
+  require_pub_table_li_owner(engine, auth, &table_name_li, search_li, budget).await?;
   let exists_in_dir = engine.catalog.dir.borrow().has_publication(
     OrgId::new(auth.tenant_id.get()),
     DatabaseId::new(auth.db_id.get()),
@@ -124,6 +181,7 @@ pub(super) async fn exec_create_subscription<
     budget,
     ..
   } = *ctx;
+  require_superuser(auth, "create subscription")?;
   let name = node_list_name(arena, def.name)?;
   let exists_in_dir = engine.catalog.dir.borrow().has_subscription(
     OrgId::new(auth.tenant_id.get()),
@@ -219,24 +277,49 @@ pub(super) async fn exec_alter_publication<
     engine,
     auth,
     arena,
+    search_li,
     budget,
     ..
   } = *ctx;
+  require_db_privilege(engine, auth, PRIV_DB_CREATE, budget).await?;
+  if def.all_relation {
+    require_superuser(auth, "alter publication for all tables")?;
+  }
   let name = node_list_name(arena, def.name)?;
   reject_publication_clause(def.schema_li, def.except_li, def.option_li)?;
   let table_li = collect_pub_table_name_li(arena, def.table_li)?;
+  let existing = engine
+    .catalog
+    .dir
+    .borrow()
+    .publication_li(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+    )
+    .find(|p| p.name == name)
+    .cloned();
+  if let Some(ref pub_entry) = existing {
+    if pub_entry.all_table {
+      require_superuser(auth, "alter publication")?;
+    } else if !auth.is_superuser && !auth.is_system {
+      if pub_entry.table_name_li.is_empty() {
+        require_tenant_admin(engine, auth, "alter publication", budget).await?;
+      } else {
+        require_pub_table_li_owner(engine, auth, &pub_entry.table_name_li, search_li, budget)
+          .await?;
+      }
+    }
+  }
+  if matches!(
+    def.action,
+    PublicationAction::AddTable | PublicationAction::SetTable
+  ) {
+    require_pub_table_li_owner(engine, auth, &table_li, search_li, budget).await?;
+  }
   // Build the target row on a clone; storage commits before any in-memory
   // directory mutation.
   let persisted = {
-    let dir = engine.catalog.dir.borrow();
-    let found = dir
-      .publication_li(
-        OrgId::new(auth.tenant_id.get()),
-        DatabaseId::new(auth.db_id.get()),
-      )
-      .find(|p| p.name == name)
-      .cloned();
-    found.map(|mut updated| {
+    existing.map(|mut updated| {
       match def.action {
         PublicationAction::AddTable => {
           for t in table_li {
@@ -444,6 +527,7 @@ pub(super) async fn exec_alter_subscription<
     budget,
     ..
   } = *ctx;
+  require_superuser(auth, "alter subscription")?;
   let name = node_list_name(arena, def.name)?;
   if matches!(def.action, SubscriptionAction::Rename)
     && let Some(new_node) = def.new_name

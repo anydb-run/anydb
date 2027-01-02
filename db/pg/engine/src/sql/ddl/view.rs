@@ -401,6 +401,40 @@ pub(super) async fn exec_refresh_matview<
     .map(|e| e.meta.clone())
     .ok_or_else(|| internal("backing table for materialized view is missing"))?;
 
+  if !auth.is_superuser && !auth.is_system {
+    let org_id = OrgId::new(auth.tenant_id.get());
+    let db_id = DatabaseId::new(auth.db_id.get());
+    let view_owner = match effective_obj_owner(
+      engine,
+      org_id,
+      db_id,
+      ObjAclKind::View,
+      u64::from(entry.meta.view_id),
+      entry.meta.schema_id,
+    ) {
+      Some(id) => id,
+      None => backing_meta.owner,
+    };
+    super::acl_check::require_owner_or_inherited(
+      engine,
+      auth,
+      view_owner,
+      "materialized view",
+      name,
+      budget,
+    )
+    .await?;
+    super::acl_check::require_owner_or_inherited(
+      engine,
+      auth,
+      backing_meta.owner,
+      "materialized view",
+      name,
+      budget,
+    )
+    .await?;
+  }
+
   if !with_data {
     // A WITH NO DATA refresh also swaps the physical table and clears the
     // refresh fence, so it must claim that fence first. An active concurrent

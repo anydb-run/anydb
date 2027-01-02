@@ -54,9 +54,13 @@ pub(super) fn compile_index_expr_bytes<
   );
   let role = RoleContext {
     role_id: RoleId::new(auth.principal_id.get()),
-    is_superuser: true,
+    is_superuser: auth.is_superuser,
     bypass_rls: true,
-    cap_mask: CapMask::ALL,
+    cap_mask: if auth.is_superuser {
+      CapMask::ALL
+    } else {
+      CapMask::from_raw(0)
+    },
   };
   let plan = bind_sql(catalog, bind_ctx, role, &sql)
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;

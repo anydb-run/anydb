@@ -325,6 +325,15 @@ pub(super) async fn exec_create_index<B: KvStore + Clone + 'static, P: TenantPla
       gin_registrable,
     )
   };
+  super::acl_check::require_owner_or_inherited(
+    engine,
+    auth,
+    table_meta.owner,
+    "table",
+    &table_name,
+    budget,
+  )
+  .await?;
   // Validate every HNSW restriction before any OID or descriptor is written,
   // so a rejected build cannot leave metadata behind.
   if is_hnsw {

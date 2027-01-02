@@ -238,6 +238,36 @@ where
   let mut like_pk_index_li = Vec::new();
   let element_slice = arena.list_slice(def.element_li);
   let reserved_constraint_name_li = collect_reserved_constraint_names(arena, element_slice);
+  // PostgreSQL resolves all LIKE sources before checking for duplicate columns.
+  // Clone the resolved TableMeta descriptors and drop the directory borrow
+  // before checking SELECT privileges on each source relation.
+  let like_source_li = {
+    let dir = engine.catalog.dir.borrow();
+    let like_ctx = LikeExpandCtx {
+      dir: &dir,
+      auth,
+      search_li,
+      table_name: &table_name,
+      reserved_constraint_name_li: &reserved_constraint_name_li,
+    };
+    element_slice
+      .iter()
+      .filter_map(|id| match arena.node(*id) {
+        Node::TableLike(like) => Some(resolve_source(&like_ctx, arena, like).cloned()),
+        _ => None,
+      })
+      .collect::<PgResult<Vec<_>>>()?
+  };
+  for source in &like_source_li {
+    crate::sql::exec_bridge::check_one_table_priv(
+      engine,
+      auth,
+      None,
+      source,
+      crate::engine::PRIV_SELECT,
+      0,
+    )?;
+  }
   let dir = engine.catalog.dir.borrow();
   let like_ctx = LikeExpandCtx {
     dir: &dir,
@@ -246,16 +276,7 @@ where
     table_name: &table_name,
     reserved_constraint_name_li: &reserved_constraint_name_li,
   };
-  // PostgreSQL resolves all LIKE sources before checking for duplicate columns.
-  // Keep declaration order and look up each source only once.
-  let mut source_li = element_slice
-    .iter()
-    .filter_map(|id| match arena.node(*id) {
-      Node::TableLike(like) => Some(resolve_source(&like_ctx, arena, like)),
-      _ => None,
-    })
-    .collect::<PgResult<Vec<_>>>()?
-    .into_iter();
+  let mut source_li = like_source_li.iter();
 
   // Collect every declared column and its stable `ColId` before binding table
   // constraints so forward references and out-of-order constraints never drop

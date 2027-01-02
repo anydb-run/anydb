@@ -321,6 +321,15 @@ pub(super) async fn create_partition_child<
         ),
       )
     })?;
+  super::super::acl_check::require_owner_or_inherited(
+    engine,
+    auth,
+    parent_meta.owner,
+    "table",
+    parent_meta.name.as_str(),
+    budget,
+  )
+  .await?;
   let exists_in_dir = engine
     .catalog
     .dir

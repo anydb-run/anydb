@@ -35,6 +35,12 @@ pub(super) async fn exec_create_c_function<
   if !lang.eq_ignore_ascii_case("c") {
     return Ok(None);
   }
+  if !auth.is_superuser && !auth.is_system {
+    return Err(pg_error(
+      SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      "permission denied for language c",
+    ));
+  }
   let part_li = node_list_part_li(arena, def.name);
   let (schema_id, sql_name) = resolve_create_schema(engine, auth, &part_li, search_li)?;
   let schema_name = engine

@@ -417,6 +417,24 @@ pub(super) async fn exec_create_extension<
   }
 
   let has_builtin = engine.plugin.reg.borrow().has_builtin(&name);
+  super::acl_check::require_db_privilege(engine, auth, crate::engine::PRIV_DB_CREATE, budget)
+    .await?;
+  let auth_schema = if let Some(schema_name) = &schema {
+    schema_name.clone()
+  } else if has_builtin {
+    engine
+      .plugin
+      .reg
+      .borrow()
+      .builtin_manifest(&name)
+      .and_then(|m| m.schema.as_deref().map(str::to_owned))
+      .unwrap_or_else(|| String::from("public"))
+  } else {
+    String::from("public")
+  };
+  let auth_schema_id = schema_id_for_name(engine, auth, &auth_schema)?;
+  super::acl_object::require_schema_create_acl(engine, auth, auth_schema_id, budget).await?;
+  super::database_role::require_superuser(auth, "create extension")?;
   if has_builtin {
     if extension_present_in_db(engine, auth, txn.as_ref(), &name, budget).await? {
       if def.if_not_exists {

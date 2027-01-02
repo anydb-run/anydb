@@ -392,6 +392,7 @@ pub(super) async fn drop_extension_scope<
     txn: plugin_txn,
     budget,
   } = plugin;
+  super::database_role::require_superuser(auth, "drop extension")?;
   let org_id = OrgId::new(auth.tenant_id.get());
   let db_id = DatabaseId::new(auth.db_id.get());
   let scope = engine.plugin_scope_for_tenant(auth.tenant_id, db_id);

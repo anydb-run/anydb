@@ -100,6 +100,15 @@ pub(super) async fn install_named_extension<
     budget,
   } = req;
   let db_id = DatabaseId::new(auth.db_id.get());
+  super::acl_check::require_db_privilege(engine, auth, crate::engine::PRIV_DB_CREATE, budget)
+    .await?;
+  let schema_name = match schema {
+    Some(name) => name,
+    None => "public",
+  };
+  let target_schema_id = schema_id_for_name(engine, auth, schema_name)?;
+  super::acl_object::require_schema_create_acl(engine, auth, target_schema_id, budget).await?;
+  super::database_role::require_superuser(auth, "create extension")?;
   // A preinstalled built-in already lives in the registry, so the cascade
   // entry point stops here instead of opening a second install track.
   if extension_present_in_db(engine, auth, txn.as_ref(), name, budget).await? {
@@ -366,11 +375,13 @@ pub(super) async fn exec_alter_extension<
     budget,
   } = args;
   let name = node_list_name(arena, def.name)?;
+  super::database_role::require_superuser(auth, "alter extension")?;
   match &def.action {
     AlterExtensionAction::SetSchema(schema_list) => {
       let new_schema = node_list_name(arena, *schema_list)?;
-      // Validate the target schema before mutating either storage or memory.
-      let _ = schema_id_for_name(engine, auth, &new_schema)?;
+      // Validate the target schema and caller privilege before mutating storage or memory.
+      let new_schema_id = schema_id_for_name(engine, auth, &new_schema)?;
+      super::acl_object::require_schema_create_acl(engine, auth, new_schema_id, budget).await?;
       let existing = db_extension_record(engine, auth, txn.as_ref(), &name, budget)
         .await?
         .ok_or_else(|| extension_missing(&name))?;

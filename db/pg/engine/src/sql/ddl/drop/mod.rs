@@ -7,7 +7,7 @@ use super::{
   acl_object::effective_obj_owner,
   acl_owner_to::require_object_owner,
   context::{DdlCtx, PluginDdl, node_id_part_li, resolve_object_schema},
-  database_role::{exec_drop_org, require_table_owner, require_tenant_admin},
+  database_role::{exec_drop_org, require_superuser, require_table_owner, require_tenant_admin},
   extension_drop::{drop_extension_scope, live_extension_exists_in_txn},
   policy_trigger::resolve_trigger_relation,
   prelude::*,
@@ -525,6 +525,7 @@ pub(super) async fn exec_drop<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 
       .await?;
     }
     DropKind::Extension => {
+      require_superuser(auth, "drop extension")?;
       // Validate every target against this database's own installation before
       // deleting any catalog row.
       if !drop.if_exists {

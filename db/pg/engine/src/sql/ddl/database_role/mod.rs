@@ -2,19 +2,19 @@
 
 mod org_drop;
 mod rollback;
+mod session_drain;
 mod usage_owner;
 
-use anydb_base::{DatabaseId, OrgId, UserId, now_instant};
+use anydb_base::{DatabaseId, OrgId, UserId};
 use anydb_catalog::{Error as CatalogError, OrgPolicy};
-use anydb_net::pid_is_broadcast;
 use anydb_pg_proto::{ServerSecret, random_salt};
-use anydb_pg_sysview::{BackendSignal, BackendSignalKind};
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::{CAP_TENANT_ADMIN, CapMask, TenantPlaneSpi};
-use hio_exec::{Either, cold_pin, select};
+use hio_exec::cold_pin;
 pub use org_drop::PgTenantDestroy;
 pub(super) use org_drop::{drop_database_by_id, exec_drop_org};
 use rollback::rollback_created_database;
+use session_drain::{active_db_session_cnt, drain_db_session_li, terminate_db_session_li};
 use usage_owner::{
   register_database_usage_owner, resolve_role_owner_user, sync_database_owner_usage,
 };
@@ -35,8 +35,6 @@ use super::{
 use crate::{Error as EmbedError, engine::normalize_db_name};
 
 const ROLE_PASSWORD_ITER: u32 = 4_096;
-/// Upper bound of the wait for terminated local sessions to unregister.
-const DB_SESSION_DRAIN_MS: u64 = 500;
 
 /// Rejects a cluster-wide administrative command issued by a non-superuser.
 pub(super) fn require_superuser(auth: &SessionIdentity, action: &str) -> PgResult<()> {
@@ -128,6 +126,16 @@ pub(super) async fn exec_create_database<
     _ => None,
   };
   let owner_role_id = owner_role.as_ref().map_or(role_id, |role| role.role_id);
+  if let Some(owner) = owner_role.as_ref() {
+    super::acl_check::require_can_set_role(
+      engine,
+      auth,
+      owner.role_id,
+      owner.name.as_str(),
+      budget,
+    )
+    .await?;
+  }
 
   let template_db_id = match template_name.as_deref() {
     Some(tpl) => {
@@ -145,6 +153,28 @@ pub(super) async fn exec_create_database<
     }
     None => None,
   };
+  if let Some(src_db_id) = template_db_id
+    && let Some(src_meta) = engine
+      .catalog
+      .kv
+      .get_database(org_id, src_db_id, budget)
+      .await
+      .map_err(|err| engine_diag(err.into()))?
+    && !src_meta.is_template
+    && !auth.is_superuser
+    && !auth.is_system
+  {
+    let caller_li = super::acl_check::caller_effective_role_id_li(engine, auth, budget).await?;
+    if !caller_li.contains(&src_meta.owner_role_id) {
+      return Err(pg_error(
+        SQLSTATE_INSUFFICIENT_PRIVILEGE,
+        format!(
+          "permission denied to copy database \"{}\"",
+          src_meta.name.as_str()
+        ),
+      ));
+    }
+  }
 
   let owner_user_id = Some(UserId::new(owner_role_id.get()));
   let allow_connections = parse_db_bool_opt(sql, "allow_connections").unwrap_or(true);
@@ -580,92 +610,6 @@ pub(super) async fn exec_create_role<B: KvStore + Clone + 'static, P: TenantPlan
   .await
   .map_err(engine_diag)?;
   Ok(())
-}
-
-/// Counts active and parked sessions on this core and sibling worker cores.
-async fn active_db_session_cnt<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
-  engine: &EngineCtx<B, P>,
-  org_id: OrgId,
-  db_id: DatabaseId,
-  budget: TimeoutBudget,
-) -> usize {
-  engine.local_db_session_cnt(org_id, db_id)
-    + engine.peer_db_session_cnt(org_id, db_id, budget).await
-}
-
-/// Delivers termination signals to local, sibling-core, and remote sessions of `db_id`.
-async fn terminate_db_session_li<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
-  engine: &EngineCtx<B, P>,
-  org_id: OrgId,
-  db_id: DatabaseId,
-  budget: TimeoutBudget,
-) {
-  engine.terminate_local_db_sessions(org_id, db_id);
-  engine
-    .terminate_peer_db_sessions(org_id, db_id, budget)
-    .await;
-  // The scoped view only returns real business sessions of `(org, db)`, so
-  // a compute-node broadcast row can never be turned into a termination signal.
-  let remote_li = engine.cluster_activity_li(org_id, db_id);
-  let mut staged = false;
-  for item in remote_li {
-    let Ok(pid) = u32::try_from(item.pid) else {
-      continue;
-    };
-    if item.org_id == org_id && item.db_id == db_id && pid != 0 && !pid_is_broadcast(pid) {
-      engine.cluster.signal_li.borrow_mut().push(BackendSignal {
-        org_id,
-        db_id,
-        pid: item.pid,
-        kind: BackendSignalKind::Terminate,
-      });
-      staged = true;
-    }
-  }
-  if staged && let Err(err) = engine.flush_cancel_signal_li(budget).await {
-    // The drop already stopped every local session; a failed durable signal
-    // only leaves remote peers to expire their rows with the shared TTL, so it
-    // is reported instead of being silently discarded.
-    log::warn!("anydb: failed to persist database termination signals: {err}");
-  }
-}
-
-/// Briefly waits for terminated local sessions to disappear.
-///
-/// The wait is bounded by the statement budget and a short local cap, and wakes
-/// as soon as a backend unregisters instead of polling a fixed retry count. A
-/// session that cannot observe its abort token therefore never hangs the drop.
-async fn drain_db_session_li<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
-  engine: &EngineCtx<B, P>,
-  org_id: OrgId,
-  db_id: DatabaseId,
-  budget: TimeoutBudget,
-) {
-  let cap = Duration::from_millis(DB_SESSION_DRAIN_MS);
-  let deadline = match budget.remaining_dur_now() {
-    Some(remaining) => now_instant() + remaining.min(cap),
-    None => now_instant() + cap,
-  };
-  loop {
-    if engine.local_db_session_cnt(org_id, db_id) == 0 {
-      return;
-    }
-    let Some(remaining) = deadline.checked_duration_since(now_instant()) else {
-      return;
-    };
-    if remaining.is_zero() {
-      return;
-    }
-    match select(
-      engine.cluster.session_drop_wake.notified(),
-      sleep(remaining),
-    )
-    .await
-    {
-      Either::Left(()) => {}
-      Either::Right(()) => return,
-    }
-  }
 }
 
 fn parse_create_db_opt(sql: &str) -> (Option<String>, Option<String>) {
