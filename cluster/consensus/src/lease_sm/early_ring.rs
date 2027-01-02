@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 
 use anydb_spi_cluster::{DriverResult as SpiDriverResult, DropReason, LeaseGrant, ValueKey};
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use ihash::{HashMap, HashSet};
 
 /// Outcome stored for a completed local lease proposal ticket.
 pub type TicketOutcome = Result<SpiDriverResult<Option<LeaseGrant>>, DropReason>;

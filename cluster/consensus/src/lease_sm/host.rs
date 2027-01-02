@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use anydb_spi_cluster::{
   ConsensusEvent, DriverErr as SpiDriverErr, DriverResult as SpiDriverResult, DropReason,
-  LeaseGrant, Slot as SpiSlot, ValueKey as SpiValueKey,
+  Slot as SpiSlot, ValueKey as SpiValueKey,
 };
 use anydb_spi_type::{Epoch, NodeId as SpiNodeId, ShardId};
 use hio_exec::try_now_ns;

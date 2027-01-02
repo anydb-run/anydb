@@ -36,12 +36,16 @@ struct ProposeInFlightGuard<
   'a,
   D: UdpDriver + 'static,
   L: DurableLog + 'static,
-  S: WitnessTopoSink,
+  S: WitnessTopoSink + 'static,
   C: RpcConn + 'static,
 >(&'a HostRef<D, L, S, C>);
 
-impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink, C: RpcConn + 'static> Drop
-  for ProposeInFlightGuard<'_, D, L, S, C>
+impl<
+  D: UdpDriver + 'static,
+  L: DurableLog + 'static,
+  S: WitnessTopoSink + 'static,
+  C: RpcConn + 'static,
+> Drop for ProposeInFlightGuard<'_, D, L, S, C>
 {
   fn drop(&mut self) {
     let mut h = self.0.borrow_mut();
@@ -57,7 +61,7 @@ struct TicketPendingGuard<
   'a,
   D: UdpDriver + 'static,
   L: DurableLog + 'static,
-  S: WitnessTopoSink,
+  S: WitnessTopoSink + 'static,
   C: RpcConn + 'static,
 > {
   host: &'a HostRef<D, L, S, C>,
@@ -65,8 +69,12 @@ struct TicketPendingGuard<
   settled: bool,
 }
 
-impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink, C: RpcConn + 'static> Drop
-  for TicketPendingGuard<'_, D, L, S, C>
+impl<
+  D: UdpDriver + 'static,
+  L: DurableLog + 'static,
+  S: WitnessTopoSink + 'static,
+  C: RpcConn + 'static,
+> Drop for TicketPendingGuard<'_, D, L, S, C>
 {
   fn drop(&mut self) {
     let mut h = self.host.borrow_mut();
@@ -670,7 +678,7 @@ pub fn map_lease_drop_reason(
 fn map_drop_reason<
   D: UdpDriver + 'static,
   L: DurableLog + 'static,
-  S: WitnessTopoSink,
+  S: WitnessTopoSink + 'static,
   C: RpcConn + 'static,
 >(
   host: &HostRef<D, L, S, C>,

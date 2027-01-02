@@ -22,7 +22,7 @@ use hio_sync::{AbortSource, Notify, Semaphore};
 use hio_trait::UdpDriver;
 use ihash::{HashMap, HashSet};
 use memento_hash::NodeId;
-use quepaxa_io::{Action, ConsensusErr, Envelope, Msg, PersistMode, Replica, Slot};
+use quepaxa_io::{Action, ConsensusErr, Envelope, Msg, PersistMode, Replica};
 
 use super::{
   burst::peer_sender_loop,
