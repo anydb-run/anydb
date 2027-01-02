@@ -188,3 +188,43 @@ fn failed_attach_rekey_preserves_original_phys_and_rows() -> TestResult {
     Ok::<(), Box<dyn error::Error>>(())
   }))
 }
+
+#[test]
+fn gv6_97_create_index_on_only_stages_in_txn_and_rejects_concurrently() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
+    let (mut session, org_id, db_id) =
+      new_session(&engine, "gv6_97_org", "idx_db", "admin").await?;
+    run(
+      &mut session,
+      "CREATE TABLE p_only (id int8, v text) PARTITION BY RANGE (id)",
+    )
+    .await?;
+
+    run(&mut session, "BEGIN").await?;
+    assert_eq!(
+      err_sqlstate(
+        &mut session,
+        "CREATE INDEX CONCURRENTLY idx_conc ON ONLY p_only (id)",
+      )
+      .await?,
+      "25001"
+    );
+    run(&mut session, "ROLLBACK").await?;
+
+    run(&mut session, "BEGIN").await?;
+    run(&mut session, "CREATE INDEX idx_only ON ONLY p_only (id)").await?;
+    run(&mut session, "ROLLBACK").await?;
+
+    let meta = dir_meta(&engine, org_id, db_id, "p_only").ok_or("missing p_only")?;
+    assert!(
+      !meta
+        .index_li
+        .iter()
+        .any(|idx| idx.name.as_str() == "idx_only"),
+      "rolled back ON ONLY index must not remain on parent"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  }))
+}

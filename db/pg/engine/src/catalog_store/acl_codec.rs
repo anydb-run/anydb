@@ -1,12 +1,15 @@
 //! `icode` codecs for table/object ACL grants and object ownership records.
 
-use anydb_base::{ColId, RoleId, TableId};
+use anydb_base::{ColId, DatabaseId, OrgId, RoleId, TableId, TimeoutBudget};
+use anydb_catalog::{Catalog, MetaObject};
+use anydb_spi_kv::KvStore;
 
 use super::codec::corrupt;
 use crate::{
   Result,
   engine::{
-    ColAclPayload, ObjAclKind, ObjAclPayload, ObjOwnerPayload, TableAclGrant, TableAclPayload,
+    ACL_SCHEMA_ID, ColAclPayload, ObjAclKind, ObjAclPayload, ObjOwnerPayload, TableAclGrant,
+    TableAclPayload,
   },
 };
 
@@ -94,4 +97,23 @@ pub(super) fn obj_owner_from_wire((k, id, owner): ObjOwnerWire) -> Result<ObjOwn
     obj_id: id,
     owner_role_id: RoleId::new(owner),
   })
+}
+
+/// Reads the authoritative persisted owner role of one non-table object from KV.
+pub(crate) async fn get_obj_owner<B: KvStore + Clone + 'static>(
+  catalog: &Catalog<B>,
+  org_id: OrgId,
+  db_id: DatabaseId,
+  kind: ObjAclKind,
+  obj_id: u64,
+  budget: TimeoutBudget,
+) -> Result<Option<RoleId>> {
+  let (_, key_id) = super::acl::obj_owner_identity(kind, obj_id);
+  let key = super::acl::acl_raw_key(org_id, db_id, ACL_SCHEMA_ID, key_id);
+  let Some(raw) = catalog.get_raw(&key, budget).await? else {
+    return Ok(None);
+  };
+  let obj = MetaObject::decode(&raw)?;
+  let wire: ObjOwnerWire = icode::decode_exact(&obj.payload)?;
+  Ok(Some(obj_owner_from_wire(wire)?.owner_role_id))
 }

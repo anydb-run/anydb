@@ -270,6 +270,24 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
     {
       GrantRow::remove(&mut txn, &prior.key()).await?;
     }
+    if !meta.superuser && meta.cap_mask.raw() == 0 {
+      for cap_grant in grant_li.iter().filter(|grant| grant.resource_id.is_none()) {
+        GrantRow::remove(&mut txn, &cap_grant.key()).await?;
+      }
+    } else if meta.cap_mask.raw() != 0 {
+      grant_ensure(
+        &mut txn,
+        &self.catalog.sys_id,
+        RoleGrantSpec {
+          meta,
+          resource_id: None,
+          cap_mask: meta.cap_mask.raw(),
+          now,
+          budget,
+        },
+      )
+      .await?;
+    }
     if let Some(allowed_db_id) = meta.allowed_db_id {
       grant_ensure(
         &mut txn,

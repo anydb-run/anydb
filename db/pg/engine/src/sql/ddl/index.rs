@@ -9,13 +9,14 @@ use anydb_spi_kv::KvStore;
 use anydb_sql_ir::{NullOrder, SortDir};
 
 use super::{
-  alter_col::flush_alter_table_ext,
-  alter_object::remap_index_for_child,
   context::{DdlCtx, node_list_part_li, resolve_object_schema},
   index_build::{extract_index_col_name, gin_text_col},
   index_exec::{IndexExecReq, run_index_exec},
   index_expr::compile_index_expr_bytes,
-  index_txn::{TxnIndexBuildReq, run_index_in_txn},
+  index_txn::{
+    IndexPublishReq, TxnIndexBuildReq, publish_index_descriptor, publish_only_part_index_in_txn,
+    run_index_in_txn,
+  },
   parse_util::{collect_ident_list, node_list_name},
   prelude::*,
   table::constraint::{index_key_supported, unsupported_unique_key},
@@ -367,7 +368,7 @@ pub(super) async fn exec_create_index<B: KvStore + Clone + 'static, P: TenantPla
   }
   // Concurrent builds and HNSW graphs mutate state outside the caller's
   // `SqlTxn`, so they cannot run inside an explicit transaction block.
-  if explicit_txn && !is_only_part {
+  if explicit_txn {
     if def.concurrently {
       return Err(pg_error(
         SQLSTATE_ACTIVE_SQL_TRANSACTION,
@@ -462,19 +463,24 @@ pub(super) async fn exec_create_index<B: KvStore + Clone + 'static, P: TenantPla
     };
   }
 
-  // `ON ONLY` publishes an unbuilt descriptor on the parent alone; its
-  // partitions are attached later and never backfilled by this statement.
+  // `ON ONLY` publishes an unbuilt descriptor on the parent alone; inside an
+  // explicit transaction it must stage in `SqlTxn` so `ROLLBACK` undoes it.
   if is_only_part {
-    publish_index_descriptor(IndexPublishReq {
-      engine,
-      auth,
-      table_meta: &table_meta,
-      target_meta_li: &[],
-      new_index: &new_index,
-      is_partitioned: false,
-      budget,
-    })
-    .await?;
+    if explicit_txn {
+      publish_only_part_index_in_txn(engine, auth, txn, index_overlay, &table_meta, &new_index)
+        .await?;
+    } else {
+      publish_index_descriptor(IndexPublishReq {
+        engine,
+        auth,
+        table_meta: &table_meta,
+        target_meta_li: &[],
+        new_index: &new_index,
+        is_partitioned: false,
+        budget,
+      })
+      .await?;
+    }
     return Ok(());
   }
   // Backfill existing rows (including leaf partitions) using the active or an
@@ -636,112 +642,4 @@ fn parse_hnsw_option_li(arena: &AstArena<'_>, option_li: NodeList) -> PgResult<(
     }
   }
   Ok((m, ef_construction))
-}
-
-/// Inputs of one index descriptor publish.
-struct IndexPublishReq<'a, B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> {
-  engine: &'a EngineCtx<B, P>,
-  auth: &'a SessionIdentity,
-  table_meta: &'a TableMeta,
-  target_meta_li: &'a [TableMeta],
-  new_index: &'a IndexMeta,
-  is_partitioned: bool,
-  budget: TimeoutBudget,
-}
-
-/// Publishes the parent and child descriptors of one index build.
-///
-/// `target_meta_li` holds the leaf descriptors that need a remapped child copy;
-/// the parent is always published. The descriptor carries the family in
-/// `TableMeta::index_li`, which is the only index definition track.
-async fn publish_index_descriptor<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
-  req: IndexPublishReq<'_, B, P>,
-) -> PgResult<()> {
-  let IndexPublishReq {
-    engine,
-    auth,
-    table_meta,
-    target_meta_li,
-    new_index,
-    is_partitioned,
-    budget,
-  } = req;
-  let Some(mut parent_embed) = engine
-    .catalog
-    .dir
-    .borrow()
-    .table_in(
-      OrgId::new(auth.tenant_id.get()),
-      DatabaseId::new(auth.db_id.get()),
-      table_meta.schema_id,
-      table_meta.name.as_str(),
-    )
-    .cloned()
-  else {
-    return Ok(());
-  };
-  if !parent_embed
-    .meta
-    .index_li
-    .iter()
-    .any(|existing| existing.index_id == new_index.index_id)
-  {
-    parent_embed.meta.index_li.push(new_index.clone());
-  }
-  flush_alter_table_ext(engine, auth, &mut parent_embed, budget).await?;
-  if let Some(embed) = engine.catalog.dir.borrow_mut().table_mut_in(
-    OrgId::new(auth.tenant_id.get()),
-    DatabaseId::new(auth.db_id.get()),
-    parent_embed.meta.schema_id,
-    parent_embed.meta.name.as_str(),
-  ) {
-    embed.meta = parent_embed.meta.clone();
-  }
-  engine.evict_table_store(&parent_embed.meta);
-  if !is_partitioned {
-    return Ok(());
-  }
-  for target_meta in target_meta_li {
-    if target_meta.table_id == table_meta.table_id {
-      continue;
-    }
-    let Some(mut child_embed) = engine
-      .catalog
-      .dir
-      .borrow()
-      .table_by_id(
-        OrgId::new(auth.tenant_id.get()),
-        DatabaseId::new(auth.db_id.get()),
-        target_meta.table_id,
-      )
-      .cloned()
-    else {
-      continue;
-    };
-    if !child_embed
-      .meta
-      .index_li
-      .iter()
-      .any(|existing| existing.index_id == new_index.index_id)
-    {
-      child_embed.meta.index_li.push(remap_index_for_child(
-        table_meta,
-        target_meta,
-        new_index,
-        None,
-      )?);
-      child_embed.meta.index_li.sort_by_key(|idx| idx.index_id);
-    }
-    flush_alter_table_ext(engine, auth, &mut child_embed, budget).await?;
-    if let Some(embed) = engine.catalog.dir.borrow_mut().table_mut_in(
-      OrgId::new(auth.tenant_id.get()),
-      DatabaseId::new(auth.db_id.get()),
-      child_embed.meta.schema_id,
-      child_embed.meta.name.as_str(),
-    ) {
-      embed.meta = child_embed.meta.clone();
-    }
-    engine.evict_table_store(&child_embed.meta);
-  }
-  Ok(())
 }

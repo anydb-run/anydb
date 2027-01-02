@@ -5,12 +5,13 @@ use anydb_base::{DatabaseId, SchemaId, TableId};
 use anydb_spi_kv::KvStore;
 
 use super::{
+  acl_check::{require_role_db_create, require_role_schema_create},
   acl_object::effective_obj_owner,
   acl_owner::resolve_owner_target,
   context::node_list_part_li,
   parse_util::node_list_name,
   prelude::*,
-  routine::{parse_drop_func_sig, persist_routine_obj},
+  routine::{parse_drop_func_sig, persist_routine_obj, schema_id_for_name},
 };
 use crate::{
   engine::{ObjAclKind, ObjOwnerPayload, OrgId, RoleId},
@@ -46,6 +47,7 @@ pub(super) async fn exec_alter_schema_owner<
       format!("must be owner of schema {schema_name}"),
     ));
   }
+  require_role_db_create(engine, auth, new_owner, budget).await?;
   schema.owner_role_id = new_owner;
   catalog_store::persist_schema_row(
     &engine.catalog.kv,
@@ -99,6 +101,7 @@ pub(super) async fn exec_alter_table_owner<
       format!("must be owner of table {table_name}"),
     ));
   }
+  require_role_schema_create(engine, auth, schema_id, new_owner, budget).await?;
   embed.meta.owner = new_owner;
   embed.meta.table_version = embed.meta.table_version.saturating_add(1);
   let part_entry = engine.tier2.part_snapshot_for_table(
@@ -168,6 +171,7 @@ pub(super) async fn exec_alter_obj_owner<
     })?;
     require_object_owner(auth, current_owner, target.name)?;
   }
+  require_role_schema_create(engine, auth, target.schema_id, new_owner, budget).await?;
   persist_non_table_owner(engine, auth, target.kind, target.obj_id, new_owner, budget).await
 }
 
@@ -423,6 +427,12 @@ async fn exec_routine_owner<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 's
     &sig_text,
   );
   require_routine_owner(engine, auth, &sig_text, owner, budget).await?;
+  let schema_name = match sig_text.split_once('.') {
+    Some((schema, _)) => schema,
+    None => "public",
+  };
+  let schema_id = schema_id_for_name(engine, auth, schema_name)?;
+  require_role_schema_create(engine, auth, schema_id, new_owner, budget).await?;
   let src = engine
     .tier2
     .routine_src_of(

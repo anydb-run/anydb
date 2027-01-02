@@ -91,7 +91,12 @@ fn acl_object_id(namespace: &str, name: &str) -> u64 {
 }
 
 /// Raw key of one ACL row in the reserved namespace.
-fn acl_raw_key(org_id: OrgId, db_id: DatabaseId, schema_id: SchemaId, object_id: u64) -> Vec<u8> {
+pub(super) fn acl_raw_key(
+  org_id: OrgId,
+  db_id: DatabaseId,
+  schema_id: SchemaId,
+  object_id: u64,
+) -> Vec<u8> {
   meta_object_key(
     MetaKind::Extension.table_id(),
     org_id.get(),
@@ -139,7 +144,7 @@ fn obj_acl_identity(db_id: DatabaseId, kind: ObjAclKind, obj_id: u64) -> (Databa
   (scope_db, name, key_id)
 }
 
-fn obj_owner_identity(kind: ObjAclKind, obj_id: u64) -> (String, u64) {
+pub(super) fn obj_owner_identity(kind: ObjAclKind, obj_id: u64) -> (String, u64) {
   let name = format!("own:o:{}:{obj_id}", kind.tag());
   let key_id = acl_object_id("acl:owner", &name);
   (name, key_id)

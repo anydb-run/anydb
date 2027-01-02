@@ -19,7 +19,10 @@ use anydb_spi_kv::{KvStore, WriteCond};
 use anydb_store::{Error as StoreError, LocalKeyState, SqlTxn, SqlTxnHandle, TableStore};
 use hio_sync::AbortToken;
 
-use super::{alter_object::remap_index_for_child, index_build::build_gin_spec, prelude::*};
+use super::{
+  alter_col::flush_alter_table_ext, alter_object::remap_index_for_child,
+  index_build::build_gin_spec, prelude::*,
+};
 use crate::{
   engine::OrgId,
   sql::{
@@ -556,5 +559,159 @@ pub(super) async fn run_index_in_txn<B: KvStore + Clone + 'static, P: TenantPlan
     metas: updated_metas,
     type_change: false,
   });
+  Ok(())
+}
+
+/// Stages an unbuilt `ON ONLY` partitioned index inside the caller's explicit `SqlTxn` (`GV6_97`).
+pub(super) async fn publish_only_part_index_in_txn<
+  B: KvStore + Clone + 'static,
+  P: TenantPlaneSpi + 'static,
+>(
+  engine: &EngineCtx<B, P>,
+  auth: &SessionIdentity,
+  txn: Option<SqlTxnHandle<B>>,
+  index_overlay: Option<&IndexOverlayHandle>,
+  table_meta: &TableMeta,
+  new_index: &IndexMeta,
+) -> PgResult<()> {
+  let Some(txn_rc) = txn else {
+    return Err(internal(
+      "in-transaction ON ONLY index requires a transaction",
+    ));
+  };
+  let Some(overlay_handle) = index_overlay else {
+    return Err(pg_error(
+      SQLSTATE_ACTIVE_SQL_TRANSACTION,
+      "CREATE INDEX cannot run in this nested transaction context",
+    ));
+  };
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let db_id = DatabaseId::new(auth.db_id.get());
+  let updated = {
+    let mut guard = txn_rc.lease().map_err(store_diag)?;
+    publish_index_meta_in_txn(&mut guard, table_meta, new_index.clone()).await?
+  };
+  let base_fences = {
+    let overlay = overlay_handle.borrow();
+    if overlay.has_base_fence(updated.table_id) {
+      Vec::new()
+    } else {
+      vec![(updated.table_id, SchemaFence::from_meta(table_meta))]
+    }
+  };
+  overlay_handle.borrow_mut().push(StagedIndexStep {
+    org_id,
+    db_id,
+    base_fences,
+    metas: vec![updated],
+    type_change: false,
+  });
+  Ok(())
+}
+
+/// Inputs of one out-of-transaction index descriptor publish.
+pub(super) struct IndexPublishReq<'a, B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> {
+  pub(super) engine: &'a EngineCtx<B, P>,
+  pub(super) auth: &'a SessionIdentity,
+  pub(super) table_meta: &'a TableMeta,
+  pub(super) target_meta_li: &'a [TableMeta],
+  pub(super) new_index: &'a IndexMeta,
+  pub(super) is_partitioned: bool,
+  pub(super) budget: TimeoutBudget,
+}
+
+/// Publishes the parent and child descriptors of one non-transactional index build.
+pub(super) async fn publish_index_descriptor<
+  B: KvStore + Clone + 'static,
+  P: TenantPlaneSpi + 'static,
+>(
+  req: IndexPublishReq<'_, B, P>,
+) -> PgResult<()> {
+  let IndexPublishReq {
+    engine,
+    auth,
+    table_meta,
+    target_meta_li,
+    new_index,
+    is_partitioned,
+    budget,
+  } = req;
+  let Some(mut parent_embed) = engine
+    .catalog
+    .dir
+    .borrow()
+    .table_in(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      table_meta.schema_id,
+      table_meta.name.as_str(),
+    )
+    .cloned()
+  else {
+    return Ok(());
+  };
+  if !parent_embed
+    .meta
+    .index_li
+    .iter()
+    .any(|existing| existing.index_id == new_index.index_id)
+  {
+    parent_embed.meta.index_li.push(new_index.clone());
+  }
+  flush_alter_table_ext(engine, auth, &mut parent_embed, budget).await?;
+  if let Some(embed) = engine.catalog.dir.borrow_mut().table_mut_in(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    parent_embed.meta.schema_id,
+    parent_embed.meta.name.as_str(),
+  ) {
+    embed.meta = parent_embed.meta.clone();
+  }
+  engine.evict_table_store(&parent_embed.meta);
+  if !is_partitioned {
+    return Ok(());
+  }
+  for target_meta in target_meta_li {
+    if target_meta.table_id == table_meta.table_id {
+      continue;
+    }
+    let Some(mut child_embed) = engine
+      .catalog
+      .dir
+      .borrow()
+      .table_by_id(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        target_meta.table_id,
+      )
+      .cloned()
+    else {
+      continue;
+    };
+    if !child_embed
+      .meta
+      .index_li
+      .iter()
+      .any(|existing| existing.index_id == new_index.index_id)
+    {
+      child_embed.meta.index_li.push(remap_index_for_child(
+        table_meta,
+        target_meta,
+        new_index,
+        None,
+      )?);
+      child_embed.meta.index_li.sort_by_key(|idx| idx.index_id);
+    }
+    flush_alter_table_ext(engine, auth, &mut child_embed, budget).await?;
+    if let Some(embed) = engine.catalog.dir.borrow_mut().table_mut_in(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      child_embed.meta.schema_id,
+      child_embed.meta.name.as_str(),
+    ) {
+      embed.meta = child_embed.meta.clone();
+    }
+    engine.evict_table_store(&child_embed.meta);
+  }
   Ok(())
 }

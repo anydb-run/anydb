@@ -26,6 +26,7 @@ pub(crate) use self::{
     persist_default_acl, persist_obj_acl, persist_obj_owner, persist_table_acl, strict_marker,
     update_role_setting,
   },
+  acl_codec::get_obj_owner,
   codec::{encode_policy_payload, encode_table_ext, encode_trigger_payload},
   ext_codec::{
     DecodedExtPayload, GinKindDecoded, HnswKindDecoded, decode_ext_payload, decode_gin_kind_raw,

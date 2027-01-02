@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, PgOrgAuth};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use hio::MockRuntime;
@@ -420,6 +420,177 @@ fn gv6_09_databases_predefined_roles_and_routines_use_monotonic_and_static_oids(
     assert_eq!(trg_rows.len(), 1);
     let tgfoid: u32 = trg_rows[0][0].parse().map_err(|e| format!("{e}"))?;
     assert_eq!(tgfoid, fn_trg_oid);
+    Ok(())
+  }))
+}
+
+#[test]
+fn gv6_106_alter_role_nosuperuser_clears_cap_mask_and_tenant_grant() -> TestResult {
+  let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+  rt.block_on(Box::pin(async {
+    let (engine, mut admin, org_auth) = setup_engine("gv6_106_org", "main_db").await?;
+    exec_all(
+      &mut admin,
+      "CREATE ROLE ops SUPERUSER LOGIN PASSWORD 'p';\
+       CREATE ROLE bob LOGIN PASSWORD 'p' NOSUPERUSER;\
+       CREATE ROLE alice LOGIN PASSWORD 'p' NOSUPERUSER;\
+       GRANT anydb_tenant_admin TO bob;\
+       ALTER ROLE bob WITH CONNECTION LIMIT 5;\
+       ALTER ROLE ops NOSUPERUSER;",
+    )
+    .await?;
+
+    let mut ops = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      login(&org_auth, "gv6_106_org", "ops", "main_db").await?,
+    );
+    assert_eq!(
+      err_sqlstate(&mut ops, "CREATE DATABASE ops_evil_db").await?,
+      "42501"
+    );
+    assert_eq!(
+      err_sqlstate(&mut ops, "CREATE ROLE ops_evil_role").await?,
+      "42501"
+    );
+    assert_eq!(
+      err_sqlstate(&mut ops, "GRANT anydb_tenant_admin TO alice").await?,
+      "42501"
+    );
+
+    // Explicit predefined tenant_admin grant on bob survives non-superuser ALTER ROLE.
+    let mut bob = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      login(&org_auth, "gv6_106_org", "bob", "main_db").await?,
+    );
+    exec_all(&mut bob, "CREATE DATABASE bob_admin_db").await?;
+    Ok(())
+  }))
+}
+
+#[test]
+fn gv6_107_alter_owner_to_requires_new_owner_schema_and_db_create() -> TestResult {
+  let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+  rt.block_on(Box::pin(async {
+    let (engine, mut admin, org_auth) = setup_engine("gv6_107_org", "main_db").await?;
+    exec_all(
+      &mut admin,
+      "CREATE ROLE alice LOGIN PASSWORD 'p' NOSUPERUSER;\
+       CREATE ROLE bob LOGIN PASSWORD 'p' NOSUPERUSER;\
+       GRANT bob TO alice;\
+       CREATE SCHEMA alice_s AUTHORIZATION alice;\
+       GRANT CONNECT ON DATABASE main_db TO alice, bob;\
+       CREATE TABLE alice_s.t (id int8);\
+       CREATE VIEW alice_s.v AS SELECT id FROM alice_s.t;\
+       CREATE SEQUENCE alice_s.seq;\
+       CREATE FUNCTION alice_s.fn(x int4) RETURNS int4 AS 'SELECT x' LANGUAGE SQL;",
+    )
+    .await?;
+
+    let mut alice = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      login(&org_auth, "gv6_107_org", "alice", "main_db").await?,
+    );
+    for sql in [
+      "ALTER TABLE alice_s.t OWNER TO bob",
+      "ALTER VIEW alice_s.v OWNER TO bob",
+      "ALTER SEQUENCE alice_s.seq OWNER TO bob",
+      "ALTER FUNCTION alice_s.fn(int4) OWNER TO bob",
+      "ALTER SCHEMA alice_s OWNER TO bob",
+    ] {
+      assert_eq!(err_sqlstate(&mut alice, sql).await?, "42501", "{sql}");
+    }
+
+    exec_all(
+      &mut admin,
+      "GRANT CREATE ON SCHEMA alice_s TO bob;\
+       GRANT CREATE ON DATABASE main_db TO bob;",
+    )
+    .await?;
+    exec_all(
+      &mut alice,
+      "ALTER TABLE alice_s.t OWNER TO bob;\
+       ALTER VIEW alice_s.v OWNER TO bob;\
+       ALTER SEQUENCE alice_s.seq OWNER TO bob;\
+       ALTER FUNCTION alice_s.fn(int4) OWNER TO bob;\
+       ALTER SCHEMA alice_s OWNER TO bob;",
+    )
+    .await?;
+    Ok(())
+  }))
+}
+
+#[test]
+fn gv6_123_create_or_replace_view_checks_live_owner_on_stale_dir_and_rejects_matview() -> TestResult
+{
+  let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+  rt.block_on(Box::pin(async {
+    let (engine, mut admin, org_auth) = setup_engine("gv6_123_org", "main_db").await?;
+    exec_all(
+      &mut admin,
+      "CREATE ROLE alice LOGIN PASSWORD 'p' NOSUPERUSER;\
+       CREATE ROLE bob LOGIN PASSWORD 'p' NOSUPERUSER;\
+       CREATE SCHEMA s AUTHORIZATION alice;\
+       GRANT CONNECT ON DATABASE main_db TO alice, bob;\
+       GRANT USAGE, CREATE ON SCHEMA s TO bob;",
+    )
+    .await?;
+
+    let mut alice = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      login(&org_auth, "gv6_123_org", "alice", "main_db").await?,
+    );
+    exec_all(
+      &mut alice,
+      "CREATE VIEW s.v AS SELECT 1 AS x;\
+       CREATE MATERIALIZED VIEW s.mv AS SELECT 10 AS x;",
+    )
+    .await?;
+
+    // Evict local directory entries to simulate a stale peer node cache.
+    let auth_a = login(&org_auth, "gv6_123_org", "alice", "main_db").await?;
+    let org_id = OrgId::new(auth_a.tenant_id.get());
+    let db_id = DatabaseId::new(auth_a.db_id.get());
+    let sid = engine
+      .probe()
+      .dir
+      .borrow()
+      .schema(org_id, db_id, "s")
+      .ok_or("missing s schema")?
+      .schema_id;
+    let _ = engine
+      .probe()
+      .dir
+      .borrow_mut()
+      .drop_view_in(org_id, db_id, sid, "v");
+    let _ = engine
+      .probe()
+      .dir
+      .borrow_mut()
+      .drop_view_in(org_id, db_id, sid, "mv");
+
+    let mut bob = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      login(&org_auth, "gv6_123_org", "bob", "main_db").await?,
+    );
+    assert_eq!(
+      err_sqlstate(&mut bob, "CREATE OR REPLACE VIEW s.v AS SELECT 2 AS x").await?,
+      "42501"
+    );
+    assert_eq!(
+      err_sqlstate(&mut alice, "CREATE OR REPLACE VIEW s.mv AS SELECT 2 AS x").await?,
+      "42809"
+    );
+
+    // Owner alice still succeeds on stale cache without overwriting owner.
+    exec_all(&mut alice, "CREATE OR REPLACE VIEW s.v AS SELECT 3 AS x").await?;
+    let rows = query_rows(&mut alice, "SELECT x FROM s.v").await?;
+    assert_eq!(rows, vec![vec![String::from("3")]]);
+    let owner_rows = query_rows(
+      &mut alice,
+      "SELECT viewowner FROM pg_views WHERE schemaname = 's' AND viewname = 'v'",
+    )
+    .await?;
+    assert_eq!(owner_rows, vec![vec![String::from("alice")]]);
     Ok(())
   }))
 }

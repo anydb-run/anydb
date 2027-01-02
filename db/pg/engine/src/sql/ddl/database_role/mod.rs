@@ -414,9 +414,11 @@ pub(super) async fn exec_alter_role<B: KvStore + Clone + 'static, P: TenantPlane
   }
   if let Some(superuser) = opts.superuser {
     role.superuser = superuser;
-    if superuser {
-      role.cap_mask = CapMask::ALL;
-    }
+    role.cap_mask = if superuser {
+      CapMask::ALL
+    } else {
+      CapMask::EMPTY
+    };
   }
   apply_timeout_set(&opts.timeout_li, &mut role.timeout_ceiling);
   engine

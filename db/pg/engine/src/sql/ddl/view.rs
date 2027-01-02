@@ -51,65 +51,75 @@ pub(super) async fn exec_create_view<B: KvStore + Clone + 'static, P: TenantPlan
   let parts = node_list_part_li(arena, def.name);
   let (schema_id, name) = resolve_create_schema(engine, auth, &parts, search_li)?;
   let replace = has_kw_prefix(sql, &["CREATE", "OR", "REPLACE"]);
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let db_id = DatabaseId::new(auth.db_id.get());
   let existing = engine
     .catalog
     .dir
     .borrow()
-    .view_in(
-      OrgId::new(auth.tenant_id.get()),
-      DatabaseId::new(auth.db_id.get()),
-      schema_id,
-      &name,
-    )
+    .view_in(org_id, db_id, schema_id, &name)
     .cloned();
-  if let Some(prev) = &existing
-    && replace
+  // Query live storage before authorization so stale local caches cannot
+  // bypass owner checks or misroute replacement into `require_schema_create_acl`.
+  let live_view = engine
+    .catalog
+    .kv
+    .get_meta_object_by_name(MetaKind::View, (org_id, db_id, schema_id), &name, budget)
+    .await
+    .map_err(store_diag)?;
+  let live_entry = live_view
+    .as_ref()
+    .map(catalog_store::decode_view_entry)
+    .transpose()
+    .map_err(store_diag)?;
+  let is_existing = existing.is_some() || live_entry.is_some();
+  let existing_entry = existing.as_ref().or(live_entry.as_ref());
+  if replace
+    && !def.materialized
+    && let Some(prev) = existing_entry
   {
-    let owner = effective_obj_owner(
-      engine,
-      OrgId::new(auth.tenant_id.get()),
-      DatabaseId::new(auth.db_id.get()),
+    if prev.materialized {
+      return Err(pg_error(
+        SQLSTATE_WRONG_OBJECT_TYPE,
+        format!("\"{name}\" is not a view"),
+      ));
+    }
+    let owner = match catalog_store::get_obj_owner(
+      &engine.catalog.kv,
+      org_id,
+      db_id,
       ObjAclKind::View,
       u64::from(prev.meta.view_id),
-      schema_id,
+      budget,
     )
-    .unwrap_or(RoleId::new(0));
+    .await
+    .map_err(store_diag)?
+    {
+      Some(persisted) => persisted,
+      None => effective_obj_owner(
+        engine,
+        org_id,
+        db_id,
+        ObjAclKind::View,
+        u64::from(prev.meta.view_id),
+        schema_id,
+      )
+      .unwrap_or(RoleId::new(0)),
+    };
     require_object_owner(auth, owner, &name)?;
   } else {
     require_schema_create_acl(engine, auth, schema_id, budget).await?;
   }
-  // Check live catalog rows via O(1) name lookup, so two nodes creating the same
-  // view without a reload first still detect the conflict without scanning.
-  let live_view = engine
-    .catalog
-    .kv
-    .get_meta_object_by_name(
-      MetaKind::View,
-      (
-        OrgId::new(auth.tenant_id.get()),
-        DatabaseId::new(auth.db_id.get()),
-        schema_id,
-      ),
-      &name,
-      budget,
-    )
-    .await
-    .map_err(store_diag)?;
   let backing_name = format!("__mv_{name}");
   let backing_exists = def.materialized
     && engine
       .catalog
       .dir
       .borrow()
-      .table_in(
-        OrgId::new(auth.tenant_id.get()),
-        DatabaseId::new(auth.db_id.get()),
-        schema_id,
-        &backing_name,
-      )
+      .table_in(org_id, db_id, schema_id, &backing_name)
       .is_some();
   if def.materialized {
-    if existing.is_some() || live_view.is_some() || backing_exists {
+    if is_existing || backing_exists {
       if def.if_not_exists {
         return Ok(());
       }
@@ -118,7 +128,7 @@ pub(super) async fn exec_create_view<B: KvStore + Clone + 'static, P: TenantPlan
         format!("relation \"{name}\" already exists"),
       ));
     }
-  } else if !replace && (existing.is_some() || live_view.is_some()) {
+  } else if !replace && is_existing {
     if def.if_not_exists {
       return Ok(());
     }
@@ -241,15 +251,9 @@ pub(super) async fn exec_create_view<B: KvStore + Clone + 'static, P: TenantPlan
 
   // `CREATE OR REPLACE VIEW` must reuse the existing row identity, otherwise
   // the old `SYS_META_VIEW` row is left behind as an orphan.
-  let reuse_view_id = existing
-    .as_ref()
+  let reuse_view_id = existing_entry
     .map(|entry| entry.meta.view_id)
-    .filter(|id| *id != 0)
-    .or_else(|| {
-      live_view
-        .as_ref()
-        .and_then(|obj| u32::try_from(obj.object_id).ok())
-    });
+    .filter(|id| *id != 0);
   let view_id = match reuse_view_id {
     Some(id) if replace || def.materialized => id,
     _ => engine
@@ -298,7 +302,7 @@ pub(super) async fn exec_create_view<B: KvStore + Clone + 'static, P: TenantPlan
     DatabaseId::new(auth.db_id.get()),
     entry,
   );
-  if existing.is_none() {
+  if !is_existing {
     persist_non_table_owner(
       engine,
       auth,
