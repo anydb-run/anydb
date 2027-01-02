@@ -12,7 +12,10 @@ pub(super) use self::scroll::CursorScrollState;
 use self::scroll::{
   append_flat_row_slice, cursor_range_of, decode_scroll_segment, scroll_target_rows,
 };
-use super::*;
+use super::{
+  plane::{CursorMap, CursorSlot},
+  *,
+};
 
 /// Maximum rows pulled per bounded streaming step in `MOVE ALL` or `SCROLL` fill.
 const CURSOR_BATCH_ROWS: usize = 1024;
