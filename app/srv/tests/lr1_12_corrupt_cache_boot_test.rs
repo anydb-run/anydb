@@ -2,6 +2,7 @@
 //! when a cache region suffers mid-region bit-flip corruption, preserves valid prefix hits,
 //! misses entries at/after corruption with origin fallback, and increments `recover_corrupt_region_cnt`.
 #![cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus"))]
+#![recursion_limit = "256"]
 
 use core::cell::Cell;
 use std::{

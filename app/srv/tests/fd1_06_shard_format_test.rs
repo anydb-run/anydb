@@ -8,6 +8,7 @@
   feature = "role-consensus",
   feature = "role-sql"
 ))]
+#![recursion_limit = "256"]
 
 use core::{cell::Cell, error::Error, fmt::Display, future::Future};
 use std::{
