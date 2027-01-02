@@ -291,7 +291,7 @@ impl OutboxEntry {
         "invalid outbox envelope magic or version",
       )));
     };
-    icode::decode(body)
+    icode::decode_exact(body)
       .map_err(|_| RelErr::TypeMismatch(Box::from("invalid outbox envelope payload")))
   }
 }

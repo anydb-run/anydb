@@ -87,5 +87,14 @@ fn fd2_41_spill_block_v3_roundtrips_mixed_lanes_and_rejects_corruption()
   let mut bad_body = block;
   bad_body[10] ^= 0x40;
   assert!(unpack_spill_block(&col_ty, &bad_body, row_li.len()).is_err());
+
+  // Non-FSST lanes exceeding `DEFAULT_MAX_FRAME_RAW_BYTES` (64 MiB) must fail closed at encode time
+  // symmetrically with decode rather than producing an unreadable spill block.
+  let col_bytea = [SqlType::Bytea];
+  let big_cell = OwnedDatum::Bytea(vec![0xAB_u8; 1 << 20].into());
+  let big_chunk = DataChunk::from_row_iter(col_bytea.to_vec(), vec![vec![big_cell]; 65])?;
+  let err = pack_spill_block(&col_bytea, &big_chunk, 0, big_chunk.row_len())
+    .expect_err("non-FSST lane > 64 MiB must fail at encode");
+  assert!(matches!(err, Error::Frame(_)));
   Ok(())
 }

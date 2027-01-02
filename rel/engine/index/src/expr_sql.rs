@@ -44,22 +44,44 @@ pub fn remap_expr_slots(
   plan.encode_node_li(&node_li)
 }
 
+/// Maximum AST node expansions permitted when deparsing shared DAG plans to SQL.
+const MAX_DEPARSE_STEPS: usize = 65_536;
+
+struct DeparseCtx<'a, F> {
+  plan: &'a ExprPlan,
+  col_name: &'a F,
+  out: String,
+  steps: usize,
+}
+
 /// Renders a compiled [`ExprPlan`] back into SQL text using `col_name` to
 /// resolve each referenced [`ColId`].
 pub fn deparse_expr<F>(plan: &ExprPlan, col_name: F) -> Result<String>
 where
   F: Fn(ColId) -> Option<String>,
 {
-  let mut out = String::with_capacity(64);
-  write_node(plan, plan.root(), &col_name, &mut out)?;
-  Ok(out)
+  let mut ctx = DeparseCtx {
+    plan,
+    col_name: &col_name,
+    out: String::with_capacity(64),
+    steps: 0,
+  };
+  write_node(&mut ctx, plan.root())?;
+  Ok(ctx.out)
 }
 
-fn write_node<F>(plan: &ExprPlan, id: ExprId, col_name: &F, out: &mut String) -> Result<()>
+fn write_node<F>(ctx: &mut DeparseCtx<'_, F>, id: ExprId) -> Result<()>
 where
   F: Fn(ColId) -> Option<String>,
 {
-  let node = plan
+  ctx.steps = ctx.steps.saturating_add(1);
+  if ctx.steps > MAX_DEPARSE_STEPS {
+    return Err(Error::InvalidSpec(
+      "expression exceeds SQL render step budget",
+    ));
+  }
+  let node = ctx
+    .plan
     .node_li()
     .get(id.0 as usize)
     .ok_or(Error::InvalidSpec("expression node out of range"))?;
@@ -69,33 +91,33 @@ where
         "SQL UDF expressions cannot be rendered back to SQL",
       ));
     }
-    ExprNode::Null => out.push_str("NULL"),
-    ExprNode::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
-    ExprNode::Int1(v) => push_fmt(v, out),
-    ExprNode::Uint1(v) => push_fmt(v, out),
-    ExprNode::Int2(v) => push_fmt(v, out),
-    ExprNode::Uint2(v) => push_fmt(v, out),
-    ExprNode::Int4(v) => push_fmt(v, out),
-    ExprNode::Uint4(v) => push_fmt(v, out),
-    ExprNode::Int8(v) => push_fmt(v, out),
-    ExprNode::Uint8(v) => push_fmt(v, out),
-    ExprNode::Int128(v) => push_fmt(&v.get(), out),
-    ExprNode::Uint128(v) => push_fmt(&v.get(), out),
-    ExprNode::Float4(v) => write_float4(*v, out),
-    ExprNode::Float8(v) => write_float8(*v, out),
-    ExprNode::Text(text) => write_sql_str(text, out),
-    ExprNode::Bytea(raw) => write_bytea(raw, out),
-    ExprNode::Uuid(bytes) => write_uuid(bytes, out),
-    ExprNode::Column(slot) => write_column_ref(plan, *slot, col_name, out)?,
-    ExprNode::Param(slot) => write_param_slot(plan, *slot, out)?,
-    ExprNode::Unary { op, arg } => write_unary(plan, *op, *arg, col_name, out)?,
-    ExprNode::Binary { op, left, right } => write_binary(plan, *op, *left, *right, col_name, out)?,
-    ExprNode::And(left, right) => write_infix(plan, *left, " AND ", *right, col_name, out)?,
-    ExprNode::Or(left, right) => write_infix(plan, *left, " OR ", *right, col_name, out)?,
+    ExprNode::Null => ctx.out.push_str("NULL"),
+    ExprNode::Bool(v) => ctx.out.push_str(if *v { "true" } else { "false" }),
+    ExprNode::Int1(v) => push_fmt(v, &mut ctx.out),
+    ExprNode::Uint1(v) => push_fmt(v, &mut ctx.out),
+    ExprNode::Int2(v) => push_fmt(v, &mut ctx.out),
+    ExprNode::Uint2(v) => push_fmt(v, &mut ctx.out),
+    ExprNode::Int4(v) => push_fmt(v, &mut ctx.out),
+    ExprNode::Uint4(v) => push_fmt(v, &mut ctx.out),
+    ExprNode::Int8(v) => push_fmt(v, &mut ctx.out),
+    ExprNode::Uint8(v) => push_fmt(v, &mut ctx.out),
+    ExprNode::Int128(v) => push_fmt(&v.get(), &mut ctx.out),
+    ExprNode::Uint128(v) => push_fmt(&v.get(), &mut ctx.out),
+    ExprNode::Float4(v) => write_float4(*v, &mut ctx.out),
+    ExprNode::Float8(v) => write_float8(*v, &mut ctx.out),
+    ExprNode::Text(text) => write_sql_str(text, &mut ctx.out),
+    ExprNode::Bytea(raw) => write_bytea(raw, &mut ctx.out),
+    ExprNode::Uuid(bytes) => write_uuid(bytes, &mut ctx.out),
+    ExprNode::Column(slot) => write_column_ref(ctx.plan, *slot, ctx.col_name, &mut ctx.out)?,
+    ExprNode::Param(slot) => write_param_slot(ctx.plan, *slot, &mut ctx.out)?,
+    ExprNode::Unary { op, arg } => write_unary(ctx, *op, *arg)?,
+    ExprNode::Binary { op, left, right } => write_binary(ctx, *op, *left, *right)?,
+    ExprNode::And(left, right) => write_infix(ctx, *left, " AND ", *right)?,
+    ExprNode::Or(left, right) => write_infix(ctx, *left, " OR ", *right)?,
     ExprNode::Not(arg) => {
-      out.push_str("(NOT ");
-      write_node(plan, *arg, col_name, out)?;
-      out.push(')');
+      ctx.out.push_str("(NOT ");
+      write_node(ctx, *arg)?;
+      ctx.out.push(')');
     }
     ExprNode::IsDistinct {
       left,
@@ -107,33 +129,33 @@ where
       } else {
         " IS DISTINCT FROM "
       };
-      write_infix(plan, *left, sep, *right, col_name, out)?;
+      write_infix(ctx, *left, sep, *right)?;
     }
     ExprNode::Case { when_li, default } => {
-      write_case_expr(plan, when_li.start, when_li.end, *default, col_name, out)?;
+      write_case_expr(ctx, when_li.start, when_li.end, *default)?;
     }
     ExprNode::Coalesce(range) => {
-      let args = arg_slice(plan, range.start, range.end)?;
-      out.push_str("COALESCE(");
-      write_arg_li(plan, args, col_name, out)?;
-      out.push(')');
+      let args = arg_slice(ctx.plan, range.start, range.end)?;
+      ctx.out.push_str("COALESCE(");
+      write_arg_li(ctx, args)?;
+      ctx.out.push(')');
     }
     ExprNode::NullIf(left, right) => {
-      out.push_str("NULLIF(");
-      write_node(plan, *left, col_name, out)?;
-      out.push_str(", ");
-      write_node(plan, *right, col_name, out)?;
-      out.push(')');
+      ctx.out.push_str("NULLIF(");
+      write_node(ctx, *left)?;
+      ctx.out.push_str(", ");
+      write_node(ctx, *right)?;
+      ctx.out.push(')');
     }
     ExprNode::Cast { arg, to, .. } => {
-      out.push_str("CAST(");
-      write_node(plan, *arg, col_name, out)?;
-      out.push_str(" AS ");
-      out.push_str(sql_cast_type(*to));
-      out.push(')');
+      ctx.out.push_str("CAST(");
+      write_node(ctx, *arg)?;
+      ctx.out.push_str(" AS ");
+      ctx.out.push_str(sql_cast_type(*to));
+      ctx.out.push(')');
     }
     ExprNode::FuncCall { id, arg_li } => {
-      write_func_call(plan, *id, arg_li.start, arg_li.end, col_name, out)?;
+      write_func_call(ctx, *id, arg_li.start, arg_li.end)?;
     }
   }
   Ok(())
@@ -145,22 +167,15 @@ fn push_fmt<T: Display>(value: &T, out: &mut String) {
   let _ = write!(out, "{value}");
 }
 
-fn write_infix<F>(
-  plan: &ExprPlan,
-  left: ExprId,
-  sep: &str,
-  right: ExprId,
-  col_name: &F,
-  out: &mut String,
-) -> Result<()>
+fn write_infix<F>(ctx: &mut DeparseCtx<'_, F>, left: ExprId, sep: &str, right: ExprId) -> Result<()>
 where
   F: Fn(ColId) -> Option<String>,
 {
-  out.push('(');
-  write_node(plan, left, col_name, out)?;
-  out.push_str(sep);
-  write_node(plan, right, col_name, out)?;
-  out.push(')');
+  ctx.out.push('(');
+  write_node(ctx, left)?;
+  ctx.out.push_str(sep);
+  write_node(ctx, right)?;
+  ctx.out.push(')');
   Ok(())
 }
 
@@ -230,44 +245,43 @@ fn write_param_slot(plan: &ExprPlan, slot: u32, out: &mut String) -> Result<()> 
 }
 
 fn write_case_expr<F>(
-  plan: &ExprPlan,
+  ctx: &mut DeparseCtx<'_, F>,
   start: u32,
   end: u32,
   default: ExprId,
-  col_name: &F,
-  out: &mut String,
 ) -> Result<()>
 where
   F: Fn(ColId) -> Option<String>,
 {
-  let args = arg_slice(plan, start, end)?;
-  out.push_str("CASE");
+  let args = arg_slice(ctx.plan, start, end)?;
+  ctx.out.push_str("CASE");
   for pair in args.as_chunks::<2>().0 {
-    out.push_str(" WHEN ");
-    write_node(plan, pair[0], col_name, out)?;
-    out.push_str(" THEN ");
-    write_node(plan, pair[1], col_name, out)?;
+    ctx.out.push_str(" WHEN ");
+    write_node(ctx, pair[0])?;
+    ctx.out.push_str(" THEN ");
+    write_node(ctx, pair[1])?;
   }
-  if !matches!(plan.node_li().get(default.0 as usize), Some(ExprNode::Null)) {
-    out.push_str(" ELSE ");
-    write_node(plan, default, col_name, out)?;
+  if !matches!(
+    ctx.plan.node_li().get(default.0 as usize),
+    Some(ExprNode::Null)
+  ) {
+    ctx.out.push_str(" ELSE ");
+    write_node(ctx, default)?;
   }
-  out.push_str(" END");
+  ctx.out.push_str(" END");
   Ok(())
 }
 
 fn write_func_call<F>(
-  plan: &ExprPlan,
+  ctx: &mut DeparseCtx<'_, F>,
   id: anydb_expr::FuncId,
   start: u32,
   end: u32,
-  col_name: &F,
-  out: &mut String,
 ) -> Result<()>
 where
   F: Fn(ColId) -> Option<String>,
 {
-  let args = arg_slice(plan, start, end)?;
+  let args = arg_slice(ctx.plan, start, end)?;
   if let Some(op) = id.row_cmp_op() {
     // Stored predicates and expression keys keep the internal `__row_*`
     // kernel id, but SQL text must use the row-comparison syntax so
@@ -275,58 +289,52 @@ where
     if args.len() < 2 || !args.len().is_multiple_of(2) {
       return Err(Error::InvalidSpec("row comparison requires operand pairs"));
     }
-    write_row_cmp(plan, args, op, col_name, out)?;
+    write_row_cmp(ctx, args, op)?;
   } else {
-    out.push_str(id.sql_name());
-    out.push('(');
-    write_arg_li(plan, args, col_name, out)?;
-    out.push(')');
+    ctx.out.push_str(id.sql_name());
+    ctx.out.push('(');
+    write_arg_li(ctx, args)?;
+    ctx.out.push(')');
   }
   Ok(())
 }
 
-fn write_arg_li<F>(plan: &ExprPlan, args: &[ExprId], col_name: &F, out: &mut String) -> Result<()>
+fn write_arg_li<F>(ctx: &mut DeparseCtx<'_, F>, args: &[ExprId]) -> Result<()>
 where
   F: Fn(ColId) -> Option<String>,
 {
   for (i, arg) in args.iter().enumerate() {
     if i > 0 {
-      out.push_str(", ");
+      ctx.out.push_str(", ");
     }
-    write_node(plan, *arg, col_name, out)?;
+    write_node(ctx, *arg)?;
   }
   Ok(())
 }
 
 /// Renders one lexicographic row comparison as `((l0, l1, ...) op (r0, ...))`.
-fn write_row_cmp<F>(
-  plan: &ExprPlan,
-  args: &[ExprId],
-  op: BinaryOp,
-  col_name: &F,
-  out: &mut String,
-) -> Result<()>
+fn write_row_cmp<F>(ctx: &mut DeparseCtx<'_, F>, args: &[ExprId], op: BinaryOp) -> Result<()>
 where
   F: Fn(ColId) -> Option<String>,
 {
   let pair_li = args.as_chunks::<2>().0;
-  out.push_str("((");
+  ctx.out.push_str("((");
   for (i, pair) in pair_li.iter().enumerate() {
     if i > 0 {
-      out.push_str(", ");
+      ctx.out.push_str(", ");
     }
-    write_node(plan, pair[0], col_name, out)?;
+    write_node(ctx, pair[0])?;
   }
-  out.push_str(") ");
-  out.push_str(binary_symbol(op));
-  out.push_str(" (");
+  ctx.out.push_str(") ");
+  ctx.out.push_str(binary_symbol(op));
+  ctx.out.push_str(" (");
   for (i, pair) in pair_li.iter().enumerate() {
     if i > 0 {
-      out.push_str(", ");
+      ctx.out.push_str(", ");
     }
-    write_node(plan, pair[1], col_name, out)?;
+    write_node(ctx, pair[1])?;
   }
-  out.push_str("))");
+  ctx.out.push_str("))");
   Ok(())
 }
 
@@ -337,81 +345,67 @@ fn arg_slice(plan: &ExprPlan, start: u32, end: u32) -> Result<&[ExprId]> {
     .ok_or(Error::InvalidSpec("argument range out of bounds"))
 }
 
-fn write_unary<F>(
-  plan: &ExprPlan,
-  op: UnaryOp,
-  arg: ExprId,
-  col_name: &F,
-  out: &mut String,
-) -> Result<()>
+fn write_unary<F>(ctx: &mut DeparseCtx<'_, F>, op: UnaryOp, arg: ExprId) -> Result<()>
 where
   F: Fn(ColId) -> Option<String>,
 {
   match op {
     UnaryOp::Neg => {
-      out.push_str("(-");
-      write_node(plan, arg, col_name, out)?;
-      out.push(')');
+      ctx.out.push_str("(-");
+      write_node(ctx, arg)?;
+      ctx.out.push(')');
     }
     UnaryOp::Not => {
-      out.push_str("(NOT ");
-      write_node(plan, arg, col_name, out)?;
-      out.push(')');
+      ctx.out.push_str("(NOT ");
+      write_node(ctx, arg)?;
+      ctx.out.push(')');
     }
     UnaryOp::BitNot => {
-      out.push_str("(~");
-      write_node(plan, arg, col_name, out)?;
-      out.push(')');
+      ctx.out.push_str("(~");
+      write_node(ctx, arg)?;
+      ctx.out.push(')');
     }
     UnaryOp::Abs => {
-      out.push_str("abs(");
-      write_node(plan, arg, col_name, out)?;
-      out.push(')');
+      ctx.out.push_str("abs(");
+      write_node(ctx, arg)?;
+      ctx.out.push(')');
     }
-    UnaryOp::IsNull => write_postfix(plan, arg, " IS NULL", col_name, out)?,
-    UnaryOp::IsNotNull => write_postfix(plan, arg, " IS NOT NULL", col_name, out)?,
-    UnaryOp::IsTrue => write_postfix(plan, arg, " IS TRUE", col_name, out)?,
-    UnaryOp::IsFalse => write_postfix(plan, arg, " IS FALSE", col_name, out)?,
-    UnaryOp::IsUnknown => write_postfix(plan, arg, " IS UNKNOWN", col_name, out)?,
+    UnaryOp::IsNull => write_postfix(ctx, arg, " IS NULL")?,
+    UnaryOp::IsNotNull => write_postfix(ctx, arg, " IS NOT NULL")?,
+    UnaryOp::IsTrue => write_postfix(ctx, arg, " IS TRUE")?,
+    UnaryOp::IsFalse => write_postfix(ctx, arg, " IS FALSE")?,
+    UnaryOp::IsUnknown => write_postfix(ctx, arg, " IS UNKNOWN")?,
   }
   Ok(())
 }
 
-fn write_postfix<F>(
-  plan: &ExprPlan,
-  arg: ExprId,
-  suffix: &str,
-  col_name: &F,
-  out: &mut String,
-) -> Result<()>
+fn write_postfix<F>(ctx: &mut DeparseCtx<'_, F>, arg: ExprId, suffix: &str) -> Result<()>
 where
   F: Fn(ColId) -> Option<String>,
 {
-  out.push('(');
-  write_node(plan, arg, col_name, out)?;
-  out.push_str(suffix);
-  out.push(')');
+  ctx.out.push('(');
+  write_node(ctx, arg)?;
+  ctx.out.push_str(suffix);
+  ctx.out.push(')');
   Ok(())
 }
 
 fn write_binary<F>(
-  plan: &ExprPlan,
+  ctx: &mut DeparseCtx<'_, F>,
   op: BinaryOp,
   left: ExprId,
   right: ExprId,
-  col_name: &F,
-  out: &mut String,
 ) -> Result<()>
 where
   F: Fn(ColId) -> Option<String>,
 {
-  out.push('(');
-  write_node(plan, left, col_name, out)?;
-  out.push(' ');
-  out.push_str(binary_symbol(op));
-  out.push(' ');
-  write_node(plan, right, col_name, out)?;
-  out.push(')');
+  ctx.out.push('(');
+  write_node(ctx, left)?;
+  ctx.out.push(' ');
+  ctx.out.push_str(binary_symbol(op));
+  ctx.out.push(' ');
+  write_node(ctx, right)?;
+  ctx.out.push(')');
   Ok(())
 }
 

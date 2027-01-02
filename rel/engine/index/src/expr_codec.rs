@@ -28,6 +28,10 @@ const EXPR_FRAME_CRC_LEN: usize = 4;
 const MAX_EXPR_NODES: usize = 4096;
 /// Maximum number of argument indices accepted by the wire codec.
 const MAX_EXPR_ARGS: usize = 8192;
+/// Maximum flattened element/string length accepted by `icode` per column.
+const MAX_EXPR_ICODE_LIMIT: usize = 1 << 20;
+/// Tight total allocation budget enforced when decoding serialized index expressions.
+const MAX_EXPR_ALLOC_BYTES: usize = 4 * 1024 * 1024;
 
 const CRC32C_TABLE: [u32; 256] = {
   let mut table = [0_u32; 256];
@@ -207,7 +211,9 @@ pub(crate) fn decode_expr_impl(raw: &[u8]) -> Result<DecodedExprParts> {
     return Err(Error::BadExprRaw);
   }
   let payload = &frame[EXPR_FRAME_HEADER_LEN..];
-  let wire: WireExprDec<'_> = icode::decode(payload).map_err(|_| Error::BadExprRaw)?;
+  let wire: WireExprDec<'_> =
+    icode::decode_exact_with_budget(payload, MAX_EXPR_ICODE_LIMIT, MAX_EXPR_ALLOC_BYTES)
+      .map_err(|_| Error::BadExprRaw)?;
   if wire.node_li.len() > MAX_EXPR_NODES || wire.arg_li.len() > MAX_EXPR_ARGS {
     return Err(Error::BadExprRaw);
   }

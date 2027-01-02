@@ -67,6 +67,15 @@ fn append_compressed_v3_lane(
   policy: &DefaultCodecPolicy,
   out: &mut Vec<u8>,
 ) -> Result<()> {
+  if lane_buf.len() > DEFAULT_MAX_FRAME_RAW_BYTES {
+    return Err(
+      CodecError::RawLenExceeded {
+        raw_len: lane_buf.len(),
+        max_raw_bytes: DEFAULT_MAX_FRAME_RAW_BYTES,
+      }
+      .into(),
+    );
+  }
   let raw_len = u32::try_from(lane_buf.len())
     .map_err(|_| Error::CorruptSpill("spill column lane overflows"))?;
   with_local_tier_codec(|codec| {

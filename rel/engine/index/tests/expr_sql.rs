@@ -270,3 +270,46 @@ fn gv7_76_deparse_preserves_float4_and_float8_types_and_decimals()
   );
   Ok(())
 }
+
+#[test]
+fn deparse_expr_rejects_exponential_shared_dag_blowup() -> Result<(), Box<dyn error::Error>> {
+  let mut node_li = Vec::with_capacity(65);
+  node_li.push(ExprNode::Bool(true));
+  for i in 1..=64_u32 {
+    let child = ExprId(i - 1);
+    node_li.push(ExprNode::And(child, child));
+  }
+  let raw = encode_expr(&node_li, &[], ExprId(64))?;
+  let plan = compile_expr(&raw, Vec::new())?;
+  let err = deparse_expr(&plan, col_name)
+    .expect_err("shared DAG exponential expansion must hit render step budget");
+  assert!(matches!(err, Error::InvalidSpec(_)));
+  Ok(())
+}
+
+fn test_crc32c(data: &[u8]) -> u32 {
+  let mut crc = !0_u32;
+  for &byte in data {
+    crc ^= u32::from(byte);
+    for _ in 0..8 {
+      let mask = (crc & 1).wrapping_neg();
+      crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+    }
+  }
+  !crc
+}
+
+#[test]
+fn compile_expr_rejects_trailing_bytes_inside_valid_crc_frame() -> Result<(), Box<dyn error::Error>>
+{
+  let raw = encode_expr(&[ExprNode::Int8(42)], &[], ExprId(0))?;
+  let mut frame = raw[..raw.len() - 4].to_vec();
+  frame.push(0x99);
+  let sum = test_crc32c(&frame);
+  frame.extend_from_slice(&sum.to_le_bytes());
+  assert!(matches!(
+    compile_expr(&frame, Vec::new()),
+    Err(Error::BadExprRaw)
+  ));
+  Ok(())
+}
