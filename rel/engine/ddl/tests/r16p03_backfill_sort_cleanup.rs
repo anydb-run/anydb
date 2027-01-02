@@ -1,8 +1,11 @@
 //! Regression tests for `RV16_03`: `BackfillSorter` conflict and future-drop
 //! spill cleanup plus cooperative non-blocking execution.
 
+#[path = "r16p03_backfill_sort_cleanup/hook.rs"]
+mod hook;
+
 use core::{cell::Cell, future::poll_fn, pin::pin, task::Poll};
-use std::{collections::BTreeSet, env, error, fs, io::ErrorKind, path::PathBuf, process, rc::Rc};
+use std::{error, fs, io::ErrorKind, rc::Rc};
 
 use anydb_base::{
   ColId, DatabaseId, Error as BaseError, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, TableId,
@@ -22,46 +25,13 @@ use anydb_spi_type::SqlType;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use hio::{Runtime, yield_now};
 use hio_sync::AbortSource;
+use hook::{SpillHookStore, find_finished_spill_run, list_pid_spill_dirs};
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
 
 const ORG_ID: u64 = 1;
 const DB_ID: u64 = 2;
 const SCHEMA_ID: u64 = 3;
-
-fn pid_spill_prefix() -> String {
-  format!("anydb-backfill-{}-", process::id())
-}
-
-fn list_pid_spill_dirs() -> TestResult<BTreeSet<PathBuf>> {
-  let prefix = pid_spill_prefix();
-  let mut out = BTreeSet::new();
-  for entry in fs::read_dir(env::temp_dir())? {
-    let entry = entry?;
-    let name = entry.file_name();
-    if name.to_string_lossy().starts_with(&prefix) {
-      out.insert(entry.path());
-    }
-  }
-  Ok(out)
-}
-
-fn find_finished_spill_run(before: &BTreeSet<PathBuf>) -> Option<PathBuf> {
-  let current = list_pid_spill_dirs().ok()?;
-  for dir in current.difference(before) {
-    let mut bins: Vec<PathBuf> = fs::read_dir(dir)
-      .ok()?
-      .filter_map(|e| e.ok().map(|item| item.path()))
-      .filter(|p| p.extension().is_some_and(|ext| ext == "bin"))
-      .collect();
-    bins.sort();
-    // Wait until at least two runs exist so the first run is completely written and closed.
-    if bins.len() >= 2 {
-      return bins.into_iter().next();
-    }
-  }
-  None
-}
 
 fn table_meta(table_id: u64, phys_table_id: i64) -> TableMeta {
   TableMeta {
@@ -241,7 +211,8 @@ fn dropped_backfill_future_reclaims_spill_dir_without_blocking() -> TestResult<(
     );
     index.unique = true;
 
-    let executor = DdlExecutor::new(kv, DEFAULT_DDL_SHARD_CNT, 1)?
+    let hook = SpillHookStore::new(kv, before.clone());
+    let executor = DdlExecutor::new(hook.clone(), DEFAULT_DDL_SHARD_CNT, 1)?
       .with_backfill_concurrency(1)
       .with_backfill_sort_byte(32);
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
@@ -255,6 +226,7 @@ fn dropped_backfill_future_reclaims_spill_dir_without_blocking() -> TestResult<(
       }
     });
 
+    hook.arm_yield_on_run(before.clone());
     let abort = AbortSource::new().token();
     let saw_spill = {
       let mut fut = pin!(executor.create_index(
@@ -333,11 +305,13 @@ fn spill_single_byte_tamper_fails_with_crc_error() -> TestResult<(bool, usize)> 
       vec![ColId::new(2)],
     );
 
-    let executor = DdlExecutor::new(kv, DEFAULT_DDL_SHARD_CNT, 1)?
+    let hook = SpillHookStore::new(kv, before.clone());
+    let executor = DdlExecutor::new(hook.clone(), DEFAULT_DDL_SHARD_CNT, 1)?
       .with_backfill_concurrency(1)
       .with_backfill_sort_byte(32);
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
 
+    hook.arm_yield_on_run(before.clone());
     let abort = AbortSource::new().token();
     let mut fut = pin!(executor.create_index(
       &meta,
@@ -369,6 +343,7 @@ fn spill_single_byte_tamper_fails_with_crc_error() -> TestResult<(bool, usize)> 
           bytes[mid] ^= 0x01;
           let _ = fs::write(&run_path, &bytes);
           tampered = true;
+          hook.disarm();
         }
         Poll::Pending
       }
@@ -393,27 +368,6 @@ fn spill_single_byte_tamper_fails_with_crc_error() -> TestResult<(bool, usize)> 
     Ok::<_, Box<dyn error::Error>>((is_invalid_data, leaked_cnt))
   }))?;
   Ok(summary)
-}
-
-fn saw_final_merge_spill_write(before: &BTreeSet<PathBuf>, saw_peak: &mut bool) -> bool {
-  let Ok(current) = list_pid_spill_dirs() else {
-    return false;
-  };
-  for dir in current.difference(before) {
-    let Ok(entries) = fs::read_dir(dir) else {
-      continue;
-    };
-    let bin_cnt = entries
-      .filter_map(|e| e.ok().map(|item| item.path()))
-      .filter(|p| p.extension().is_some_and(|ext| ext == "bin"))
-      .count();
-    if bin_cnt >= 16 {
-      *saw_peak = true;
-    } else if *saw_peak && bin_cnt <= 8 {
-      return true;
-    }
-  }
-  false
 }
 
 fn cancel_after_final_spill_write_reclaims_files_and_retries_cleanly()
@@ -451,15 +405,15 @@ fn cancel_after_final_spill_write_reclaims_files_and_retries_cleanly()
         vec![ColId::new(2)],
       );
 
-      let executor = DdlExecutor::new(kv.clone(), DEFAULT_DDL_SHARD_CNT, 1)?
+      let hook = SpillHookStore::new(kv.clone(), before.clone());
+      let executor = DdlExecutor::new(hook.clone(), DEFAULT_DDL_SHARD_CNT, 1)?
         .with_backfill_concurrency(1)
         .with_backfill_sort_byte(32);
       executor.create_table(&meta, TimeoutBudget::empty()).await?;
 
-      let abort_src = AbortSource::new();
+      let abort_src = Rc::new(AbortSource::new());
       let abort_tok = abort_src.token();
-      let mut saw_peak = false;
-      let mut cancelled = false;
+      hook.arm_cancel_on_final_merge(before.clone(), Rc::clone(&abort_src));
       let mut outcome = None;
       {
         let mut fut = pin!(executor.create_index(
@@ -481,15 +435,17 @@ fn cancel_after_final_spill_write_reclaims_files_and_retries_cleanly()
             Poll::Ready(())
           }
           Poll::Pending => {
-            if !cancelled && saw_final_merge_spill_write(&before, &mut saw_peak) {
+            if !hook.is_cancelled() && hook.observe_final_merge() {
               abort_src.abort();
-              cancelled = true;
+              hook.mark_cancelled();
             }
             Poll::Pending
           }
         })
         .await;
       }
+      let cancelled = hook.is_cancelled();
+      hook.disarm();
       assert!(
         cancelled,
         "round {round} must observe final spill-merge write before cancelling"
