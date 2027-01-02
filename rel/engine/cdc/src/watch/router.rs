@@ -608,7 +608,7 @@ impl<W: RemoteWake> WatchRouter<W> {
           }
         }
       }
-      if pushed_cnt > 0 {
+      if pushed_cnt > 0 || dirty.wake_pending {
         let notified = match wake.gate(target_core) {
           Ok(gate) => gate
             .notify_from(source_core(*core))
@@ -616,15 +616,19 @@ impl<W: RemoteWake> WatchRouter<W> {
           Err(err) => Err(err),
         };
         match notified {
-          Ok(()) => report.woken_core_cnt += 1,
-          // The events are already queued; the remaining keys stay deferred and
-          // the next pump retries the wake.
+          Ok(()) => {
+            dirty.wake_pending = false;
+            report.woken_core_cnt += 1;
+          }
+          // The events are already queued; keep `wake_pending` set so the
+          // next pump retries the wake even if `entry_li` is now empty.
           Err(err) => {
+            dirty.wake_pending = true;
             first_error.get_or_insert(err);
           }
         }
       }
-      if dead || dirty.entry_li.is_empty() {
+      if dead || (dirty.entry_li.is_empty() && !dirty.wake_pending) {
         state.sys_meta_dirty[target_core] = None;
       }
     }

@@ -5,7 +5,8 @@ use std::error;
 use anydb_base::{LeaseOwnerId, TimeoutBudget};
 use anydb_catalog::{
   Catalog, Error, LeaseOwnerKind, TableLockAcquire, TableLockHolder, TableLockHolderId,
-  TableLockScope, table_lock_guard_key, table_lock_holder_key, table_lock_mode_conflict,
+  TableLockScope, parse_table_lock_holder_key, table_lock_guard_key, table_lock_holder_key,
+  table_lock_mode_conflict,
 };
 use hio::MockRuntime;
 
@@ -641,6 +642,50 @@ fn corrupt_holder_key_tail_fails_closed_on_acquire_and_check() -> TestResult {
       .await
       .expect_err("corrupt holder key tail must fail closed on release");
     assert!(matches!(err, Error::CorruptKey));
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn gv7_83_rejects_out_of_range_table_lock_mode_and_high_guard_mask_bits() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let scope = scope();
+    let holder_id = holder(91, 7);
+    let bad_holder = TableLockHolder {
+      owner_id: owner(7),
+      owner_kind: LeaseOwnerKind::Opaque,
+      mode: 8,
+      epoch: 1,
+    };
+    assert!(matches!(
+      TableLockHolder::decode(&bad_holder.encode()),
+      Err(Error::CorruptValue)
+    ));
+    let bad_mode_key = table_lock_holder_key(scope, holder_id, 8, 1);
+    assert!(parse_table_lock_holder_key(&bad_mode_key).is_none());
+
+    let cluster = TestCluster::new();
+    let cat = catalog(&cluster)?;
+    let budget = TimeoutBudget::empty();
+    let mode_err = cat
+      .acquire_table_lock_grant_with_owner_kind(scope, holder_id, LeaseOwnerKind::Opaque, 8, budget)
+      .await
+      .err()
+      .ok_or("mode >= 8 must fail closed")?;
+    assert!(matches!(mode_err, Error::CorruptValue));
+
+    let guard_key = table_lock_guard_key(scope.org_id, scope.db_id, scope.table_id);
+    cat
+      .put_raw(&guard_key, &guard_row(1, 0x0100), budget)
+      .await?;
+    let guard_err = cat
+      .acquire_table_lock_grant_with_owner_kind(scope, holder_id, LeaseOwnerKind::Opaque, 0, budget)
+      .await
+      .err()
+      .ok_or("high guard mask bits must fail closed")?;
+    assert!(matches!(guard_err, Error::CorruptValue));
     Ok::<(), Box<dyn error::Error>>(())
   }))?;
   Ok(())

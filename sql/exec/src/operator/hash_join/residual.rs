@@ -232,6 +232,15 @@ fn residual_scalar_batch_ready(expr: &ScalarExpr) -> bool {
   }
 }
 
+fn predicate_always_only(pred: &Predicate) -> bool {
+  match pred {
+    Predicate::Always(_) => true,
+    Predicate::Not(inner) => predicate_always_only(inner),
+    Predicate::And(pred_li) | Predicate::Or(pred_li) => pred_li.iter().all(predicate_always_only),
+    _ => false,
+  }
+}
+
 fn residual_predicate_shape_ready(pred: &Predicate) -> bool {
   match pred {
     Predicate::Always(_) => true,
@@ -250,7 +259,7 @@ fn residual_predicate_shape_ready(pred: &Predicate) -> bool {
     Predicate::And(pred_li) | Predicate::Or(pred_li) => {
       pred_li.iter().all(residual_predicate_shape_ready)
     }
-    Predicate::Not(inner) => residual_predicate_shape_ready(inner),
+    Predicate::Not(inner) => predicate_always_only(inner),
     Predicate::Bound(expr) => residual_scalar_batch_ready(expr),
   }
 }
@@ -488,6 +497,11 @@ fn predicate_vector_mask<V: ColumnView>(
       Ok(Some(out))
     }
     Predicate::Not(inner) => {
+      // `eval_batch_mask` collapses SQL UNKNOWN into 0, so bitwise inversion
+      // would flip `NOT NULL` to TRUE unless the subtree is strictly two-valued.
+      if !predicate_always_only(inner) {
+        return Ok(None);
+      }
       let Some(mask) = predicate_vector_mask(inner, view, row_cnt)? else {
         return Ok(None);
       };

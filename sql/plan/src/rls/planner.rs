@@ -34,6 +34,7 @@ impl RlsPlanner {
       table_id: req.table_id,
       cmd: req.cmd,
       rls_enabled: req.rls_enabled,
+      reads_column: req.reads_column,
       role_member_version: req.role_member_version,
     };
     if effective_bypass {

@@ -5,10 +5,13 @@ use smallvec::SmallVec;
 
 use super::AGG_PART_CNT;
 use crate::{
-  eq_key::encode_eq_key_col_li,
+  eq_key::{append_eq_key_col_li, encode_eq_key_col_li},
   error::{Error, Result},
   operator::encode_row_key_into_small,
 };
+
+/// Domain byte separating fallback equality-encoded keys from single-column fast tags (`0..=2`).
+const GROUP_KEY_FALLBACK_TAG: u8 = 3;
 
 /// Encodes the group-table key straight from borrowed column lanes.
 ///
@@ -28,7 +31,9 @@ pub(super) fn encode_group_key_into_small(
       return Ok(());
     }
   }
-  encode_eq_key_col_li(col_li, key_col_li, out)
+  out.clear();
+  out.push(GROUP_KEY_FALLBACK_TAG);
+  append_eq_key_col_li(col_li, key_col_li, out)
 }
 
 /// Encodes the spill-partition key, which must match the row-key form.

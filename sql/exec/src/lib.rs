@@ -98,8 +98,8 @@ pub use scan::{
 };
 pub use sequence::{SequenceExec, SequenceMeta, SequenceState};
 pub use spill::{
-  HioSpillDevice, RunFilterKind, RunProbe, SpillDevice, SpillManager, SpillPartReader, SpillRun,
-  SpillRunReader, context_spill, decode_chunk, encode_chunk_range,
+  HioSpillDevice, RunFilterKind, RunProbe, SpillDevice, SpillDiscardTracker, SpillManager,
+  SpillPartReader, SpillRun, SpillRunReader, context_spill, decode_chunk, encode_chunk_range,
 };
 pub use table_func::{
   TableFuncExec, TableFuncSpec, datum_element_li, datum_element_li_tick, datum_i64, ext_srf_out_ty,

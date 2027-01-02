@@ -178,7 +178,7 @@ struct ExtremeSlide<'a> {
 /// and NULL inputs through a shared value reader.
 fn slide_extreme<D: SqlDialect, P: SysViewHostSpi, B: KvStore, F>(
   scan: &mut FrameScan<'_, '_>,
-  deque: &mut VecDeque<usize>,
+  deque: &mut VecDeque<(usize, OwnedDatum)>,
   slide: ExtremeSlide<'_>,
   frame: SlideFrame<'_, D, P, B>,
   mut value_at: F,
@@ -202,19 +202,13 @@ where
       *slide_end += 1;
       continue;
     };
-    while let Some(&back) = deque.back() {
+    while let Some((_, back_value)) = deque.back() {
       frame.tick(scan)?;
-      let back_value = value_at(back, &mut scratch)?;
-      let worse = match back_value.as_ref().filter(|value| !value.is_null()) {
-        Some(back_value) => {
-          let order = cmp_datum(back_value, &value);
-          if func == AggFunc::Min {
-            order != Ordering::Less
-          } else {
-            order != Ordering::Greater
-          }
-        }
-        None => true,
+      let order = cmp_datum(back_value, &value);
+      let worse = if func == AggFunc::Min {
+        order != Ordering::Less
+      } else {
+        order != Ordering::Greater
       };
       if worse {
         deque.pop_back();
@@ -222,15 +216,15 @@ where
         break;
       }
     }
-    deque.push_back(*slide_end);
+    deque.push_back((*slide_end, value));
     *slide_end += 1;
   }
-  while deque.front().is_some_and(|front| *front < start) {
+  while deque.front().is_some_and(|(front, _)| *front < start) {
     frame.tick(scan)?;
     deque.pop_front();
   }
-  match deque.front().copied() {
-    Some(front) => Ok(value_at(front, &mut scratch)?.unwrap_or(OwnedDatum::Null)),
+  match deque.front() {
+    Some((_, front_value)) => Ok(front_value.clone()),
     None => Ok(OwnedDatum::Null),
   }
 }

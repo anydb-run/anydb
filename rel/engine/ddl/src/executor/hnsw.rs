@@ -1,6 +1,6 @@
 //! Online HNSW vector-index backfill.
 
-use anydb_base::{ColId, OwnedDatum, TimeoutKind, hio_ctrl::cas_backoff_wait, hlc_to_tso_u64};
+use anydb_base::{ColId, OwnedDatum, hio_ctrl::cas_backoff_wait};
 use anydb_catalog::{CatalogMutation, IndexMeta, TableMeta, is_cas_conflict};
 use anydb_index::{
   DEFAULT_HNSW_EF_CONSTRUCTION, DEFAULT_HNSW_M, Error as IndexError, Handle, KvHnsw, KvHnswIndex,
@@ -15,9 +15,9 @@ use ordkey::next_key;
 
 use super::{
   CheckpointCadence, DdlExecutor, HnswBuildTarget,
+  backfill_driver::{BackfillDriver, RangePager},
   family::FamilyBuild,
   index_build::{BackfillRun, HnswUsageLog},
-  safepoint::KvBackfillBarrier,
 };
 use crate::{
   error::{Error, Result},
@@ -62,12 +62,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     } = run;
     // Every page reads the same snapshot timestamp; the optional barrier pins
     // history there until the build finishes.
-    let deadline = budget.effective_deadline_checked()?;
-    let probe = self.backend().begin(deadline).await?;
-    let read_hlc = probe.start_ts();
-    let read_ts = hlc_to_tso_u64(read_hlc);
-    let _ = probe.rollback().await;
-    let read_ts = read_ts?;
+    let (read_hlc, read_ts) = BackfillDriver::probe_snapshot(self, budget).await?;
     let col_id = hnsw_key_column(meta, index)?;
     let phys_table_id = target.map_or(meta.phys_table_id, |target| target.phys_table_id);
     let spec = KvHnsw {
@@ -78,22 +73,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     let mut vector_index =
       KvHnswIndex::new(self.backend().clone(), spec, metric, HNSW_BUILD_CACHE_CAP)?
         .with_hnsw_params(m, ef_construction);
-    let mut barrier = match safe_point {
-      Some(safe_point) => {
-        let nonce = self.next_task_id(read_ts, budget).await?;
-        Some(
-          KvBackfillBarrier::arm(
-            self.backend(),
-            safe_point,
-            self.keyspace(),
-            (read_ts, nonce),
-            budget,
-          )
-          .await?,
-        )
-      }
-      None => None,
-    };
+    let mut driver = BackfillDriver::arm(self, safe_point, read_ts, budget, abort).await?;
     let result = async {
       let checkpoint = job.checkpoint()?;
       let start_cursor = checkpoint.cursor;
@@ -102,153 +82,123 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       let mut scanned = 0_usize;
       let mut cadence = CheckpointCadence::new();
       let mut dirty = false;
-      for (task_begin, task_end) in self.backfill_task_li(&span) {
-        let mut cursor = if start_cursor.is_empty() {
-          task_begin
-        } else {
-          start_cursor.clone().max(task_begin)
-        };
-        if !task_end.is_empty() && cursor >= task_end {
+      let task_li = driver.plan_tasks(&span, &start_cursor);
+      let mut pager = RangePager::new(task_li, batch);
+      while let Some((cursor, task_end, used)) = pager.next_window() {
+        driver.check_liveness()?;
+        let deadline = budget.effective_deadline_checked()?;
+        let pair_li = self
+          .backend()
+          .scan(
+            &KeyRange::forward(cursor.to_vec(), task_end.to_vec(), used as usize),
+            Some(read_hlc),
+            deadline,
+          )
+          .await?;
+        if pair_li.is_empty() {
+          pager.finish_range();
           continue;
         }
-        let mut effective = batch;
-        loop {
-          if abort.is_aborted() {
-            return Err(Error::Timeout(TimeoutKind::Statement));
-          }
-          if let Some(kind) = budget.expired_kind_now() {
-            return Err(Error::Timeout(kind));
-          }
-          let deadline = budget.effective_deadline_checked()?;
-          let used = effective;
-          let pair_li = self
-            .backend()
-            .scan(
-              &KeyRange::forward(cursor.clone(), task_end.clone(), used as usize),
-              Some(read_hlc),
-              deadline,
-            )
-            .await?;
-          if pair_li.is_empty() {
-            break;
-          }
-          // Graph nodes are written outside the executor transaction, so prove
-          // the lease before every page and again before merging the delta.
-          lease.renew(budget).await?;
-          if let Some(barrier) = barrier.as_mut() {
-            barrier.renew_if_due(budget).await?;
-          }
-          let keyspace_id = self.keyspace().id();
-          let mut row_li = Vec::with_capacity(pair_li.len());
-          for pair in &pair_li {
-            // A NULL vector has no graph node, but it still advances the scan
-            // cursor exactly like any other row.
-            let aad = RowKeyAad::new(keyspace_id, &pair.key);
-            let vector = match store
-              .decode_projected(&pair.val, &[col_id], aad)?
-              .into_iter()
-              .next()
-            {
-              Some(OwnedDatum::Vector(vector)) => vector,
-              Some(OwnedDatum::Null) => continue,
-              _ => return Err(Error::InvalidTable("hnsw key column is not a vector")),
-            };
-            let handle = store.decode_row_handle(&pair.key)?;
-            row_li.push((handle, vector));
-          }
-          let mut attempt = 0_u32;
-          loop {
-            let deadline = budget.effective_deadline_checked()?;
-            let txn = self.backend().begin(deadline).await?;
-            let start_hlc = txn.start_ts();
-            // Re-read the main rows inside `txn` and fence the same
-            // transaction with same-value main-row writes. A concurrent DML
-            // commit then conflicts with the graph write instead of being
-            // overwritten by a stale backfill vector or resurrecting a delete.
-            let prep: Result<_> = async {
-              let current_li = self
-                .current_hnsw_row_li(&txn, store, col_id, &row_li, deadline)
-                .await?;
-              let mut write_li = Vec::with_capacity(current_li.len());
-              let mut extra_li = Vec::with_capacity(current_li.len());
-              for (handle, vector, mutation) in current_li {
-                // Bind the same handle mapping used by the DML write path.
-                let node = vector_index.bind_node_at(handle, start_hlc, budget).await?;
-                write_li.push(NodeWrite {
-                  node,
-                  vector,
-                  neighbor_li: &[],
-                });
-                extra_li.push(mutation);
-              }
-              Ok((write_li, extra_li))
-            }
-            .await;
-            let (write_li, extra_li) = match prep {
-              Ok(ok) => ok,
-              Err(err) => {
-                let _ = txn.rollback().await;
-                return Err(err);
-              }
-            };
-            match vector_index
-              .put_and_enqueue_batch_at(&write_li, extra_li, txn, budget)
-              .await
-            {
-              Ok(()) => break,
-              Err(err) if is_hnsw_conflict(&err) && attempt + 1 < HNSW_PAGE_RETRY_MAX => {
-                cas_backoff_wait(attempt, budget.effective_deadline())
-                  .await
-                  .map_err(|err| budget.backoff_error(err))?;
-                attempt = attempt.saturating_add(1);
-              }
-              Err(err) => return Err(err.into()),
-            }
-          }
-          scanned = scanned.saturating_add(pair_li.len());
-          applied_n = applied_n.saturating_add(pair_li.len() as u64);
-          effective = used.saturating_mul(2).min(batch);
-          let Some(last) = pair_li.last() else {
-            break;
+        // Graph nodes are written outside the executor transaction, so prove
+        // the lease before every page and again before merging the delta.
+        lease.renew(budget).await?;
+        driver.renew_barrier().await?;
+        let keyspace_id = self.keyspace().id();
+        let mut row_li = Vec::with_capacity(pair_li.len());
+        for pair in &pair_li {
+          // A NULL vector has no graph node, but it still advances the scan
+          // cursor exactly like any other row.
+          let aad = RowKeyAad::new(keyspace_id, &pair.key);
+          let vector = match store
+            .decode_projected(&pair.val, &[col_id], aad)?
+            .into_iter()
+            .next()
+          {
+            Some(OwnedDatum::Vector(vector)) => vector,
+            Some(OwnedDatum::Null) => continue,
+            _ => return Err(Error::InvalidTable("hnsw key column is not a vector")),
           };
-          let next_cursor = next_key(&last.key);
-          job.set_checkpoint(&JobCheckpoint {
-            object_id: index.index_id.get(),
-            cursor: next_cursor.clone(),
-            applied_n,
-            index: Some(index.clone()),
-          })?;
-          dirty = true;
-          if cadence.due() {
-            self.queue.checkpoint(job, lease, budget).await?;
-            dirty = false;
-          }
-          cursor = next_cursor;
-          // A short page is the last one, but its cursor must still reach the
-          // durable checkpoint: otherwise a restart repeats the tail page.
-          if pair_li.len() < used as usize {
-            break;
-          }
-          if !task_end.is_empty() && cursor >= task_end {
-            break;
-          }
-          maybe_yield().await;
+          let handle = store.decode_row_handle(&pair.key)?;
+          row_li.push((handle, vector));
         }
+        let mut attempt = 0_u32;
+        loop {
+          let deadline = budget.effective_deadline_checked()?;
+          let txn = self.backend().begin(deadline).await?;
+          let start_hlc = txn.start_ts();
+          // Re-read the main rows inside `txn` and fence the same
+          // transaction with same-value main-row writes. A concurrent DML
+          // commit then conflicts with the graph write instead of being
+          // overwritten by a stale backfill vector or resurrecting a delete.
+          let prep: Result<_> = async {
+            let current_li = self
+              .current_hnsw_row_li(&txn, store, col_id, &row_li, deadline)
+              .await?;
+            let mut write_li = Vec::with_capacity(current_li.len());
+            let mut extra_li = Vec::with_capacity(current_li.len());
+            for (handle, vector, mutation) in current_li {
+              // Bind the same handle mapping used by the DML write path.
+              let node = vector_index.bind_node_at(handle, start_hlc, budget).await?;
+              write_li.push(NodeWrite {
+                node,
+                vector,
+                neighbor_li: &[],
+              });
+              extra_li.push(mutation);
+            }
+            Ok((write_li, extra_li))
+          }
+          .await;
+          let (write_li, extra_li) = match prep {
+            Ok(ok) => ok,
+            Err(err) => {
+              let _ = txn.rollback().await;
+              return Err(err);
+            }
+          };
+          match vector_index
+            .put_and_enqueue_batch_at(&write_li, extra_li, txn, budget)
+            .await
+          {
+            Ok(()) => break,
+            Err(err) if is_hnsw_conflict(&err) && attempt + 1 < HNSW_PAGE_RETRY_MAX => {
+              cas_backoff_wait(attempt, budget.effective_deadline())
+                .await
+                .map_err(|err| budget.backoff_error(err))?;
+              attempt = attempt.saturating_add(1);
+            }
+            Err(err) => return Err(err.into()),
+          }
+        }
+        let page_len = pair_li.len();
+        scanned = scanned.saturating_add(page_len);
+        applied_n = applied_n.saturating_add(page_len as u64);
+        let Some(last) = pair_li.last() else {
+          pager.finish_range();
+          continue;
+        };
+        let next_cursor = next_key(&last.key);
+        job.set_checkpoint(&JobCheckpoint {
+          object_id: index.index_id.get(),
+          cursor: next_cursor.clone(),
+          applied_n,
+          index: Some(index.clone()),
+        })?;
+        dirty = true;
+        if cadence.due() {
+          self.queue.checkpoint(job, lease, budget).await?;
+          dirty = false;
+        }
+        pager.complete_page(page_len, next_cursor);
+        maybe_yield().await;
       }
       if dirty {
         self.queue.checkpoint(job, lease, budget).await?;
       }
       loop {
-        if abort.is_aborted() {
-          return Err(Error::Timeout(TimeoutKind::Statement));
-        }
-        if let Some(kind) = budget.expired_kind_now() {
-          return Err(Error::Timeout(kind));
-        }
+        driver.check_liveness()?;
         lease.renew(budget).await?;
-        if let Some(barrier) = barrier.as_mut() {
-          barrier.renew_if_due(budget).await?;
-        }
+        driver.renew_barrier().await?;
         if vector_index.flush_delta(HNSW_FLUSH_BATCH, budget).await? == 0 {
           break;
         }
@@ -257,10 +207,6 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       Ok(scanned)
     }
     .await;
-    let released = match barrier {
-      Some(barrier) => barrier.release().await,
-      None => Ok(()),
-    };
     let (usage_delta, usage_commit_ts) = vector_index.take_usage_delta();
     if usage_delta != 0
       && let Some(log) = usage_log
@@ -272,11 +218,8 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     } else {
       0
     };
-    match (result, released) {
-      (Ok(scanned), Ok(())) => Ok((scanned, usage_byte)),
-      (Ok(_), Err(err)) => Err(err),
-      (Err(err), _) => Err(err),
-    }
+    let scanned = driver.finish(result).await?;
+    Ok((scanned, usage_byte))
   }
 
   /// Keeps snapshot rows whose current main-table row still carries the vector.

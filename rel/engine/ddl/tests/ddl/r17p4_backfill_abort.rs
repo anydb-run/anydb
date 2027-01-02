@@ -2,6 +2,8 @@
 //! preserves diagnostics, keeps original row `xmin`, and distinguishes real NULLs
 //! from missing columns.
 
+use std::cell::RefCell;
+
 use anydb_base::{ColId, OwnedDatum, SQLSTATE_NUMERIC_OUT_OF_RANGE, SqlDiag, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, SchemaState};
 use anydb_ddl::{BackfillDiag, DEFAULT_DDL_SHARD_CNT, DdlExecutor, Error as DdlError};
@@ -205,6 +207,80 @@ fn backfill_async_passes_row_and_keeps_real_null_distinct() -> TestResult {
       vec![OwnedDatum::Int4(10), OwnedDatum::Null, OwnedDatum::Int4(30),]
     );
     txn.rollback().await?;
+    Ok(())
+  }))
+}
+
+#[test]
+fn gv5_38_atomic_add_column_progress_resumes_cleanly_with_multi_range_concurrency() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = TestCluster::new();
+    seed_parent(&cluster, 1).await?;
+    let meta = table_meta(1, 108, 18_432);
+    let store = TableStore::new(meta.clone(), ColId::new(1))?;
+    let mut txn = begin(&cluster).await?;
+    for handle in 1..=8_i64 {
+      store.insert(&mut txn, &Handle::Int(handle), &row_n(handle, "h"))?;
+    }
+    txn.commit().await?;
+
+    let abort = abort_token();
+    let executor =
+      DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?.with_backfill_concurrency(4);
+    executor.create_table(&meta, TimeoutBudget::empty()).await?;
+    let col = ColumnMeta::new(ColId::new(3), "v", SqlType::Int4);
+    let report = executor
+      .add_column(&meta, col, true, ColId::new(1), call(&abort))
+      .await?;
+    let job = report.backfill.ok_or("missing backfill job")?;
+
+    // Page 1 (rows 1..=2) commits atomically with persisted `applied_n = 2`;
+    // page 2 fails at idx == 2 so neither page-2 rows nor cursor = 4 commit.
+    let fail_err = executor
+      .run_backfill(&job, 2, call(&abort), |idx| {
+        if idx == 2 {
+          Err(overflow_err())
+        } else {
+          Ok(OwnedDatum::Int4(100 + idx as i32))
+        }
+      })
+      .await
+      .err()
+      .ok_or("expected page-2 failure")?;
+    assert_eq!(fail_err.to_diag().sqlstate, SQLSTATE_NUMERIC_OUT_OF_RANGE);
+
+    // Resuming from the persisted checkpoint skips rows 1..=2 and starts at idx = 2.
+    let visited = RefCell::new(Vec::new());
+    let total = executor
+      .run_backfill_async(&job, 2, call(&abort), |idx, row| {
+        visited.borrow_mut().push(idx);
+        let id = match row.iter().find(|(cid, _)| *cid == ColId::new(1)) {
+          Some((_, OwnedDatum::Int8(v))) => *v,
+          _ => 0,
+        };
+        async move { Ok(OwnedDatum::Int4(id as i32 * 10)) }
+      })
+      .await?;
+    assert_eq!(total, 8);
+    assert_eq!(*visited.borrow(), vec![2, 3, 4, 5, 6, 7]);
+
+    let finished = executor
+      .finish_add_column(&report.meta, ColId::new(3), call(&abort))
+      .await?;
+    let final_store = TableStore::new(finished, ColId::new(1))?;
+    let mut reader = begin(&cluster).await?;
+    let got_first = final_store
+      .get(&mut reader, &Handle::Int(1), &[ColId::new(3)])
+      .await?
+      .ok_or("missing row 1")?;
+    let got_resumed = final_store
+      .get(&mut reader, &Handle::Int(3), &[ColId::new(3)])
+      .await?
+      .ok_or("missing row 3")?;
+    assert_eq!(got_first[0].1, OwnedDatum::Int4(100));
+    assert_eq!(got_resumed[0].1, OwnedDatum::Int4(30));
+    reader.rollback().await?;
     Ok(())
   }))
 }

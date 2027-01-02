@@ -1,4 +1,4 @@
-use std::{error, fs, time::Duration};
+use std::{error, fs};
 
 use anydb_base::{MemLevel, MemTracker, OwnedDatum, TimeoutBudget};
 use anydb_exec::{
@@ -151,6 +151,12 @@ fn hash_join_grace_anti_null_aware_single_key_residual_drops_non_null_root_files
     let mut ctx =
       ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
         .with_work_mem(BUDGET);
+    let build_spill = build_dir.spill(BUDGET);
+    let build_discards = build_spill
+      .device()
+      .ok_or("missing build spill device")?
+      .discard_tracker()
+      .clone();
     let join = HashJoinExec::new(
       value_exec(schema.clone(), build_rows),
       value_exec(schema.clone(), probe_rows),
@@ -161,7 +167,7 @@ fn hash_join_grace_anti_null_aware_single_key_residual_drops_non_null_root_files
     )
     .with_residual(residual)
     .with_work_mem(BUDGET)
-    .with_spill(build_dir.spill(BUDGET))
+    .with_spill(build_spill)
     .with_probe_spill(probe_dir.spill(BUDGET));
     let mut exec = PhysExec::HashJoin(Box::new(join));
 
@@ -183,7 +189,9 @@ fn hash_join_grace_anti_null_aware_single_key_residual_drops_non_null_root_files
     assert!(initial_files > 1);
     let mut min_seen = initial_files;
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
-      hio::yield_now().await;
+      if min_seen == initial_files && build_discards.pending_cnt() > 0 {
+        build_discards.wait_empty().await;
+      }
       let cur = fs::read_dir(&build_dir.0)?.count();
       min_seen = min_seen.min(cur);
       for r in 0..chunk.row_len() {
@@ -192,13 +200,7 @@ fn hash_join_grace_anti_null_aware_single_key_residual_drops_non_null_root_files
         }
       }
     }
-    for _ in 0..200 {
-      if fs::read_dir(&build_dir.0)?.count() == 0 {
-        break;
-      }
-      hio_exec::sleep(Duration::from_millis(1)).await;
-      hio::yield_now().await;
-    }
+    build_discards.wait_empty().await;
     assert!(min_seen < initial_files);
     assert_eq!(fs::read_dir(&build_dir.0)?.count(), 0);
     drop(exec);

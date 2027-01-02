@@ -26,6 +26,7 @@ use super::{
 #[derive(Debug, Default)]
 pub(super) struct DirtyMeta {
   pub(super) entry_li: VecDeque<(InvalidationKey, Tso)>,
+  pub(super) wake_pending: bool,
 }
 
 /// Upper bound of deferred invalidations one slow core may hold.

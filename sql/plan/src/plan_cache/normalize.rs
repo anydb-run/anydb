@@ -531,18 +531,13 @@ fn normalize_impl(sql: &str, numeric_key: bool) -> NormalizedSql {
       }
       TokenKind::String { value, kind } => {
         let slice = &sql[start..end];
-        if slice.starts_with('$') {
-          // Dollar-quoted strings keep their original spelling.
+        if slice.starts_with('$') || matches!(kind, StrKind::Bit | StrKind::Hex | StrKind::Unicode)
+        {
+          // Keep dollar-quoted, bit (`B'...'`), hex (`X'...'`), and Unicode
+          // (`U&'...'`) literals unparameterized so their SQL syntax and type
+          // semantics stay intact.
           out.push_str(slice);
         } else {
-          let prefix_len = match kind {
-            StrKind::Standard | StrKind::Escape => 0,
-            StrKind::Unicode => 2,
-            StrKind::Bit | StrKind::Hex => 1,
-          };
-          if prefix_len > 0 {
-            out.push_str(&sql[start..start + prefix_len]);
-          }
           out.push('$');
           push_param_number(&mut out, param_type_li.len() + 1);
           param_type_li.push(SqlType::Text);
@@ -554,18 +549,21 @@ fn normalize_impl(sql: &str, numeric_key: bool) -> NormalizedSql {
         state.prev = PrevTok::IdentOrLiteral;
       }
       TokenKind::Number { kind, .. } => {
+        let lit = &sql[start..end];
         let ty = if kind == NumKind::Float {
           SqlType::Float8
-        } else {
+        } else if lit.parse::<i64>().is_ok() {
           SqlType::Int8
+        } else {
+          SqlType::Numeric
         };
         if numeric_key && state.should_param_number() && !followed_by_arith_or_cast(bytes, end) {
           out.push('$');
           push_param_number(&mut out, param_type_li.len() + 1);
           param_type_li.push(ty);
-          param_text_li.push(sql[start..end].to_owned());
+          param_text_li.push(lit.to_owned());
         } else {
-          out.push_str(&sql[start..end]);
+          out.push_str(lit);
         }
         state.pending_type_mod = false;
         state.after_typecast = false;

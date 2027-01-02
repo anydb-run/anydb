@@ -31,7 +31,8 @@ use super::{
 use crate::{
   lease::LeaseOwnerKind,
   table_lock::{
-    TableLockAcquire, TableLockHolder, TableLockHolderId, TableLockScope, table_lock_mode_conflict,
+    TABLE_LOCK_MODE_CNT, TableLockAcquire, TableLockHolder, TableLockHolderId, TableLockScope,
+    table_lock_mode_conflict,
   },
 };
 
@@ -235,6 +236,9 @@ impl<B: KvStore> Catalog<B> {
     mode: u8,
     budget: TimeoutBudget,
   ) -> Result<(TableLockAcquire, u64)> {
+    if mode >= TABLE_LOCK_MODE_CNT {
+      return Err(Error::CorruptValue);
+    }
     let TableLockScope {
       org_id,
       db_id,
@@ -593,6 +597,9 @@ impl<B: KvStore> Catalog<B> {
     mode: u8,
     budget: TimeoutBudget,
   ) -> Result<bool> {
+    if mode >= TABLE_LOCK_MODE_CNT {
+      return Err(Error::CorruptValue);
+    }
     let TableLockScope {
       org_id,
       db_id,

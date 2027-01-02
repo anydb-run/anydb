@@ -9,6 +9,11 @@ use crate::chunk::column::{
   buf::{ByteBuf, FixedBuf},
 };
 
+/// Maximum supported `timetz` microseconds since midnight (`24:00:00`).
+const TIMETZ_MAX_MICRO: i64 = 86_400_000_000;
+/// Maximum supported `timetz` UTC offset in seconds (`±15:59:59`).
+const TIMETZ_MAX_OFFSET_SEC: i32 = 15 * 3_600 + 59 * 60 + 59;
+
 /// Sentinel byte at offset 8 marking columnar batch payloads.
 const COLUMNAR_BATCH_TAG: u8 = 0xFE;
 
@@ -152,6 +157,13 @@ fn pack_null_words(raw: &[u8], offset: &mut usize, row_len: usize) -> Result<Vec
     1 => {
       let byte_len = row_len.div_ceil(8);
       let bytes = take_slice(raw, offset, byte_len)?;
+      let tail = row_len % 8;
+      if tail != 0
+        && let Some(&last) = bytes.last()
+        && (last >> tail) != 0
+      {
+        return Err(Error::CorruptSpill("null bitmap padding bits are non-zero"));
+      }
       Ok(bytes_to_u64_words(bytes, row_len))
     }
     _ => Err(Error::CorruptSpill("invalid column null flag")),
@@ -435,6 +447,11 @@ fn decode_lane(ty: SqlType, row_len: usize, raw: &[u8], offset: &mut usize) -> R
     let mut lane = ColumnVec::with_capacity(ty, row_len);
     for _ in 0..row_len {
       let (value, used) = decode_datum(raw, *offset).map_err(map_codec_err)?;
+      if !datum_matches_type(&value, ty) {
+        return Err(Error::CorruptSpill(
+          "datum value does not match schema type",
+        ));
+      }
       lane.push_datum(value.as_datum())?;
       *offset = offset
         .checked_add(used)
@@ -451,6 +468,13 @@ fn decode_lane(ty: SqlType, row_len: usize, raw: &[u8], offset: &mut usize) -> R
     COL_BOOL => {
       let null_words = pack_null_words(raw, offset, row_len)?;
       let bit_bytes = take_slice(raw, offset, row_len.div_ceil(8))?;
+      let tail = row_len % 8;
+      if tail != 0
+        && let Some(&last) = bit_bytes.last()
+        && (last >> tail) != 0
+      {
+        return Err(Error::CorruptSpill("bool padding bits are non-zero"));
+      }
       let bit_li = bytes_to_u64_words(bit_bytes, row_len);
       Ok(ColumnVec::from_bool_parts(ty, bit_li, row_len, null_words))
     }
@@ -573,6 +597,11 @@ fn decode_lane(ty: SqlType, row_len: usize, raw: &[u8], offset: &mut usize) -> R
       let vals = decode_fixed_vec(raw, offset, row_len, |b: [u8; 12]| {
         let micro = i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
         let tz = i32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+        if !(0..=TIMETZ_MAX_MICRO).contains(&micro)
+          || !(-TIMETZ_MAX_OFFSET_SEC..=TIMETZ_MAX_OFFSET_SEC).contains(&tz)
+        {
+          return Err(Error::CorruptSpill("timetz out of range"));
+        }
         Ok((micro, tz))
       })?;
       Ok(ColumnVec::TimeTz(FixedBuf::from_parts(
@@ -586,6 +615,9 @@ fn decode_lane(ty: SqlType, row_len: usize, raw: &[u8], offset: &mut usize) -> R
           .try_into()
           .map_err(|_| Error::CorruptSpill("decimal scale"))?,
       );
+      if !(0..=MAX_SMALL_SCALE).contains(&scale) {
+        return Err(Error::CorruptSpill("decimal scale out of range"));
+      }
       let vals = decode_fixed_vec(raw, offset, row_len, |b: [u8; 8]| Ok(i64::from_le_bytes(b)))?;
       Ok(ColumnVec::from_dec64_parts(ty, vals, scale, null_words))
     }
@@ -596,6 +628,9 @@ fn decode_lane(ty: SqlType, row_len: usize, raw: &[u8], offset: &mut usize) -> R
           .try_into()
           .map_err(|_| Error::CorruptSpill("decimal scale"))?,
       );
+      if !(0..=MAX_SMALL_SCALE).contains(&scale) {
+        return Err(Error::CorruptSpill("decimal scale out of range"));
+      }
       let vals = decode_fixed_vec(raw, offset, row_len, |b: [u8; 16]| {
         Ok(i128::from_le_bytes(b))
       })?;

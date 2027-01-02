@@ -419,6 +419,9 @@ impl<B: KvStore> KvHnswIndex<B> {
 
   /// Records the epochs this handle just observed locally.
   fn publish_epochs(&self, epochs: WriteEpochs) {
+    if epochs.graph > self.epoch.get() {
+      self.vector_cache.clear();
+    }
     self.epoch.set(epochs.graph);
     self.delete_epoch.set(epochs.delete);
   }

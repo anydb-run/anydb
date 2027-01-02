@@ -37,6 +37,30 @@ struct MergeStaged {
   processed_n: usize,
 }
 
+/// Scanned batch of queued delta nodes awaiting graph merge.
+struct DeltaBatch {
+  delta_prefix: Vec<u8>,
+  delta_raw_li: Vec<(Vec<u8>, Vec<u8>)>,
+  pending_li: Vec<u64>,
+  pending_set: HashSet<u64>,
+  drained: bool,
+}
+
+/// In-memory graph overlay and cleanup sets built from one delta batch.
+struct DeltaOverlay {
+  overlay: AdjMap,
+  current: Option<(u64, usize)>,
+  cleanup_li: Vec<u64>,
+  retain_set: HashSet<u64>,
+}
+
+/// Configuration and persisted graph state observed at merge start.
+struct FlushMeta {
+  config: HnswConfig,
+  config_missing: bool,
+  state: HnswState,
+}
+
 impl<B: KvStore> KvHnswIndex<B> {
   /// Drains up to `limit` queued nodes and merges them into the graph.
   pub async fn flush_delta(&mut self, limit: usize, budget: TimeoutBudget) -> Result<usize> {
@@ -79,6 +103,9 @@ impl<B: KvStore> KvHnswIndex<B> {
       return Ok(staged.processed_n);
     }
     self.commit_txn_at(txn, staged.mutation_li, budget).await?;
+    if staged.next_epoch > self.epoch.get() {
+      self.vector_cache.clear();
+    }
     self.epoch.set(staged.next_epoch);
 
     for node in &staged.cleanup_li {
@@ -108,6 +135,36 @@ impl<B: KvStore> KvHnswIndex<B> {
       cache_epoch: None,
       observed: Some(&self.observed_byte),
     };
+    let Some(batch) = self.load_flush_delta_batch(limit, ctx).await? else {
+      return Ok(None);
+    };
+    let (config_row, state) = self.load_meta(&mut ctx).await?;
+    let pending_data = self.load_pending_node_li(0, &batch.pending_li, ctx).await?;
+    let (config_missing, config) = self.resolve_flush_config(config_row, &pending_data);
+    let overlay_res = self
+      .apply_delta_overlay(&batch, pending_data, config, state, ctx)
+      .await?;
+    let staged = self
+      .build_flush_mutations(
+        &batch,
+        overlay_res,
+        FlushMeta {
+          config,
+          config_missing,
+          state,
+        },
+        ctx,
+      )
+      .await?;
+    Ok(Some(staged))
+  }
+
+  /// Scans up to `limit` queued delta entries, clearing `pending` when empty.
+  async fn load_flush_delta_batch(
+    &mut self,
+    limit: usize,
+    ctx: ReadCtx<'_>,
+  ) -> Result<Option<DeltaBatch>> {
     let scan_limit = u32::try_from(limit).unwrap_or(u32::MAX);
     let delta_prefix = self.delta_prefix();
     let delta_raw_li = self.scan_prefix(&delta_prefix, scan_limit, ctx).await?;
@@ -127,9 +184,21 @@ impl<B: KvStore> KvHnswIndex<B> {
       }
       return Ok(None);
     }
+    Ok(Some(DeltaBatch {
+      delta_prefix,
+      delta_raw_li,
+      pending_li,
+      pending_set,
+      drained,
+    }))
+  }
 
-    let (config_row, state) = self.load_meta(&mut ctx).await?;
-    let mut pending_data = self.load_pending_node_li(0, &pending_li, ctx).await?;
+  /// Resolves persisted or inferred HNSW config for the delta batch.
+  fn resolve_flush_config(
+    &self,
+    config_row: Option<HnswConfig>,
+    pending_data: &HashMap<u64, NodeData>,
+  ) -> (bool, HnswConfig) {
     let config_missing = config_row.is_none();
     let config = match config_row {
       Some(config) => config,
@@ -147,7 +216,18 @@ impl<B: KvStore> KvHnswIndex<B> {
         self.config_of(dim)
       }
     };
+    (config_missing, config)
+  }
 
+  /// Builds the staged adjacency overlay and tombstone cleanup lists.
+  async fn apply_delta_overlay(
+    &self,
+    batch: &DeltaBatch,
+    mut pending_data: HashMap<u64, NodeData>,
+    config: HnswConfig,
+    state: HnswState,
+    ctx: ReadCtx<'_>,
+  ) -> Result<DeltaOverlay> {
     let mut overlay: AdjMap = HashMap::new();
     let mut current = match state.entry {
       Some(entry) => {
@@ -156,7 +236,7 @@ impl<B: KvStore> KvHnswIndex<B> {
             None,
             (entry, state.top_level),
             config,
-            Some(&pending_set),
+            Some(&batch.pending_set),
             ReadCtx {
               overlay: Some(&overlay),
               ..ctx
@@ -168,7 +248,7 @@ impl<B: KvStore> KvHnswIndex<B> {
     };
     let mut cleanup_li: Vec<u64> = Vec::new();
     let mut retain_set: HashSet<u64> = HashSet::new();
-    for node in &pending_li {
+    for node in &batch.pending_li {
       let Some(data) = pending_data.remove(node) else {
         continue;
       };
@@ -179,7 +259,7 @@ impl<B: KvStore> KvHnswIndex<B> {
               None,
               (*node, current.map_or(0, |(_, top)| top)),
               config,
-              Some(&pending_set),
+              Some(&batch.pending_set),
               ReadCtx {
                 overlay: Some(&overlay),
                 ..ctx
@@ -225,7 +305,6 @@ impl<B: KvStore> KvHnswIndex<B> {
         }
       }
     }
-
     let cleanup_set: HashSet<u64> = cleanup_li.iter().copied().collect();
     overlay.retain(|node, _| !cleanup_set.contains(node));
     for adj in overlay.values_mut() {
@@ -233,7 +312,40 @@ impl<B: KvStore> KvHnswIndex<B> {
         list.retain(|id| !cleanup_set.contains(id));
       }
     }
+    Ok(DeltaOverlay {
+      overlay,
+      current,
+      cleanup_li,
+      retain_set,
+    })
+  }
 
+  /// Materializes KV mutations, delete-log updates, and next graph state.
+  async fn build_flush_mutations(
+    &self,
+    batch: &DeltaBatch,
+    overlay_res: DeltaOverlay,
+    meta: FlushMeta,
+    ctx: ReadCtx<'_>,
+  ) -> Result<MergeStaged> {
+    let DeltaBatch {
+      delta_prefix,
+      delta_raw_li,
+      pending_li,
+      pending_set,
+      drained,
+    } = batch;
+    let DeltaOverlay {
+      overlay,
+      current,
+      cleanup_li,
+      retain_set,
+    } = overlay_res;
+    let FlushMeta {
+      config,
+      config_missing,
+      state,
+    } = meta;
     let mut mutation_li =
       Vec::with_capacity(overlay.len() + cleanup_li.len() * 2 + delta_raw_li.len() + 2);
     for (node, adj) in &overlay {
@@ -241,14 +353,16 @@ impl<B: KvStore> KvHnswIndex<B> {
       let encoded = encode_node_layers(false, &refs)?;
       mutation_li.push(CatalogMutation::put(&self.adjacency_key(*node), &encoded));
     }
-    let unbind_li = self.unbind_mapping_li(&cleanup_li, ctx.ts, budget).await?;
+    let unbind_li = self
+      .unbind_mapping_li(&cleanup_li, ctx.ts, ctx.budget)
+      .await?;
     mutation_li.extend(unbind_li);
     for node in &cleanup_li {
       mutation_li.push(CatalogMutation::delete(&self.vector_key(*node)));
       mutation_li.push(CatalogMutation::delete(&self.adjacency_key(*node)));
     }
-    for (key, _) in &delta_raw_li {
-      let node = KvHnsw::node_of(&delta_prefix, key)?;
+    for (key, _) in delta_raw_li {
+      let node = KvHnsw::node_of(delta_prefix, key)?;
       if !retain_set.contains(&node) {
         mutation_li.push(CatalogMutation::delete(key));
       }
@@ -260,7 +374,7 @@ impl<B: KvStore> KvHnswIndex<B> {
     }
     let next_entry = match current {
       Some(entry) => Some(entry),
-      None => self.entry_fallback(config, &pending_set, ctx).await?,
+      None => self.entry_fallback(config, pending_set, ctx).await?,
     };
     let (delete_ts, next_graph_epoch) = if cleanup_li.is_empty() {
       (state.delete_epoch, state.graph_epoch)
@@ -299,7 +413,7 @@ impl<B: KvStore> KvHnswIndex<B> {
       top_level: next_entry.map_or(0, |(_, top)| top),
       delete_epoch: delete_ts,
       graph_epoch: next_graph_epoch,
-      delta_empty: drained && retain_set.is_empty(),
+      delta_empty: *drained && retain_set.is_empty(),
     };
     if next_state != state {
       mutation_li.push(CatalogMutation::put(
@@ -308,17 +422,17 @@ impl<B: KvStore> KvHnswIndex<B> {
       ));
     }
     let processed_n = pending_li.len().saturating_sub(retain_set.len());
-    Ok(Some(MergeStaged {
+    Ok(MergeStaged {
       mutation_li,
       cleanup_li,
-      pending_li,
+      pending_li: pending_li.clone(),
       retain_set,
-      drained,
+      drained: *drained,
       next_epoch: next_state.graph_epoch,
       prev_delete_epoch: state.delete_epoch,
       next_delete_epoch: next_state.delete_epoch,
       processed_n,
-    }))
+    })
   }
 
   /// Aligns the local queue view with the persisted prefix just observed.

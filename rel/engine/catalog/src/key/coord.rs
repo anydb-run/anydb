@@ -7,7 +7,9 @@
 use anydb_base::LeaseOwnerId;
 
 use super::*;
-use crate::{TableLockHolderId, TableLockScope, lease::AdvisoryLockId};
+use crate::{
+  TableLockHolderId, TableLockScope, lease::AdvisoryLockId, table_lock::TABLE_LOCK_MODE_CNT,
+};
 
 /// Key of one cluster-wide compute node lease.
 pub fn node_lease_key(node_id: u64) -> Vec<u8> {
@@ -574,6 +576,9 @@ pub fn parse_table_lock_holder_key(key: &[u8]) -> Option<TableLockHolderKeyParts
   let holder_off = 25 + LEASE_OWNER_LEN;
   let holder_id = read_u64(raw.get(holder_off..holder_off + ID_LEN)?)?;
   let mode = *raw.get(holder_off + ID_LEN)?;
+  if mode >= TABLE_LOCK_MODE_CNT {
+    return None;
+  }
   let epoch_off = holder_off + ID_LEN + 1;
   let epoch = read_u64(raw.get(epoch_off..epoch_off + ID_LEN)?)?;
   Some((org_id, db_id, table_id, owner_id, holder_id, mode, epoch))

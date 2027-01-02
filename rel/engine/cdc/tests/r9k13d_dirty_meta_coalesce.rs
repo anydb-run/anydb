@@ -1,6 +1,7 @@
 //! Auto-id watermark advances must coalesce in the deferred watcher mark.
 
-use core::error;
+use core::{cell::Cell, error};
+use std::{io, rc::Rc};
 
 use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, Tso};
 use anydb_cdc::{ChangeWatcher, InvalidationKey};
@@ -141,5 +142,71 @@ fn r9k13d_distinct_objects_and_tables_keep_latest_watermark() -> TestResult {
       (table(), Tso::new(30)),
     ]
   );
+  Ok(())
+}
+
+#[derive(Clone)]
+struct FlakyWake {
+  fail: Rc<Cell<bool>>,
+  ok_cnt: Rc<Cell<usize>>,
+}
+
+impl RemoteWake for FlakyWake {
+  fn wake(&self) -> IoResult<()> {
+    if self.fail.get() {
+      return Err(io::Error::other("injected wake failure"));
+    }
+    self.ok_cnt.set(self.ok_cnt.get().saturating_add(1));
+    Ok(())
+  }
+}
+
+#[test]
+fn gv6_71_flush_sys_dirty_retries_wake_when_last_entry_pushed_before_wake_fails() -> TestResult {
+  let fail = Rc::new(Cell::new(false));
+  let ok_cnt = Rc::new(Cell::new(0));
+  let wake_ok = FlakyWake {
+    fail: Rc::new(Cell::new(false)),
+    ok_cnt: Rc::new(Cell::new(0)),
+  };
+  let flaky = FlakyWake {
+    fail: Rc::clone(&fail),
+    ok_cnt: Rc::clone(&ok_cnt),
+  };
+  let watcher = ChangeWatcher::new(0, vec![wake_ok, flaky], 1)?;
+  let (mut router, workers) = watcher.split()?;
+  router.watch_sys_meta(1, b"sys/".to_vec())?;
+  let worker = workers
+    .iter()
+    .find(|worker| worker.core() == 1)
+    .ok_or("worker")?;
+
+  // Fill core 1's single-slot ring so the next invalidation stays in `sys_meta_dirty`.
+  router.publish_invalidation(table(), Tso::new(1))?;
+  let report = router.publish_invalidation(autoid(1, 10), Tso::new(2))?;
+  assert_eq!(report.queued_core_cnt, 0);
+  assert!(router.has_pending());
+
+  let mut events = Vec::new();
+  worker.drain(&mut events, 8);
+  assert_eq!(events.len(), 1);
+
+  // Drain the dirty entry into the ring while failing wake: `has_pending` must
+  // stay true until a later pump delivers the wake.
+  let wakes_before = ok_cnt.get();
+  fail.set(true);
+  let err = router.pump(8);
+  assert!(err.is_err());
+  assert!(router.has_pending());
+
+  events.clear();
+  worker.drain(&mut events, 8);
+  assert_eq!(events.len(), 1);
+  assert_eq!(events[0].invalidation(), Some(autoid(1, 10)));
+
+  fail.set(false);
+  router.pump(8)?;
+  assert_eq!(ok_cnt.get(), wakes_before + 1);
+  assert!(!router.has_pending());
   Ok(())
 }

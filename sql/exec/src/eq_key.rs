@@ -101,7 +101,8 @@ pub(crate) fn append_eq_key_datum(value: Datum<'_>, out: &mut impl EqKeyBuf) -> 
   out.push_slice(&0_u32.to_le_bytes());
   let payload_start = out.key_len();
   if exact_encode_datum_to(value, out).is_none() {
-    out.truncate_key(payload_start);
+    out.truncate_key(len_pos);
+    return Err(Error::Invalid("equality key datum encoding failed"));
   }
   let raw_len = out.key_len().saturating_sub(payload_start);
   let Ok(len) = u32::try_from(raw_len) else {
@@ -119,6 +120,22 @@ pub(crate) fn append_eq_key_owned(value: &OwnedDatum, out: &mut impl EqKeyBuf) -
   append_eq_key_datum(value.as_datum(), out)
 }
 
+/// Appends selected columns from borrowed lanes into `out` without clearing it.
+///
+/// Out-of-bounds column slots return [`Error::RowWidth`] instead of encoding
+/// as SQL `NULL`.
+pub(crate) fn append_eq_key_col_li(
+  col_li: &[Datum<'_>],
+  key_col_li: &[usize],
+  out: &mut impl EqKeyBuf,
+) -> Result<()> {
+  for &col in key_col_li {
+    let value = col_li.get(col).copied().ok_or(Error::RowWidth)?;
+    append_eq_key_datum(value, out)?;
+  }
+  Ok(())
+}
+
 /// Encodes selected columns from borrowed lanes into `out` (cleared first).
 ///
 /// Out-of-bounds column slots return [`Error::RowWidth`] instead of encoding
@@ -129,11 +146,7 @@ pub(crate) fn encode_eq_key_col_li(
   out: &mut impl EqKeyBuf,
 ) -> Result<()> {
   out.clear_key();
-  for &col in key_col_li {
-    let value = col_li.get(col).copied().ok_or(Error::RowWidth)?;
-    append_eq_key_datum(value, out)?;
-  }
-  Ok(())
+  append_eq_key_col_li(col_li, key_col_li, out)
 }
 
 /// Encodes selected columns from an owned row into `out` (cleared first).

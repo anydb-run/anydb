@@ -81,7 +81,9 @@ pub struct SortedExec<B: KvStore> {
   mem_chunk_li: Vec<DataChunk>,
   mem_entry_li: Vec<SortEntry>,
   mem_cursor: usize,
+  mem_guard: Option<MemReservation>,
   merge: Option<Box<RunMerge>>,
+  merge_emitted: usize,
   /// Optional top-N bound; `None` keeps every row.
   limit: Option<usize>,
 }
@@ -99,7 +101,9 @@ impl<B: KvStore> SortedExec<B> {
       mem_chunk_li: Vec::new(),
       mem_entry_li: Vec::new(),
       mem_cursor: 0,
+      mem_guard: None,
       merge: None,
+      merge_emitted: 0,
       limit: None,
     }
   }
@@ -131,26 +135,66 @@ impl<B: KvStore> SortedExec<B> {
     self
   }
 
+  async fn spill_top_to_runs<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    top: &mut Vec<TopItem>,
+    manager: &mut SpillManager<HioSpillDevice>,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<()> {
+    let mut entry_li: Vec<SortEntry> = top
+      .drain(..)
+      .map(|item| SortEntry {
+        handle: item.handle,
+        prefix: item.prefix,
+        key: item.key,
+      })
+      .collect();
+    sort_entry_li(&mut entry_li, &self.key_li, ctx, None, true)?;
+    for slice in entry_li.chunks(SPILL_BLOCK_ROW_CNT) {
+      let out_chunk = gather_chunk(&self.out_ty, &self.mem_chunk_li, slice, ctx)?;
+      manager
+        .write_run(0, &out_chunk, RunFilterKind::None, ctx)
+        .await?;
+    }
+    self.mem_chunk_li.clear();
+    Ok(())
+  }
+
   async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let work_mem = self.work_mem.min(ctx.work_mem).max(1);
+    let can_spill = self.spill.is_some() || ctx.spill_dir.is_some();
+    let mut mem_guard = ctx.reserve_mem(0)?;
+    let mut manager = self.spill.take();
+    let mut seed_chunk_li: Vec<DataChunk> = Vec::new();
     if let Some(limit) = self.limit {
       // A query may ask for an enormous LIMIT; preallocating that many heap
       // slots overflows the allocator, while the heap still grows on demand.
       let mut top: Vec<TopItem> = Vec::with_capacity(limit.min(TOP_PREALLOC_MAX).saturating_add(1));
       let mut top_byte = 0usize;
       let mut resident_byte = 0usize;
+      let mut spilled_top = false;
       while let Some(chunk) = next_boxed(&mut self.input, ctx).await? {
         ctx.checkpoint().await?;
+        if chunk.is_empty() {
+          continue;
+        }
         let chunk_idx =
           u32::try_from(self.mem_chunk_li.len()).map_err(|_| Error::WorkMemExceeded)?;
         let incoming_byte = chunk.byte_len();
+        let chunk_row_len = chunk.row_len();
+        self.mem_chunk_li.push(chunk);
+        resident_byte = resident_byte.saturating_add(incoming_byte);
         let mut retained = false;
-        for row in 0..chunk.row_len() {
+        let mut spilled_at_row: Option<usize> = None;
+        for row in 0..chunk_row_len {
           ctx.tick(row)?;
-          let (key, prefix) = sort_key_of(&chunk, row, &self.key_li)?;
+          let (key, prefix) = {
+            let chunk_ref = self.mem_chunk_li.last().ok_or(Error::RowWidth)?;
+            sort_key_of(chunk_ref, row, &self.key_li)?
+          };
           let byte = key.work_mem_byte().saturating_add(size_of::<RowHandle>());
           let handle = RowHandle {
             chunk: chunk_idx,
@@ -187,61 +231,108 @@ impl<B: KvStore> SortedExec<B> {
             top_byte = top_byte.saturating_sub(evicted_byte).saturating_add(byte);
             retained = true;
           }
-          ensure_work_mem(
-            top_byte.saturating_add(sort_index_byte(top.len())),
-            work_mem,
-          )?;
+          let heap_need = top_byte.saturating_add(sort_index_byte(top.len()));
+          if heap_need > work_mem || sync_sort_reservation(&mut mem_guard, heap_need).is_err() {
+            if !can_spill {
+              return Err(Error::WorkMemExceeded);
+            }
+            spilled_at_row = Some(row.saturating_add(1));
+            break;
+          }
+        }
+        if let Some(next_row) = spilled_at_row {
+          if next_row < chunk_row_len
+            && let Some(chunk_ref) = self.mem_chunk_li.last()
+          {
+            let tail_idx_li: Vec<usize> = (next_row..chunk_row_len).collect();
+            seed_chunk_li.push(chunk_ref.select(&tail_idx_li)?);
+          }
+          let mgr = match manager.as_mut() {
+            Some(mgr) => mgr,
+            None => manager.insert(context_spill(ctx)?),
+          };
+          self.spill_top_to_runs(&mut top, mgr, ctx).await?;
+          sync_sort_reservation(&mut mem_guard, 0)?;
+          spilled_top = true;
+          break;
         }
         // A batch whose rows all lost to the heap is dropped right away, so
         // only batches still referenced by a live handle stay resident.
-        if retained {
-          self.mem_chunk_li.push(chunk);
-          resident_byte = resident_byte.saturating_add(incoming_byte);
+        if !retained {
+          self.mem_chunk_li.pop();
+          resident_byte = resident_byte.saturating_sub(incoming_byte);
         }
-        // Every resident batch counts against `work_mem`. Crossing the budget
-        // compacts the retained rows first and only then rejects the query.
-        if top_byte
+        // Every resident batch counts against `work_mem` and the query tracker.
+        // Crossing either budget compacts retained rows into dense chunks first,
+        // falling back to external merge sort if a spill device is available.
+        let total_need = top_byte
           .saturating_add(sort_index_byte(top.len()))
-          .saturating_add(resident_byte)
-          > work_mem
-        {
-          compact_top_heap(&mut top, &mut self.mem_chunk_li, &self.key_li, ctx)?;
+          .saturating_add(resident_byte);
+        if total_need > work_mem || sync_sort_reservation(&mut mem_guard, total_need).is_err() {
+          compact_top_heap(&mut top, &mut self.mem_chunk_li, &self.out_ty, ctx)?;
           resident_byte = chunk_li_byte(&self.mem_chunk_li);
-        }
-        ensure_work_mem(
-          top_byte
+          let compacted_need = top_byte
             .saturating_add(sort_index_byte(top.len()))
-            .saturating_add(resident_byte),
-          work_mem,
-        )?;
+            .saturating_add(resident_byte);
+          if compacted_need > work_mem
+            || sync_sort_reservation(&mut mem_guard, compacted_need).is_err()
+          {
+            if !can_spill {
+              return Err(Error::WorkMemExceeded);
+            }
+            let mgr = match manager.as_mut() {
+              Some(mgr) => mgr,
+              None => manager.insert(context_spill(ctx)?),
+            };
+            self.spill_top_to_runs(&mut top, mgr, ctx).await?;
+            sync_sort_reservation(&mut mem_guard, 0)?;
+            spilled_top = true;
+            break;
+          }
+        }
       }
-      let mut entry_li: Vec<SortEntry> = top
-        .drain(..)
-        .map(|item| SortEntry {
-          handle: item.handle,
-          prefix: item.prefix,
-          key: item.key,
-        })
-        .collect();
-      sort_entry_li(
-        &mut entry_li,
-        &self.key_li,
-        ctx,
-        Some((top_byte.saturating_add(resident_byte), work_mem)),
-        false,
-      )?;
-      self.mem_entry_li = entry_li;
-      self.initialized = true;
-      return Ok(());
+      if !spilled_top {
+        self.spill = manager;
+        let mut entry_li: Vec<SortEntry> = top
+          .drain(..)
+          .map(|item| SortEntry {
+            handle: item.handle,
+            prefix: item.prefix,
+            key: item.key,
+          })
+          .collect();
+        sort_entry_li(
+          &mut entry_li,
+          &self.key_li,
+          ctx,
+          Some((top_byte.saturating_add(resident_byte), work_mem)),
+          false,
+        )?;
+        self.mem_entry_li = entry_li;
+        self.mem_guard = if self.mem_entry_li.is_empty() {
+          None
+        } else {
+          Some(mem_guard)
+        };
+        self.initialized = true;
+        return Ok(());
+      }
     }
     let run_budget = work_mem;
     // The spill device is opened lazily: a data set that fits in `work_mem`
     // must sort entirely in memory even when no spill directory is configured.
-    let mut manager = self.spill.take();
     let mut chunk_li: Vec<DataChunk> = Vec::new();
     let mut entry_li: Vec<SortEntry> = Vec::new();
     let mut pending_byte = 0usize;
-    while let Some(chunk) = next_boxed(&mut self.input, ctx).await? {
+    let mut seed_iter = seed_chunk_li.into_iter();
+    loop {
+      let chunk = match seed_iter.next() {
+        Some(chunk) => chunk,
+        None => match next_boxed(&mut self.input, ctx).await? {
+          Some(chunk) => chunk,
+          None => break,
+        },
+      };
       ctx.checkpoint().await?;
       let chunk_idx = u32::try_from(chunk_li.len()).map_err(|_| Error::WorkMemExceeded)?;
       for row in 0..chunk.row_len() {
@@ -262,7 +353,7 @@ impl<B: KvStore> SortedExec<B> {
       // count against the run budget instead of only the extracted sort keys.
       pending_byte = pending_byte.saturating_add(chunk.byte_len());
       chunk_li.push(chunk);
-      if pending_byte > run_budget {
+      if pending_byte > run_budget || sync_sort_reservation(&mut mem_guard, pending_byte).is_err() {
         if manager.is_none() {
           manager = Some(context_spill(ctx)?);
         }
@@ -281,6 +372,7 @@ impl<B: KvStore> SortedExec<B> {
         chunk_li.clear();
         entry_li.clear();
         pending_byte = 0;
+        sync_sort_reservation(&mut mem_guard, 0)?;
       }
     }
     sort_entry_li(
@@ -293,12 +385,23 @@ impl<B: KvStore> SortedExec<B> {
     let Some(mut manager) = manager else {
       self.mem_chunk_li = chunk_li;
       self.mem_entry_li = entry_li;
+      self.mem_guard = if self.mem_entry_li.is_empty() {
+        None
+      } else {
+        Some(mem_guard)
+      };
       self.initialized = true;
       return Ok(());
     };
     if manager.run_cnt() == 0 {
+      self.spill = Some(manager);
       self.mem_chunk_li = chunk_li;
       self.mem_entry_li = entry_li;
+      self.mem_guard = if self.mem_entry_li.is_empty() {
+        None
+      } else {
+        Some(mem_guard)
+      };
       self.initialized = true;
       return Ok(());
     }
@@ -308,6 +411,9 @@ impl<B: KvStore> SortedExec<B> {
         .write_run(0, &out_chunk, RunFilterKind::None, ctx)
         .await?;
     }
+    drop(chunk_li);
+    drop(entry_li);
+    drop(mem_guard);
     self.start_merge(manager, ctx).await?;
     self.initialized = true;
     Ok(())
@@ -406,7 +512,9 @@ impl<B: KvStore> SortedExec<B> {
     self.mem_chunk_li.clear();
     self.mem_entry_li.clear();
     self.mem_cursor = 0;
+    self.mem_guard = None;
     self.merge = None;
+    self.merge_emitted = 0;
     // A reused correlated subquery must not merge runs left by the previous
     // evaluation against the newly produced ones.
     if let Some(spill) = self.spill.as_mut() {
@@ -441,14 +549,24 @@ impl<B: KvStore> SortedExec<B> {
         self.mem_chunk_li.clear();
         self.mem_entry_li.clear();
         self.mem_cursor = 0;
+        self.mem_guard = None;
       }
       return Ok(Some(chunk));
+    }
+    if self.limit.is_some_and(|limit| self.merge_emitted >= limit) {
+      self.merge = None;
+      return Ok(None);
     }
     let Some(merge) = &mut self.merge else {
       return Ok(None);
     };
-    let mut row_li = Vec::with_capacity(DEFAULT_CHUNK_ROW_CNT);
-    while row_li.len() < DEFAULT_CHUNK_ROW_CNT {
+    let max_rows = self.limit.map_or(DEFAULT_CHUNK_ROW_CNT, |limit| {
+      limit
+        .saturating_sub(self.merge_emitted)
+        .min(DEFAULT_CHUNK_ROW_CNT)
+    });
+    let mut row_li = Vec::with_capacity(max_rows);
+    while row_li.len() < max_rows {
       ctx.tick(row_li.len())?;
       let Some(row) = merge.next(ctx).await? else {
         self.merge = None;
@@ -458,6 +576,10 @@ impl<B: KvStore> SortedExec<B> {
     }
     if row_li.is_empty() {
       return Ok(None);
+    }
+    self.merge_emitted = self.merge_emitted.saturating_add(row_li.len());
+    if self.limit.is_some_and(|limit| self.merge_emitted >= limit) {
+      self.merge = None;
     }
     Ok(Some(DataChunk::from_owned_row_li(
       self.out_ty.clone(),
@@ -587,56 +709,58 @@ fn top_heap_replace_root(heap: &mut [TopItem], item: TopItem, key_li: &[SortKeyS
   }
 }
 
+fn sync_sort_reservation(guard: &mut MemReservation, target: usize) -> Result<()> {
+  let current = guard.bytes();
+  if target > current {
+    guard
+      .grow(target - current)
+      .map_err(|_| Error::WorkMemExceeded)?;
+  } else if target < current {
+    guard.shrink(current - target);
+  }
+  Ok(())
+}
+
 fn compact_top_heap<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   top: &mut [TopItem],
   chunk_li: &mut Vec<DataChunk>,
-  key_li: &[SortKeySpec],
+  out_ty: &[SqlType],
   ctx: &ExecContext<D, P, B>,
 ) -> Result<()> {
-  let mut row_li_of_chunk: Vec<Vec<usize>> = vec![Vec::new(); chunk_li.len()];
-  for (index, item) in top.iter().enumerate() {
-    ctx.tick(index)?;
-    if let Some(row_li) = row_li_of_chunk.get_mut(item.handle.chunk as usize) {
-      row_li.push(item.handle.row as usize);
-    }
+  let mut live_li: Vec<(u32, u32, usize)> = Vec::with_capacity(top.len());
+  for (top_idx, item) in top.iter().enumerate() {
+    ctx.tick(top_idx)?;
+    live_li.push((item.handle.chunk, item.handle.row, top_idx));
   }
-  let mut remap: Vec<Option<u32>> = vec![None; chunk_li.len()];
-  let mut compact_li: Vec<DataChunk> = Vec::with_capacity(chunk_li.len());
-  for (old, row_li) in row_li_of_chunk.iter_mut().enumerate() {
-    if row_li.is_empty() {
-      continue;
+  try_sort_by_fallback(
+    &mut live_li,
+    |left, right| (left.0, left.1).cmp(&(right.0, right.1)),
+    || ctx.checkpoint_sync(),
+    Some((0, ctx.work_mem)),
+  )?;
+  let mut compact_li: Vec<DataChunk> =
+    Vec::with_capacity(live_li.len().div_ceil(DEFAULT_CHUNK_ROW_CNT));
+  for batch_slice in live_li.chunks(DEFAULT_CHUNK_ROW_CNT) {
+    let mut batch = DataChunk::with_lane_capacity(out_ty.to_vec(), batch_slice.len());
+    let new_chunk_idx = u32::try_from(compact_li.len()).map_err(|_| Error::WorkMemExceeded)?;
+    for (new_row_idx, &(old_chunk, old_row, top_idx)) in batch_slice.iter().enumerate() {
+      ctx.tick(new_row_idx)?;
+      let src = chunk_li.get(old_chunk as usize).ok_or(Error::RowWidth)?;
+      for col in 0..out_ty.len() {
+        let value = src.datum(old_row as usize, col).ok_or(Error::RowWidth)?;
+        batch.push_cell(col, value)?;
+      }
+      let new_row = u32::try_from(new_row_idx).map_err(|_| Error::WorkMemExceeded)?;
+      if let Some(slot) = top.get_mut(top_idx) {
+        slot.handle = RowHandle {
+          chunk: new_chunk_idx,
+          row: new_row,
+        };
+      }
     }
-    try_sort_by_fallback(
-      row_li,
-      usize::cmp,
-      || ctx.checkpoint_sync(),
-      Some((0, ctx.work_mem)),
-    )?;
-    row_li.dedup();
-    let chunk = chunk_li.get(old).ok_or(Error::RowWidth)?;
-    compact_li.push(chunk.select(row_li)?);
-    let index =
-      u32::try_from(compact_li.len().saturating_sub(1)).map_err(|_| Error::WorkMemExceeded)?;
-    if let Some(slot) = remap.get_mut(old) {
-      *slot = Some(index);
-    }
-  }
-  for (index, item) in top.iter_mut().enumerate() {
-    ctx.tick(index)?;
-    let old = item.handle.chunk as usize;
-    let chunk = remap.get(old).copied().flatten().ok_or(Error::RowWidth)?;
-    let row_li = row_li_of_chunk.get(old).ok_or(Error::RowWidth)?;
-    let row = row_li
-      .binary_search(&(item.handle.row as usize))
-      .map_err(|_| Error::RowWidth)?;
-    item.handle = RowHandle {
-      chunk,
-      row: u32::try_from(row).map_err(|_| Error::WorkMemExceeded)?,
-    };
+    batch.finish_row_cnt(batch_slice.len());
+    compact_li.push(batch);
   }
   *chunk_li = compact_li;
-  for idx in (0..top.len() / 2).rev() {
-    top_heap_sift_down(top, idx, key_li);
-  }
   Ok(())
 }

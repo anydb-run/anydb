@@ -122,7 +122,11 @@ fn parse_advisory_holder_key(key: &[u8]) -> Option<AdvisoryHolderRow> {
     .get(owner_off..owner_off + ADVISORY_OWNER_LEN)?
     .try_into()
     .ok()?;
-  let shared = *tail.get(owner_off + ADVISORY_OWNER_LEN)? != 0;
+  let shared = match *tail.get(owner_off + ADVISORY_OWNER_LEN)? {
+    0 => false,
+    1 => true,
+    _ => return None,
+  };
   Some((
     org_id,
     db_id,
@@ -145,11 +149,10 @@ impl<B: KvStore> Catalog<B> {
     let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     let pair_li = self.scan_raw(begin, end, budget).await?;
     for (key, raw) in pair_li {
-      let Some((key_org, key_db, key_id, ..)) = parse_advisory_holder_key(&key) else {
-        continue;
-      };
+      let (key_org, key_db, key_id, ..) =
+        parse_advisory_holder_key(&key).ok_or(Error::CorruptKey)?;
       if key_org != org_id || key_db != db_id || key_id != id {
-        continue;
+        return Err(Error::CorruptKey);
       }
       return Ok(Some(AdvisoryLock::decode(&raw)?));
     }
@@ -169,11 +172,10 @@ impl<B: KvStore> Catalog<B> {
     let pair_li = self.scan_raw(begin, end, budget).await?;
     let mut out = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {
-      let Some((key_org, key_db, key_id, owner, shared)) = parse_advisory_holder_key(&key) else {
-        continue;
-      };
+      let (key_org, key_db, key_id, owner, shared) =
+        parse_advisory_holder_key(&key).ok_or(Error::CorruptKey)?;
       if key_org != org_id || key_db != db_id || key_id != id {
-        continue;
+        return Err(Error::CorruptKey);
       }
       out.push((owner, shared, AdvisoryLock::decode(&raw)?));
     }
@@ -242,12 +244,10 @@ impl<B: KvStore> Catalog<B> {
         let mut expired_key_li = Vec::new();
         let mut self_existing = false;
         for (key, raw) in pair_li {
-          let Some((key_org, key_db, key_id, owner, row_shared)) = parse_advisory_holder_key(&key)
-          else {
-            continue;
-          };
+          let (key_org, key_db, key_id, owner, row_shared) =
+            parse_advisory_holder_key(&key).ok_or(Error::CorruptKey)?;
           if key_org != org_id || key_db != db_id || key_id != id {
-            continue;
+            return Err(Error::CorruptKey);
           }
           let lock = AdvisoryLock::decode(&raw)?;
           if lock.owner_id != owner || lock.id() != id {
@@ -369,13 +369,10 @@ impl<B: KvStore> Catalog<B> {
         let mut found = false;
         let mut other_exists = false;
         for (row_key, raw) in pair_li {
-          let Some((key_org, key_db, key_id, owner, row_shared)) =
-            parse_advisory_holder_key(&row_key)
-          else {
-            continue;
-          };
+          let (key_org, key_db, key_id, owner, row_shared) =
+            parse_advisory_holder_key(&row_key).ok_or(Error::CorruptKey)?;
           if key_org != org_id || key_db != db_id || key_id != id {
-            continue;
+            return Err(Error::CorruptKey);
           }
           if owner == owner_id && row_shared == shared {
             let current = AdvisoryLock::decode(&raw)?;
@@ -500,11 +497,10 @@ impl<B: KvStore> Catalog<B> {
         let mut key_li = Vec::new();
         let mut other_exists = false;
         for (key, raw) in pair_li {
-          let Some((key_org, key_db, key_id, owner, _)) = parse_advisory_holder_key(&key) else {
-            continue;
-          };
+          let (key_org, key_db, key_id, owner, _) =
+            parse_advisory_holder_key(&key).ok_or(Error::CorruptKey)?;
           if key_org != org_id || key_db != db_id || key_id != id {
-            continue;
+            return Err(Error::CorruptKey);
           }
           if owner != owner_id {
             other_exists = true;
@@ -557,9 +553,10 @@ impl<B: KvStore> Catalog<B> {
         let pair_li = scan_txn_pairs(&txn, &begin, &end, budget).await?;
         let mut mutation_li = Vec::with_capacity(pair_li.len() + 1);
         for (key, _) in pair_li {
-          if parse_advisory_holder_key(&key).is_some() {
-            mutation_li.push(CatalogMutation::delete(&key));
+          if parse_advisory_holder_key(&key).is_none() {
+            return Err(Error::CorruptKey);
           }
+          mutation_li.push(CatalogMutation::delete(&key));
         }
         if txn.get(&guard_key, deadline).await?.is_some() {
           mutation_li.push(CatalogMutation::delete(&guard_key));

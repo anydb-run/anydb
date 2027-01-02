@@ -156,6 +156,8 @@ pub struct PlanCacheKey {
   pub cmd: Cmd,
   /// Whether row security is enabled on the table.
   pub rls_enabled: bool,
+  /// Whether the statement reads columns that also require `SELECT` policies.
+  pub reads_column: bool,
   /// Version of the effective role's membership set.
   pub role_member_version: u64,
 }

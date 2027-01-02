@@ -66,6 +66,10 @@ pub enum AutoIdErr {
   /// The storage layer failed.
   #[error(transparent)]
   Kv(#[from] KvErr),
+
+  /// Non-timeout base layer failure preserved without collapsing error class.
+  #[error(transparent)]
+  Base(BaseError),
 }
 
 const fn kv_err_timeout_kind(err: &KvErr) -> Option<TimeoutKind> {
@@ -84,6 +88,7 @@ impl AutoIdErr {
       Self::BadCount { .. } | Self::EmptyBatch => SQLSTATE_INVALID_PARAMETER_VALUE,
       Self::Timeout(kind) => kind.sqlstate(),
       Self::Kv(err) => err.sqlstate(),
+      Self::Base(err) => err.sqlstate(),
       _ => SQLSTATE_INTERNAL_ERROR,
     }
   }
@@ -91,7 +96,7 @@ impl AutoIdErr {
   /// Whether replaying the whole transaction may succeed.
   pub fn is_retryable(&self) -> bool {
     match self {
-      Self::Conflict { .. } => true,
+      Self::Conflict { .. } | Self::Base(BaseError::Conflict) => true,
       Self::Kv(err) => err.is_retryable(),
       _ => false,
     }
@@ -100,7 +105,7 @@ impl AutoIdErr {
   /// Timeout kind carried by the wrapped storage failure, if any.
   pub fn timeout_kind(&self) -> Option<TimeoutKind> {
     match self {
-      Self::Timeout(kind) => Some(*kind),
+      Self::Timeout(kind) | Self::Base(BaseError::Timeout(kind)) => Some(*kind),
       Self::Kv(err) => kv_err_timeout_kind(err),
       _ => None,
     }
@@ -122,7 +127,7 @@ impl From<BaseError> for AutoIdErr {
   fn from(err: BaseError) -> Self {
     match err {
       BaseError::Timeout(kind) => Self::Timeout(kind),
-      _ => Self::Timeout(TimeoutKind::Statement),
+      other => Self::Base(other),
     }
   }
 }
@@ -139,6 +144,7 @@ impl From<AutoIdErr> for BaseError {
       AutoIdErr::Conflict { .. } => Self::Conflict,
       AutoIdErr::Timeout(kind) => Self::Timeout(kind),
       AutoIdErr::Kv(err) => kv_err_to_base(err),
+      AutoIdErr::Base(err) => err,
     }
   }
 }

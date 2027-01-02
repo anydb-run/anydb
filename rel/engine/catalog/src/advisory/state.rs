@@ -2,11 +2,18 @@
 
 use core::{cell::Cell, future::Future};
 
-use anydb_base::LeaseOwnerId;
+use anydb_base::{Error as BaseError, LeaseOwnerId};
 use hio_sync::Notify;
-use ihash::HashMap;
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use crate::{AdvisoryLockId, Error};
+use crate::{AdvisoryLockId, Error, Result};
+
+/// Maximum distinct advisory lock keys held concurrently by one session.
+pub(super) const ADVISORY_SESSION_LOCK_CAP: usize = 4_096;
+/// Maximum distinct advisory lock keys held concurrently by one org on a core.
+pub(super) const ADVISORY_ORG_LOCK_CAP: usize = 16_384;
+/// Maximum advisory lock entries tracked concurrently by one core.
+pub(super) const ADVISORY_CORE_LOCK_CAP: usize = 65_536;
 
 /// Acquisition class of one advisory lock.
 ///
@@ -408,14 +415,26 @@ impl HeldLock {
     }
   }
 
-  /// Drops local tracking for any mode whose durable lease row vanished.
-  pub(super) fn prune_dead_modes(&mut self, shared_alive: bool, excl_alive: bool) {
+  /// Drops local tracking for any mode whose durable lease row vanished,
+  /// returning every session that no longer holds this key.
+  pub(super) fn prune_dead_modes(&mut self, shared_alive: bool, excl_alive: bool) -> Vec<u64> {
+    let mut dropped = Vec::new();
     if !shared_alive {
-      self.shared.clear();
+      let excl_owner = self.excl.map(|(owner, _)| owner);
+      for (session, _) in self.shared.drain() {
+        if excl_owner != Some(session) {
+          dropped.push(session);
+        }
+      }
     }
-    if !excl_alive {
-      self.excl = None;
+    if !excl_alive
+      && let Some((owner, _)) = self.excl.take()
+      && !self.shared.contains_key(&owner)
+      && !dropped.contains(&owner)
+    {
+      dropped.push(owner);
     }
+    dropped
   }
 
   /// Clears one session's counts of the selected acquisition class.
@@ -475,5 +494,205 @@ impl HeldLock {
       }
     }
     true
+  }
+}
+
+type SessionKey = (u64, u64, u64);
+
+/// Indexed per-core advisory lock table with O(session locks) disconnect cleanup.
+#[derive(Default)]
+pub(super) struct HeldState {
+  pub(super) held: HashMap<HeldKey, HeldLock>,
+  session_keys: HashMap<SessionKey, HashSet<HeldKey>>,
+  org_counts: HashMap<u64, usize>,
+}
+
+impl HeldState {
+  fn remove_session_key(&mut self, org_id: u64, db_id: u64, session: u64, key: HeldKey) {
+    let sk = (org_id, db_id, session);
+    let empty = if let Some(set) = self.session_keys.get_mut(&sk) {
+      set.remove(&key);
+      set.is_empty()
+    } else {
+      false
+    };
+    if empty {
+      self.session_keys.remove(&sk);
+    }
+  }
+
+  fn remove_held_if_empty(&mut self, key: HeldKey) {
+    if self.held.get(&key).is_some_and(HeldLock::is_empty) {
+      self.held.remove(&key);
+      let org_id = key.0;
+      let zero = if let Some(cnt) = self.org_counts.get_mut(&org_id) {
+        *cnt = cnt.saturating_sub(1);
+        *cnt == 0
+      } else {
+        false
+      };
+      if zero {
+        self.org_counts.remove(&org_id);
+      }
+    }
+  }
+
+  pub(super) fn check_acquire_cap(
+    &self,
+    key: HeldKey,
+    req: LockReq,
+    pending_len: usize,
+  ) -> Result<()> {
+    let session = req.session;
+    let session_cnt = self
+      .session_keys
+      .get(&(key.0, key.1, session))
+      .map_or(0, HashSet::len);
+    if let Some(entry) = self.held.get(&key) {
+      if !entry.compatible(session, req.shared) || entry.holds(session) {
+        return Ok(());
+      }
+      if session_cnt >= ADVISORY_SESSION_LOCK_CAP {
+        return Err(Error::Wire(BaseError::LimitExceeded(
+          "advisory lock session limit exceeded",
+        )));
+      }
+      if req.shared && entry.shared.len() >= ADVISORY_CORE_LOCK_CAP {
+        return Err(Error::Wire(BaseError::LimitExceeded(
+          "advisory lock shared holder limit exceeded",
+        )));
+      }
+      return Ok(());
+    }
+    if self.held.len().saturating_add(pending_len) >= ADVISORY_CORE_LOCK_CAP {
+      return Err(Error::Wire(BaseError::LimitExceeded(
+        "advisory lock core limit exceeded",
+      )));
+    }
+    if self.org_counts.get(&key.0).copied().unwrap_or(0) >= ADVISORY_ORG_LOCK_CAP {
+      return Err(Error::Wire(BaseError::LimitExceeded(
+        "advisory lock org limit exceeded",
+      )));
+    }
+    if session_cnt >= ADVISORY_SESSION_LOCK_CAP {
+      return Err(Error::Wire(BaseError::LimitExceeded(
+        "advisory lock session limit exceeded",
+      )));
+    }
+    Ok(())
+  }
+
+  pub(super) fn record(&mut self, key: HeldKey, owner: LeaseOwnerId, req: LockReq) -> bool {
+    let is_new_key = !self.held.contains_key(&key);
+    if let Some(existing) = self.held.get(&key)
+      && !existing.compatible(req.session, req.shared)
+    {
+      return false;
+    }
+    let entry = self.held.entry(key).or_default();
+    if is_new_key {
+      *self.org_counts.entry(key.0).or_insert(0) += 1;
+    }
+    entry.owner_id = Some(owner);
+    entry.record(req.session, req.shared, req.mode.is_transaction());
+    self
+      .session_keys
+      .entry((key.0, key.1, req.session))
+      .or_default()
+      .insert(key);
+    true
+  }
+
+  pub(super) fn stage_release_all(
+    &mut self,
+    org_id: u64,
+    db_id: u64,
+    session: u64,
+    pending: &mut HashMap<HeldKey, (LeaseOwnerId, u8)>,
+  ) {
+    let Some(key_set) = self.session_keys.remove(&(org_id, db_id, session)) else {
+      return;
+    };
+    for key in key_set {
+      if let Some(entry) = self.held.get_mut(&key) {
+        let owner = entry.owner_id;
+        let before = (entry.has_shared(), entry.has_exclusive());
+        let after = entry.clear_modes(session, false, true);
+        entry.clear(session, false, true);
+        if let Some(owner) = owner {
+          let mask = (u8::from(before.0 && !after.0)) | (u8::from(before.1 && !after.1) << 1);
+          if mask != 0 {
+            let slot = pending.entry(key).or_insert((owner, 0));
+            slot.0 = owner;
+            slot.1 |= mask;
+          }
+        }
+      }
+      self.remove_held_if_empty(key);
+    }
+  }
+
+  pub(super) fn session_keys_for(&self, org_id: u64, db_id: u64, session: u64) -> Vec<HeldKey> {
+    self
+      .session_keys
+      .get(&(org_id, db_id, session))
+      .map_or_else(Vec::new, |set| set.iter().copied().collect())
+  }
+
+  #[inline]
+  pub(super) fn session_holds(&self, org_id: u64, db_id: u64, session: u64) -> bool {
+    self
+      .session_keys
+      .get(&(org_id, db_id, session))
+      .is_some_and(|set| !set.is_empty())
+  }
+
+  pub(super) fn commit_release(&mut self, key: HeldKey, req: LockReq, alive: (bool, bool)) {
+    let mut dropped = Vec::new();
+    if let Some(entry) = self.held.get_mut(&key) {
+      dropped = entry.prune_dead_modes(alive.0, alive.1);
+      let _ = entry.take_one(req.session, req.shared, req.mode.is_transaction());
+      if !entry.holds(req.session) && !dropped.contains(&req.session) {
+        dropped.push(req.session);
+      }
+    }
+    for session in dropped {
+      self.remove_session_key(key.0, key.1, session, key);
+    }
+    self.remove_held_if_empty(key);
+  }
+
+  pub(super) fn commit_clear(
+    &mut self,
+    key: HeldKey,
+    session: u64,
+    xact: bool,
+    both: bool,
+    alive: (bool, bool),
+  ) {
+    let mut dropped = Vec::new();
+    if let Some(entry) = self.held.get_mut(&key) {
+      dropped = entry.prune_dead_modes(alive.0, alive.1);
+      entry.clear(session, xact, both);
+      if !entry.holds(session) && !dropped.contains(&session) {
+        dropped.push(session);
+      }
+    }
+    for s in dropped {
+      self.remove_session_key(key.0, key.1, s, key);
+    }
+    self.remove_held_if_empty(key);
+  }
+
+  pub(super) fn prune_key(&mut self, key: HeldKey, alive: (bool, bool)) {
+    let dropped = if let Some(entry) = self.held.get_mut(&key) {
+      entry.prune_dead_modes(alive.0, alive.1)
+    } else {
+      Vec::new()
+    };
+    for session in dropped {
+      self.remove_session_key(key.0, key.1, session, key);
+    }
+    self.remove_held_if_empty(key);
   }
 }

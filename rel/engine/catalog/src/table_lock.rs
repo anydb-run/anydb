@@ -9,6 +9,8 @@ use crate::{
 
 /// Fixed encoded width of one table-lock holder row.
 pub const TABLE_LOCK_HOLDER_LEN: usize = 27;
+/// Number of PostgreSQL table-lock modes (`0..8`).
+pub const TABLE_LOCK_MODE_CNT: u8 = 8;
 /// Codec version written into one holder row.
 const TABLE_LOCK_HOLDER_VER: u8 = 3;
 
@@ -55,19 +57,23 @@ impl TableLockHolder {
     if raw.len() != TABLE_LOCK_HOLDER_LEN || raw[17] != TABLE_LOCK_HOLDER_VER {
       return Err(Error::CorruptValue);
     }
+    let mode = raw[16];
+    if mode >= TABLE_LOCK_MODE_CNT {
+      return Err(Error::CorruptValue);
+    }
     let mut owner = [0_u8; 16];
     owner.copy_from_slice(&raw[..16]);
     Ok(Self {
       owner_id: LeaseOwnerId::new(owner),
       owner_kind: LeaseOwnerKind::from_repr(raw[18]).ok_or(Error::CorruptValue)?,
-      mode: raw[16],
+      mode,
       epoch: u64::from_be_bytes(raw[19..27].try_into().map_err(|_| Error::CorruptValue)?),
     })
   }
 }
 
 /// PostgreSQL table-lock conflict matrix indexed by mode rank.
-const TABLE_LOCK_CONFLICT: [[bool; 8]; 8] = [
+const TABLE_LOCK_CONFLICT: [[bool; TABLE_LOCK_MODE_CNT as usize]; TABLE_LOCK_MODE_CNT as usize] = [
   [false, false, false, false, false, false, false, true],
   [false, false, false, false, false, false, true, true],
   [false, false, false, false, true, true, true, true],

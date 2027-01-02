@@ -472,8 +472,8 @@ struct PartitionOut<'a> {
 }
 
 struct WindowSlideState {
-  min_deque: VecDeque<usize>,
-  max_deque: VecDeque<usize>,
+  min_deque: VecDeque<(usize, OwnedDatum)>,
+  max_deque: VecDeque<(usize, OwnedDatum)>,
   state: Option<AggState>,
   range: SlideRange,
 }

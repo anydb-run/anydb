@@ -14,7 +14,9 @@ impl AggState {
     ctx: &ExecContext<D, P, B>,
   ) -> Result<OwnedDatum> {
     if matches!(func, AggFunc::PercentileCont | AggFunc::PercentileDisc)
-      && let Self::Percentile { fraction, item_li } = self
+      && let Self::Percentile {
+        fraction, item_li, ..
+      } = self
     {
       return percentile_value(func, *fraction, item_li, within_group_dir, ctx);
     }
@@ -92,7 +94,7 @@ impl AggState {
       });
     }
     if func == AggFunc::ArrayAgg
-      && let Self::ArrayAgg { item_li } = self
+      && let Self::ArrayAgg { item_li, .. } = self
     {
       if item_li.is_empty() {
         return Ok(OwnedDatum::Null);
@@ -230,7 +232,7 @@ impl AggState {
             .map_err(|_| Error::Invalid("bigint out of range"))
         })?
       }
-      Self::StringAgg { item_li } => {
+      Self::StringAgg { item_li, .. } => {
         if item_li.is_empty() {
           OwnedDatum::Null
         } else {
@@ -248,7 +250,7 @@ impl AggState {
           OwnedDatum::Text(out.into())
         }
       }
-      Self::ArrayAgg { item_li } => {
+      Self::ArrayAgg { item_li, .. } => {
         if item_li.is_empty() {
           OwnedDatum::Null
         } else {
@@ -286,10 +288,10 @@ impl AggState {
           .var_samp()
           .map_or(OwnedDatum::Null, OwnedDatum::Float8),
       },
-      Self::Percentile { fraction, item_li } => {
-        percentile_value(func, *fraction, item_li, None, ctx)?
-      }
-      Self::JsonbAgg { item_li } => {
+      Self::Percentile {
+        fraction, item_li, ..
+      } => percentile_value(func, *fraction, item_li, None, ctx)?,
+      Self::JsonbAgg { item_li, .. } => {
         if item_li.is_empty() {
           OwnedDatum::Null
         } else {
@@ -318,7 +320,7 @@ impl AggState {
           }
         }
       }
-      Self::JsonbObjectAgg { pair_li } => {
+      Self::JsonbObjectAgg { pair_li, .. } => {
         if pair_li.is_empty() {
           OwnedDatum::Null
         } else {

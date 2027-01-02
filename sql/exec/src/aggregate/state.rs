@@ -37,15 +37,19 @@ pub(crate) enum AggState {
   BitXor(Option<i128>),
   StringAgg {
     item_li: VecDeque<OrderedText>,
+    heap_bytes: usize,
   },
   ArrayAgg {
     item_li: VecDeque<OrderedDatum>,
+    heap_bytes: usize,
   },
   JsonbAgg {
     item_li: VecDeque<OrderedDatum>,
+    heap_bytes: usize,
   },
   JsonbObjectAgg {
     pair_li: VecDeque<OrderedPair>,
+    heap_bytes: usize,
   },
   Avg {
     /// Exact signed integer sum (for exact `AVG(bigint)` without `f64` 53-bit truncation).
@@ -64,6 +68,7 @@ pub(crate) enum AggState {
     fraction: Option<f64>,
     /// Non-null ordered values collected from the input.
     item_li: Vec<OwnedDatum>,
+    heap_bytes: usize,
   },
 }
 impl AggState {
@@ -204,19 +209,24 @@ impl AggState {
       AggFunc::BitXor => Self::BitXor(None),
       AggFunc::StringAgg => Self::StringAgg {
         item_li: VecDeque::new(),
+        heap_bytes: 0,
       },
       AggFunc::ArrayAgg => Self::ArrayAgg {
         item_li: VecDeque::new(),
+        heap_bytes: 0,
       },
       AggFunc::JsonbAgg | AggFunc::JsonAgg => Self::JsonbAgg {
         item_li: VecDeque::new(),
+        heap_bytes: 0,
       },
       AggFunc::JsonbObjectAgg | AggFunc::JsonObjectAgg => Self::JsonbObjectAgg {
         pair_li: VecDeque::new(),
+        heap_bytes: 0,
       },
       AggFunc::PercentileCont | AggFunc::PercentileDisc => Self::Percentile {
         fraction: None,
         item_li: Vec::new(),
+        heap_bytes: 0,
       },
     }
   }
@@ -365,16 +375,26 @@ impl AggState {
       Self::StringAgg { .. } => {
         return Err(Error::Invalid("string_agg requires a delimiter argument"));
       }
-      Self::ArrayAgg { item_li } => {
+      Self::ArrayAgg {
+        item_li,
+        heap_bytes,
+      } => {
         // `array_agg` keeps SQL `NULL` elements.
         if let Some(value) = value {
-          item_li.push_back((value.clone(), key_li.to_vec()));
+          let item = (value.clone(), key_li.to_vec());
+          *heap_bytes = heap_bytes.saturating_add(ordered_datum_byte(&item));
+          item_li.push_back(item);
         }
       }
-      Self::JsonbAgg { item_li } => {
+      Self::JsonbAgg {
+        item_li,
+        heap_bytes,
+      } => {
         // `jsonb_agg` renders SQL `NULL` as JSON `null`.
         if let Some(value) = value {
-          item_li.push_back((value.clone(), key_li.to_vec()));
+          let item = (value.clone(), key_li.to_vec());
+          *heap_bytes = heap_bytes.saturating_add(ordered_datum_byte(&item));
+          item_li.push_back(item);
         }
       }
       Self::JsonbObjectAgg { .. } | Self::Percentile { .. } => {}
@@ -399,10 +419,12 @@ impl AggState {
     if let Self::Percentile {
       fraction: current,
       item_li,
+      heap_bytes,
     } = self
     {
       *current = fraction;
       if let Some(value) = non_null(value) {
+        *heap_bytes = heap_bytes.saturating_add(percentile_item_byte(value));
         item_li.push(value.clone());
       }
     }
@@ -417,6 +439,7 @@ impl AggState {
       Self::Percentile {
         fraction: None,
         item_li,
+        ..
       } if item_li.is_empty()
     )
   }
@@ -450,10 +473,15 @@ impl AggState {
     key_li: &[OwnedDatum],
     delim: Option<String>,
   ) {
-    if let Self::StringAgg { item_li } = self
+    if let Self::StringAgg {
+      item_li,
+      heap_bytes,
+    } = self
       && let Some(value) = non_null(value)
     {
-      item_li.push_back((datum_text(value), key_li.to_vec(), delim));
+      let item = (datum_text(value), key_li.to_vec(), delim);
+      *heap_bytes = heap_bytes.saturating_add(ordered_text_byte(&item));
+      item_li.push_back(item);
     }
   }
 
@@ -469,8 +497,14 @@ impl AggState {
     value: OwnedDatum,
     key_li: &[OwnedDatum],
   ) {
-    if let Self::JsonbObjectAgg { pair_li } = self {
-      pair_li.push_back(((key, value), key_li.to_vec()));
+    if let Self::JsonbObjectAgg {
+      pair_li,
+      heap_bytes,
+    } = self
+    {
+      let pair = ((key, value), key_li.to_vec());
+      *heap_bytes = heap_bytes.saturating_add(ordered_pair_byte(&pair));
+      pair_li.push_back(pair);
     }
   }
 
@@ -551,24 +585,44 @@ impl AggState {
       // Bitwise aggregates cannot withdraw one contribution; a sliding frame
       // rescans them instead of calling this path.
       Self::BitAnd(_) | Self::BitOr(_) | Self::BitXor(_) => {}
-      Self::StringAgg { item_li, .. } => {
-        if non_null(value).is_some() {
-          item_li.pop_front();
+      Self::StringAgg {
+        item_li,
+        heap_bytes,
+      } => {
+        if non_null(value).is_some()
+          && let Some(removed) = item_li.pop_front()
+        {
+          *heap_bytes = heap_bytes.saturating_sub(ordered_text_byte(&removed));
         }
       }
-      Self::ArrayAgg { item_li } => {
-        if value.is_some() {
-          item_li.pop_front();
+      Self::ArrayAgg {
+        item_li,
+        heap_bytes,
+      } => {
+        if value.is_some()
+          && let Some(removed) = item_li.pop_front()
+        {
+          *heap_bytes = heap_bytes.saturating_sub(ordered_datum_byte(&removed));
         }
       }
-      Self::JsonbAgg { item_li } => {
-        if value.is_some() {
-          item_li.pop_front();
+      Self::JsonbAgg {
+        item_li,
+        heap_bytes,
+      } => {
+        if value.is_some()
+          && let Some(removed) = item_li.pop_front()
+        {
+          *heap_bytes = heap_bytes.saturating_sub(ordered_datum_byte(&removed));
         }
       }
-      Self::JsonbObjectAgg { pair_li } => {
-        if non_null(value).is_some() {
-          pair_li.pop_front();
+      Self::JsonbObjectAgg {
+        pair_li,
+        heap_bytes,
+      } => {
+        if non_null(value).is_some()
+          && let Some(removed) = pair_li.pop_front()
+        {
+          *heap_bytes = heap_bytes.saturating_sub(ordered_pair_byte(&removed));
         }
       }
       Self::Min(_) | Self::Max(_) | Self::Percentile { .. } => {}

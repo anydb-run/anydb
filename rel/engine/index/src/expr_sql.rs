@@ -101,8 +101,8 @@ where
     ExprNode::Uint128(v) => {
       let _ = write!(out, "{}", v.get());
     }
-    ExprNode::Float4(v) => write_float(f64::from(*v), out),
-    ExprNode::Float8(v) => write_float(*v, out),
+    ExprNode::Float4(v) => write_float4(*v, out),
+    ExprNode::Float8(v) => write_float8(*v, out),
     ExprNode::Text(text) => write_sql_str(text, out),
     ExprNode::Bytea(raw) => write_bytea(raw, out),
     ExprNode::Uuid(bytes) => write_uuid(bytes, out),
@@ -410,7 +410,29 @@ fn binary_symbol(op: BinaryOp) -> &'static str {
   }
 }
 
-fn write_float(v: f64, out: &mut String) {
+fn write_float4(v: f32, out: &mut String) {
+  if v.is_nan() {
+    out.push_str("'NaN'::float4");
+  } else if v.is_infinite() {
+    out.push_str(if v.is_sign_negative() {
+      "'-Infinity'::float4"
+    } else {
+      "'Infinity'::float4"
+    });
+  } else {
+    let start = out.len();
+    let _ = write!(out, "{v}");
+    if !out[start..]
+      .bytes()
+      .any(|b| matches!(b, b'.' | b'e' | b'E'))
+    {
+      out.push_str(".0");
+    }
+    out.push_str("::float4");
+  }
+}
+
+fn write_float8(v: f64, out: &mut String) {
   if v.is_nan() {
     out.push_str("'NaN'::float8");
   } else if v.is_infinite() {
@@ -420,7 +442,15 @@ fn write_float(v: f64, out: &mut String) {
       "'Infinity'::float8"
     });
   } else {
+    let start = out.len();
     let _ = write!(out, "{v}");
+    if !out[start..]
+      .bytes()
+      .any(|b| matches!(b, b'.' | b'e' | b'E'))
+    {
+      out.push_str(".0");
+    }
+    out.push_str("::float8");
   }
 }
 

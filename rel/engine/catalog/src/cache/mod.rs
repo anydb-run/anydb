@@ -17,9 +17,9 @@ use std::{
   rc::Rc,
 };
 
-use anydb_base::{DatabaseId, OrgId, SchemaId, TableId};
+use anydb_base::{DatabaseId, Error as BaseError, OrgId, SchemaId, TableId};
 use anydb_cdc::InvalidationKey;
-use hio_exec::{ReclaimId, try_register_reclaim, unregister_reclaim};
+use hio_exec::{ExecError, ReclaimId, try_register_reclaim, unregister_reclaim};
 use wsieve::WSieve;
 
 pub use self::epoch::EpochFenceMap;
@@ -225,11 +225,14 @@ impl PayloadCache {
     let sieve = WSieve::try_new(cap, cap).map_err(|_| Error::Capacity { cap })?;
     let entry = Rc::new(RefCell::new(sieve));
     let entry_idx = Rc::new(RefCell::new(EntryIndex::default()));
-    let reclaim = try_register_reclaim(Rc::new(make_reclaim(
+    let reclaim = match try_register_reclaim(Rc::new(make_reclaim(
       Rc::clone(&entry),
       Rc::clone(&entry_idx),
-    )))
-    .ok();
+    ))) {
+      Ok(id) => Some(id),
+      Err(ExecError::NoExecutor) => None,
+      Err(err) => return Err(Error::Wire(BaseError::Io(err.into()))),
+    };
     let name_cap = cap.saturating_mul(4).max(64);
     Ok(Self {
       entry,
@@ -257,7 +260,7 @@ pub struct CatalogCache {
 impl CatalogCache {
   /// Creates a cache with the given entry capacity (payload storage allocated lazily).
   pub fn new(cap: usize) -> Result<Self> {
-    if cap == 0 {
+    if cap == 0 || cap >= u32::MAX as usize {
       return Err(Error::Capacity { cap });
     }
     let max_track = cap.saturating_mul(4).max(1024);
@@ -312,7 +315,13 @@ impl CatalogCache {
     }
     let mut slot = self.payload.borrow_mut();
     if slot.is_none() {
-      let created = PayloadCache::new(self.capacity).ok()?;
+      let created = match PayloadCache::new(self.capacity) {
+        Ok(created) => created,
+        Err(_) => {
+          self.payload_enabled.set(false);
+          return None;
+        }
+      };
       *slot = Some(Box::new(created));
     }
     slot.as_deref().map(f)

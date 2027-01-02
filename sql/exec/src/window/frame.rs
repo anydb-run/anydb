@@ -280,7 +280,10 @@ fn bound_range_position(
         Some(value) => value,
         None => return Err(Error::WindowRangeOrderBy),
       };
-      if current.is_null() {
+      if current.is_null()
+        || matches!(current, OwnedDatum::Float4(v) if v.is_nan())
+        || matches!(current, OwnedDatum::Float8(v) if v.is_nan())
+      {
         return Ok(range_peer_position(position, part, is_end));
       }
       let forward = matches!(bound, FrameBound::Following(_));
@@ -471,6 +474,9 @@ fn offset_datum(value: &OwnedDatum, delta: i64) -> Result<OffsetOutcome> {
       None => overflow(delta),
     },
     OwnedDatum::Float4(value) => {
+      if value.is_infinite() {
+        return Ok(OffsetOutcome::Value(OwnedDatum::Float4(*value)));
+      }
       let sum = f64::from(*value) + delta as f64;
       let narrow = sum as f32;
       if narrow.is_finite() {
@@ -480,6 +486,9 @@ fn offset_datum(value: &OwnedDatum, delta: i64) -> Result<OffsetOutcome> {
       }
     }
     OwnedDatum::Float8(value) => {
+      if value.is_infinite() {
+        return Ok(OffsetOutcome::Value(OwnedDatum::Float8(*value)));
+      }
       let sum = *value + delta as f64;
       if sum.is_finite() {
         Ok(OffsetOutcome::Value(OwnedDatum::Float8(sum)))

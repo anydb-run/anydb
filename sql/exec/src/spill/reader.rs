@@ -59,20 +59,47 @@ impl<D: SpillDevice + 'static> SpillRunReader<D> {
       .get(5)
       .copied()
       .ok_or(Error::CorruptSpill("run header is invalid"))?;
+    let filter_tag = header
+      .get(6)
+      .copied()
+      .ok_or(Error::CorruptSpill("run header is invalid"))?;
+    let reserved = header
+      .get(7)
+      .copied()
+      .ok_or(Error::CorruptSpill("run header is invalid"))?;
+    if flag & !FLAG_FILTER != 0 || reserved != 0 {
+      return Err(Error::CorruptSpill("run header flags are invalid"));
+    }
     let filter_crc = read_u32(&header, 8)?;
     let filter_len = read_u32(&header, 12)? as usize;
     let row_cnt = read_u32(&header, 16)? as usize;
     let block_cnt = read_u32(&header, 20)? as usize;
+    let has_filter = flag & FLAG_FILTER != 0;
+    if has_filter {
+      if filter_tag != 1 || filter_len == 0 {
+        return Err(Error::CorruptSpill("run filter metadata is invalid"));
+      }
+    } else if filter_tag != 0 || filter_len != 0 || filter_crc != 0 {
+      return Err(Error::CorruptSpill(
+        "unfiltered run carries filter metadata",
+      ));
+    }
+    let expected_blocks = row_cnt.div_ceil(SPILL_BLOCK_ROW_CNT.max(1));
+    if block_cnt != expected_blocks {
+      return Err(Error::CorruptSpill(
+        "run block count does not match row count",
+      ));
+    }
     let filter_off = RUN_HEADER_LEN;
     let index_off = filter_off
       .checked_add(filter_len)
       .ok_or(Error::CorruptSpill("run filter overflows"))?;
-    if flag & FLAG_FILTER != 0
-      && filter_len != 0
-      && let Some(probe) = probe
-    {
+    if has_filter && let Some(probe) = probe {
       let filter = fetch_range(&core, id, filter_off, filter_len, ctx).await?;
-      if crc32c(&filter) == filter_crc && filter_reject(&filter, probe)? {
+      if crc32c(&filter) != filter_crc {
+        return Err(Error::CorruptSpill("run filter checksum mismatch"));
+      }
+      if filter_reject(&filter, probe)? {
         return Ok(None);
       }
     }

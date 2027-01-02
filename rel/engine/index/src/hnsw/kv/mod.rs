@@ -542,6 +542,7 @@ impl<B: KvStore> KvHnswQuery<B> {
       return Ok((config, state));
     }
     if state.graph_epoch > local_epoch {
+      self.vector_cache.clear();
       self.epoch.set(state.graph_epoch);
       self.delete_epoch.set(state.delete_epoch);
       ctx.cache_epoch = Some((state.graph_epoch, state.delete_epoch));

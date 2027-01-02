@@ -1,155 +1,14 @@
 //! Row v2 decoding, checksum verification and column-default resolution.
 
-use core::str::from_utf8;
-
-use anydb_base::{
-  ColId, JsonbDoc, OwnedBit, OwnedDatum, OwnedTsQuery, OwnedTsVector, SqlArray, SqlInterval,
-  apply_numeric_scale, decode_inet_bytes,
-};
+use anydb_base::{ColId, OwnedDatum, apply_numeric_scale};
 use anydb_catalog::{ColumnMeta, TableMeta};
-use anydb_spi_type::{Hash16, Hash32, SqlType};
-use anydb_tuple::{RowCell, RowKeyAad, RowSchema, RowV2, decode_bool_i64, decode_decimal};
-use hipstr::{LocalHipByt, LocalHipStr};
+use anydb_spi_type::SqlType;
+use anydb_tuple::{RowCell, RowKeyAad, RowSchema, RowV2, decode_decimal};
 use jiff::Timestamp;
 use smallvec::SmallVec;
-use uuid::Uuid;
 
 use super::{decode_v2_col, default_value, fixed_col_width};
 use crate::error::{Error, Result};
-
-/// Interprets a signed datum through the declared type.
-pub(super) fn int_datum(value: i64, pg_type: SqlType) -> Result<OwnedDatum> {
-  Ok(match pg_type {
-    SqlType::Bool => {
-      OwnedDatum::Bool(decode_bool_i64(value).ok_or(Error::CorruptRow("bool out of range"))?)
-    }
-    SqlType::Int1 => {
-      OwnedDatum::Int1(i8::try_from(value).map_err(|_| Error::CorruptRow("int1 out of range"))?)
-    }
-    SqlType::Int2 => {
-      OwnedDatum::Int2(i16::try_from(value).map_err(|_| Error::CorruptRow("int2 out of range"))?)
-    }
-    SqlType::Int4 => {
-      OwnedDatum::Int4(i32::try_from(value).map_err(|_| Error::CorruptRow("int4 out of range"))?)
-    }
-    SqlType::Year => {
-      OwnedDatum::Int2(i16::try_from(value).map_err(|_| Error::CorruptRow("year out of range"))?)
-    }
-    _ => OwnedDatum::Int8(value),
-  })
-}
-
-/// Interprets an unsigned datum through the declared type.
-pub(super) fn uint_datum(value: u64, pg_type: SqlType) -> Result<OwnedDatum> {
-  Ok(match pg_type {
-    SqlType::Uint1 => {
-      OwnedDatum::Uint1(u8::try_from(value).map_err(|_| Error::CorruptRow("uint1 out of range"))?)
-    }
-    SqlType::Uint2 => {
-      OwnedDatum::Uint2(u16::try_from(value).map_err(|_| Error::CorruptRow("uint2 out of range"))?)
-    }
-    SqlType::Uint4 | SqlType::Xid | SqlType::Cid => {
-      OwnedDatum::Uint4(u32::try_from(value).map_err(|_| Error::CorruptRow("uint4 out of range"))?)
-    }
-    SqlType::Oid => {
-      OwnedDatum::Oid(u32::try_from(value).map_err(|_| Error::CorruptRow("oid out of range"))?)
-    }
-    SqlType::Regproc
-    | SqlType::Regprocedure
-    | SqlType::Regoper
-    | SqlType::Regoperator
-    | SqlType::Regclass
-    | SqlType::Regtype
-    | SqlType::Regconfig
-    | SqlType::Regdictionary
-    | SqlType::Regnamespace
-    | SqlType::Regrole
-    | SqlType::Regcollation => OwnedDatum::Oid(
-      u32::try_from(value).map_err(|_| Error::CorruptRow("register type out of range"))?,
-    ),
-    SqlType::Set64 => OwnedDatum::Uint8(value),
-    _ => OwnedDatum::Uint8(value),
-  })
-}
-
-/// Interprets a byte payload through the declared type.
-pub(super) fn bytea_datum(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
-  Ok(match pg_type {
-    SqlType::Text
-    | SqlType::Name
-    | SqlType::Char
-    | SqlType::Varchar
-    | SqlType::Bpchar
-    | SqlType::Clob
-    | SqlType::Citext
-    | SqlType::Hstore
-    | SqlType::Cstring
-    | SqlType::Unknown
-    | SqlType::Json
-    | SqlType::Xml => OwnedDatum::Text(LocalHipStr::from(
-      from_utf8(raw).map_err(|_| Error::CorruptRow("text payload"))?,
-    )),
-    SqlType::Bytea | SqlType::Raw | SqlType::Blob => OwnedDatum::Bytea(LocalHipByt::from(raw)),
-    // Binary network and full-text payloads keep their validated wire form and
-    // never degrade into text, so corrupt bytes surface as corrupt rows.
-    SqlType::MacAddr => OwnedDatum::MacAddr(
-      raw
-        .try_into()
-        .map_err(|_| Error::CorruptRow("macaddr payload"))?,
-    ),
-    SqlType::MacAddr8 => OwnedDatum::MacAddr8(
-      raw
-        .try_into()
-        .map_err(|_| Error::CorruptRow("macaddr8 payload"))?,
-    ),
-    SqlType::Bit | SqlType::VarBit => OwnedDatum::Bit(
-      OwnedBit::from_wire(raw.into()).map_err(|_| Error::CorruptRow("bit payload"))?,
-    ),
-    SqlType::TsVector => OwnedDatum::TsVector(
-      OwnedTsVector::from_wire(raw.into()).map_err(|_| Error::CorruptRow("tsvector payload"))?,
-    ),
-    SqlType::TsQuery => OwnedDatum::TsQuery(
-      OwnedTsQuery::from_wire(raw.into()).map_err(|_| Error::CorruptRow("tsquery payload"))?,
-    ),
-    SqlType::Uuid => {
-      OwnedDatum::Uuid(Uuid::from_slice(raw).map_err(|_| Error::CorruptRow("uuid"))?)
-    }
-    SqlType::Hash16 => {
-      OwnedDatum::Hash16(Hash16::from_slice(raw).map_err(|_| Error::CorruptRow("hash16"))?)
-    }
-    SqlType::Hash32 => {
-      let chunk: [u8; 32] = raw.try_into().map_err(|_| Error::CorruptRow("hash32"))?;
-      OwnedDatum::Hash32(Box::new(Hash32::new(chunk)))
-    }
-    SqlType::Jsonb => {
-      let doc = JsonbDoc::from_raw_bytes(LocalHipByt::from(raw))
-        .ok_or(Error::CorruptRow("jsonb payload"))?;
-      OwnedDatum::Jsonb(doc)
-    }
-    SqlType::Inet | SqlType::Cidr => {
-      OwnedDatum::Inet(decode_inet_bytes(raw).ok_or(Error::CorruptRow("inet payload"))?)
-    }
-    // `money` uses the numeric payload; casts and arithmetic treat it that way.
-    SqlType::Numeric | SqlType::Money => decode_decimal_datum(raw)?,
-    SqlType::TimeTz => {
-      let (micro, offset) = split_time_tz(raw)?;
-      OwnedDatum::TimeTz(micro, offset)
-    }
-    SqlType::Interval => {
-      let (month, day, micro) = split_interval(raw)?;
-      OwnedDatum::Interval(SqlInterval { month, day, micro })
-    }
-    // Every array type shares the same packed payload.
-    ty if ty.is_array() || ty == SqlType::AnyArray => OwnedDatum::Array(
-      SqlArray::from_raw_bytes(LocalHipByt::from(raw)).ok_or(Error::CorruptRow("array payload"))?,
-    ),
-    _ => {
-      return Err(Error::Unsupported(
-        "unsupported column type for row decoding",
-      ));
-    }
-  })
-}
 
 /// Unpacks one wire `timestamp` microsecond count.
 pub(super) fn unpack_timestamp(micros: i64) -> Result<Timestamp> {
@@ -198,7 +57,7 @@ pub(super) fn split_time_tz(raw: &[u8]) -> Result<(i64, i32)> {
 }
 
 /// Decodes one `numeric` with the shared binary decimal codec.
-fn decode_decimal_datum(raw: &[u8]) -> Result<OwnedDatum> {
+pub(super) fn decode_decimal_datum(raw: &[u8]) -> Result<OwnedDatum> {
   Ok(OwnedDatum::Numeric(decode_decimal(raw)?))
 }
 

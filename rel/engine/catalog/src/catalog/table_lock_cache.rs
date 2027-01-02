@@ -9,7 +9,9 @@ use ihash::{HashMap, HashSet};
 use wsieve::WSieve;
 
 use super::*;
-use crate::table_lock::{TableLockHolderId, TableLockScope, table_lock_mode_conflict};
+use crate::table_lock::{
+  TABLE_LOCK_MODE_CNT, TableLockHolderId, TableLockScope, table_lock_mode_conflict,
+};
 
 /// Encoded width of one table-lock guard row: version plus active mode mask.
 pub(super) const TABLE_LOCK_GUARD_LEN: usize = 10;
@@ -352,10 +354,12 @@ pub(super) fn decode_guard(current: Option<&[u8]>) -> Result<Option<GuardState>>
   }
   let mut version = [0_u8; 8];
   version.copy_from_slice(&raw[..8]);
-  Ok(Some((
-    u64::from_be_bytes(version),
-    u16::from_be_bytes([raw[8], raw[9]]),
-  )))
+  let mask = u16::from_be_bytes([raw[8], raw[9]]);
+  let valid_mask = (1_u16 << TABLE_LOCK_MODE_CNT) - 1;
+  if mask & !valid_mask != 0 {
+    return Err(Error::CorruptValue);
+  }
+  Ok(Some((u64::from_be_bytes(version), mask)))
 }
 
 /// Decodes only the active mode mask from one raw table-lock guard payload.
@@ -369,7 +373,7 @@ pub fn decode_table_lock_guard_mask(raw: &[u8]) -> Option<u16> {
 /// Mode-mask bits that conflict with `mode`.
 pub(super) fn conflict_mode_mask(mode: u8) -> u16 {
   let mut mask = 0_u16;
-  for other in 0_u8..8 {
+  for other in 0_u8..TABLE_LOCK_MODE_CNT {
     if table_lock_mode_conflict(other, mode) {
       mask |= 1_u16 << other;
     }

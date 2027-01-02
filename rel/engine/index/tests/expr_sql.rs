@@ -222,3 +222,23 @@ fn remap_expr_slots_rewrites_permanent_column_ids() -> Result<(), Box<dyn error:
   assert_eq!(plan.referenced_col_li(), &[ColId::new(7)]);
   Ok(())
 }
+
+#[test]
+fn gv7_76_deparse_preserves_float4_and_float8_types_and_decimals()
+-> Result<(), Box<dyn error::Error>> {
+  let node_li = [
+    ExprNode::Float4(2.0),
+    ExprNode::Float8(3.0),
+    ExprNode::FuncCall {
+      id: anydb_expr::FuncId::Add,
+      arg_li: 0..2,
+    },
+  ];
+  let raw = encode_expr(&node_li, &[ExprId(0), ExprId(1)], ExprId(2))?;
+  let plan = compile_expr(&raw, Vec::new())?;
+  assert_eq!(
+    deparse_expr(&plan, col_name)?,
+    "(2.0::float4 + 3.0::float8)"
+  );
+  Ok(())
+}

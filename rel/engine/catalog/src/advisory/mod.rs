@@ -21,7 +21,7 @@ use anydb_spi_kv::KvStore;
 use hio_exec::timeout;
 use hio_sync::KeyGate;
 use ihash::{HashMap, HashMapExt};
-use state::{ClearClass, HeldKey, HeldLock};
+use state::{ClearClass, HeldKey, HeldState};
 
 /// One synchronously queued durable release: owner and shared flag mask.
 type PendingRelease = (LeaseOwnerId, u8);
@@ -52,7 +52,7 @@ pub struct AdvisoryLockManager<B: KvStore> {
   node_id: Option<NodeId>,
   owner_id: LeaseOwnerId,
   ttl_ms: u64,
-  held: RefCell<HashMap<HeldKey, HeldLock>>,
+  state: RefCell<HeldState>,
   /// One in-flight operation per key, used to serialize same-key awaits.
   in_flight: KeyGate<HeldKey>,
   /// Leases a disconnected session released synchronously, keyed so repeated
@@ -88,7 +88,7 @@ impl<B: KvStore> AdvisoryLockManager<B> {
       node_id,
       owner_id: advisory_owner_normalize(node_id, owner_id),
       ttl_ms,
-      held: RefCell::new(HashMap::default()),
+      state: RefCell::new(HeldState::default()),
       in_flight: KeyGate::new(),
       pending: RefCell::new(HashMap::default()),
     }
@@ -115,7 +115,7 @@ impl<B: KvStore> AdvisoryLockManager<B> {
   /// Number of leases currently tracked by this core.
   #[inline]
   pub fn held_cnt(&self) -> usize {
-    self.held.borrow().len()
+    self.state.borrow().held.len()
   }
 
   /// Builds the advisory key of one MariaDB or Oracle named lock.
@@ -134,44 +134,21 @@ impl<B: KvStore> AdvisoryLockManager<B> {
   /// The local counts are cleared synchronously, so the drop cannot await while
   /// a reconnecting client still observes the lease.
   pub fn stage_release_all(&self, org_id: u64, db_id: u64, session: u64) {
-    let mut held = self.held.borrow_mut();
+    let mut state = self.state.borrow_mut();
     let mut pending = self.pending.borrow_mut();
-    let mut remove_li = Vec::new();
-    for (key, entry) in held.iter_mut() {
-      if key.0 != org_id || key.1 != db_id || !entry.holds(session) {
-        continue;
-      }
-      let owner = entry.owner_id;
-      let before = (entry.has_shared(), entry.has_exclusive());
-      let after = entry.clear_modes(session, false, true);
-      entry.clear(session, false, true);
-      if let Some(owner) = owner {
-        let mask = (u8::from(before.0 && !after.0)) | (u8::from(before.1 && !after.1) << 1);
-        if mask != 0 {
-          let slot = pending.entry(*key).or_insert((owner, 0));
-          slot.0 = owner;
-          slot.1 |= mask;
-        }
-      }
-      if entry.is_empty() {
-        remove_li.push(*key);
-      }
-    }
-    for key in remove_li {
-      held.remove(&key);
-    }
+    state.stage_release_all(org_id, db_id, session, &mut pending);
   }
 
   /// Flushes a single pending disconnect release while holding the key slot for `key`.
   ///
   /// A concurrent task on this core may already have re-acquired `key` between
-  /// `stage_release_all` and acquiring the key slot: in that case `self.held` already
+  /// `stage_release_all` and acquiring the key slot: in that case `state.held` already
   /// owns the durable lease again and this method must not delete it.
   async fn flush_key_locked(&self, key: HeldKey, budget: TimeoutBudget) -> Result<()> {
     let Some((owner, mask)) = self.pending.borrow_mut().remove(&key) else {
       return Ok(());
     };
-    if self.held.borrow().contains_key(&key) {
+    if self.state.borrow().held.contains_key(&key) {
       return Ok(());
     }
     let mut result = Ok(());
@@ -190,7 +167,7 @@ impl<B: KvStore> AdvisoryLockManager<B> {
         .map(|_| ());
     }
     if let Err(err) = result {
-      if !self.held.borrow().contains_key(&key) {
+      if !self.state.borrow().held.contains_key(&key) {
         let mut pending = self.pending.borrow_mut();
         let slot = pending.entry(key).or_insert((owner, 0));
         slot.0 = owner;
@@ -217,16 +194,21 @@ impl<B: KvStore> AdvisoryLockManager<B> {
   /// A live durable lease held by another owner is denied. A lease past its TTL
   /// is reclaimed first, so a crashed compute node can never keep the key.
   pub async fn try_acquire(&self, req: LockReq, budget: TimeoutBudget) -> Result<bool> {
-    self.flush_pending(budget).await?;
     let key = req.held_key();
     let slot = self.in_flight.slot(key);
     let (_lock, _) = slot.lock().await;
     self.flush_key_locked(key, budget).await?;
     let local_ok = {
-      let held = self.held.borrow();
-      held
+      let state = self.state.borrow();
+      let ok = state
+        .held
         .get(&key)
-        .is_none_or(|entry| entry.compatible(req.session, req.shared))
+        .is_none_or(|entry| entry.compatible(req.session, req.shared));
+      if ok {
+        let pending_len = self.pending.borrow().len();
+        state.check_acquire_cap(key, req, pending_len)?;
+      }
+      ok
     };
     if !local_ok {
       return Ok(false);
@@ -234,14 +216,10 @@ impl<B: KvStore> AdvisoryLockManager<B> {
     let Some(owner) = self.acquire_durable(req, budget).await? else {
       return Ok(false);
     };
-    let mut held = self.held.borrow_mut();
-    let entry = held.entry(key).or_default();
-    if !entry.compatible(req.session, req.shared) {
-      return Ok(false);
-    }
-    entry.owner_id = Some(owner);
-    entry.record(req.session, req.shared, req.mode.is_transaction());
-    Ok(true)
+    let pending_len = self.pending.borrow().len();
+    let mut state = self.state.borrow_mut();
+    state.check_acquire_cap(key, req, pending_len)?;
+    Ok(state.record(key, owner, req))
   }
 
   /// Explicit owner tag matching whether this manager carries a node id.
@@ -404,46 +382,26 @@ impl<B: KvStore> AdvisoryLockManager<B> {
   /// Applies one released acquisition to the local slot after its remote call
   /// won.
   fn commit_release(&self, key: HeldKey, req: LockReq, alive: (bool, bool)) {
-    let mut held = self.held.borrow_mut();
-    let empty = match held.get_mut(&key) {
-      Some(entry) => {
-        entry.prune_dead_modes(alive.0, alive.1);
-        let _ = entry.take_one(req.session, req.shared, req.mode.is_transaction());
-        entry.is_empty()
-      }
-      None => false,
-    };
-    if empty {
-      held.remove(&key);
-    }
+    self.state.borrow_mut().commit_release(key, req, alive);
   }
 
   /// Applies one planned clear to the local slot after its remote call won.
   fn commit_clear(&self, key: HeldKey, session: u64, xact: bool, both: bool, alive: (bool, bool)) {
-    let mut held = self.held.borrow_mut();
-    let empty = match held.get_mut(&key) {
-      Some(entry) => {
-        entry.prune_dead_modes(alive.0, alive.1);
-        entry.clear(session, xact, both);
-        entry.is_empty()
-      }
-      None => false,
-    };
-    if empty {
-      held.remove(&key);
-    }
+    self
+      .state
+      .borrow_mut()
+      .commit_clear(key, session, xact, both, alive);
   }
 
   /// Releases one acquisition of `req.mode` for `req.session`.
   pub async fn release(&self, req: LockReq, budget: TimeoutBudget) -> Result<bool> {
-    self.flush_pending(budget).await?;
     let key = req.held_key();
     let slot = self.in_flight.slot(key);
     let (_lock, _) = slot.lock().await;
     self.flush_key_locked(key, budget).await?;
     let plan = {
-      let held = self.held.borrow();
-      let Some(entry) = held.get(&key) else {
+      let state = self.state.borrow();
+      let Some(entry) = state.held.get(&key) else {
         return Ok(false);
       };
       let xact = req.mode.is_transaction();
@@ -518,19 +476,10 @@ impl<B: KvStore> AdvisoryLockManager<B> {
     class: ClearClass,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let mut first_err = self.flush_pending(budget).await.err();
+    let mut first_err = None;
     let xact = matches!(class, ClearClass::Xact);
     let both = matches!(class, ClearClass::All);
-    let key_li: Vec<HeldKey> = {
-      let held = self.held.borrow();
-      held
-        .iter()
-        .filter(|((org, db, _), entry)| {
-          *org == org_id && *db == db_id && entry.holds_class(session, xact, both)
-        })
-        .map(|(key, _)| *key)
-        .collect()
-    };
+    let key_li = self.state.borrow().session_keys_for(org_id, db_id, session);
     for key in key_li {
       let slot = self.in_flight.slot(key);
       let (_lock, _) = slot.lock().await;
@@ -538,8 +487,8 @@ impl<B: KvStore> AdvisoryLockManager<B> {
         first_err.get_or_insert(err);
       }
       let plan = {
-        let held = self.held.borrow();
-        let Some(entry) = held.get(&key) else {
+        let state = self.state.borrow();
+        let Some(entry) = state.held.get(&key) else {
           continue;
         };
         if !entry.holds_class(session, xact, both) {
@@ -576,19 +525,16 @@ impl<B: KvStore> AdvisoryLockManager<B> {
 
   /// Whether `session` still holds at least one lease in `(org, db)`.
   pub fn session_holds(&self, org_id: u64, db_id: u64, session: u64) -> bool {
-    self
-      .held
-      .borrow()
-      .iter()
-      .any(|((org, db, _), entry)| *org == org_id && *db == db_id && entry.holds(session))
+    self.state.borrow().session_holds(org_id, db_id, session)
   }
 
   /// Extends every live lease owned by this core.
   pub async fn renew_all(&self, budget: TimeoutBudget) -> Result<()> {
     self.flush_pending(budget).await?;
     let scope_li: Vec<(HeldKey, LeaseOwnerId, bool, bool)> = {
-      let held = self.held.borrow();
-      held
+      let state = self.state.borrow();
+      state
+        .held
         .iter()
         .filter_map(|(key, entry)| {
           let owner = entry.owner_id?;
@@ -601,7 +547,7 @@ impl<B: KvStore> AdvisoryLockManager<B> {
       let key = (org_id, db_id, id);
       let slot = self.in_flight.slot(key);
       let (_lock, _) = slot.lock().await;
-      if !self.held.borrow().contains_key(&key) {
+      if !self.state.borrow().held.contains_key(&key) {
         continue;
       }
       let template = AdvisoryLock {
@@ -624,14 +570,10 @@ impl<B: KvStore> AdvisoryLockManager<B> {
           .await?
           .is_some();
       if !shared_alive || !excl_alive {
-        let mut held = self.held.borrow_mut();
-        let empty = held.get_mut(&key).is_some_and(|entry| {
-          entry.prune_dead_modes(shared_alive, excl_alive);
-          entry.is_empty()
-        });
-        if empty {
-          held.remove(&key);
-        }
+        self
+          .state
+          .borrow_mut()
+          .prune_key(key, (shared_alive, excl_alive));
       }
     }
     Ok(())

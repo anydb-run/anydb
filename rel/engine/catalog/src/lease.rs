@@ -602,9 +602,16 @@ impl CancelSignal {
   pub fn decode(raw: &[u8]) -> Result<Self> {
     let wire = CancelSignalWire::ref_from_bytes(raw).map_err(|_| Error::CorruptValue)?;
     let auth = match wire.auth {
-      0 => CancelAuth::Trusted,
+      0 => {
+        if wire.secret_len != 0 || wire.secret.iter().any(|&b| b != 0) {
+          return Err(Error::CorruptValue);
+        }
+        CancelAuth::Trusted
+      }
       1 => {
-        if !(1..=MAX_CANCEL_SECRET_LEN).contains(&usize::from(wire.secret_len)) {
+        let len = usize::from(wire.secret_len);
+        if !(1..=MAX_CANCEL_SECRET_LEN).contains(&len) || wire.secret[len..].iter().any(|&b| b != 0)
+        {
           return Err(Error::CorruptValue);
         }
         CancelAuth::WireSecret(WireSecret {

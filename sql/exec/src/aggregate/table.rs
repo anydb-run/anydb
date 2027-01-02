@@ -64,7 +64,37 @@ impl GroupState {
   }
 }
 
-/// Heap bytes retained by one aggregate state slot.
+#[inline]
+fn ordered_text_byte((text, keys, delim): &OrderedText) -> usize {
+  text
+    .len()
+    .saturating_add(key_li_byte(keys))
+    .saturating_add(delim.as_ref().map_or(0, String::len))
+    .saturating_add(size_of::<OrderedText>())
+}
+
+#[inline]
+fn ordered_datum_byte((value, keys): &OrderedDatum) -> usize {
+  datum_heap_byte(value)
+    .saturating_add(key_li_byte(keys))
+    .saturating_add(size_of::<OrderedDatum>())
+}
+
+#[inline]
+fn ordered_pair_byte(((key, value), keys): &OrderedPair) -> usize {
+  key
+    .len()
+    .saturating_add(datum_heap_byte(value))
+    .saturating_add(key_li_byte(keys))
+    .saturating_add(size_of::<OrderedPair>())
+}
+
+#[inline]
+fn percentile_item_byte(value: &OwnedDatum) -> usize {
+  size_of::<OwnedDatum>().saturating_add(datum_heap_byte(value))
+}
+
+/// Heap bytes retained by one aggregate state slot in O(1).
 fn state_slot_byte(state: &AggState) -> usize {
   match state {
     AggState::Count(_) => size_of::<u64>(),
@@ -79,39 +109,12 @@ fn state_slot_byte(state: &AggState) -> usize {
     }
     AggState::BoolAnd { .. } | AggState::BoolOr { .. } => size_of::<u64>() * 2,
     AggState::BitAnd(_) | AggState::BitOr(_) | AggState::BitXor(_) => size_of::<i128>(),
-    AggState::StringAgg { item_li } => item_li
-      .iter()
-      .map(|(text, keys, delim)| {
-        text
-          .len()
-          .saturating_add(key_li_byte(keys))
-          .saturating_add(delim.as_ref().map_or(0, String::len))
-          .saturating_add(size_of::<OrderedText>())
-      })
-      .sum(),
-    AggState::ArrayAgg { item_li } | AggState::JsonbAgg { item_li } => item_li
-      .iter()
-      .map(|(value, keys)| {
-        datum_heap_byte(value)
-          .saturating_add(key_li_byte(keys))
-          .saturating_add(size_of::<OrderedDatum>())
-      })
-      .sum(),
-    AggState::JsonbObjectAgg { pair_li } => pair_li
-      .iter()
-      .map(|((key, value), keys)| {
-        key
-          .len()
-          .saturating_add(datum_heap_byte(value))
-          .saturating_add(key_li_byte(keys))
-          .saturating_add(size_of::<OrderedPair>())
-      })
-      .sum(),
+    AggState::StringAgg { heap_bytes, .. }
+    | AggState::ArrayAgg { heap_bytes, .. }
+    | AggState::JsonbAgg { heap_bytes, .. }
+    | AggState::JsonbObjectAgg { heap_bytes, .. }
+    | AggState::Percentile { heap_bytes, .. } => *heap_bytes,
     AggState::Var(_) => 64,
-    AggState::Percentile { item_li, .. } => item_li
-      .iter()
-      .map(|value| size_of::<OwnedDatum>().saturating_add(datum_heap_byte(value)))
-      .sum(),
   }
 }
 

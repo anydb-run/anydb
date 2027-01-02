@@ -399,6 +399,13 @@ fn plan_cache_key_tracks_role_bypass_rls_and_membership() {
       .cache_key
   );
 
+  let upd = RlsRequest::new(TABLE, ROLE, Cmd::Update, &policy_li).with_version(7);
+  let upd_read = upd.clone().with_reads_column(true);
+  assert_ne!(
+    RlsPlanner::compile(&upd).expect("upd").cache_key,
+    RlsPlanner::compile(&upd_read).expect("upd_read").cache_key
+  );
+
   let expected = PlanCacheKey {
     role_id: ROLE,
     bypass_rls: false,
@@ -406,6 +413,7 @@ fn plan_cache_key_tracks_role_bypass_rls_and_membership() {
     table_id: TABLE,
     cmd: Cmd::Select,
     rls_enabled: true,
+    reads_column: false,
     role_member_version: 0,
   };
   assert_eq!(key, expected);

@@ -20,10 +20,11 @@ pub(crate) const SPILL_BLOCK_ROW_CNT: usize = 1024;
 thread_local! {
   /// Monotonic tag separating spill files of concurrent managers.
   ///
-  /// The counter starts from the address of the thread-local slot, so two
-  /// managers running on different cores never share one file name inside a
-  /// common spill root without consulting thread debug identities.
+  /// Seeded from `(pid, boot_nanos, slot_addr)` and re-seeded across `fork`
+  /// so concurrent processes sharing a common spill directory never collide.
   static SPILL_DEVICE_TAG: Cell<u64> = const { Cell::new(0) };
+  /// Process id owning the current `SPILL_DEVICE_TAG` seed.
+  static SPILL_DEVICE_PID: Cell<u32> = const { Cell::new(0) };
   /// Shared per-core spill I/O scheduler when the caller does not supply one.
   static CORE_IO_SCHED: Rc<IoSched> = Rc::new(IoSched::with_default());
 }
@@ -32,20 +33,31 @@ fn core_io_sched() -> Rc<IoSched> {
   CORE_IO_SCHED.with(Rc::clone)
 }
 
-/// Hashes one thread-local slot address into a non-zero integer seed.
-fn thread_tag_seed(slot: &Cell<u64>) -> u64 {
+/// Hashes `(pid, timestamp_nanos, slot_addr)` into a non-zero integer seed.
+fn thread_tag_seed(slot: &Cell<u64>, pid: u32) -> u64 {
   let addr = ptr::from_ref(slot).addr() as u64;
-  addr.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1
+  let nanos = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0_u64, |dur| dur.as_nanos() as u64);
+  let mut buf = [0_u8; 20];
+  buf[..4].copy_from_slice(&pid.to_le_bytes());
+  buf[4..12].copy_from_slice(&nanos.to_le_bytes());
+  buf[12..20].copy_from_slice(&addr.to_le_bytes());
+  hash64(&buf) | 1
 }
 
-/// Allocates a device tag unique across every core.
+/// Allocates a device tag unique across every process and core.
 fn next_device_tag() -> u64 {
+  let pid = process::id();
   SPILL_DEVICE_TAG.with(|tag| {
-    let current = if tag.get() == 0 {
-      thread_tag_seed(tag)
-    } else {
-      tag.get()
-    };
+    let current = SPILL_DEVICE_PID.with(|last_pid| {
+      if tag.get() == 0 || last_pid.get() != pid {
+        last_pid.set(pid);
+        thread_tag_seed(tag, pid)
+      } else {
+        tag.get()
+      }
+    });
     let next = current.wrapping_add(1);
     tag.set(if next == 0 { 1 } else { next });
     current
@@ -148,7 +160,7 @@ struct SpillDiscardInner {
 
 /// Tracks in-flight async file-unlink tasks spawned by [`HioSpillDevice::discard`].
 #[derive(Clone)]
-pub(crate) struct SpillDiscardTracker {
+pub struct SpillDiscardTracker {
   inner: Rc<SpillDiscardInner>,
 }
 
@@ -163,13 +175,15 @@ impl SpillDiscardTracker {
     }
   }
 
+  /// Number of in-flight asynchronous close/unlink discard tasks.
   #[inline]
-  pub(crate) fn pending_cnt(&self) -> usize {
+  pub fn pending_cnt(&self) -> usize {
     self.inner.pending.get()
   }
 
+  /// Number of asynchronous close or unlink errors observed by this tracker.
   #[inline]
-  pub(crate) fn err_cnt(&self) -> u64 {
+  pub fn err_cnt(&self) -> u64 {
     self.inner.err_cnt.get()
   }
 
@@ -190,7 +204,8 @@ impl SpillDiscardTracker {
     }
   }
 
-  pub(crate) async fn wait_empty(&self) {
+  /// Waits until every in-flight asynchronous discard task completes.
+  pub async fn wait_empty(&self) {
     while self.inner.pending.get() > 0 {
       let mut fut = pin!(self.inner.done.notified());
       if fut.as_mut().enable() {
@@ -271,8 +286,9 @@ impl HioSpillDevice {
     self
   }
 
+  /// Handle tracking in-flight asynchronous close/unlink tasks on this device.
   #[inline]
-  pub(crate) const fn discard_tracker(&self) -> &SpillDiscardTracker {
+  pub const fn discard_tracker(&self) -> &SpillDiscardTracker {
     &self.discard_tracker
   }
 

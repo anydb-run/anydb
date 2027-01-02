@@ -173,15 +173,26 @@ impl<B: KvStore> KvAutoIdStore<B> {
 }
 
 impl<B: KvStore> KvAutoIdStore<B> {
+  /// Validates that `sub_id` does not collide with the reset marker bit.
+  fn check_sub_id(key: AutoIdKey) -> Result<()> {
+    if key.sub_id & AutoIdSlot::RESET_MARKER_BIT != 0 {
+      return Err(AutoIdErr::Config {
+        reason: "auto-id sub_id reserves reset marker bit",
+      });
+    }
+    Ok(())
+  }
+
   /// Key of the reset marker row sharing one sequence's object prefix.
-  fn reset_marker_key(key: AutoIdKey) -> Vec<u8> {
-    autoid_key(
+  fn reset_marker_key(key: AutoIdKey) -> Result<Vec<u8>> {
+    Self::check_sub_id(key)?;
+    Ok(autoid_key(
       key.org_id,
       key.db_id,
       key.kind,
       key.object_id,
       key.sub_id | AutoIdSlot::RESET_MARKER_BIT,
-    )
+    ))
   }
 
   /// Reads one watermark inside an open transaction.
@@ -256,6 +267,7 @@ impl<B: KvStore> AutoIdStore for KvAutoIdStore<B> {
     if req.min_count == 0 {
       return Err(AutoIdErr::EmptyBatch);
     }
+    Self::check_sub_id(req.key)?;
     let step = i64::try_from(req.step).map_err(|_| AutoIdErr::BadCount { count: req.step })?;
     let min_count = i64::try_from(req.min_count).map_err(|_| AutoIdErr::BadCount {
       count: req.min_count,
@@ -334,6 +346,7 @@ impl<B: KvStore> AutoIdStore for KvAutoIdStore<B> {
     type_max: i64,
     budget: TimeoutBudget,
   ) -> Result<(i64, i64, u64)> {
+    Self::check_sub_id(key)?;
     let raw_key = autoid_key(key.org_id, key.db_id, key.kind, key.object_id, key.sub_id);
     let floor = first.saturating_sub(1);
     for attempt in 0..MAX_CAS_ROUND {
@@ -398,6 +411,12 @@ impl<B: KvStore> AutoIdStore for KvAutoIdStore<B> {
     type_max: i64,
     budget: TimeoutBudget,
   ) -> Result<i64> {
+    Self::check_sub_id(key)?;
+    if min_next_val < 0 {
+      return Err(AutoIdErr::Config {
+        reason: "auto-id rebase value must be non-negative",
+      });
+    }
     if min_next_val > type_max {
       return Err(AutoIdErr::Overflow { max: type_max });
     }
@@ -463,11 +482,17 @@ impl<B: KvStore> AutoIdStore for KvAutoIdStore<B> {
     type_max: i64,
     budget: TimeoutBudget,
   ) -> Result<i64> {
+    Self::check_sub_id(key)?;
+    if next_val < 0 {
+      return Err(AutoIdErr::Config {
+        reason: "auto-id reset value must be non-negative",
+      });
+    }
     if next_val > type_max {
       return Err(AutoIdErr::Overflow { max: type_max });
     }
     let raw_key = autoid_key(key.org_id, key.db_id, key.kind, key.object_id, key.sub_id);
-    let marker_key = Self::reset_marker_key(key);
+    let marker_key = Self::reset_marker_key(key)?;
     for attempt in 0..MAX_CAS_ROUND {
       let deadline = budget.effective_deadline_checked()?;
       let txn = self
@@ -510,7 +535,7 @@ impl<B: KvStore> AutoIdStore for KvAutoIdStore<B> {
 
   async fn remove(&self, key: AutoIdKey, budget: TimeoutBudget) -> Result<()> {
     let raw_key = autoid_key(key.org_id, key.db_id, key.kind, key.object_id, key.sub_id);
-    let marker_key = Self::reset_marker_key(key);
+    let marker_key = Self::reset_marker_key(key)?;
     for attempt in 0..MAX_CAS_ROUND {
       let deadline = budget.effective_deadline_checked()?;
       let txn = self
@@ -541,7 +566,7 @@ impl<B: KvStore> AutoIdStore for KvAutoIdStore<B> {
 
   async fn touch_reset_marker(&self, key: AutoIdKey, budget: TimeoutBudget) -> Result<()> {
     let deadline = budget.effective_deadline_checked()?;
-    let marker_key = Self::reset_marker_key(key);
+    let marker_key = Self::reset_marker_key(key)?;
     let txn = self
       .client
       .begin(deadline)

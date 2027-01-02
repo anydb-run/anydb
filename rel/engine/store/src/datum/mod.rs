@@ -16,11 +16,11 @@ mod decode;
 use core::str::from_utf8;
 
 use anydb_base::{
-  BitRef, ColId, Datum, OwnedDatum, SqlArray, SqlDecimal, SqlInterval, TsQueryRef, TsVectorRef,
-  apply_numeric_scale, decode_inet_bytes, encode_inet_bytes,
+  BitRef, ColId, Datum, JsonbDoc, OwnedDatum, SqlArray, SqlDecimal, SqlInterval, TsQueryRef,
+  TsVectorRef, apply_numeric_scale, decode_inet_bytes, encode_inet_bytes,
 };
 use anydb_catalog::ColumnMeta;
-use anydb_spi_type::{Hash16, Hash32, SqlType};
+use anydb_spi_type::{Hash16, SqlType};
 use anydb_tuple::{
   ColSlotLayout, RowFieldLen, RowKeyAad, RowSchema, TupleBuf, VectorFloat32, VectorFloat32Ref,
   decode_bool_i64, decode_date_wire, decode_v2_i64, decode_v2_u64, dense_row_meta_len,
@@ -34,7 +34,7 @@ pub use decode::{
   decode_row_projected, decode_row_projected_with_xmin, decode_row_sparse, decode_row_with_lookup,
   decode_row_with_xmin, parse_prepared_row,
 };
-use decode::{bytea_datum, int_datum, split_interval, split_time_tz, uint_datum, unpack_timestamp};
+use decode::{decode_decimal_datum, split_interval, split_time_tz, unpack_timestamp};
 use hipstr::LocalHipByt;
 use smallvec::SmallVec;
 use uuid::Uuid;
@@ -101,99 +101,7 @@ pub fn encode_v2_col(value: &OwnedDatum, out: &mut Vec<u8>) -> Result<()> {
 
 /// Decodes one tagless Row Format v2 column payload.
 pub fn decode_v2_col(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
-  if pg_type.is_array() {
-    return Ok(OwnedDatum::Array(
-      SqlArray::from_raw_bytes(LocalHipByt::from(raw)).ok_or(Error::CorruptRow("array payload"))?,
-    ));
-  }
-  Ok(match pg_type {
-    SqlType::Bool
-    | SqlType::Int1
-    | SqlType::Int2
-    | SqlType::Int4
-    | SqlType::Int8
-    | SqlType::Year => int_datum(decode_v2_i64(raw)?, pg_type)?,
-    SqlType::Uint1
-    | SqlType::Uint2
-    | SqlType::Uint4
-    | SqlType::Uint8
-    | SqlType::Oid
-    | SqlType::Set64
-    | SqlType::Xid
-    | SqlType::Cid
-    | SqlType::PgLsn
-    | SqlType::Xid8
-    | SqlType::Regproc
-    | SqlType::Regprocedure
-    | SqlType::Regoper
-    | SqlType::Regoperator
-    | SqlType::Regclass
-    | SqlType::Regtype
-    | SqlType::Regconfig
-    | SqlType::Regdictionary
-    | SqlType::Regnamespace
-    | SqlType::Regrole
-    | SqlType::Regcollation => uint_datum(decode_v2_u64(raw)?, pg_type)?,
-    SqlType::Float4 | SqlType::BinaryFloat => {
-      let chunk: [u8; 4] = raw
-        .try_into()
-        .map_err(|_| Error::CorruptRow("float4 v2 payload"))?;
-      OwnedDatum::Float4(f32::from_le_bytes(chunk))
-    }
-    SqlType::Float8 | SqlType::BinaryDouble => {
-      let chunk: [u8; 8] = raw
-        .try_into()
-        .map_err(|_| Error::CorruptRow("float8 v2 payload"))?;
-      OwnedDatum::Float8(f64::from_le_bytes(chunk))
-    }
-    SqlType::Date => OwnedDatum::Date(
-      decode_date_wire(decode_v2_i64(raw)?).ok_or(Error::CorruptRow("date day count"))?,
-    ),
-    SqlType::Timestamp | SqlType::TimestampTz => {
-      OwnedDatum::Timestamp(unpack_timestamp(decode_v2_i64(raw)?)?)
-    }
-    SqlType::Time => OwnedDatum::Time(decode_v2_i64(raw)?),
-    SqlType::Vector => {
-      let mut cursor = raw;
-      let vector = VectorFloat32Ref::decode(&mut cursor)?;
-      if !cursor.is_empty() {
-        return Err(Error::CorruptRow("vector trailing bytes"));
-      }
-      let value_li = vector
-        .as_raw()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| f32::from_le_bytes(*chunk))
-        .collect();
-      OwnedDatum::Vector(value_li)
-    }
-    SqlType::Int128 => {
-      let chunk: [u8; 16] = raw
-        .try_into()
-        .map_err(|_| Error::CorruptRow("i128 v2 payload"))?;
-      OwnedDatum::Int128(i128::from_le_bytes(chunk).into())
-    }
-    SqlType::Uint128 => {
-      let chunk: [u8; 16] = raw
-        .try_into()
-        .map_err(|_| Error::CorruptRow("u128 v2 payload"))?;
-      OwnedDatum::Uint128(u128::from_le_bytes(chunk).into())
-    }
-    SqlType::Hash16 => {
-      let chunk: [u8; 16] = raw
-        .try_into()
-        .map_err(|_| Error::CorruptRow("hash16 v2 payload"))?;
-      OwnedDatum::Hash16(Hash16::new(chunk))
-    }
-    SqlType::Hash32 => {
-      let chunk: [u8; 32] = raw
-        .try_into()
-        .map_err(|_| Error::CorruptRow("hash32 v2 payload"))?;
-      OwnedDatum::Hash32(Box::new(Hash32::new(chunk)))
-    }
-    _ => bytea_datum(raw, pg_type)?,
-  })
+  decode_v2_col_shared(raw, pg_type, None).map(DecodedCell::into_owned)
 }
 
 /// Append-only adapter letting `TupleBuf` encoders reuse a caller's buffer tail.
@@ -404,12 +312,36 @@ pub enum DecodedCell<'a> {
   Owned(OwnedDatum),
 }
 
+impl DecodedCell<'_> {
+  /// Converts this decoded cell into an owned datum.
+  #[inline]
+  pub fn into_owned(self) -> OwnedDatum {
+    match self {
+      Self::Borrowed(datum) => datum.into_owned(),
+      Self::Owned(owned) => owned,
+    }
+  }
+}
+
 /// Decodes one tagless Row v2 column payload, borrowing text and bytea slices
 /// directly from `raw` to avoid per-column heap allocations.
 pub fn decode_v2_col_borrowed<'a>(raw: &'a [u8], column: &ColumnMeta) -> Result<DecodedCell<'a>> {
-  let pg_type = column.pg_type;
+  decode_v2_col_shared(raw, column.pg_type, column.numeric_scale())
+}
+
+/// Single-source Row v2 column decoder shared by borrowed and owned paths.
+///
+/// Both `Timestamp` and `TimestampTz` persist UTC microseconds since the Unix
+/// epoch with no embedded session timezone offset.
+fn decode_v2_col_shared<'a>(
+  raw: &'a [u8],
+  pg_type: SqlType,
+  numeric_scale: Option<i16>,
+) -> Result<DecodedCell<'a>> {
   if pg_type.is_array() || pg_type == SqlType::AnyArray {
-    return Ok(DecodedCell::Owned(decode_v2_col(raw, pg_type)?));
+    return Ok(DecodedCell::Owned(OwnedDatum::Array(
+      SqlArray::from_raw_bytes(LocalHipByt::from(raw)).ok_or(Error::CorruptRow("array payload"))?,
+    )));
   }
   let borrowed = match pg_type {
     SqlType::Text
@@ -516,6 +448,7 @@ pub fn decode_v2_col_borrowed<'a>(raw: &'a [u8], column: &ColumnMeta) -> Result<
       Datum::Date(decode_date_wire(decode_v2_i64(raw)?).ok_or(Error::CorruptRow("date day count"))?)
     }
     SqlType::Timestamp | SqlType::TimestampTz => {
+      // Contract: both `Timestamp` and `TimestampTz` store UTC microseconds since the Unix epoch.
       Datum::Timestamp(unpack_timestamp(decode_v2_i64(raw)?)?)
     }
     SqlType::Time => Datum::Time(decode_v2_i64(raw)?),
@@ -530,9 +463,35 @@ pub fn decode_v2_col_borrowed<'a>(raw: &'a [u8], column: &ColumnMeta) -> Result<
     SqlType::Inet | SqlType::Cidr => {
       Datum::Inet(decode_inet_bytes(raw).ok_or(Error::CorruptRow("inet payload"))?)
     }
-    _ => {
-      let owned = apply_numeric_scale(decode_v2_col(raw, pg_type)?, column.numeric_scale());
+    SqlType::Jsonb => {
+      let doc = JsonbDoc::from_raw_bytes(LocalHipByt::from(raw))
+        .ok_or(Error::CorruptRow("jsonb payload"))?;
+      return Ok(DecodedCell::Owned(OwnedDatum::Jsonb(doc)));
+    }
+    // `money` uses the numeric payload; casts and arithmetic treat it that way.
+    SqlType::Numeric | SqlType::Money => {
+      let owned = apply_numeric_scale(decode_decimal_datum(raw)?, numeric_scale);
       return Ok(DecodedCell::Owned(owned));
+    }
+    SqlType::Vector => {
+      let mut cursor = raw;
+      let vector = VectorFloat32Ref::decode(&mut cursor)?;
+      if !cursor.is_empty() {
+        return Err(Error::CorruptRow("vector trailing bytes"));
+      }
+      let value_li = vector
+        .as_raw()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect();
+      return Ok(DecodedCell::Owned(OwnedDatum::Vector(value_li)));
+    }
+    _ => {
+      return Err(Error::Unsupported(
+        "unsupported column type for row decoding",
+      ));
     }
   };
   Ok(DecodedCell::Borrowed(borrowed))
@@ -558,8 +517,12 @@ pub fn encode_table_row_xmin_with_cap(
   cap_hint: usize,
 ) -> Result<Vec<u8>> {
   let stored_col_cnt = schema.len();
-  let fixed_len = schema.fixed_len_for(stored_col_cnt).unwrap_or(0);
-  let var_cnt = schema.var_cnt_for(stored_col_cnt).unwrap_or(0);
+  let fixed_len = schema
+    .fixed_len_for(stored_col_cnt)
+    .ok_or(Error::CorruptRow("dense schema prefix"))?;
+  let var_cnt = schema
+    .var_cnt_for(stored_col_cnt)
+    .ok_or(Error::CorruptRow("dense schema prefix"))?;
   let reserved_head = dense_row_meta_len(stored_col_cnt, false, var_cnt, false);
   let min_cap = reserved_head
     .saturating_add(fixed_len)

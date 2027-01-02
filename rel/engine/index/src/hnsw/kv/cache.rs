@@ -71,6 +71,11 @@ impl VectorCache {
   pub(super) fn is_empty(&self) -> bool {
     self.sieve.borrow().is_empty()
   }
+
+  #[inline]
+  pub(super) fn clear(&self) {
+    self.sieve.borrow_mut().clear();
+  }
 }
 
 impl Drop for VectorCache {
