@@ -76,10 +76,6 @@ version = "0.2.4"
 path = "../hio/core/sync"
 version = "0.2.2"
 
-[workspace.dependencies.hio_trait]
-path = "../hio/core/trait"
-version = "0.2.2"
-
 [workspace.dependencies.icode]
 path = "../alg/codec/icode"
 version = "0.4.0"

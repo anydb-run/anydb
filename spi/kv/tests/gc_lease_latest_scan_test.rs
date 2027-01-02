@@ -102,9 +102,11 @@ impl KvTxn for MockTxn {
   }
 }
 
+type SpyRowMap = BTreeMap<Vec<u8>, Vec<u8>>;
+
 #[derive(Default)]
 struct SpyLeaseStore {
-  rows: RefCell<BTreeMap<Vec<u8>, Vec<u8>>>,
+  rows: RefCell<SpyRowMap>,
   begin_calls: Cell<usize>,
   scan_read_ts_li: RefCell<Vec<Option<HlcTs>>>,
 }

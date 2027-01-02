@@ -41,7 +41,5 @@ pub fn now_ms() -> u64 {
 /// before publishing it. Outside a reactor it does nothing.
 #[inline]
 pub fn update_wall_clock() {
-  if try_reset_wall_clock().is_ok() {
-    drop(try_wall_clock_us());
-  }
+  if try_reset_wall_clock().is_ok() && try_wall_clock_us().is_err() {}
 }

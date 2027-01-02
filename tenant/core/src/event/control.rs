@@ -11,7 +11,8 @@ use anydb_rel_sys::{
 use anydb_spi_kv::{KvStore, KvTxn, ShardFence};
 use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, ProtoResult};
 use anydb_spi_rel::{
-  IndexRange, RelAutoId, RelIndex, RelRow, RelStaticTable, RelTxn, ShardKey, try_encode_spi_key_col,
+  IndexRange, RelAutoId, RelIndex, RelKey, RelRow, RelStaticTable, RelTxn, ShardKey,
+  try_encode_spi_key_col,
 };
 use anydb_spi_tenant::{
   AuthSession, DEFAULT_MAX_DEPTH, EventInputRef, HARD_MAX_DEPTH, MAX_INLINE_PAYLOAD_BYTE,

@@ -351,7 +351,7 @@ async fn gv5_61_socket_read_caps_chunk_and_shares_write_deadline() {
   let listener = tcp::listen((Ipv4Addr::LOCALHOST, 0)).expect("listen");
   let port = listener.local_addr().expect("addr").port();
   let server_payload = vec![0x5Au8; 96 * 1024];
-  let srv = hio::spawn(async move {
+  let srv = hio::spawn_local(async move {
     let (mut sock, _) = listener.accept().await.expect("accept");
     let _ = sock.write_all(server_payload).await;
     let drain = vec![0_u8; 64];

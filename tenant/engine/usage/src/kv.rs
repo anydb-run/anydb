@@ -161,7 +161,7 @@ pub(crate) async fn commit_txn_mutations<B: KvStore>(
     if !fence_li
       .last()
       .is_some_and(|existing| existing.shard == fence.shard)
-      && seen_shards.insert(fence.shard.clone())
+      && seen_shards.insert(fence.shard)
     {
       fence_li.push(fence);
     }

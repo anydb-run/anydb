@@ -54,11 +54,11 @@ fn bytea_concat_native_handles_binary_and_nulls() -> Result<(), Error> {
       FuncId::ByteaConcat,
       &[Datum::Bytea(&lhs), Datum::Bytea(&rhs)]
     )?,
-    OwnedDatum::Bytea(expected.clone())
+    OwnedDatum::Bytea(expected.clone().into())
   );
   assert_eq!(
     eval_concat(Datum::Bytea(&lhs), Datum::Bytea(&rhs))?,
-    OwnedDatum::Bytea(expected)
+    OwnedDatum::Bytea(expected.into())
   );
   assert_eq!(
     eval_func(FuncId::ByteaConcat, &[Datum::Null, Datum::Bytea(&rhs)])?,
@@ -163,16 +163,16 @@ fn numeric_power_supports_exact_integers_real_exponents_and_errors() -> Result<(
         Datum::Numeric(&d_neg2),
       ],
     )?,
-    OwnedDatum::Numeric(d0)
+    OwnedDatum::Numeric(d0.clone())
   );
   for (bad_base, bad_exp) in [
     (d0.clone(), d_neg1),
-    (d0.clone(), SqlDecimal::NegInfinity),
+    (d0, SqlDecimal::NegInfinity),
     (d_neg2.clone(), d_half.clone()),
     (d_neg2, SqlDecimal::Infinity),
     (dec("-0.5"), SqlDecimal::Infinity),
     (dec("-1"), SqlDecimal::Infinity),
-    (SqlDecimal::NegInfinity, d_half.clone()),
+    (SqlDecimal::NegInfinity, d_half),
     (SqlDecimal::NegInfinity, dec("-0.5")),
   ] {
     assert!(matches!(

@@ -9,18 +9,12 @@ use std::{
 };
 
 use anydb_mock_kv::spi::MemKvStore;
-use anydb_rel_sys::{
-  OutboxEntry, OutboxEntryKey, OutboxEnvelope, TRIGGER_ERROR_SCHEMA, TriggerErrorRecord,
-  TriggerErrorRecordKey,
-};
+use anydb_rel_sys::{OutboxEntry, OutboxEntryKey, OutboxEnvelope, TriggerErrorRecord};
 use anydb_spi_kv::{KeyRange, KvPair, KvStore};
-use anydb_spi_rel::{RelKey, RelStaticTable, RelTxn, decode_static_row_with_aad};
+use anydb_spi_rel::{RelKey, decode_static_row_with_aad};
 use anydb_spi_tenant::{EventScope, sys_table_id};
-use anydb_spi_type::{
-  DatabaseId, EngineId, KeyspaceId, RowKeyAad, RowScratch, SchemaId, TableId, TenantId,
-};
+use anydb_spi_type::{EngineId, KeyspaceId, RowKeyAad, RowScratch, TableId, TenantId};
 use anydb_spi_worker::{ErrorRecord, FnPath, TriggerEvent, TriggerOutcome};
-use anydb_store::KvRelEngine;
 use anydb_worker_trigger::{
   KvTriggerOutbox, RuleRouter, TriggerDispatcher, TriggerErr, TriggerOutbox, TriggerRule,
   WorkerInvoker,
@@ -100,31 +94,23 @@ async fn scan_table_rows(kv: &MemKvStore, tenant_id: TenantId, table_id: TableId
 async fn load_err_row(
   kv: &MemKvStore,
   tenant_id: TenantId,
-  error_id: u64,
+  event_id: u64,
 ) -> Option<TriggerErrorRecord> {
-  let rel = KvRelEngine::new(kv.clone());
-  rel.register_static_table(&TRIGGER_ERROR_SCHEMA);
-  rel.register_table(TRIGGER_ERROR_SCHEMA.to_table_meta());
-  let rtxn = rel
-    .begin(
-      tenant_id,
-      DatabaseId::new(0),
-      SchemaId::new(0),
-      sys_table_id::TRIGGER_ERROR,
+  let rows = scan_table_rows(kv, tenant_id, sys_table_id::TRIGGER_ERROR).await;
+  let mut scratch = RowScratch::new();
+  for pair in rows {
+    let rec = decode_static_row_with_aad::<TriggerErrorRecord>(
+      &pair.val,
+      &mut scratch,
+      RowKeyAad::new(KeyspaceId::default(), &pair.key),
     )
-    .await
     .unwrap();
-  let row = TriggerErrorRecord::get(
-    &rtxn,
-    &TriggerErrorRecordKey {
-      tenant_id: tenant_id.get(),
-      error_id,
-    },
-  )
-  .await
-  .unwrap();
-  rtxn.rollback().await.unwrap();
-  row
+    if rec.event_id == event_id {
+      assert!(rec.error_id > 0);
+      return Some(rec);
+    }
+  }
+  None
 }
 
 #[hio::test]
