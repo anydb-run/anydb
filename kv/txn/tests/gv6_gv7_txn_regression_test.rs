@@ -475,7 +475,7 @@ async fn run_gv6_70_case(
 }
 
 async fn open_region_cache_test(
-  driver: hio::PlatDriver,
+  driver: Rc<hio::PlatDriver>,
   dir: &std::path::Path,
 ) -> TestResult<anydb_cache_hybrid::HybridCache<hio::PlatDriver>> {
   let _ = fs::create_dir_all(dir);

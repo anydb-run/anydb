@@ -495,6 +495,8 @@ async fn ul1_24_incomplete_guard_evidence_blocks_publication_until_reacquired() 
   );
   let shard = ShardId(24);
   let key = ObjKey::parse("shard/24/read.guard").unwrap();
+  // `ShardMgr` enforces `UserKeyPrefix`, so persisted SST keys carry a 13-byte MVCC trailer.
+  let data_key: &[u8] = b"key\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff\xff\x01";
   let grant = client.acquire(shard).await.unwrap();
   let old = mgr
     .admit_read(shard, grant.epoch, HlcTs::new(100, 0), clock.get())
@@ -502,7 +504,7 @@ async fn ul1_24_incomplete_guard_evidence_blocks_publication_until_reacquired() 
   mgr
     .engine_live(shard)
     .unwrap()
-    .put(b"key".to_vec(), b"before".to_vec())
+    .put(data_key.to_vec(), b"before".to_vec())
     .await
     .unwrap();
   client.revoke(grant).await.unwrap();
@@ -570,7 +572,7 @@ async fn ul1_24_incomplete_guard_evidence_blocks_publication_until_reacquired() 
   let guard = mgr
     .admit_read(shard, current.epoch, HlcTs::ZERO, clock.get())
     .unwrap();
-  let value = mgr.engine_live(shard).unwrap().get(b"key").await.unwrap();
+  let value = mgr.engine_live(shard).unwrap().get(data_key).await.unwrap();
   mgr.validate_read(&guard, clock.get()).unwrap();
   assert_eq!(value, Some(b"before".to_vec()));
   client.revoke(current).await.unwrap();
@@ -598,12 +600,17 @@ async fn ul1_41_delayed_drain_preserves_reacquired_shard() {
     },
   );
   let shard = ShardId(41);
+  // `ShardMgr` enforces `UserKeyPrefix`, so persisted SST keys carry a 13-byte MVCC trailer.
+  let data_key: &[u8] = b"key\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff\xff\x01";
   let first = client.acquire(shard).await.unwrap();
   let old = mgr.engine_live(shard).unwrap();
   let guard = mgr
     .admit_read(shard, first.epoch, HlcTs::ZERO, clock.get())
     .unwrap();
-  old.put(b"key".to_vec(), b"before".to_vec()).await.unwrap();
+  old
+    .put(data_key.to_vec(), b"before".to_vec())
+    .await
+    .unwrap();
   obj.defer_edit_reply.set(true);
   let mut drain = pin!(mgr.drain_shard(shard));
   poll_fn(|cx| {
@@ -637,12 +644,18 @@ async fn ul1_41_delayed_drain_preserves_reacquired_shard() {
     Err(ShardErr::Fenced { .. })
   ));
   let current = mgr.engine_live(shard).unwrap();
-  assert_eq!(current.get(b"key").await.unwrap(), Some(b"before".to_vec()));
+  assert_eq!(
+    current.get(data_key).await.unwrap(),
+    Some(b"before".to_vec())
+  );
   current
-    .put(b"key".to_vec(), b"after".to_vec())
+    .put(data_key.to_vec(), b"after".to_vec())
     .await
     .unwrap();
-  assert_eq!(current.get(b"key").await.unwrap(), Some(b"after".to_vec()));
+  assert_eq!(
+    current.get(data_key).await.unwrap(),
+    Some(b"after".to_vec())
+  );
   mgr.drain_shard(shard).await.unwrap();
   assert!(mgr.lease(shard).is_none());
   let _ = fs::remove_dir_all(&dir);
