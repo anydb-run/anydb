@@ -17,8 +17,10 @@ use ihash::{HashMap, HashMapExt};
 
 pub use super::early_ring::{EarlyOutcomeRing, TicketOutcome};
 use super::{
-  LeaseCmd, LeaseStateMachine, decode_cmd,
-  propose::{BarrierState, DrainStatus, acquire_read_barrier, grant_or_err, propose_cmd_and_wait},
+  LeaseCmd, LeaseStateMachine,
+  barrier::{BarrierState, acquire_read_barrier},
+  decode_cmd,
+  propose::{DrainStatus, grant_or_err, propose_cmd_and_wait},
   rpc::{
     LeaseBeginHandoffReq, LeasePublishReq, LeaseRenewReq, LeaseRevokeReq, LeaseRpcResp,
     LeaseVerifyReq, LeaseViewReq, M_LEASE_BEGIN_HANDOFF, M_LEASE_PUBLISH, M_LEASE_RENEW,

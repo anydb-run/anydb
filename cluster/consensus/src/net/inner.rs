@@ -26,13 +26,12 @@ use quepaxa_io::{Action, ConsensusErr, Envelope, Msg, PersistMode, Replica};
 
 use super::{
   burst::peer_sender_loop,
+  cfg::{WitnessNetCfg, WitnessNetStats},
   events::{NodeEvent, map_drop_reason},
   handler::WitnessStreamExtHandler,
   outbox::OutItem,
   peer::PeerLink,
-  persist::{
-    PersistJob, PersistPermit, PersistQueue, PersistWaiter, WitnessNetCfg, WitnessNetStats,
-  },
+  persist::{PersistJob, PersistPermit, PersistQueue, PersistWaiter},
   snap_pull::{SnapFailScope, SnapPullReg},
   witness_server::WitnessTransportOps,
 };

@@ -84,7 +84,7 @@ where
   match timeout(rem, fut).await {
     Ok(Ok(val)) => Ok(val),
     Ok(Err(err)) => cancel_snap_and_fail(client, stream, call_budget, err).await,
-    Err(_) => {
+    Err(_elapsed) => {
       cancel_snap_and_fail(
         client,
         stream,
@@ -152,7 +152,7 @@ pub(crate) async fn fetch_snap_stream<C: RpcConn, S: SnapSpoolStore>(
   {
     Ok(Ok(())) => {}
     Ok(Err(e)) => return Err(DriverErr::Rpc(e.to_string().into())),
-    Err(_) => return Err(DriverErr::Rpc("snapshot timeout".into())),
+    Err(_elapsed) => return Err(DriverErr::Rpc("snapshot timeout".into())),
   }
 
   let meta_limit =
@@ -293,7 +293,7 @@ async fn acquire_chunk_with_budget(
   match res {
     Ok(Ok(g)) => Ok(g),
     Ok(Err(err)) => Err(PullBodyErr::Stream(err)),
-    Err(_) => Err(PullBodyErr::Stream(DriverErr::Rpc(
+    Err(_elapsed) => Err(PullBodyErr::Stream(DriverErr::Rpc(
       "snapshot timeout".into(),
     ))),
   }
@@ -402,7 +402,7 @@ async fn pull_snap_body<St: RpcStream, S: SnapSpoolStore>(
             Ok(Err(err)) => {
               return Err(PullBodyErr::Stream(DriverErr::Rpc(err.to_string().into())));
             }
-            Err(_) => {
+            Err(_elapsed) => {
               return Err(PullBodyErr::Stream(DriverErr::Rpc(
                 "snapshot timeout".into(),
               )));
@@ -500,6 +500,6 @@ async fn read_snap_frame<St: RpcStream>(
     Ok(Ok(Some(frame))) => Ok(frame),
     Ok(Ok(None)) => Err(DriverErr::Rpc("snapshot stream closed early".into())),
     Ok(Err(err)) => Err(DriverErr::Rpc(err.to_string().into())),
-    Err(_) => Err(DriverErr::Rpc("snapshot timeout".into())),
+    Err(_elapsed) => Err(DriverErr::Rpc("snapshot timeout".into())),
   }
 }

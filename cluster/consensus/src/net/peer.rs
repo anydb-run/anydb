@@ -395,7 +395,7 @@ impl<C: RpcConn + 'static> PeerLink<C> {
           *state.task.borrow_mut() = Some(handle);
         }
       }
-      Err(_) => {
+      Err(_err) => {
         state
           .spawn_errs
           .set(state.spawn_errs.get().saturating_add(1));

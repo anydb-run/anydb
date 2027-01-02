@@ -244,6 +244,7 @@ impl<D: FsDriver + 'static> SnapPayloadReader for FsSnapReader<D> {
   }
 
   async fn close(self) {
+    // reason: `SnapPayloadReader::close` is best-effort for stream serve/read-only paths; durable write paths call `close_checked`.
     let _ = self.close_checked().await;
   }
 }

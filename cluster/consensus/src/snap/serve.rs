@@ -266,7 +266,7 @@ async fn write_snap_frame_checked<St: RpcStream>(
   {
     Either::Left(()) => Err(RpcErr::Canceled),
     Either::Right(Ok(res)) => res,
-    Either::Right(Err(_)) => Err(RpcErr::Timeout),
+    Either::Right(Err(_elapsed)) => Err(RpcErr::Timeout),
   }
 }
 

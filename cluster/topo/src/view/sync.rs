@@ -314,7 +314,7 @@ impl TopoView {
           }
         }
         while let Some(next) = staged.remove_pending(TopoVer(staged.ver.0.saturating_add(1))) {
-          let _ = staged.apply_ops_in_place(&next);
+          staged.apply_ops_in_place(&next);
           staged.record_delta(next);
         }
         if let Some(r) = next_ring {

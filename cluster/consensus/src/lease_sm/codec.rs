@@ -414,7 +414,7 @@ pub fn decode_snapshot_each(
 /// Decodes and validates a snapshot image produced by [`try_encode_snapshot`].
 pub fn decode_snapshot(raw: &[u8]) -> DriverResult<HashMap<u64, ShardAuthEntry>> {
   let mut map = HashMap::new();
-  let count = decode_snapshot_each(raw, |shard, entry| {
+  let _count = decode_snapshot_each(raw, |shard, entry| {
     if map.is_empty() {
       map.reserve(16);
     }
@@ -425,6 +425,5 @@ pub fn decode_snapshot(raw: &[u8]) -> DriverResult<HashMap<u64, ShardAuthEntry>>
     }
     Ok(())
   })?;
-  let _ = count;
   Ok(map)
 }

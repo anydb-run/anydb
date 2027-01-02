@@ -120,7 +120,7 @@ impl RetryState {
     hint_owner: Option<NodeId>,
     max_retry: u32,
   ) -> RouteResult<bool> {
-    let _ = self.bump_attempt(err_shard, max_retry)?;
+    self.bump_attempt(err_shard, max_retry)?;
     Ok(
       target.source == RouteSource::PrefixOverride
         || hint_owner.is_none_or(|owner| !router.is_routable(owner)),
@@ -178,7 +178,7 @@ impl RetryState {
       if self.round_hint == Some((stale.target.shard, stale.target.owner, epoch)) {
         self.round_hint = None;
       }
-      let _ = router.clear_shard_hint_if_match(stale.target.shard, stale.target.owner, epoch);
+      router.clear_shard_hint_if_match(stale.target.shard, stale.target.owner, epoch);
     }
     if applied_refresh {
       let next = self.resolve(router, selector, now_ms)?;

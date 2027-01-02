@@ -1,6 +1,5 @@
 use core::{
   cell::{Cell, RefCell},
-  future::Future,
   pin::pin,
   task::{Context, Waker},
 };
@@ -33,22 +32,17 @@ use hio_rpc::RpcClient;
 use hio_trait::{Clock, DriverCfg, IoDriver, IoResult, Platform};
 use hlc_clock::{HlcClock, HlcTs, SysWallClock};
 
-async fn retry_with_state<T, F, Fut>(
+fn retry_with_state<T>(
   router: &ClusterRouter,
   key: &[u8],
-  now_ms: DeadlineMs,
-  max_retry: u32,
-  mut exec: F,
-) -> RouteResult<T>
-where
-  F: FnMut(RouteTarget) -> Fut,
-  Fut: Future<Output = RouteResult<T>>,
-{
+  mut exec: impl FnMut(RouteTarget) -> RouteResult<T>,
+) -> RouteResult<T> {
+  let now_ms = DeadlineMs(100);
   let mut state = RetryState::new();
   let mut sel = RetrySelector::Key(key);
   loop {
     let target = state.resolve(router, &mut sel, now_ms)?;
-    match exec(target).await {
+    match exec(target) {
       Ok(val) => return Ok(val),
       Err(RouteErr::StaleEpoch {
         shard,
@@ -61,9 +55,7 @@ where
           expected,
           hint_owner,
         };
-        if state.prepare_stale(router, &mut sel, stale, now_ms, max_retry)?
-          == StaleStep::NeedRefresh
-        {
+        if state.prepare_stale(router, &mut sel, stale, now_ms, 2)? == StaleStep::NeedRefresh {
           state.finish_stale(router, &mut sel, stale, now_ms, false)?;
         }
       }
@@ -325,13 +317,12 @@ async fn if165_post_gc_stale_hints_rejected_across_sync_async_get_and_scan_retry
   assert_eq!(topo.shard_max_epoch(shard), Some(Epoch(9)));
 
   for stale_ep in [Epoch(8), Epoch(9)] {
-    let r_sync = ClusterRouter::new(NodeId(1), 8, topo.clone()).unwrap();
-    let mut seen_owners = Vec::new();
-    let err = retry_with_state(&r_sync, &key, DeadlineMs(100), 2, |target| {
-      seen_owners.push((target.owner, target.shard_epoch));
-      let len = seen_owners.len();
-      async move {
-        if len == 1 {
+    for (fail_all, label) in [(false, "sync"), (true, "async")] {
+      let r = ClusterRouter::new(NodeId(1), 8, topo.clone()).unwrap();
+      let mut seen = Vec::new();
+      let err = retry_with_state(&r, &key, |target| {
+        seen.push((target.owner, target.shard_epoch));
+        if fail_all || seen.len() == 1 {
           Err(RouteErr::StaleEpoch {
             shard,
             expected: stale_ep,
@@ -340,48 +331,27 @@ async fn if165_post_gc_stale_hints_rejected_across_sync_async_get_and_scan_retry
         } else {
           Ok(())
         }
-      }
-    })
-    .await
-    .unwrap_err();
-    assert!(matches!(err, RouteErr::StaleEpoch { .. }));
-    assert_eq!(seen_owners.len(), 1);
-
-    let r_async = ClusterRouter::new(NodeId(1), 8, topo.clone()).unwrap();
-    let mut seen_async = Vec::new();
-    let err_a = retry_with_state(&r_async, &key, DeadlineMs(100), 2, |target| {
-      seen_async.push((target.owner, target.shard_epoch));
-      async move {
-        Err::<(), RouteErr>(RouteErr::StaleEpoch {
-          shard,
-          expected: stale_ep,
-          hint_owner: Some(NodeId(2)),
-        })
-      }
-    })
-    .await
-    .unwrap_err();
-    assert!(matches!(err_a, RouteErr::StaleEpoch { .. }));
-    assert_eq!(seen_async.len(), 1);
+      })
+      .unwrap_err();
+      assert!(matches!(err, RouteErr::StaleEpoch { .. }), "{label}: {err}");
+      assert_eq!(seen.len(), 1, "{label}");
+    }
   }
 
   let r_ok = ClusterRouter::new(NodeId(1), 8, topo.clone()).unwrap();
   let mut seen_ok = Vec::new();
-  retry_with_state(&r_ok, &key, DeadlineMs(100), 2, |target| {
+  retry_with_state(&r_ok, &key, |target| {
     seen_ok.push((target.owner, target.shard_epoch));
-    async move {
-      if target.shard_epoch != Some(Epoch(10)) {
-        Err(RouteErr::StaleEpoch {
-          shard,
-          expected: Epoch(10),
-          hint_owner: Some(NodeId(2)),
-        })
-      } else {
-        Ok(())
-      }
+    if target.shard_epoch != Some(Epoch(10)) {
+      Err(RouteErr::StaleEpoch {
+        shard,
+        expected: Epoch(10),
+        hint_owner: Some(NodeId(2)),
+      })
+    } else {
+      Ok(())
     }
   })
-  .await
   .unwrap();
   assert_eq!(seen_ok.last().copied(), Some((NodeId(2), Some(Epoch(10)))));
 

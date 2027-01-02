@@ -44,9 +44,10 @@ impl PendingUnlinkState {
   fn push(&mut self, path: PathBuf) {
     self.active.remove(&path);
     while self.queue.len() >= MAX_PENDING_UNLINKS {
-      let _ = self.queue.pop_front();
-      self.overflowed = true;
-      self.dropped_cnt = self.dropped_cnt.saturating_add(1);
+      if self.queue.pop_front().is_some() {
+        self.overflowed = true;
+        self.dropped_cnt = self.dropped_cnt.saturating_add(1);
+      }
     }
     self.queue.push_back(path);
   }
@@ -466,7 +467,7 @@ impl<D: FsDriver + 'static> SnapSpoolStore for FsSnapSpoolStore<D> {
     if was_overflowed {
       let sweep_dir = match stat_exists(&*self.driver, &self.dir).await {
         Ok(exists) => exists,
-        Err(_) => {
+        Err(_err) => {
           err_cnt = err_cnt.saturating_add(1);
           self.pending_unlinks.borrow_mut().overflowed = true;
           false
@@ -502,7 +503,7 @@ impl<D: FsDriver + 'static> SnapSpoolStore for FsSnapSpoolStore<D> {
               {
                 Ok(()) => unlinked = true,
                 Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(_) => {
+                Err(_err) => {
                   err_cnt = err_cnt.saturating_add(1);
                   sweep_failed = true;
                 }
@@ -523,7 +524,7 @@ impl<D: FsDriver + 'static> SnapSpoolStore for FsSnapSpoolStore<D> {
             }
           }
           Err(err) if err.kind() == ErrorKind::NotFound => {}
-          Err(_) => {
+          Err(_err) => {
             err_cnt = err_cnt.saturating_add(1);
             self.pending_unlinks.borrow_mut().overflowed = true;
           }

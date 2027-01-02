@@ -1,6 +1,7 @@
 //! Single-core `!Send` witness RPC networking, serial persistence queue, tick driver, and snapshot transfer.
 
 mod burst;
+mod cfg;
 mod events;
 mod handler;
 mod inner;
@@ -41,8 +42,8 @@ use self::{
   witness_server::{WitnessTransportOps, endpoint_set_local_addrs},
 };
 pub use self::{
+  cfg::{WitnessNetCfg, WitnessNetStats},
   handler::WitnessStreamExtHandler,
-  persist::{WitnessNetCfg, WitnessNetStats},
   witness_server::{PlainWitnessTransport, WitnessTransport},
 };
 use crate::{

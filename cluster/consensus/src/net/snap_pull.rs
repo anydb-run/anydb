@@ -178,7 +178,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
           Either::Left(Ok(s)) => s,
           Either::Left(Err(err)) => {
             let scope = if matches!(err, DriverErr::Rpc(_)) {
-              let _ = link.invalidate_and_rotate_gen(snap_gen);
+              link.invalidate_and_rotate_gen(snap_gen);
               SnapFailScope::Peer
             } else {
               SnapFailScope::Slot(min_slot)

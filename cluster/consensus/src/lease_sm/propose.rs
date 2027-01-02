@@ -1,17 +1,14 @@
 //! Proposal submission, ticket wait loop, and cancellation guards for [`WitnessLeaseHost`].
 
-use core::{cell::RefCell, future::poll_fn, pin::pin, task::Poll, time::Duration};
+use core::{cell::RefCell, future::poll_fn, pin::pin, task::Poll};
 use std::rc::Rc;
 
 use anydb_spi_cluster::{
-  DriverErr as SpiDriverErr, DriverResult as SpiDriverResult, DropReason, LeaseGrant,
-  ValueKey as SpiValueKey,
+  DriverErr as SpiDriverErr, DriverResult as SpiDriverResult, LeaseGrant, ValueKey as SpiValueKey,
 };
 use anydb_spi_type::{Epoch, NodeId as SpiNodeId, ShardId};
-use hio_ctrl::{BackoffState, ExpBackoff};
-use hio_exec::{
-  Deadline, Either, select, sleep, spawn_local, timeout, timeout_at, try_now_ns, yield_now,
-};
+use hio_ctrl::ExpBackoff;
+use hio_exec::{Deadline, Either, select, spawn_local, timeout, timeout_at, try_now_ns, yield_now};
 use hio_rpc::RpcConn;
 use hio_sync::{AbortToken, Notify};
 use hio_trait::UdpDriver;
@@ -19,18 +16,16 @@ use quepaxa_io::{ConsensusErr, Slot};
 
 use super::{
   LeaseCmd, LeaseStateMachine,
+  barrier::{LEASE_PROPOSE_TIMEOUT_NS, backoff_sleep, map_drop_reason},
   codec::MAX_LEASE_CMD_BYTES,
   encode_cmd_into,
   host::{
-    COMPACT_TIMEOUT, HostRef, LEASE_PROPOSE_TIMEOUT, MAX_IN_FLIGHT_PROPOSE, TAG_LEASE,
-    TicketOutcome, TicketSlot, WireJointSnapshot, WitnessLeaseHost, WitnessTopoSink,
+    COMPACT_TIMEOUT, HostRef, MAX_IN_FLIGHT_PROPOSE, TAG_LEASE, TicketOutcome, TicketSlot,
+    WireJointSnapshot, WitnessLeaseHost, WitnessTopoSink,
   },
-  not_found,
   rpc::{LeaseRpcResp, WireLeaseErr},
 };
 use crate::{ProposeOutcome, error::DriverErr as ConsensusDriverErr, store::DurableLog};
-
-const LEASE_PROPOSE_TIMEOUT_NS: u64 = LEASE_PROPOSE_TIMEOUT.as_nanos() as u64;
 
 struct ProposeInFlightGuard<
   'a,
@@ -533,7 +528,7 @@ pub(super) async fn propose_cmd_and_wait<
     } else {
       let cur_ns = match try_now_ns() {
         Ok(ns) => ns,
-        Err(_) => {
+        Err(_err) => {
           host.borrow_mut().abandon_key(key);
           return Err(SpiDriverErr::Internal(
             "active hio executor clock required".into(),
@@ -619,7 +614,7 @@ pub(super) async fn propose_cmd_and_wait<
           }
           Either::Right(Ok(Ok(WaitStep::NeedDrain))) => continue,
           Either::Right(Ok(Err(err))) => return Err(err),
-          Either::Right(Err(_)) => return Err(SpiDriverErr::NoQuorum),
+          Either::Right(Err(_elapsed)) => return Err(SpiDriverErr::NoQuorum),
         }
       };
       drop(pending_guard);
@@ -640,131 +635,6 @@ pub(super) async fn propose_cmd_and_wait<
         }
         backoff_sleep(&mut backoff, deadline_ns, stop_tok).await?;
       }
-    }
-  }
-}
-
-/// Maps a dropped lease proposal reason against current authoritative [`LeaseStateMachine`] view.
-pub fn map_lease_drop_reason(
-  lease_sm: &LeaseStateMachine,
-  check_preempt: Option<(ShardId, SpiNodeId, Epoch)>,
-  reason: DropReason,
-) -> Option<SpiDriverErr> {
-  match reason {
-    DropReason::Fenced => Some(SpiDriverErr::Fenced),
-    DropReason::Preempted | DropReason::SnapshotCovered => {
-      if let Some((shard, owner, epoch)) = check_preempt
-        && let Some(v) = lease_sm.view(shard)
-      {
-        if v.fenced_epoch != epoch {
-          return Some(SpiDriverErr::StaleEpoch {
-            expected: v.fenced_epoch,
-            actual: epoch,
-          });
-        }
-        return match v.serviceable {
-          Some(s) if s.owner != owner => Some(SpiDriverErr::NotLeader {
-            hint: Some(s.owner),
-          }),
-          None => Some(not_found(shard)),
-          Some(_) => None,
-        };
-      }
-      None
-    }
-  }
-}
-
-fn map_drop_reason<
-  D: UdpDriver + 'static,
-  L: DurableLog + 'static,
-  S: WitnessTopoSink + 'static,
-  C: RpcConn + 'static,
->(
-  host: &HostRef<D, L, S, C>,
-  check_preempt: Option<(ShardId, SpiNodeId, Epoch)>,
-  reason: DropReason,
-) -> Option<SpiDriverErr> {
-  map_lease_drop_reason(&host.borrow().lease_sm, check_preempt, reason)
-}
-
-async fn backoff_sleep(
-  backoff: &mut BackoffState,
-  deadline_ns: u64,
-  stop_tok: &AbortToken,
-) -> SpiDriverResult<()> {
-  let cur_ns = try_now_ns()
-    .map_err(|_| SpiDriverErr::Internal("active hio executor clock required".into()))?;
-  if cur_ns >= deadline_ns {
-    return Err(SpiDriverErr::NoQuorum);
-  }
-  let rem_ns = deadline_ns.saturating_sub(cur_ns);
-  let delay = backoff
-    .next_equal_jitter()
-    .min(Duration::from_nanos(rem_ns));
-  if matches!(
-    select(stop_tok.aborted(), sleep(delay)).await,
-    Either::Left(())
-  ) {
-    return Err(SpiDriverErr::Fenced);
-  }
-  let after_ns = try_now_ns()
-    .map_err(|_| SpiDriverErr::Internal("active hio executor clock required".into()))?;
-  if after_ns >= deadline_ns {
-    return Err(SpiDriverErr::NoQuorum);
-  }
-  Ok(())
-}
-
-#[derive(Default)]
-pub(super) struct BarrierState {
-  pub(super) slotless_cnt: u64,
-}
-
-pub(super) async fn acquire_read_barrier<D, L, S, C>(
-  host: &HostRef<D, L, S, C>,
-  stop_tok: &AbortToken,
-) -> Result<(), WireLeaseErr>
-where
-  D: UdpDriver + 'static,
-  L: DurableLog + 'static,
-  S: WitnessTopoSink + 'static,
-  C: RpcConn + 'static,
-{
-  if stop_tok.is_aborted() {
-    return Err(WireLeaseErr::Fenced);
-  }
-  match WitnessLeaseHost::drain_events_async_checked(host).await {
-    DrainStatus::Ready => {}
-    DrainStatus::Transient(err) | DrainStatus::Latched(err) => return Err(err),
-  }
-  let witness = {
-    let h = host.borrow();
-    if let Some(err) = &h.corrupt_err {
-      return Err(WireLeaseErr::from(err));
-    }
-    if h.witness.is_fenced() {
-      return Err(WireLeaseErr::Fenced);
-    }
-    Rc::clone(&h.witness)
-  };
-  let now_ns = try_now_ns()
-    .map_err(|_| WireLeaseErr::Internal("active hio executor clock required".into()))?;
-  let deadline = Deadline::Ns(now_ns.saturating_add(LEASE_PROPOSE_TIMEOUT_NS));
-  match witness.read_barrier(deadline, stop_tok).await {
-    Ok(high_water) => {
-      match WitnessLeaseHost::drain_events_async_checked(host).await {
-        DrainStatus::Ready => {}
-        DrainStatus::Transient(err) | DrainStatus::Latched(err) => return Err(err),
-      }
-      let mut h = host.borrow_mut();
-      h.ensure_sm_caught_up(high_water)?;
-      h.barrier.slotless_cnt = h.barrier.slotless_cnt.saturating_add(1);
-      Ok(())
-    }
-    Err(err) => {
-      let spi = SpiDriverErr::from(err);
-      Err(WireLeaseErr::from(&spi))
     }
   }
 }

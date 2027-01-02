@@ -1,5 +1,6 @@
 //! Deterministic replicated lease state machine and thin `SVC_LEASE` RPC protocol.
 
+mod barrier;
 pub mod codec;
 mod early_ring;
 pub mod host;
@@ -14,12 +15,12 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use self::rpc::WireLeaseView;
 pub use self::{
+  barrier::map_lease_drop_reason,
   codec::{
     LeaseCmd, MAX_LEASE_CMD_BYTES, ShardAuthEntry, ShardLeaseState, decode_cmd, decode_snapshot,
     decode_snapshot_each, encode_cmd, encode_cmd_into, try_encode_snapshot,
     try_encode_snapshot_entries,
   },
-  propose::map_lease_drop_reason,
 };
 
 /// Authoritative consensus-replicated lease status for one shard.
