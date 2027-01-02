@@ -11,7 +11,10 @@ use std::{
   time::Duration,
 };
 
-use anydb_cluster_route::{ClusterRouter, RouteErr, RouteRetryErr, TransportKind};
+use anydb_cluster_route::{
+  ClusterRouter, RetrySelector, RetryState, RouteErr, RouteResult, RouteRetryErr, RouteTarget,
+  StaleInfo, StaleStep, TransportKind,
+};
 use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoView, single_endpoint_set};
 use anydb_kv_rpc::{
   ClusterTxnCoord, KV_WIRE_VERSION, KvLocalStore, KvPollCdcReq, KvPollCdcResp, KvRpcClient,
@@ -29,6 +32,45 @@ use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use hio_rpc::RpcClient;
 use hio_trait::{Clock, DriverCfg, IoDriver, IoResult, Platform};
 use hlc_clock::{HlcClock, HlcTs, SysWallClock};
+
+async fn retry_with_state<T, F, Fut>(
+  router: &ClusterRouter,
+  key: &[u8],
+  now_ms: DeadlineMs,
+  max_retry: u32,
+  mut exec: F,
+) -> RouteResult<T>
+where
+  F: FnMut(RouteTarget) -> Fut,
+  Fut: Future<Output = RouteResult<T>>,
+{
+  let mut state = RetryState::new();
+  let mut sel = RetrySelector::Key(key);
+  loop {
+    let target = state.resolve(router, &mut sel, now_ms)?;
+    match exec(target).await {
+      Ok(val) => return Ok(val),
+      Err(RouteErr::StaleEpoch {
+        shard,
+        expected,
+        hint_owner,
+      }) => {
+        let stale = StaleInfo {
+          target,
+          shard,
+          expected,
+          hint_owner,
+        };
+        if state.prepare_stale(router, &mut sel, stale, now_ms, max_retry)?
+          == StaleStep::NeedRefresh
+        {
+          state.finish_stale(router, &mut sel, stale, now_ms, false)?;
+        }
+      }
+      Err(err) => return Err(err),
+    }
+  }
+}
 
 fn loopback() -> SocketAddr {
   SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
@@ -283,78 +325,64 @@ async fn if165_post_gc_stale_hints_rejected_across_sync_async_get_and_scan_retry
   assert_eq!(topo.shard_max_epoch(shard), Some(Epoch(9)));
 
   for stale_ep in [Epoch(8), Epoch(9)] {
-    let mut r_sync = ClusterRouter::new(NodeId(1), 8, topo.clone()).unwrap();
+    let r_sync = ClusterRouter::new(NodeId(1), 8, topo.clone()).unwrap();
     let mut seen_owners = Vec::new();
-    let err = r_sync
-      .route_with_retry(
-        &key,
-        DeadlineMs(100),
-        2,
-        |target| {
-          seen_owners.push((target.owner, target.shard_epoch));
-          if seen_owners.len() == 1 {
-            Err(RouteErr::StaleEpoch {
-              shard,
-              expected: stale_ep,
-              hint_owner: Some(NodeId(2)),
-            })
-          } else {
-            Ok(())
-          }
-        },
-        |_| None,
-      )
-      .unwrap_err();
-    assert!(matches!(err, RouteErr::StaleEpoch { .. }));
-    assert_eq!(seen_owners.len(), 1);
-
-    let mut r_async = ClusterRouter::new(NodeId(1), 8, topo.clone()).unwrap();
-    let mut seen_async = Vec::new();
-    let err_a = r_async
-      .route_with_retry_async(
-        &key,
-        DeadlineMs(100),
-        2,
-        |target| {
-          seen_async.push((target.owner, target.shard_epoch));
-          async move {
-            Err::<(), RouteErr>(RouteErr::StaleEpoch {
-              shard,
-              expected: stale_ep,
-              hint_owner: Some(NodeId(2)),
-            })
-          }
-        },
-        |_| async { None },
-      )
-      .await
-      .unwrap_err();
-    assert!(matches!(err_a, RouteErr::StaleEpoch { .. }));
-    assert_eq!(seen_async.len(), 1);
-  }
-
-  let mut r_ok = ClusterRouter::new(NodeId(1), 8, topo.clone()).unwrap();
-  let mut seen_ok = Vec::new();
-  r_ok
-    .route_with_retry(
-      &key,
-      DeadlineMs(100),
-      2,
-      |target| {
-        seen_ok.push((target.owner, target.shard_epoch));
-        if target.shard_epoch != Some(Epoch(10)) {
+    let err = retry_with_state(&r_sync, &key, DeadlineMs(100), 2, |target| {
+      seen_owners.push((target.owner, target.shard_epoch));
+      let len = seen_owners.len();
+      async move {
+        if len == 1 {
           Err(RouteErr::StaleEpoch {
             shard,
-            expected: Epoch(10),
+            expected: stale_ep,
             hint_owner: Some(NodeId(2)),
           })
         } else {
           Ok(())
         }
-      },
-      |_| None,
-    )
-    .unwrap();
+      }
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(err, RouteErr::StaleEpoch { .. }));
+    assert_eq!(seen_owners.len(), 1);
+
+    let r_async = ClusterRouter::new(NodeId(1), 8, topo.clone()).unwrap();
+    let mut seen_async = Vec::new();
+    let err_a = retry_with_state(&r_async, &key, DeadlineMs(100), 2, |target| {
+      seen_async.push((target.owner, target.shard_epoch));
+      async move {
+        Err::<(), RouteErr>(RouteErr::StaleEpoch {
+          shard,
+          expected: stale_ep,
+          hint_owner: Some(NodeId(2)),
+        })
+      }
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(err_a, RouteErr::StaleEpoch { .. }));
+    assert_eq!(seen_async.len(), 1);
+  }
+
+  let r_ok = ClusterRouter::new(NodeId(1), 8, topo.clone()).unwrap();
+  let mut seen_ok = Vec::new();
+  retry_with_state(&r_ok, &key, DeadlineMs(100), 2, |target| {
+    seen_ok.push((target.owner, target.shard_epoch));
+    async move {
+      if target.shard_epoch != Some(Epoch(10)) {
+        Err(RouteErr::StaleEpoch {
+          shard,
+          expected: Epoch(10),
+          hint_owner: Some(NodeId(2)),
+        })
+      } else {
+        Ok(())
+      }
+    }
+  })
+  .await
+  .unwrap();
   assert_eq!(seen_ok.last().copied(), Some((NodeId(2), Some(Epoch(10)))));
 
   let mock_kv = StaleRetryMockKv::new();
