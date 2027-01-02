@@ -9,6 +9,7 @@ mod node_ops;
 mod outbox;
 mod peer;
 mod persist;
+mod persist_wait;
 mod snap_pull;
 mod witness_server;
 
