@@ -565,7 +565,8 @@ fn backfill_scans_in_bounded_pages() -> TestResult {
     txn.commit().await?;
 
     let abort = abort_token();
-    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    let executor =
+      DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?.with_backfill_concurrency(1);
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let column = ColumnMeta::new(ColId::new(3), "qty", SqlType::Int4);
     let report = executor
@@ -616,7 +617,8 @@ fn backfill_single_span_handles_partial_page() -> TestResult {
     txn.commit().await?;
 
     let abort = abort_token();
-    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    let executor =
+      DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?.with_backfill_concurrency(1);
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let column = ColumnMeta::new(ColId::new(3), "seed", SqlType::Int4);
     let report = executor

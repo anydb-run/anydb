@@ -137,7 +137,7 @@ fn parse_advisory_holder_key(key: &[u8]) -> Option<AdvisoryHolderRow> {
 }
 
 impl<B: KvStore> Catalog<B> {
-  /// Loads one advisory lock lease.
+  /// Loads one advisory lock lease, rejecting any corrupt holder row in the prefix.
   pub async fn get_advisory_lock(
     &self,
     org_id: u64,
@@ -148,15 +148,19 @@ impl<B: KvStore> Catalog<B> {
     let begin = advisory_holder_prefix(org_id, db_id, id);
     let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     let pair_li = self.scan_raw(begin, end, budget).await?;
-    if let Some((key, raw)) = pair_li.into_iter().next() {
+    let mut first = None;
+    for (key, raw) in pair_li {
       let (key_org, key_db, key_id, ..) =
         parse_advisory_holder_key(&key).ok_or(Error::CorruptKey)?;
       if key_org != org_id || key_db != db_id || key_id != id {
         return Err(Error::CorruptKey);
       }
-      return Ok(Some(AdvisoryLock::decode(&raw)?));
+      let lock = AdvisoryLock::decode(&raw)?;
+      if first.is_none() {
+        first = Some(lock);
+      }
     }
-    Ok(None)
+    Ok(first)
   }
 
   /// Lists every holder row of one lock together with its mode and owner.
