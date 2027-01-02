@@ -441,7 +441,14 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       inline_data: staged.inline_data.clone(),
     };
     let next_metrics = EntryMetrics::from_entry(&new_entry);
-    let encoded = new_entry.encode();
+    let encoded = match new_entry.encode() {
+      Ok(bytes) => bytes,
+      Err(err) => {
+        drop(key_guard);
+        self.release_staged_orphan(key, staged, false).await;
+        return Err(err);
+      }
+    };
     let put_cond = PutCond {
       fence: None,
       match_cond: PutMatch::IfVersion(meta_ver),

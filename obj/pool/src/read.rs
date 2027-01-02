@@ -1,5 +1,6 @@
 //! Hedged chunked EC reads, post-compression CRC32C verification, decompression, and range reads.
 
+mod budget;
 mod probe;
 mod range;
 
@@ -7,6 +8,7 @@ use core::{cell::RefCell, ops::Range};
 use std::time::Duration;
 
 use anydb_spi_obj::{ChecksumAlg, CodecKind, ObjData, ObjErr, ObjKey, ObjStore, RangeSpec};
+pub(crate) use budget::{acquire_read_budget, budget_usage, new_read_budget};
 use crc32c_simd::crc32c;
 use ec_stripe::EcErr;
 use hio_exec::join_wave;
@@ -17,15 +19,40 @@ use crate::{
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
   health::{DriveHealth, ShardReadCost, ShardReadRepair},
-  hedged::{
-    CONCURRENT_BATCH_MAX, HedgeCandidate, HedgeOpts, merge_shard_slots, read_quorum_hedged,
-  },
+  hedged::{HedgeCandidate, HedgeOpts, merge_shard_slots, read_quorum_hedged},
   io::{ReadTarget, loc_to_meta, to_tier_codec, verify_chunk_crc_and_raw_len},
   types::{ChunkMeta, ObjLocator, PoolCodec},
 };
 
 const MAX_SUBSET_TRIALS: usize = 256;
 const MAX_UNARY_SHARD_READ_BYTES: usize = 4 * 1024 * 1024;
+const GET_EC_WAVE_CHUNKS: usize = 4;
+
+#[inline]
+fn clamp_u32_u64(v: u64) -> u32 {
+  let mut out = u32::MAX;
+  if let Ok(n) = u32::try_from(v) {
+    out = n;
+  }
+  out
+}
+
+#[inline]
+fn clamp_u32_usize(v: usize) -> u32 {
+  let mut out = u32::MAX;
+  if let Ok(n) = u32::try_from(v) {
+    out = n;
+  }
+  out
+}
+
+impl<B, M> PoolCluster<B, M> {
+  /// Returns `(in_use_bytes, limit_bytes)` for this cluster's read memory budget.
+  #[must_use]
+  pub fn read_budget_usage(&self) -> (usize, usize) {
+    budget_usage(&self.state.borrow().read_budget)
+  }
+}
 
 async fn read_shard_chunked<B: ObjStore>(
   drive: &B,
@@ -359,12 +386,47 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   pub async fn get_ec_versioned(&self, key: &ObjKey) -> PoolResult<(ObjLocator, Vec<u8>)> {
     let target = self.resolve_for_read(key).await?;
     let _read_pin = self.pin_read_target(key, &target);
+    let (read_budget, max_unary_read_bytes) = {
+      let st = self.state.borrow();
+      (st.read_budget.clone(), st.cfg.max_unary_read_bytes)
+    };
+    let orig_len = usize::try_from(target.loc.orig_len).map_err(|_| {
+      PoolErr::Obj(ObjErr::PayloadTooLarge {
+        limit: max_unary_read_bytes,
+        actual: usize::MAX,
+      })
+    })?;
+    if orig_len > max_unary_read_bytes {
+      return Err(PoolErr::Obj(ObjErr::PayloadTooLarge {
+        limit: max_unary_read_bytes,
+        actual: orig_len,
+      }));
+    }
     if let Some(inline) = target.inline_data {
       target.loc.checksum.verify(&inline)?;
       return Ok((target.loc, inline));
     }
     if target.chunks.len() == 1 {
       let chunk = target.chunks[0];
+      let stored_len = usize::try_from(chunk.stored_len).map_err(|_| {
+        PoolErr::Obj(ObjErr::PayloadTooLarge {
+          limit: max_unary_read_bytes,
+          actual: usize::MAX,
+        })
+      })?;
+      let budget_limit = read_budget.limit();
+      if orig_len > budget_limit {
+        return Err(PoolErr::Obj(ObjErr::PayloadTooLarge {
+          limit: budget_limit,
+          actual: orig_len,
+        }));
+      }
+      let need = if chunk.codec == CodecKind::Raw {
+        orig_len.max(stored_len)
+      } else {
+        orig_len.saturating_add(stored_len)
+      };
+      let _budget_permit = acquire_read_budget(&read_budget, need.min(budget_limit)).await?;
       let out = self.read_chunk_verified(key, &target, 0, chunk).await?;
       if chunk.codec == CodecKind::Raw && target.loc.checksum.alg == ChecksumAlg::Crc32c {
         if chunk.stored_crc32c != target.loc.checksum.value {
@@ -375,8 +437,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         }
         if out.len() as u64 != target.loc.orig_len {
           return Err(PoolErr::Obj(ObjErr::Corrupt {
-            expected: target.loc.orig_len as u32,
-            actual: out.len() as u32,
+            expected: clamp_u32_u64(target.loc.orig_len),
+            actual: clamp_u32_usize(out.len()),
           }));
         }
       } else {
@@ -388,35 +450,63 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let total_raw: u64 = target.chunks.iter().map(|c| u64::from(c.raw_len)).sum();
     if total_raw != target.loc.orig_len {
       return Err(PoolErr::Obj(ObjErr::Corrupt {
-        expected: target.loc.orig_len as u32,
-        actual: total_raw as u32,
+        expected: clamp_u32_u64(target.loc.orig_len),
+        actual: clamp_u32_u64(total_raw),
       }));
     }
-    let mut out = vec![0_u8; target.loc.orig_len as usize];
-    let mut cursor = 0_usize;
-    let full_crc32c = target.loc.checksum.alg == ChecksumAlg::Crc32c;
-    let wave_results = join_wave(
+    let budget_limit = read_budget.limit();
+    if orig_len > budget_limit {
+      return Err(PoolErr::Obj(ObjErr::PayloadTooLarge {
+        limit: budget_limit,
+        actual: orig_len,
+      }));
+    }
+    let mut wave_chunks = GET_EC_WAVE_CHUNKS.max(1);
+    let max_wave_stored = |width: usize| -> usize {
       target
         .chunks
-        .iter()
-        .enumerate()
-        .map(|(idx, &chunk)| self.read_chunk_reconstructed(key, &target, idx, chunk)),
-      CONCURRENT_BATCH_MAX,
-    )
-    .await;
-    for (&chunk, res) in target.chunks.iter().zip(wave_results) {
-      let stored = res?;
-      let raw_len = chunk.raw_len as usize;
-      // Skip redundant per-chunk CRC32C on Raw chunks because full-object CRC32C verifies `out`.
-      let verify_stored_crc = !(chunk.codec == CodecKind::Raw && full_crc32c);
-      self.decode_chunk_slice_into(
-        chunk,
-        &stored,
-        0..raw_len,
-        &mut out[cursor..cursor + raw_len],
-        verify_stored_crc,
-      )?;
-      cursor += raw_len;
+        .chunks(width)
+        .map(|w| {
+          w.iter()
+            .fold(0_usize, |acc, c| acc.saturating_add(c.stored_len as usize))
+        })
+        .fold(0_usize, usize::max)
+    };
+    let mut wave_working = max_wave_stored(wave_chunks);
+    if orig_len.saturating_add(wave_working) > budget_limit {
+      wave_chunks = 1;
+      wave_working = max_wave_stored(1);
+    }
+    let reserve = orig_len.saturating_add(wave_working).min(budget_limit);
+    let _budget_permit = acquire_read_budget(&read_budget, reserve).await?;
+
+    let mut out = vec![0_u8; orig_len];
+    let mut cursor = 0_usize;
+    let full_crc32c = target.loc.checksum.alg == ChecksumAlg::Crc32c;
+    // Decode bounded waves immediately into `out` so reconstructed chunk buffers never accumulate to 2x orig_len.
+    for (wave_idx, chunk_slice) in target.chunks.chunks(wave_chunks).enumerate() {
+      let base_idx = wave_idx * wave_chunks;
+      let wave_results = join_wave(
+        chunk_slice.iter().enumerate().map(|(offset, &chunk)| {
+          self.read_chunk_reconstructed(key, &target, base_idx + offset, chunk)
+        }),
+        wave_chunks,
+      )
+      .await;
+      for (&chunk, res) in chunk_slice.iter().zip(wave_results) {
+        let stored = res?;
+        let raw_len = chunk.raw_len as usize;
+        // Skip redundant per-chunk CRC32C on Raw chunks because full-object CRC32C verifies `out`.
+        let verify_stored_crc = !(chunk.codec == CodecKind::Raw && full_crc32c);
+        self.decode_chunk_slice_into(
+          chunk,
+          &stored,
+          0..raw_len,
+          &mut out[cursor..cursor + raw_len],
+          verify_stored_crc,
+        )?;
+        cursor += raw_len;
+      }
     }
     target.loc.checksum.verify(&out)?;
     Ok((target.loc, out))

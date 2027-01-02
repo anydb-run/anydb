@@ -153,7 +153,7 @@ pub(crate) struct PersistedObjEntry {
 }
 
 impl PersistedObjEntry {
-  pub(crate) fn encode(&self) -> Vec<u8> {
+  pub(crate) fn encode(&self) -> PoolResult<Vec<u8>> {
     let flags = (self.loc.codec.tag() & 0x03)
       | ((self.loc.stream_class.tag() & 0x03) << 2)
       | (u8::from(self.loc.high_entropy_hint) << 4);
@@ -210,15 +210,31 @@ impl PersistedObjEntry {
       chunk_tiers,
     };
     let payload = icode::encode(&view);
-    let mut body_len = u32::MAX;
-    if let Ok(v) = u32::try_from(payload.len()) {
-      body_len = v;
-    }
+    let body_len = u32::try_from(payload.len()).map_err(|_| {
+      PoolErr::Obj(ObjErr::PayloadTooLarge {
+        limit: u32::MAX as usize,
+        actual: payload.len(),
+      })
+    })?;
     let body_crc32c = crc32c(&payload);
-    let mut incompat_u16 = u16::MAX;
-    if let Ok(v) = u16::try_from(self.incompat_flags) {
-      incompat_u16 = v;
-    }
+    let incompat_u16 = u16::try_from(self.incompat_flags).map_err(|_| {
+      PoolErr::Obj(ObjErr::Protocol(
+        format!(
+          "unsupported pool entry incompat_flags={:#x}",
+          self.incompat_flags
+        )
+        .into(),
+      ))
+    })?;
+    let inline_len_u64 = match inline_len {
+      Some(len) => u64::try_from(len).map_err(|_| {
+        PoolErr::Obj(ObjErr::PayloadTooLarge {
+          limit: usize::MAX,
+          actual: len,
+        })
+      })?,
+      None => 0,
+    };
     let mut pack_needle = 0_u64;
     if let Some(bytes) = self.pack_needle_bytes {
       pack_needle = bytes;
@@ -240,10 +256,7 @@ impl PersistedObjEntry {
       stripe_byte: U32::new(self.loc.profile.stripe_byte),
       orig_len: U64::new(self.loc.orig_len),
       obj_version: U64::new(self.loc.version),
-      inline_len: U64::new(match inline_len {
-        Some(len) => len as u64,
-        None => 0,
-      }),
+      inline_len: U64::new(inline_len_u64),
       pack_needle_bytes: U64::new(pack_needle),
       stored_bytes: U64::new(stored_bytes),
       phys_bytes: U64::new(phys_bytes),
@@ -258,7 +271,7 @@ impl PersistedObjEntry {
     let mut out = Vec::with_capacity(OBJ_HEAD_LEN + payload.len());
     out.extend_from_slice(head.as_bytes());
     out.extend_from_slice(&payload);
-    out
+    Ok(out)
   }
 
   pub(crate) fn decode(raw: &[u8]) -> PoolResult<Self> {
@@ -289,6 +302,16 @@ impl PersistedObjEntry {
         actual: 0,
       })
     })?;
+    if head.kind == EntryKind::Tombstone && !wire.chunks.is_empty() {
+      let mut actual = u32::MAX;
+      if let Ok(v) = u32::try_from(wire.chunks.len()) {
+        actual = v;
+      }
+      return Err(PoolErr::Obj(ObjErr::Corrupt {
+        expected: 0,
+        actual,
+      }));
+    }
     if let Some(ref tiers) = wire.chunk_tiers
       && tiers.len() != wire.chunks.len()
     {
@@ -451,6 +474,27 @@ fn decode_obj_head(raw: &[u8]) -> PoolResult<DecodedObjHead> {
     }));
   }
   let kind = EntryKind::from_tag(hdr.kind)?;
+  match kind {
+    EntryKind::Live => {
+      if hdr.digest_alg != DIGEST_ALG_IHASH128 {
+        return Err(PoolErr::Obj(ObjErr::Corrupt {
+          expected: u32::from(DIGEST_ALG_IHASH128),
+          actual: u32::from(hdr.digest_alg),
+        }));
+      }
+    }
+    EntryKind::Tombstone => {
+      if hdr.digest_alg != DIGEST_ALG_NONE
+        || presence != 0
+        || hdr.content_digest != [0_u8; 16]
+        || hdr.orig_len.get() != 0
+        || hdr.stored_bytes.get() != 0
+        || hdr.phys_bytes.get() != 0
+      {
+        return Err(head_corrupt());
+      }
+    }
+  }
   let inline_len = if (presence & PRESENCE_INLINE) != 0 {
     let raw_len = hdr.inline_len.get();
     Some(usize::try_from(raw_len).map_err(|_| head_corrupt())?)

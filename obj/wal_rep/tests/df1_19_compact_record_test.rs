@@ -310,10 +310,44 @@ async fn df1_19_wrs2_rejects_legacy_53b_and_corruption() {
     Err(ObjErr::Protocol(_))
   ));
 
-  let mut trailing = raw;
+  let mut trailing = raw.clone();
   trailing.push(0x42);
   assert!(matches!(
     SlotState::decode(&trailing),
+    Err(ObjErr::Corrupt { .. })
+  ));
+
+  // GV9_28: Live entry with digest_alg = 0 (offset 16 + 69) must fail closed.
+  let mut live_bad_alg = raw;
+  live_bad_alg[16 + 69] = 0;
+  let ecrc = crc32c_simd::crc32c(&live_bad_alg[16..16 + 76]);
+  live_bad_alg[16 + 76..16 + 80].copy_from_slice(&ecrc.to_le_bytes());
+  assert!(matches!(
+    SlotState::decode(&live_bad_alg),
+    Err(ObjErr::Corrupt {
+      expected: 1,
+      actual: 0
+    })
+  ));
+
+  // GV9_28: Tombstone entry with digest_alg = 1 or non-zero size_byte must fail closed.
+  wal.delete(&key, DeleteCond::any()).await.unwrap();
+  let tomb_raw = backing[0].inner.get(&mkey).await.unwrap().data;
+  let mut tomb_bad_alg = tomb_raw.clone();
+  tomb_bad_alg[16 + 69] = 1;
+  let ecrc = crc32c_simd::crc32c(&tomb_bad_alg[16..16 + 76]);
+  tomb_bad_alg[16 + 76..16 + 80].copy_from_slice(&ecrc.to_le_bytes());
+  assert!(matches!(
+    SlotState::decode(&tomb_bad_alg),
+    Err(ObjErr::Corrupt { .. })
+  ));
+
+  let mut tomb_nonzero_size = tomb_raw;
+  tomb_nonzero_size[16 + 32..16 + 40].copy_from_slice(&64_u64.to_le_bytes());
+  let ecrc = crc32c_simd::crc32c(&tomb_nonzero_size[16..16 + 76]);
+  tomb_nonzero_size[16 + 76..16 + 80].copy_from_slice(&ecrc.to_le_bytes());
+  assert!(matches!(
+    SlotState::decode(&tomb_nonzero_size),
     Err(ObjErr::Corrupt { .. })
   ));
 }

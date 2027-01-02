@@ -32,10 +32,11 @@ pub use pack::{
   PackedNeedleRef, PackedSealMeta,
 };
 pub use types::{
-  ChunkMeta, ClusterCfg, DEFAULT_COLD_CHUNK_BYTE, DEFAULT_HOT_CHUNK_BYTE, DEFAULT_MAX_EC_WIDTH,
-  DEFAULT_POOL_TIER, DriveSpec, EcChunkHealSpec, EcObjHealPlan, ErasureSetCfg, ExpandTicket,
-  HARD_MAX_EC_WIDTH, LrcLayoutHint, MAX_INLINE_ITEM_BYTES, ObjLocator, ObjStorageTier,
-  POOL_ALG_EC_LRC, POOL_ALG_EC_SIMD, POOL_STRIPE_FLAG_ENCRYPTED, PoolCfg, PoolLayout, PoolState,
-  PoolStorageStats, SetLayout, adaptive_lrc_stripe_align, chunk_limit_for_profile,
-  classify_obj_tier, host_interleaved_set, interleave_host_drives, single_drive_profile,
+  ChunkMeta, ClusterCfg, DEFAULT_COLD_CHUNK_BYTE, DEFAULT_CORE_READ_BUDGET_BYTES,
+  DEFAULT_HOT_CHUNK_BYTE, DEFAULT_MAX_EC_WIDTH, DEFAULT_MAX_UNARY_READ_BYTES, DEFAULT_POOL_TIER,
+  DriveSpec, EcChunkHealSpec, EcObjHealPlan, ErasureSetCfg, ExpandTicket, HARD_MAX_EC_WIDTH,
+  LrcLayoutHint, MAX_INLINE_ITEM_BYTES, ObjLocator, ObjStorageTier, POOL_ALG_EC_LRC,
+  POOL_ALG_EC_SIMD, POOL_STRIPE_FLAG_ENCRYPTED, PoolCfg, PoolLayout, PoolState, PoolStorageStats,
+  SetLayout, adaptive_lrc_stripe_align, chunk_limit_for_profile, classify_obj_tier,
+  host_interleaved_set, interleave_host_drives, single_drive_profile,
 };

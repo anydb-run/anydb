@@ -257,9 +257,30 @@ impl LeafRow {
           actual: u32::from(self.packed_flags),
         });
       }
+      if self.digest_alg != DIGEST_ALG_NONE
+        || self.vol_id.get() != 0
+        || self.offset.get() != 0
+        || self.size_byte.get() != 0
+        || self.obj_gen.get() != 0
+        || self.etag.get() != 0
+        || self.content_digest != [0_u8; 16]
+        || self.stored_len.get() != 0
+        || self.checksum_val.get() != 0
+      {
+        return Err(ObjErr::Corrupt {
+          expected: u32::from(DIGEST_ALG_NONE),
+          actual: u32::from(self.digest_alg),
+        });
+      }
       return Ok(CatalogSlot::Tombstone {
         lsn: self.lsn.get(),
         epoch: Epoch(self.epoch.get()),
+      });
+    }
+    if self.digest_alg != DIGEST_ALG_IHASH128 {
+      return Err(ObjErr::Corrupt {
+        expected: u32::from(DIGEST_ALG_IHASH128),
+        actual: u32::from(self.digest_alg),
       });
     }
     let (alg, codec, stream_class, high_entropy_hint) = unpack_meta_flags(self.packed_flags)?;

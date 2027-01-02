@@ -59,3 +59,31 @@ test-support = []
 [[test]]
 name = "wave1_scratch_reclaim_test"
 required-features = ["test-support"]
+
+[[test]]
+name = "fail_closed_and_alloc_test"
+required-features = ["test-support"]
+
+[[test]]
+name = "lr1_01_witness_reconcile_test"
+required-features = ["test-support"]
+
+[[test]]
+name = "lr1_02_sync_group_handoff_test"
+required-features = ["test-support"]
+
+[[test]]
+name = "lr1_04_lockfree_read_test"
+required-features = ["test-support"]
+
+[[test]]
+name = "lr2_03_wal_dirty_guard_and_lr2_19_shared_witness_test"
+required-features = ["test-support"]
+
+[[test]]
+name = "lr2_05_checkpoint_cancel_and_partial_fail_test"
+required-features = ["test-support"]
+
+[[test]]
+name = "lr2_07_18_17_disk_test"
+required-features = ["test-support"]

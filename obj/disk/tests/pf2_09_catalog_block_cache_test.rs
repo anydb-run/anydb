@@ -1,4 +1,4 @@
-//! PF2_09: verifies bounded catalog block cache reuse and FIFO eviction.
+//! PF2_09: verifies bounded catalog block cache reuse, SIEVE hot retention, and capacity eviction.
 
 use std::{
   env::temp_dir,
@@ -132,17 +132,18 @@ fn repeated_leaf_lookup_hits_cache_without_disk_reload_or_rechecksum() {
 }
 
 #[test]
-fn cache_evicts_oldest_block_after_capacity_and_reloads_from_disk() {
+fn cache_retains_hot_block_and_evicts_cold_blocks_under_wsieve() {
   let dir = CleanDir(temp_root("evict"));
   let rt = Runtime::new().unwrap();
   rt.block_on(Box::pin(async {
-    // More than the 256-block cache capacity in distinct leaf blocks.
-    let entries = synth_entries(260 * LEAF_ENTRIES);
+    // More than the 256-block per-index cache capacity in distinct leaf blocks.
+    let entries = synth_entries(265 * LEAF_ENTRIES);
     let idx = build_index(&dir.0, entries).await;
-    assert_eq!(idx.leaf_cnt(), 260);
+    assert_eq!(idx.leaf_cnt(), 265);
     let path = dir.0.join(CATALOG_IDX_FILE);
     let mut stats = CatalogScanStats::default();
 
+    // 1. Hot block (accessed twice -> visited=true) survives a 259-block cold scan under WSieve.
     let first_key = format!("k/{:06}", 0);
     assert!(
       idx
@@ -159,15 +160,50 @@ fn cache_evicts_oldest_block_after_capacity_and_reloads_from_disk() {
         .unwrap()
         .is_some()
     );
-
-    // Touch every remaining leaf so the oldest cached leaf is evicted.
     for leaf_id in 1..260_usize {
       let key = format!("k/{:06}", leaf_id * LEAF_ENTRIES);
       assert!(idx.get(key.as_bytes(), &mut stats).await.unwrap().is_some());
     }
+    assert!(
+      idx
+        .get(first_key.as_bytes(), &mut stats)
+        .await
+        .unwrap()
+        .is_some(),
+      "hot block 0 must survive a cap-sized cold scan under WSieve"
+    );
 
-    // The evicted first leaf must be reloaded from disk and fail CRC verification.
-    let err = idx.get(first_key.as_bytes(), &mut stats).await.err();
+    // 2. Cold unvisited block (accessed once -> visited=false) is evicted once cap (256) is exceeded.
+    let dir_cold = CleanDir(temp_root("evict-cold"));
+    let entries_cold = synth_entries(265 * LEAF_ENTRIES);
+    let idx_cold = build_index(&dir_cold.0, entries_cold).await;
+    let path_cold = dir_cold.0.join(CATALOG_IDX_FILE);
+    let mut cold_stats = CatalogScanStats::default();
+
+    assert!(
+      idx_cold
+        .get(first_key.as_bytes(), &mut cold_stats)
+        .await
+        .unwrap()
+        .is_some()
+    );
+    corrupt_first_block_crc(&path_cold);
+    for leaf_id in 1..265_usize {
+      let key = format!("k/{:06}", leaf_id * LEAF_ENTRIES);
+      assert!(
+        idx_cold
+          .get(key.as_bytes(), &mut cold_stats)
+          .await
+          .unwrap()
+          .is_some()
+      );
+    }
+
+    // The evicted cold first leaf must be reloaded from disk and fail CRC verification.
+    let err = idx_cold
+      .get(first_key.as_bytes(), &mut cold_stats)
+      .await
+      .err();
     assert!(matches!(err, Some(ObjErr::Corrupt { .. })));
   }));
 }

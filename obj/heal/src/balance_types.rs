@@ -129,8 +129,7 @@ pub struct RebalanceCheckpoint {
 
 impl RebalanceCheckpoint {
   /// Serializes this rebalance checkpoint into a CRC32C-verified binary frame.
-  #[must_use]
-  pub fn encode(&self) -> Vec<u8> {
+  pub fn encode(&self) -> HealResult<Vec<u8>> {
     let wire = EncodedCheckpoint {
       next_cursor: self.next_cursor.as_ref().map(|c| c.as_str().to_owned()),
       seen: self
@@ -150,11 +149,8 @@ impl RebalanceCheckpoint {
       stream_chunk_byte: self.stream_chunk_byte as u64,
     };
     let payload = icode::encode(&wire);
-    let mut out = Vec::new();
-    if let Ok(bytes) = encode_frame(FrameSpec::raw(CKPT_MAGIC, CKPT_VERSION), &payload) {
-      out = bytes;
-    }
-    out
+    encode_frame(FrameSpec::raw(CKPT_MAGIC, CKPT_VERSION), &payload)
+      .map_err(|err| HealErr::Switch(format!("encode rebalance checkpoint failed: {err}").into()))
   }
 
   /// Decodes and verifies an `AnyFrame v1` rebalance checkpoint snapshot.

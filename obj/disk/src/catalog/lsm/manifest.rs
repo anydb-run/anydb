@@ -6,7 +6,7 @@ use anydb_spi_obj::{ObjErr, ObjResult};
 use icode::{Decode, Encode};
 
 use super::LsmSegment;
-use crate::catalog::ActiveSegBoundary;
+use crate::catalog::{ActiveSegBoundary, SegTableRef, validate_seg_ref};
 
 const MAN_MAGIC: [u8; 4] = *b"CMAN";
 const MAN_VERSION: u16 = 4;
@@ -70,8 +70,14 @@ pub(super) fn decode_manifest(raw: &[u8]) -> ObjResult<ManifestBody> {
       actual: u32::from(frame.hdr.format_ver),
     });
   }
-  icode::decode_exact(frame.payload).map_err(|_| ObjErr::Corrupt {
+  let body: ManifestBody = icode::decode_exact(frame.payload).map_err(|_| ObjErr::Corrupt {
     expected: u32::from(MAN_VERSION),
     actual: 0,
-  })
+  })?;
+  validate_seg_ref(SegTableRef {
+    snap_gen: body.seg_snap_gen,
+    log_len: body.seg_log_len,
+    log_crc: body.seg_log_crc,
+  })?;
+  Ok(body)
 }

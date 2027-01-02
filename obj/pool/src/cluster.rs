@@ -12,7 +12,7 @@ use anydb_spi_obj::{ListCursor, ObjErr, ObjStore};
 use anydb_spi_type::{PoolId, SetId};
 use hio_ctrl::cas_backoff_wait;
 use hio_exec::now_instant;
-use hio_sync::KeyGate;
+use hio_sync::{KeyGate, Semaphore};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use tier_codec::LocalTierCodec;
 
@@ -33,6 +33,7 @@ use crate::{
   health::{DriveHealth, DriveHealthTracker, DriveRecoveryClass, ShardReadCost},
   hedged::WriteTailGate,
   io::LocalShardPool,
+  read::new_read_budget,
   stats::StatsDelta,
   types::{
     ClusterCfg, ErasureSetCfg, ExpandTicket, PoolCfg, PoolCodec, PoolLayout, PoolState,
@@ -107,6 +108,7 @@ pub(crate) struct ClusterState<B, M> {
   pub(crate) shard_pool: LocalShardPool,
   pub(crate) write_tails: Rc<RefCell<WriteTailGate>>,
   pub(crate) staged_relocates: HashMap<(Box<str>, u64), rebalance_api::StagedPoolObj>,
+  pub(crate) read_budget: Rc<Semaphore>,
 }
 
 impl<B, M> Drop for ClusterState<B, M> {
@@ -166,6 +168,7 @@ impl<B, M> PoolCluster<B, M> {
         shard_pool: LocalShardPool::default(),
         write_tails: Rc::new(RefCell::new(WriteTailGate::new())),
         staged_relocates: HashMap::new(),
+        read_budget: new_read_budget(cfg.read_budget_bytes),
       })),
     }
   }

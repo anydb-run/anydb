@@ -32,9 +32,10 @@ use anydb_spi_obj::{ObjErr, ObjResult, VolErr, VolResult};
 pub use catalog::{
   CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_IDX_TMP_FILE, CATALOG_LOCK_FILE, CATALOG_WAL_FILE,
   CatalogCheckpointStats, CatalogCursor, CatalogEntry, CatalogIndex, CatalogPageCacheStats,
-  CatalogScanStats, CheckpointMeta, STANDALONE_VOL_ID, WitnessFile, WitnessFs, WitnessIoFuture,
-  prefix_upper_bound, swap_witness_fs,
+  CatalogScanStats, CheckpointMeta, STANDALONE_VOL_ID, prefix_upper_bound,
 };
+#[cfg(feature = "test-support")]
+pub use catalog::{WitnessFile, WitnessFs, WitnessIoFuture, swap_witness_fs};
 use hio_exec::try_current_driver as try_exec_driver;
 use hio_fs::File;
 use hio_trait::{IoError as HioIoError, IoResult};

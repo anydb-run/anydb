@@ -61,6 +61,7 @@ struct BadPool<'a> {
 #[derive(Encode)]
 struct BadTopo<'a> {
   alg_id: u8,
+  incompat_flags: u32,
   cluster_gen: u64,
   max_ec_width: u16,
   pools: Vec<BadPool<'a>>,
@@ -128,6 +129,7 @@ async fn gv4_13_corrupt_online_li_length_is_rejected() -> TestResult {
   let online_li = [true, false];
   let wire = BadTopo {
     alg_id: POOL_ALG_EC_SIMD,
+    incompat_flags: 0,
     cluster_gen: 1,
     max_ec_width: 8,
     pools: vec![BadPool {

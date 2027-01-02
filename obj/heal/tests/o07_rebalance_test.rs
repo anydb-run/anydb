@@ -316,7 +316,7 @@ fn switch_commit_icode_frame_roundtrips_and_rejects_corruption() {
     size_byte: 4096,
     checksum: Checksum::crc32c(b"verify-switch-commit"),
   };
-  let encoded = commit.encode();
+  let encoded = commit.encode().unwrap();
   assert_eq!(&encoded[..4], b"MSWT");
   assert_eq!(u16::from_le_bytes([encoded[4], encoded[5]]), 2);
   assert_eq!(SwitchCommit::decode(&encoded).unwrap(), commit);
@@ -376,7 +376,7 @@ fn switch_commit_icode_frame_roundtrips_and_rejects_corruption() {
     completed: false,
     stream_chunk_byte: 65536,
   };
-  let ckpt_raw = ckpt.encode();
+  let ckpt_raw = ckpt.encode().unwrap();
   assert_eq!(&ckpt_raw[..4], b"RCKP");
   assert_eq!(u16::from_le_bytes([ckpt_raw[4], ckpt_raw[5]]), 2);
   let ckpt_dec = RebalanceCheckpoint::decode(&ckpt_raw).unwrap();

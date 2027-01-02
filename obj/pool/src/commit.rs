@@ -77,7 +77,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     }
     let meta = self.state.borrow().meta_store.clone();
     let hkey = obj_gc_handoff_key(key, handoff.version)?;
-    let encoded = handoff.encode();
+    let encoded = handoff.encode()?;
     let cond = PutCond::overwrite().with_codec(CodecKind::Raw);
     match meta.put(&hkey, &encoded, cond.clone()).await {
       Ok(_) => Ok(()),
@@ -429,7 +429,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       stripe_flags: 0,
       inline_data: input.inline_data,
     };
-    let encoded = entry.encode();
+    let encoded = entry.encode()?;
     let meta = self.state.borrow().meta_store.clone();
     let ekey = obj_entry_key(key)?;
     let (key_guard, reused) = input.slot.lock().await;

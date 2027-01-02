@@ -246,7 +246,7 @@ impl Superblock {
     if sb.enc_alg != 0 || sb.key_epoch.get() != 0 {
       return Err(SegProtoErr::IncompatibleFlags(SB_INCOMPAT_ENVELOPE_ENC));
     }
-    if sb.region_scope > 1 {
+    if sb.region_scope != 0 {
       return Err(SegProtoErr::IncompatibleFlags(SB_INCOMPAT_MULTI_REGION));
     }
     if sb.compat_flags.get() == 0 && sb.reserved != [0_u8; 86] {

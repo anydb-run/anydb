@@ -8,6 +8,7 @@ use crc32c_simd::crc32c;
 use ec_stripe::EcProfile;
 use icode::{Decode, Encode};
 use ihash::hash128;
+use zerocopy::{FromBytes, little_endian::U32};
 
 use crate::{
   error::{PoolErr, PoolResult},
@@ -54,24 +55,31 @@ pub(crate) fn gen_nonzero_cluster_uuid() -> PoolResult<[u8; 16]> {
   Ok(id)
 }
 
-fn encode_raw_frame(magic: [u8; 4], version: u16, incompat_flags: u16, payload: &[u8]) -> Vec<u8> {
-  let mut spec = FrameSpec::raw(magic, version);
-  spec.incompat_flags = incompat_flags;
-  let mut out = Vec::new();
-  if let Ok(bytes) = encode_frame(spec, payload) {
-    out = bytes;
-  }
-  out
+fn encode_raw_frame(magic: [u8; 4], version: u16, payload: &[u8]) -> PoolResult<Vec<u8>> {
+  encode_frame(FrameSpec::raw(magic, version), payload).map_err(|err| {
+    PoolErr::Obj(ObjErr::Backend(
+      format!("encode frame failed: {err}").into(),
+    ))
+  })
 }
 
 fn frame_crc_u32_le(raw: &[u8], off: usize, fallback: u32) -> u32 {
-  if let Some(end) = off.checked_add(4)
-    && let Some(slice) = raw.get(off..end)
-    && let Ok(bytes) = <[u8; 4]>::try_from(slice)
-  {
-    return u32::from_le_bytes(bytes);
+  let Some(tail) = raw.get(off..) else {
+    return fallback;
+  };
+  match U32::read_from_prefix(tail) {
+    Ok((val, _)) => val.get(),
+    Err(_err) => fallback,
   }
-  fallback
+}
+
+#[inline]
+fn clamp_u32(len: usize) -> u32 {
+  let mut out = u32::MAX;
+  if let Ok(v) = u32::try_from(len) {
+    out = v;
+  }
+  out
 }
 
 fn decode_raw_frame(
@@ -95,8 +103,8 @@ fn decode_raw_frame(
   Ok(frame.payload)
 }
 
-pub(crate) fn encode_cluster_id(id: [u8; 16]) -> Vec<u8> {
-  encode_raw_frame(CLUSTER_ID_MAGIC, CLUSTER_ID_VERSION, 0, &id)
+pub(crate) fn encode_cluster_id(id: [u8; 16]) -> PoolResult<Vec<u8>> {
+  encode_raw_frame(CLUSTER_ID_MAGIC, CLUSTER_ID_VERSION, &id)
 }
 
 pub(crate) fn decode_cluster_id(raw: &[u8]) -> PoolResult<[u8; 16]> {
@@ -338,6 +346,7 @@ struct EncodedPoolMeta {
 #[derive(Encode)]
 struct EncodedTopoView<'a> {
   alg_id: u8,
+  incompat_flags: u32,
   cluster_gen: u64,
   max_ec_width: u16,
   pools: Vec<EncodedPoolMetaView<'a>>,
@@ -346,6 +355,7 @@ struct EncodedTopoView<'a> {
 #[derive(Decode)]
 struct EncodedTopo {
   alg_id: u8,
+  incompat_flags: u32,
   cluster_gen: u64,
   max_ec_width: u16,
   pools: Vec<EncodedPoolMeta>,
@@ -384,7 +394,7 @@ pub(crate) struct PersistedTopo {
 }
 
 impl PersistedTopo {
-  pub(crate) fn encode(&self) -> Vec<u8> {
+  pub(crate) fn encode(&self) -> PoolResult<Vec<u8>> {
     let hdr_alg_id = self
       .pools
       .iter()
@@ -429,16 +439,13 @@ impl PersistedTopo {
       .collect();
     let wire = EncodedTopoView {
       alg_id: hdr_alg_id,
+      incompat_flags: hdr_incompat,
       cluster_gen: self.cluster_gen,
       max_ec_width: self.max_ec_width,
       pools,
     };
     let payload = icode::encode(&wire);
-    let mut incompat = u16::MAX;
-    if let Ok(v) = u16::try_from(hdr_incompat) {
-      incompat = v;
-    }
-    encode_raw_frame(TOPO_MAGIC, TOPO_VERSION, incompat, &payload)
+    encode_raw_frame(TOPO_MAGIC, TOPO_VERSION, &payload)
   }
 
   pub(crate) fn decode(raw: &[u8]) -> PoolResult<Self> {
@@ -474,6 +481,15 @@ impl PersistedTopo {
         actual: 0,
       })
     })?;
+    if wire.incompat_flags != 0 {
+      return Err(PoolErr::Obj(ObjErr::Protocol(
+        format!(
+          "unsupported pool topo incompat_flags={:#x}",
+          wire.incompat_flags
+        )
+        .into(),
+      )));
+    }
     if wire.alg_id != POOL_ALG_EC_SIMD {
       return Err(PoolErr::Obj(ObjErr::Protocol(
         format!("unsupported pool topo alg_id={}", wire.alg_id).into(),
@@ -488,14 +504,14 @@ impl PersistedTopo {
         .map(|s| {
           if s.online_li.len() != s.endpoints.len() {
             return Err(PoolErr::Obj(ObjErr::Corrupt {
-              expected: s.endpoints.len() as u32,
-              actual: s.online_li.len() as u32,
+              expected: clamp_u32(s.endpoints.len()),
+              actual: clamp_u32(s.online_li.len()),
             }));
           }
           if s.locators.len() != s.endpoints.len() {
             return Err(PoolErr::Obj(ObjErr::Corrupt {
-              expected: s.endpoints.len() as u32,
-              actual: s.locators.len() as u32,
+              expected: clamp_u32(s.endpoints.len()),
+              actual: clamp_u32(s.locators.len()),
             }));
           }
           Ok(PersistedSetMeta {
@@ -526,7 +542,7 @@ impl PersistedTopo {
         state,
         tier: p.tier,
         alg_id: wire.alg_id,
-        incompat_flags: u32::from(frame.hdr.incompat_flags),
+        incompat_flags: wire.incompat_flags,
         sets,
       });
     }
@@ -554,9 +570,9 @@ pub(crate) struct PersistedAuxStats {
 }
 
 impl PersistedAuxStats {
-  pub(crate) fn encode(&self) -> Vec<u8> {
+  pub(crate) fn encode(&self) -> PoolResult<Vec<u8>> {
     let payload = icode::encode(self);
-    encode_raw_frame(STATS_MAGIC, STATS_VERSION, 0, &payload)
+    encode_raw_frame(STATS_MAGIC, STATS_VERSION, &payload)
   }
 
   pub(crate) fn decode(raw: &[u8]) -> PoolResult<Self> {
@@ -637,9 +653,9 @@ impl PersistedGcHandoff {
     }
   }
 
-  pub(crate) fn encode(&self) -> Vec<u8> {
+  pub(crate) fn encode(&self) -> PoolResult<Vec<u8>> {
     let payload = icode::encode(self);
-    encode_raw_frame(HANDOFF_MAGIC, HANDOFF_VERSION, 0, &payload)
+    encode_raw_frame(HANDOFF_MAGIC, HANDOFF_VERSION, &payload)
   }
 
   pub(crate) fn decode(raw: &[u8]) -> PoolResult<Self> {

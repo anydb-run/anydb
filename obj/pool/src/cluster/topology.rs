@@ -156,7 +156,7 @@ pub(super) async fn persist_topo_cas<M: ObjStore>(
   meta: &M,
   topo: &PersistedTopo,
 ) -> PoolResult<()> {
-  let encoded = topo.encode();
+  let encoded = topo.encode()?;
   let gkey = topo_gen_key(topo.cluster_gen)?;
   let raw_absent = PutCond::if_absent().with_codec(CodecKind::Raw);
   match meta.put(&gkey, &encoded, raw_absent.clone()).await {
@@ -199,7 +199,7 @@ pub(crate) async fn ensure_persisted_cluster_uuid<M: ObjStore>(meta: &M) -> Pool
   }
   let candidate = gen_nonzero_cluster_uuid()?;
   let cond = PutCond::if_absent().with_codec(CodecKind::Raw);
-  match meta.put(&key, &encode_cluster_id(candidate), cond).await {
+  match meta.put(&key, &encode_cluster_id(candidate)?, cond).await {
     Ok(_) => Ok(candidate),
     Err(ObjErr::AlreadyExists) => {
       let obj = meta.get(&key).await?;

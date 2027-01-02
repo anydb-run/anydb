@@ -3,10 +3,11 @@
 use core::cell::RefCell;
 
 use anydb_spi_obj::{CodecKind, ObjErr, ObjKey, ObjStore, RangeSpec};
+use crc32c_simd::crc32c;
 use ec_stripe::{ByteRange, map_range};
 use hio_exec::join_wave;
 
-use super::ShardReadReq;
+use super::{ShardReadReq, acquire_read_budget, clamp_u32_u64, clamp_u32_usize};
 use crate::{
   catalog::make_chunk_shard_key,
   cluster::PoolCluster,
@@ -40,10 +41,34 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   ) -> PoolResult<Vec<u8>> {
     let _read_pin = self.pin_read_target(key, target);
     let (req_start, req_end) = range.resolve(target.loc.orig_len)?;
+    let req_len = usize::try_from(req_end - req_start).map_err(|_| {
+      PoolErr::Obj(ObjErr::PayloadTooLarge {
+        limit: usize::MAX,
+        actual: usize::MAX,
+      })
+    })?;
     if let Some(inline) = target.inline_data.as_deref() {
       target.loc.checksum.verify(inline)?;
       return Ok(inline[req_start as usize..req_end as usize].to_vec());
     }
+    let total_raw: u64 = target.chunks.iter().map(|c| u64::from(c.raw_len)).sum();
+    if total_raw != target.loc.orig_len {
+      return Err(PoolErr::Obj(ObjErr::Corrupt {
+        expected: clamp_u32_u64(target.loc.orig_len),
+        actual: clamp_u32_u64(total_raw),
+      }));
+    }
+    let (read_budget, max_unary_read_bytes) = {
+      let st = self.state.borrow();
+      (st.read_budget.clone(), st.cfg.max_unary_read_bytes)
+    };
+    if req_len > max_unary_read_bytes {
+      return Err(PoolErr::Obj(ObjErr::PayloadTooLarge {
+        limit: max_unary_read_bytes,
+        actual: req_len,
+      }));
+    }
+    let _budget_permit = acquire_read_budget(&read_budget, req_len).await?;
 
     struct HitChunk {
       chunk_idx: usize,
@@ -77,6 +102,12 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         break;
       }
     }
+    if out_cursor != req_len {
+      return Err(PoolErr::Obj(ObjErr::Corrupt {
+        expected: clamp_u32_usize(req_len),
+        actual: clamp_u32_usize(out_cursor),
+      }));
+    }
 
     if hits.len() == 1
       && hits[0].chunk.codec != CodecKind::Raw
@@ -88,7 +119,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         .await;
     }
 
-    let mut out = vec![0_u8; range.len as usize];
+    let mut out = vec![0_u8; req_len];
     let raw_hits: Vec<&HitChunk> = hits
       .iter()
       .filter(|h| h.chunk.codec == CodecKind::Raw)
@@ -151,6 +182,11 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     range: RangeSpec,
   ) -> PoolResult<Vec<u8>> {
     let chunk_raw_len = u64::from(chunk.raw_len);
+    let (r_start, r_end) = range.resolve(chunk_raw_len)?;
+    let r_off = usize::try_from(r_start).map_err(|_| PoolErr::Obj(ObjErr::InvalidRange))?;
+    let r_end_usize = usize::try_from(r_end).map_err(|_| PoolErr::Obj(ObjErr::InvalidRange))?;
+    let r_len = r_end_usize - r_off;
+    let full_chunk = r_start == 0 && r_end == chunk_raw_len;
     let loc = target.loc;
     let (read_timeout, hedge_delay, slow_threshold) = self.read_timings();
 
@@ -170,12 +206,22 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       let started = ClockMark::now();
       return match read_with_timeout(read_timeout, drive.range_read(&shard_key, range)).await {
         Ok(buf) => {
-          if buf.len() != range.len as usize {
+          if buf.len() != r_len {
             self.record_drive_err(ep);
             return Err(PoolErr::Obj(ObjErr::Corrupt {
-              expected: range.len,
-              actual: buf.len() as u32,
+              expected: clamp_u32_usize(r_len),
+              actual: clamp_u32_usize(buf.len()),
             }));
+          }
+          if full_chunk {
+            let actual = crc32c(&buf);
+            if actual != chunk.stored_crc32c {
+              self.record_drive_corrupt(ep);
+              return Err(PoolErr::Obj(ObjErr::Corrupt {
+                expected: chunk.stored_crc32c,
+                actual,
+              }));
+            }
           }
           self.record_drive_ok(ep, started.elapsed(ClockMark::now()));
           Ok(buf)
@@ -188,7 +234,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     }
 
     let profile = target.codec.profile();
-    let byte_range = ByteRange::new(range.off, u64::from(range.len));
+    let byte_range = ByteRange::new(r_start, r_end - r_start);
     let plan_li = map_range(&profile, chunk_raw_len, byte_range)?;
     let unit = profile.shard_stripe_byte();
     let quorum = usize::from(profile.data_cnt);
@@ -204,7 +250,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       avail_drives > quorum && !slice_hedge.is_zero() && slice_timeout < read_timeout;
     let repair = ShardReadRepair::default();
     let repair_ref = &repair;
-    let mut out = vec![0_u8; range.len as usize];
+    let mut out = vec![0_u8; r_len];
     let mut chunk_failed = vec![false; total_slots];
     let spans = merge_shard_spans(&plan_li);
     let mut span_off = vec![0_u64; total_slots];
@@ -388,8 +434,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         .codec
         .reconstruct_data(&mut stripe_shards, stripe_len);
       let verified = rebuilt.ok().filter(|buf| {
-        have_cnt <= quorum
-          || target.codec.encode(buf).is_ok_and(|canonical| {
+        have_cnt > quorum
+          && target.codec.encode(buf).is_ok_and(|canonical| {
             had_stripe.iter().enumerate().all(|(idx, &had)| {
               !had
                 || stripe_shards[idx].as_deref().is_some_and(|got| {
@@ -402,8 +448,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       });
       let Some(rebuilt) = verified else {
         let full = Box::pin(self.read_chunk_reconstructed(key, target, chunk_idx, chunk)).await?;
-        let r_off = range.off as usize;
-        return Ok(full[r_off..r_off + range.len as usize].to_vec());
+        return Ok(full[r_off..r_end_usize].to_vec());
       };
       for slice in &plan.slice_li {
         let inner_off = (slice.shard_off - plan.stripe_idx * (unit as u64)) as usize;
@@ -411,6 +456,13 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         out[slice.out_off..slice.out_off + slice.len]
           .copy_from_slice(&rebuilt[src_start..src_start + slice.len]);
       }
+    }
+
+    if full_chunk && crc32c(&out) != chunk.stored_crc32c {
+      if !repair_enqueued {
+        self.enqueue_repair_durable_or_mem(key).await;
+      }
+      return Box::pin(self.read_chunk_reconstructed(key, target, chunk_idx, chunk)).await;
     }
 
     if !repair_enqueued && repair.needed(true) {

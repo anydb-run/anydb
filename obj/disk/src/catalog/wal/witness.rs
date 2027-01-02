@@ -1,10 +1,13 @@
 //! Redundant catalog witness slots (`catalog.wit.{0,1}`) encoding, decoding, and quorum recovery.
 
-use core::{cell::RefCell, future::Future, mem::size_of, pin::Pin};
+use core::mem::size_of;
+#[cfg(feature = "test-support")]
+use core::{cell::RefCell, future::Future, pin::Pin};
+#[cfg(feature = "test-support")]
+use std::rc::Rc;
 use std::{
   io::{Error as StdIoError, ErrorKind},
   path::Path,
-  rc::Rc,
 };
 
 use anydb_spi_obj::{ObjErr, ObjResult};
@@ -16,15 +19,18 @@ use super::{corrupt, map_io};
 use crate::{HioFile as File, cfg::SyncPolicy, nocow::try_set_nocow};
 
 /// Public file type used by the witness filesystem substitute contract.
+#[cfg(feature = "test-support")]
 pub type WitnessFile = hio_fs::File<crate::PlatDriver>;
 
 /// Boxed result future for witness filesystem operations.
+#[cfg(feature = "test-support")]
 pub type WitnessIoFuture<'a> = Pin<Box<dyn Future<Output = ObjResult<()>> + 'a>>;
 
 /// Filesystem operations over the two witness slots.
 ///
 /// Production code uses the real file handles; tests can install a substitute that injects a
 /// witness flush failure or stalls the flush window before the leader confirms publication.
+#[cfg(feature = "test-support")]
 pub trait WitnessFs: 'static {
   /// Creates and publishes a witness slot through an atomic temporary file.
   fn write_atomic<'a>(
@@ -46,8 +52,32 @@ pub trait WitnessFs: 'static {
   }
 }
 
+async fn write_witness_atomic_real(
+  dst_path: &Path,
+  tmp_name: &str,
+  bytes: Vec<u8>,
+  sync_policy: SyncPolicy,
+) -> ObjResult<()> {
+  let driver = crate::current_driver_obj()?;
+  write_atomic_stream_with(
+    &driver,
+    dst_path,
+    Some(tmp_name),
+    sync_policy.atomic_sync_mode(),
+    async move |file| {
+      try_set_nocow(file);
+      let (res, _) = file.write_all_at(bytes, 0).await;
+      res
+    },
+  )
+  .await
+  .map_err(map_io)
+}
+
+#[cfg(feature = "test-support")]
 struct RealWitnessFs;
 
+#[cfg(feature = "test-support")]
 impl WitnessFs for RealWitnessFs {
   fn write_atomic<'a>(
     &'a self,
@@ -56,36 +86,41 @@ impl WitnessFs for RealWitnessFs {
     bytes: Vec<u8>,
     sync_policy: SyncPolicy,
   ) -> WitnessIoFuture<'a> {
-    Box::pin(async move {
-      let driver = crate::current_driver_obj()?;
-      write_atomic_stream_with(
-        &driver,
-        dst_path,
-        Some(tmp_name),
-        sync_policy.atomic_sync_mode(),
-        async move |file| {
-          try_set_nocow(file);
-          let (res, _) = file.write_all_at(bytes, 0).await;
-          res
-        },
-      )
-      .await
-      .map_err(map_io)
-    })
+    Box::pin(async move { write_witness_atomic_real(dst_path, tmp_name, bytes, sync_policy).await })
   }
 }
 
+#[cfg(feature = "test-support")]
 thread_local! {
   static ACTIVE_WITNESS_FS: RefCell<Option<Rc<dyn WitnessFs>>> = const { RefCell::new(None) };
 }
 
-pub(super) fn active_witness_fs() -> Rc<dyn WitnessFs> {
-  ACTIVE_WITNESS_FS
+#[cfg(feature = "test-support")]
+pub(super) async fn write_witness_atomic(
+  dst_path: &Path,
+  tmp_name: &str,
+  bytes: Vec<u8>,
+  sync_policy: SyncPolicy,
+) -> ObjResult<()> {
+  let fs = ACTIVE_WITNESS_FS
     .with(|slot| slot.borrow().clone())
-    .unwrap_or_else(|| Rc::new(RealWitnessFs))
+    .unwrap_or_else(|| Rc::new(RealWitnessFs));
+  fs.write_atomic(dst_path, tmp_name, bytes, sync_policy)
+    .await
+}
+
+#[cfg(not(feature = "test-support"))]
+pub(super) async fn write_witness_atomic(
+  dst_path: &Path,
+  tmp_name: &str,
+  bytes: Vec<u8>,
+  sync_policy: SyncPolicy,
+) -> ObjResult<()> {
+  write_witness_atomic_real(dst_path, tmp_name, bytes, sync_policy).await
 }
 
 /// Replaces the thread-local witness filesystem substitute, returning the previous one.
+#[cfg(feature = "test-support")]
 pub fn swap_witness_fs(fs: Option<Rc<dyn WitnessFs>>) -> Option<Rc<dyn WitnessFs>> {
   ACTIVE_WITNESS_FS.with(|slot| slot.replace(fs))
 }
@@ -122,7 +157,7 @@ struct WitnessPayload {
   wal_len: U64,
 }
 
-pub(super) fn encode_witness(meta: [u64; 6]) -> Vec<u8> {
+pub(super) fn encode_witness(meta: [u64; 6]) -> ObjResult<Vec<u8>> {
   let body = WitnessPayload {
     seq: U64::new(meta[0]),
     commit_lsn: U64::new(meta[1]),
@@ -131,14 +166,11 @@ pub(super) fn encode_witness(meta: [u64; 6]) -> Vec<u8> {
     wal_gen: U64::new(meta[4]),
     wal_len: U64::new(meta[5]),
   };
-  let mut out = Vec::new();
-  if let Ok(bytes) = encode_frame(
+  encode_frame(
     FrameSpec::raw(WITNESS_MAGIC, WITNESS_VERSION),
     body.as_bytes(),
-  ) {
-    out = bytes;
-  }
-  out
+  )
+  .map_err(|err| ObjErr::Backend(format!("encode CWIT failed: {err}").into()))
 }
 
 pub(super) fn decode_witness(raw: &[u8]) -> ObjResult<CatalogWitness> {
@@ -173,24 +205,34 @@ pub(super) async fn sync_wal_file(file: &File, sync_policy: SyncPolicy) -> ObjRe
   }
 }
 
-/// Flushes the WAL file, dispatching through the thread-local [`WitnessFs`] when installed.
+/// Flushes the WAL file, dispatching through the thread-local witness hook when installed.
 pub(super) async fn sync_wal_with_hook(file: &File, sync_policy: SyncPolicy) -> ObjResult<()> {
   if sync_policy == SyncPolicy::Buffered {
     return Ok(());
   }
-  let hook = ACTIVE_WITNESS_FS.with(|slot| slot.borrow().clone());
-  if let Some(fs) = hook {
-    return fs.sync_wal(file, sync_policy).await;
+  #[cfg(feature = "test-support")]
+  {
+    let hook = ACTIVE_WITNESS_FS.with(|slot| slot.borrow().clone());
+    if let Some(fs) = hook {
+      return fs.sync_wal(file, sync_policy).await;
+    }
   }
   sync_wal_file(file, sync_policy).await
 }
 
-/// Runs the named checkpoint stage hook when a thread-local [`WitnessFs`] is installed.
+/// Runs the named checkpoint stage hook when a thread-local witness hook is installed.
+#[cfg(feature = "test-support")]
 pub(crate) async fn run_checkpoint_hook(stage: &'static str) -> ObjResult<()> {
   let hook = ACTIVE_WITNESS_FS.with(|slot| slot.borrow().clone());
   if let Some(fs) = hook {
     return fs.on_checkpoint_stage(stage).await;
   }
+  Ok(())
+}
+
+/// No-op checkpoint stage hook in production builds without `test-support`.
+#[cfg(not(feature = "test-support"))]
+pub(crate) async fn run_checkpoint_hook(_stage: &'static str) -> ObjResult<()> {
   Ok(())
 }
 

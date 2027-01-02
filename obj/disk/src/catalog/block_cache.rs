@@ -1,8 +1,9 @@
 //! Per-core bounded `WSieve` cache for immutable catalog index blocks (`<= 8 MiB` per core).
 
 use core::cell::{Cell, RefCell};
-use std::{collections::VecDeque, rc::Rc};
+use std::rc::Rc;
 
+use ihash::{HashMap, HashMapExt};
 use wsieve::WSieve;
 
 /// Maximum number of decoded blocks tracked per `CatalogIndex` instance.
@@ -19,16 +20,32 @@ pub(crate) struct CachedBlock {
   pub(crate) payload_end: usize,
 }
 
-fn new_core_block_cache() -> WSieve<(u64, u32), CachedBlock> {
-  match WSieve::try_new(MAX_CORE_BLOCK_CACHE_ENTRIES, MAX_CORE_BLOCK_CACHE_BYTES) {
+struct CoreBlockCacheState {
+  cache: WSieve<(u64, u32), CachedBlock>,
+  inst_sieves: HashMap<u64, WSieve<u32, ()>>,
+}
+
+fn new_core_block_cache() -> CoreBlockCacheState {
+  let cache = match WSieve::try_new(MAX_CORE_BLOCK_CACHE_ENTRIES, MAX_CORE_BLOCK_CACHE_BYTES) {
     Ok(cache) => cache,
-    Err(_) => WSieve::with_capacity_clamped(1),
+    Err(_err) => WSieve::with_capacity_clamped(1),
+  };
+  CoreBlockCacheState {
+    cache,
+    inst_sieves: HashMap::new(),
+  }
+}
+
+fn new_inst_sieve(cap: usize) -> WSieve<u32, ()> {
+  match WSieve::try_new(cap, cap) {
+    Ok(sieve) => sieve,
+    Err(_err) => WSieve::with_capacity_clamped(1),
   }
 }
 
 thread_local! {
   static NEXT_BLOCK_CACHE_ID: Cell<u64> = const { Cell::new(1) };
-  static CORE_BLOCK_CACHE: RefCell<WSieve<(u64, u32), CachedBlock>> =
+  static CORE_BLOCK_CACHE: RefCell<CoreBlockCacheState> =
     RefCell::new(new_core_block_cache());
 }
 
@@ -48,16 +65,15 @@ pub(crate) fn core_block_cache_usage() -> (usize, usize) {
     .try_with(|cell| {
       cell
         .try_borrow()
-        .map_or((0, 0), |cache| (cache.len(), cache.weight()))
+        .map_or((0, 0), |state| (state.cache.len(), state.cache.weight()))
     })
     .unwrap_or((0, 0))
 }
 
-/// Per-`CatalogIndex` block ring backed by the strict per-core `WSieve` cache.
+/// Per-`CatalogIndex` block cache backed by `WSieve` without dual-layer FIFO eviction.
 pub(crate) struct BlockCache {
   cache_id: u64,
   cap: usize,
-  fifo: VecDeque<u32>,
 }
 
 impl BlockCache {
@@ -65,7 +81,6 @@ impl BlockCache {
     Self {
       cache_id: next_block_cache_id(),
       cap,
-      fifo: VecDeque::with_capacity(cap),
     }
   }
 
@@ -74,10 +89,16 @@ impl BlockCache {
     let cache_id = self.cache_id;
     CORE_BLOCK_CACHE
       .try_with(|cell| {
-        cell
-          .try_borrow_mut()
-          .ok()
-          .and_then(|mut cache| cache.get(&(cache_id, block_id)).cloned())
+        let Ok(mut state) = cell.try_borrow_mut() else {
+          return None;
+        };
+        let hit = state.cache.get(&(cache_id, block_id)).cloned();
+        if hit.is_some()
+          && let Some(inst) = state.inst_sieves.get_mut(&cache_id)
+        {
+          let _hit = inst.get(&block_id);
+        }
+        hit
       })
       .ok()
       .flatten()
@@ -92,37 +113,55 @@ impl BlockCache {
       return;
     }
     let cache_id = self.cache_id;
+    let cap = self.cap;
+    // reason: thread-local access is best-effort during runtime teardown
     let _ = CORE_BLOCK_CACHE.try_with(|cell| {
-      let Ok(mut cache) = cell.try_borrow_mut() else {
+      let Ok(mut state) = cell.try_borrow_mut() else {
         return;
       };
+      let CoreBlockCacheState { cache, inst_sieves } = &mut *state;
       if cache.contains(&(cache_id, block_id)) {
         return;
       }
-      while self.fifo.len() >= self.cap {
-        let Some(victim) = self.fifo.pop_front() else {
-          break;
-        };
-        let _ = cache.remove(&(cache_id, victim));
+      let inst = inst_sieves
+        .entry(cache_id)
+        .or_insert_with(|| new_inst_sieve(cap));
+      // Evict per-instance excess via SIEVE so hot blocks survive without FIFO churn.
+      if let Err(_err) = inst.insert_on_evict(block_id, (), 1, |victim, (), _| {
+        drop(cache.remove(&(cache_id, victim)));
+      }) {
+        return;
       }
-      self.fifo.retain(|&id| id != block_id);
-      self.fifo.push_back(block_id);
-      let _ = cache.insert_on_evict((cache_id, block_id), block, weight, |_, _, _| {});
+      if let Err(_err) = cache.insert_on_evict(
+        (cache_id, block_id),
+        block,
+        weight,
+        |(ev_id, ev_blk), _, _| {
+          if let Some(ev_inst) = inst_sieves.get_mut(&ev_id) {
+            let _removed = ev_inst.remove(&ev_blk);
+          }
+        },
+      ) && let Some(inst) = inst_sieves.get_mut(&cache_id)
+      {
+        let _removed = inst.remove(&block_id);
+      }
     });
   }
 }
 
 impl Drop for BlockCache {
   fn drop(&mut self) {
-    if self.fifo.is_empty() {
-      return;
-    }
     let cache_id = self.cache_id;
-    let ids: Vec<u32> = self.fifo.drain(..).collect();
+    // reason: thread-local cleanup is best-effort during runtime teardown
     let _ = CORE_BLOCK_CACHE.try_with(|cell| {
-      if let Ok(mut cache) = cell.try_borrow_mut() {
-        for block_id in ids {
-          let _ = cache.remove(&(cache_id, block_id));
+      let Ok(mut state) = cell.try_borrow_mut() else {
+        return;
+      };
+      let CoreBlockCacheState { cache, inst_sieves } = &mut *state;
+      if let Some(inst) = inst_sieves.remove(&cache_id) {
+        let keys: Vec<u32> = inst.iter().map(|(&block_id, ..)| block_id).collect();
+        for block_id in keys {
+          drop(cache.remove(&(cache_id, block_id)));
         }
         if cache.is_empty() {
           cache.shrink_to_fit();

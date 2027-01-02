@@ -358,6 +358,7 @@ async fn sr1_01_vol_uuid_conflict_and_corrupt_locator_len_rejected() -> TestResu
   #[derive(Encode)]
   struct BadTopo<'a> {
     alg_id: u8,
+    incompat_flags: u32,
     cluster_gen: u64,
     max_ec_width: u16,
     pools: Vec<BadPool<'a>>,
@@ -367,6 +368,7 @@ async fn sr1_01_vol_uuid_conflict_and_corrupt_locator_len_rejected() -> TestResu
   let online = [true, true, true];
   let wire = BadTopo {
     alg_id: 1,
+    incompat_flags: 0,
     cluster_gen: 1,
     max_ec_width: 8,
     pools: vec![BadPool {

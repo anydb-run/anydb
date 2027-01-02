@@ -327,7 +327,7 @@ fn df1_14_ten_thousand_key_catalog_eliminates_leaf_slot_overhead() -> TestResult
     ));
 
     // Tombstone bit paired with non-zero metadata flag bits must fail strictly even with valid CRCs.
-    let mut bad_tomb_idx = idx_bytes;
+    let mut bad_tomb_idx = idx_bytes.clone();
     let row0_start = 12 + leaf0_key_len;
     bad_tomb_idx[row0_start + 80] = 0x81; // FLAG_TOMBSTONE | extra bit
     let tomb_crc = Checksum::crc32c(&bad_tomb_idx[row0_start..row0_start + 92]).value;
@@ -346,6 +346,48 @@ fn df1_14_ten_thousand_key_catalog_eliminates_leaf_slot_overhead() -> TestResult
       Err(ObjErr::Corrupt {
         expected: 128,
         actual: 129
+      })
+    ));
+
+    // GV9_28: Put row with DIGEST_ALG_NONE (0) and Tombstone with DIGEST_ALG_IHASH128 (1) or non-zero payload fields must fail.
+    let mut bad_put_digest = idx_bytes.clone();
+    bad_put_digest[row0_start + 81] = 0; // digest_alg = DIGEST_ALG_NONE on Put
+    let crc = Checksum::crc32c(&bad_put_digest[row0_start..row0_start + 92]).value;
+    bad_put_digest[row0_start + 92..row0_start + 96].copy_from_slice(&crc.to_le_bytes());
+    let block_crc = Checksum::crc32c(&bad_put_digest[4..leaf0_end]).value;
+    bad_put_digest[0..4].copy_from_slice(&block_crc.to_le_bytes());
+    let bad_put_digest_path = dir.0.join("bad_put_digest.idx");
+    fs::write(&bad_put_digest_path, &bad_put_digest)?;
+    let bad_put_opened = CatalogIndex::open(bad_put_digest_path).await?;
+    let mut put_scan = CatalogScanStats::default();
+    assert!(matches!(
+      bad_put_opened
+        .get(entries[0].0.as_bytes(), &mut put_scan)
+        .await,
+      Err(ObjErr::Corrupt {
+        expected: 1,
+        actual: 0
+      })
+    ));
+
+    let mut bad_tomb_digest = idx_bytes;
+    bad_tomb_digest[row0_start + 80] = 0x80; // FLAG_TOMBSTONE
+    bad_tomb_digest[row0_start + 81] = 1; // digest_alg = DIGEST_ALG_IHASH128 on Tombstone
+    let crc = Checksum::crc32c(&bad_tomb_digest[row0_start..row0_start + 92]).value;
+    bad_tomb_digest[row0_start + 92..row0_start + 96].copy_from_slice(&crc.to_le_bytes());
+    let block_crc = Checksum::crc32c(&bad_tomb_digest[4..leaf0_end]).value;
+    bad_tomb_digest[0..4].copy_from_slice(&block_crc.to_le_bytes());
+    let bad_tomb_digest_path = dir.0.join("bad_tomb_digest.idx");
+    fs::write(&bad_tomb_digest_path, &bad_tomb_digest)?;
+    let bad_tomb_digest_opened = CatalogIndex::open(bad_tomb_digest_path).await?;
+    let mut tomb_digest_scan = CatalogScanStats::default();
+    assert!(matches!(
+      bad_tomb_digest_opened
+        .get(entries[0].0.as_bytes(), &mut tomb_digest_scan)
+        .await,
+      Err(ObjErr::Corrupt {
+        expected: 0,
+        actual: 1
       })
     ));
 

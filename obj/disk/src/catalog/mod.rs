@@ -33,11 +33,12 @@ pub(crate) use page_cache::{
 };
 pub(crate) use seg_log::{
   SegTableRef, append_seg_log, remove_obsolete_seg_files, remove_seg_gen_files,
-  should_roll_seg_log, write_seg_snapshot,
+  should_roll_seg_log, validate_ref as validate_seg_ref, write_seg_snapshot,
 };
 pub(crate) use wal::{
   WalTailReader, WalWriter, encode_wal_frame, read_wal_tail_streaming, run_checkpoint_hook,
 };
+#[cfg(feature = "test-support")]
 pub use wal::{WitnessFile, WitnessFs, WitnessIoFuture, swap_witness_fs};
 
 /// Unassigned volume identifier (`0` reserved; active packed segment volumes use `seg_id + 1`).

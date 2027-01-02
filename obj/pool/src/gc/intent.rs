@@ -33,13 +33,10 @@ pub(super) struct GcIntent {
 }
 
 impl GcIntent {
-  pub(super) fn encode(&self) -> Vec<u8> {
+  pub(super) fn encode(&self) -> PoolResult<Vec<u8>> {
     let payload = icode::encode(self);
-    let mut out = Vec::new();
-    if let Ok(bytes) = encode_frame(FrameSpec::raw(GC_MAGIC, GC_VERSION), &payload) {
-      out = bytes;
-    }
-    out
+    encode_frame(FrameSpec::raw(GC_MAGIC, GC_VERSION), &payload)
+      .map_err(|err| PoolErr::Obj(ObjErr::Backend(format!("encode PGCI failed: {err}").into())))
   }
 
   pub(super) fn decode(raw: &[u8]) -> PoolResult<Self> {
@@ -74,7 +71,7 @@ pub(super) async fn persist_intent_if_version<M: ObjStore>(
   match meta
     .put(
       key,
-      &intent.encode(),
+      &intent.encode()?,
       PutCond::if_version(version).with_codec(CodecKind::Raw),
     )
     .await

@@ -133,11 +133,20 @@ fn decode_rec(wire: &SegSnapRecWire) -> ObjResult<SegMetaEntry> {
   })
 }
 
-fn validate_ref(seg_ref: SegTableRef) -> ObjResult<()> {
+#[inline]
+fn clamp_u32_u64(v: u64) -> u32 {
+  let mut out = u32::MAX;
+  if let Ok(n) = u32::try_from(v) {
+    out = n;
+  }
+  out
+}
+
+pub(crate) fn validate_ref(seg_ref: SegTableRef) -> ObjResult<()> {
   if seg_ref.snap_gen == 0 && (seg_ref.log_len != 0 || seg_ref.log_crc != 0) {
     return Err(ObjErr::Corrupt {
       expected: 0,
-      actual: seg_ref.log_len.min(u64::from(u32::MAX)) as u32,
+      actual: clamp_u32_u64(seg_ref.log_len),
     });
   }
   if seg_ref.log_len == 0 && seg_ref.log_crc != 0 {
@@ -146,10 +155,24 @@ fn validate_ref(seg_ref: SegTableRef) -> ObjResult<()> {
       actual: seg_ref.log_crc,
     });
   }
-  if !seg_ref.log_len.is_multiple_of(SEG_LOG_REC_LEN as u64) {
+  if seg_ref.log_len > SEG_LOG_MAX_BYTES {
+    return Err(ObjErr::Corrupt {
+      expected: clamp_u32_u64(SEG_LOG_MAX_BYTES),
+      actual: clamp_u32_u64(seg_ref.log_len),
+    });
+  }
+  let rec_bytes = SEG_LOG_REC_LEN as u64;
+  if !seg_ref.log_len.is_multiple_of(rec_bytes) {
     return Err(ObjErr::Corrupt {
       expected: SEG_LOG_REC_LEN as u32,
-      actual: (seg_ref.log_len % SEG_LOG_REC_LEN as u64) as u32,
+      actual: clamp_u32_u64(seg_ref.log_len % rec_bytes),
+    });
+  }
+  let log_cnt = seg_ref.log_len / rec_bytes;
+  if log_cnt > SEG_LOG_MAX_RECORDS {
+    return Err(ObjErr::Corrupt {
+      expected: clamp_u32_u64(SEG_LOG_MAX_RECORDS),
+      actual: clamp_u32_u64(log_cnt),
     });
   }
   Ok(())
@@ -226,8 +249,7 @@ pub(crate) async fn load_seg_table(
     });
   }
   let snap_cnt = payload.len() / SEG_SNAP_REC_LEN;
-  let log_cnt = (seg_ref.log_len / SEG_LOG_REC_LEN as u64) as usize;
-  let mut out = Vec::with_capacity(snap_cnt.saturating_add(log_cnt));
+  let mut out = Vec::with_capacity(snap_cnt);
   for chunk in payload.as_chunks::<SEG_SNAP_REC_LEN>().0 {
     let wire = SegSnapRecWire::ref_from_bytes(chunk).map_err(|_| ObjErr::Corrupt {
       expected: SEG_SNAP_REC_LEN as u32,
@@ -267,9 +289,14 @@ pub(crate) async fn load_seg_table(
     });
   }
   let read_len = usize::try_from(seg_ref.log_len).map_err(|_| ObjErr::Corrupt {
-    expected: u32::MAX,
-    actual: 0,
+    expected: clamp_u32_u64(SEG_LOG_MAX_BYTES),
+    actual: u32::MAX,
   })?;
+  let log_cnt =
+    usize::try_from(seg_ref.log_len / SEG_LOG_REC_LEN as u64).map_err(|_| ObjErr::Corrupt {
+      expected: clamp_u32_u64(SEG_LOG_MAX_RECORDS),
+      actual: u32::MAX,
+    })?;
   let (res, log_bytes) = file.read_exact_at(vec![0_u8; read_len], 0).await;
   let _ = file.close().await;
   res.map_err(map_cat_io)?;
@@ -281,6 +308,8 @@ pub(crate) async fn load_seg_table(
       actual: got_crc,
     });
   }
+
+  out.reserve(log_cnt);
 
   for chunk in log_bytes.as_chunks::<SEG_LOG_REC_LEN>().0 {
     let wire = SegLogRecWire::ref_from_bytes(chunk).map_err(|_| ObjErr::Corrupt {
@@ -375,11 +404,18 @@ pub(crate) async fn append_seg_log(
     };
     buf.extend_from_slice(wire.as_bytes());
   }
+  let add_len = u64::try_from(buf.len())
+    .map_err(|_| ObjErr::Backend("segment table delta log size overflow".into()))?;
   let new_len = cur
     .log_len
-    .checked_add(buf.len() as u64)
+    .checked_add(add_len)
     .ok_or_else(|| ObjErr::Backend("segment table delta log size overflow".into()))?;
   let new_crc = crc32c_append(cur.log_crc, &buf);
+  validate_ref(SegTableRef {
+    snap_gen: cur.snap_gen,
+    log_len: new_len,
+    log_crc: new_crc,
+  })?;
 
   let log_path = catalog_dir.join(seg_log_name(cur.snap_gen));
   let file = OpenOpt::new(crate::current_driver_obj()?)

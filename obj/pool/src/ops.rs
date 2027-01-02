@@ -190,7 +190,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         stripe_flags: 0,
         inline_data: None,
       }
-      .encode();
+      .encode()?;
 
       let key_slot = key_locks.slot(Rc::<str>::from(key.as_str()));
       let key_guard = key_slot.lock().await;

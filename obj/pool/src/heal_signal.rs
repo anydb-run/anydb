@@ -193,7 +193,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     wait_on_full: bool,
   ) -> PoolResult<bool> {
     let rkey = repair_entry_key(key)?;
-    let record = encode_repair_record(key);
+    let record = encode_repair_record(key)?;
     let mut attempt = 0_u32;
     loop {
       let at_cap = !self.state.borrow().repair_queue.has_mrf_slot();

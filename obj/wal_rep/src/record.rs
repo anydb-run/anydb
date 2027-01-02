@@ -228,6 +228,29 @@ impl StateEntry {
     } else {
       RecordKind::Live
     };
+    match kind {
+      RecordKind::Live => {
+        if wire.digest_alg != DIGEST_ALG_IHASH128 {
+          return Err(ObjErr::Corrupt {
+            expected: u32::from(DIGEST_ALG_IHASH128),
+            actual: u32::from(wire.digest_alg),
+          });
+        }
+      }
+      RecordKind::Tombstone => {
+        if wire.digest_alg != DIGEST_ALG_NONE
+          || wire.content_digest != [0_u8; 16]
+          || size_byte != 0
+          || etag != 0
+          || checksum_val != 0
+        {
+          return Err(ObjErr::Corrupt {
+            expected: 0,
+            actual: u32::from(wire.digest_alg),
+          });
+        }
+      }
+    }
     let alg = ChecksumAlg::from_tag((flags >> 6) & 0x03)?;
     Ok(Self {
       ver: WriteVer {

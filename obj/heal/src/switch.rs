@@ -112,7 +112,7 @@ pub struct SwitchCommit {
 
 impl SwitchCommit {
   /// Encodes this commit record into an `AnyFrame v1` + `icode` binary frame.
-  pub fn encode(&self) -> Vec<u8> {
+  pub fn encode(&self) -> HealResult<Vec<u8>> {
     let wire = EncodedSwitchCommit {
       key: self.key.as_str().to_owned(),
       src_version: self.src_version,
@@ -123,11 +123,8 @@ impl SwitchCommit {
       checksum_val: self.checksum.value,
     };
     let payload = icode::encode(&wire);
-    let mut out = Vec::new();
-    if let Ok(bytes) = encode_frame(FrameSpec::raw(SWITCH_MAGIC, SWITCH_VERSION), &payload) {
-      out = bytes;
-    }
-    out
+    encode_frame(FrameSpec::raw(SWITCH_MAGIC, SWITCH_VERSION), &payload)
+      .map_err(|err| HealErr::Switch(format!("encode switch commit failed: {err}").into()))
   }
 
   /// Decodes and verifies an `AnyFrame v1` binary switch commit frame.
@@ -223,7 +220,7 @@ impl<M: ObjStore> LocatorSwitch for StoreLocatorSwitch<M> {
 
   async fn commit_switch(&self, commit: &SwitchCommit) -> HealResult<()> {
     let skey = switch_key(&commit.key, commit.src_version)?;
-    let encoded = commit.encode();
+    let encoded = commit.encode()?;
     match self
       .store
       .put(

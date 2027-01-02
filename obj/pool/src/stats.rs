@@ -418,7 +418,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         apply_delta_i128(merged.dedup_unique_bytes, snap_delta.dedup_unique_bytes);
       merged.max_ver_watermark = merged.max_ver_watermark.max(snap_max_ver);
 
-      match meta.put(&key, &merged.encode(), cond).await {
+      match meta.put(&key, &merged.encode()?, cond).await {
         Ok(_) => {
           let mut st = self.state.borrow_mut();
           st.stats_delta.sub_assign(snap_delta);
@@ -664,7 +664,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         ),
         max_ver_watermark: persisted.max_ver_watermark.max(snap_max_ver).max(max_ver),
       };
-      match meta.put(&key, &reconciled_aux.encode(), cond).await {
+      match meta.put(&key, &reconciled_aux.encode()?, cond).await {
         Ok(_) => {
           let need_tail_flush = {
             let mut st = self.state.borrow_mut();

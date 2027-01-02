@@ -9,7 +9,7 @@ use hio_ctrl::ExpBackoff;
 use hio_sync::Notify;
 use ihash::{HashSet, HashSetExt, hash128};
 
-use crate::error::PoolResult;
+use crate::error::{PoolErr, PoolResult};
 
 /// Default capacity of the bounded in-memory pending repair queue.
 pub const DEFAULT_REPAIR_QUEUE_CAP: usize = 1024;
@@ -34,15 +34,12 @@ pub(super) fn repair_entry_key(key: &ObjKey) -> PoolResult<ObjKey> {
   ))?)
 }
 
-pub(super) fn encode_repair_record(key: &ObjKey) -> Vec<u8> {
-  let mut out = Vec::new();
-  if let Ok(bytes) = encode_frame(
+pub(super) fn encode_repair_record(key: &ObjKey) -> PoolResult<Vec<u8>> {
+  encode_frame(
     FrameSpec::raw(REPAIR_MAGIC, REPAIR_VERSION),
     key.as_str().as_bytes(),
-  ) {
-    out = bytes;
-  }
-  out
+  )
+  .map_err(|err| PoolErr::Obj(ObjErr::Backend(format!("encode PRPQ failed: {err}").into())))
 }
 
 /// Decodes a durable repair marker, returning `None` when the record is corrupt or unparsable.

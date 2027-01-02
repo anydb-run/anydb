@@ -45,6 +45,10 @@ pub const DEFAULT_MAX_EC_WIDTH: u16 = 32;
 pub const HARD_MAX_EC_WIDTH: u16 = 255;
 /// Default delay before launching hedged parity reads on tail-latency stragglers.
 pub(crate) const DEFAULT_HEDGE_DELAY: Duration = Duration::from_millis(25);
+/// Default single-object byte ceiling permitted for unary [`crate::PoolCluster::get_ec_versioned`].
+pub const DEFAULT_MAX_UNARY_READ_BYTES: usize = 64 * 1024 * 1024;
+/// Default per-core concurrent read memory budget in bytes (`256 MiB`).
+pub const DEFAULT_CORE_READ_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 
 /// Storage placement tier across the 3-tier object size boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +247,10 @@ pub struct ClusterCfg {
   pub fault_domain_budget: u8,
   /// Optional metadata quorum cap that must be at least `fault_domain_budget`.
   pub meta_fault_tolerance: Option<u8>,
+  /// Maximum object size in bytes allowed for unary `get_ec_versioned` / `range_read_ec` reads.
+  pub max_unary_read_bytes: usize,
+  /// Optional per-cluster override for total concurrent read memory budget in bytes (`None` shares the per-core 256 MiB pool).
+  pub read_budget_bytes: Option<usize>,
 }
 
 impl Default for ClusterCfg {
@@ -256,6 +264,8 @@ impl Default for ClusterCfg {
       gc_grace: Duration::from_secs(30),
       fault_domain_budget: 0,
       meta_fault_tolerance: None,
+      max_unary_read_bytes: DEFAULT_MAX_UNARY_READ_BYTES,
+      read_budget_bytes: None,
     }
   }
 }

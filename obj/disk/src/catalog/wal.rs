@@ -14,8 +14,9 @@ use hio_fs::{OpenOpt, sync_dir};
 use hio_trait::ErrorKind as HioErrorKind;
 pub(crate) use tail::{WalTailReader, read_wal_tail_streaming};
 pub(crate) use witness::run_checkpoint_hook;
+#[cfg(feature = "test-support")]
 pub use witness::{WitnessFile, WitnessFs, WitnessIoFuture, swap_witness_fs};
-use witness::{active_witness_fs, encode_witness, load_catalog_witness, sync_wal_with_hook};
+use witness::{encode_witness, load_catalog_witness, sync_wal_with_hook, write_witness_atomic};
 
 use crate::{HioFile as File, catalog::CommitRecord, cfg::SyncPolicy, nocow::try_set_nocow};
 
@@ -296,12 +297,10 @@ impl WalWriter {
 
   async fn write_witness_slot(&mut self, meta: [u64; 6], sync_policy: SyncPolicy) -> ObjResult<()> {
     let slot = (meta[0].saturating_sub(1) % 2) as usize;
-    let bytes = encode_witness(meta);
+    let bytes = encode_witness(meta)?;
     let dst_path = &self.witness_paths[slot];
     let tmp_name = format!("catalog.wit.{slot}.tmp");
-    let fs = active_witness_fs();
-    fs.write_atomic(dst_path, &tmp_name, bytes, sync_policy)
-      .await
+    write_witness_atomic(dst_path, &tmp_name, bytes, sync_policy).await
   }
 
   pub(crate) async fn append_and_publish_witness(

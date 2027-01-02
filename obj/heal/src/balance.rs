@@ -347,7 +347,7 @@ impl PoolRebalancer {
     meta_store
       .put(
         ckpt_key,
-        &ckpt.encode(),
+        &ckpt.encode()?,
         PutCond::overwrite().with_codec(CodecKind::Raw),
       )
       .await

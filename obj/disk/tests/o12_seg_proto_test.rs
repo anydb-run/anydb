@@ -370,6 +370,17 @@ fn g00_reserved_flags_are_disjoint_and_wire_compatible() {
     Err(SegProtoErr::InvalidField("reserved"))
   );
 
+  // GV9_28: non-zero region_scope must fail closed until multi-region semantics are implemented.
+  for scope in [1_u8, 2, u8::MAX] {
+    let mut region_sb = sb;
+    region_sb.region_scope = scope;
+    let region_bytes = region_sb.to_bytes_for_copy(0);
+    assert_eq!(
+      Superblock::decode_slot(&region_bytes, 0),
+      Err(SegProtoErr::IncompatibleFlags(SB_INCOMPAT_MULTI_REGION))
+    );
+  }
+
   let mut seg_hdr = SegmentHeader::new(7, 64 * 1024, 1, 0, StreamClass::Fresh, 0);
   seg_hdr.enc_alg = 1;
   let seg_bytes = seg_hdr.to_bytes_sealed();
