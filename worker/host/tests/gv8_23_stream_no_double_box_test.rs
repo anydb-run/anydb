@@ -6,7 +6,7 @@ use core::{
   pin::pin,
   task::{Context, Poll, Waker},
 };
-use std::mem::take;
+use std::mem::replace;
 
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{MAX_SMALL_OBJ_BYTE, ObjKey, ObjStore, PutCond};
@@ -25,7 +25,7 @@ impl ObjChunkSource for ScriptedChunkSource {
     if self.idx >= self.chunks.len() {
       return Ok(Vec::new());
     }
-    let item = take(&mut self.chunks[self.idx]);
+    let item = replace(&mut self.chunks[self.idx], Ok(Vec::new()));
     self.idx += 1;
     item
   }

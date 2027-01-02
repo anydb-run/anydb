@@ -319,27 +319,11 @@ fn strict_manifest_pointer_job_rejects_missing_extra_and_zero_etag() {
     .expect("manifest header");
   assert!(icode::decode::<BundleManifestVNext>(vnext_body).is_err());
 
-  let future = BundleManifestVNext {
-    tenant_id: cur.tenant_id,
-    name: cur.name.clone(),
-    entry: cur.entry.clone(),
-    chunk_li: cur.chunk_li.clone(),
-    binding_li: cur.binding_li.clone(),
-    bucket_li: cur.bucket_li.clone(),
-    cron_li: cur.cron_li.clone(),
-    compat_date: cur.compat_date.clone(),
-    compat_flag_li: cur.compat_flag_li.clone(),
-    etag: cur.etag,
-    env_var_li: cur.env_var_li.clone(),
-    email_li: cur.email_li.clone(),
-    secret_key_li: cur.secret_key_li.clone(),
-    valkey_binding_li: cur.valkey_binding_li.clone(),
-    schema_note: String::from("future-field"),
-  };
-  let mut future_frame = Vec::from(MANIFEST_MAGIC_VER);
-  future_frame.extend_from_slice(&icode::encode(&future));
+  // Trailing garbage bytes after a valid frame must fail with DeployErr::Codec.
+  let mut trailing_manifest = cur_frame.clone();
+  trailing_manifest.push(0xaa);
   assert!(matches!(
-    BundleManifest::decode_frame(&future_frame),
+    BundleManifest::decode_frame(&trailing_manifest),
     Err(DeployErr::Codec(_))
   ));
 
@@ -448,7 +432,7 @@ fn strict_manifest_pointer_job_rejects_missing_extra_and_zero_etag() {
     Err(DeployErr::InvalidManifest(_))
   ));
 
-  // Truncated frames always reject with DeployErr::Codec.
+  // Truncated and trailing-garbage frames always reject with DeployErr::Codec.
   assert!(matches!(
     BundleManifest::decode_frame(&cur_frame[..3]),
     Err(DeployErr::Codec(_))
@@ -459,6 +443,18 @@ fn strict_manifest_pointer_job_rejects_missing_extra_and_zero_etag() {
   ));
   assert!(matches!(
     DeployJob::decode_frame(&job_frame[..job_frame.len() - 1]),
+    Err(DeployErr::Codec(_))
+  ));
+  let mut trailing_ptr = ptr_frame;
+  trailing_ptr.push(0xaa);
+  assert!(matches!(
+    CurrentPointer::decode_frame(&trailing_ptr),
+    Err(DeployErr::Codec(_))
+  ));
+  let mut trailing_job = job_frame;
+  trailing_job.push(0xaa);
+  assert!(matches!(
+    DeployJob::decode_frame(&trailing_job),
     Err(DeployErr::Codec(_))
   ));
 }

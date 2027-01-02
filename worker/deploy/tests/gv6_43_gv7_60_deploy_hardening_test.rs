@@ -11,9 +11,9 @@ use anydb_spi_cron::{CronAction, CronJobMeta, CronStore};
 use anydb_spi_obj::{ObjKey, ObjStore, PutCond};
 use anydb_spi_type::{JobId, TenantId};
 use anydb_worker_deploy::{
-  BucketBundleBinding, BundleBinding, BundleChunk, BundleManifest, ChunkEncoding, ChunkKind,
-  CurrentPointer, DEFAULT_COMPAT_DATE, DeployErr, EmailBundleBinding, POINTER_MAGIC_VER,
-  ValkeyBundleBinding, WorkerDeployer, chunk_crc32,
+  BucketBundleBinding, BundleBinding, BundleChunk, BundleEnvVar, BundleManifest, ChunkEncoding,
+  ChunkKind, CurrentPointer, DEFAULT_COMPAT_DATE, DeployErr, EmailBundleBinding,
+  MANIFEST_MAGIC_VER, POINTER_MAGIC_VER, ValkeyBundleBinding, WorkerDeployer, chunk_crc32,
 };
 use icode::Encode;
 
@@ -84,6 +84,46 @@ fn gv7_60_truncated_bindings_fail_closed_without_privilege_escalation() {
 
   let valkey_bytes = icode::encode(&TruncatedValkeyBinding(String::from("VK"), 1));
   assert!(icode::decode::<ValkeyBundleBinding>(&valkey_bytes).is_err());
+
+  #[derive(Encode)]
+  struct ManifestWithoutValkey(
+    u64,
+    String,
+    String,
+    Vec<BundleChunk>,
+    Vec<BundleBinding>,
+    Vec<BucketBundleBinding>,
+    Vec<String>,
+    String,
+    Vec<String>,
+    [u8; 32],
+    Vec<BundleEnvVar>,
+    Vec<EmailBundleBinding>,
+    Vec<String>,
+  );
+  let mut full = sample_manifest("ops", b"export default {};", &[]);
+  full.etag = full.compute_etag();
+  let missing_valkey = ManifestWithoutValkey(
+    full.tenant_id,
+    full.name,
+    full.entry,
+    full.chunk_li,
+    full.binding_li,
+    full.bucket_li,
+    full.cron_li,
+    full.compat_date,
+    full.compat_flag_li,
+    full.etag,
+    full.env_var_li,
+    full.email_li,
+    full.secret_key_li,
+  );
+  let mut missing_frame = Vec::from(MANIFEST_MAGIC_VER);
+  missing_frame.extend_from_slice(&icode::encode(&missing_valkey));
+  assert!(matches!(
+    BundleManifest::decode_frame(&missing_frame),
+    Err(DeployErr::Codec(_))
+  ));
 }
 
 #[hio::test]
