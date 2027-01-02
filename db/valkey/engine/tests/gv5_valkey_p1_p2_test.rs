@@ -506,7 +506,7 @@ fn gv5_54_blocking_wait_refreshes_and_kicks_revoked_clients() -> TestResult {
     let mut rx = Receiver::open_for(&fix2.store, org, fix2.resource, "127.0.0.1:6380").await?;
     rx.apply(
       vec![
-        ReplicaAction::FullResync(ReplPos::new([b'r'; 40], 10)),
+        ReplicaAction::FullResync(ReplPos::new([b'a'; 40], 10)),
         ReplicaAction::Streaming,
       ],
       10,

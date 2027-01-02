@@ -173,6 +173,10 @@ async fn auth(stream: &mut TcpStream, fixture: &Fixture) -> TestResult {
   expect_exact(stream, request.as_bytes(), b"+OK\r\n").await
 }
 
+fn auth_len(fixture: &Fixture) -> usize {
+  format!("AUTH {} {}\r\n", fixture.resource, fixture.token).len()
+}
+
 async fn probe_ping(addr: SocketAddr) -> Result<TcpStream, Box<dyn Error>> {
   let mut stream = connect(addr).await?;
   write_bytes(&mut stream, b"PING\r\n").await?;
@@ -228,6 +232,7 @@ fn per_reply_limit_allows_pipeline_sum_above_limit() -> TestResult {
     let reset_reply: &[u8] = b":1\r\n";
     let first_reply: &[u8] = b"+PONG\r\n+PONG\r\n:1\r\n";
     let value_1: &[u8] = b"$1\r\n1\r\n";
+    let auth_bytes = auth_len(&fixture);
     let client = async {
       let mut stream = connect(addr).await?;
       auth(&mut stream, &fixture).await?;
@@ -248,8 +253,8 @@ fn per_reply_limit_allows_pipeline_sum_above_limit() -> TestResult {
         return Err("split pipeline reply mismatch".into());
       }
       expect_exact(&mut stream, get, value_1).await?;
-      let input = (2 * batch.len() + 2 * get.len() + reset.len()) as u64;
-      let output = (2 * first_reply.len() + 2 * value_1.len() + reset_reply.len()) as u64;
+      let input = (2 * auth_bytes + 2 * batch.len() + 2 * get.len() + reset.len()) as u64;
+      let output = (2 * 5 + 2 * first_reply.len() + 2 * value_1.len() + reset_reply.len()) as u64;
       stop.abort();
       Ok::<_, Box<dyn Error>>((input, output))
     };
@@ -299,6 +304,7 @@ fn per_reply_limit_accepts_repeated_exact_and_error_frames() -> TestResult {
     let get_over: &[u8] = b"GET p:ov\r\n";
     let unsupported: &[u8] = b"-ERR unsupported command\r\n";
     let oversize: &[u8] = b"-ERR response exceeds output limit\r\n";
+    let auth_bytes = auth_len(&fixture);
     let client = async {
       let mut stream = connect(addr).await?;
       auth(&mut stream, &fixture).await?;
@@ -331,11 +337,14 @@ fn per_reply_limit_accepts_repeated_exact_and_error_frames() -> TestResult {
       }
       expect_closed(&mut stream).await?;
 
-      let input =
-        (set_exact.len() + set_over.len() + errors.len() + exact_twice.len() + trailing_over.len())
-          as u64;
+      let input = (auth_bytes
+        + set_exact.len()
+        + set_over.len()
+        + errors.len()
+        + exact_twice.len()
+        + trailing_over.len()) as u64;
       let output =
-        (5 + 5 + expected_errors.len() + expected_exact.len() + expected_trailing.len()) as u64;
+        (5 + 5 + 5 + expected_errors.len() + expected_exact.len() + expected_trailing.len()) as u64;
       stop.abort();
       Ok::<_, Box<dyn Error>>((input, output))
     };

@@ -165,6 +165,10 @@ async fn auth(stream: &mut TcpStream, fixture: &Fixture) -> TestResult {
   expect_exact(stream, request.as_bytes(), b"+OK\r\n").await
 }
 
+fn auth_len(fixture: &Fixture) -> usize {
+  format!("AUTH {} {}\r\n", fixture.resource, fixture.token).len()
+}
+
 async fn probe_ping(addr: SocketAddr) -> Result<TcpStream, Box<dyn Error>> {
   let mut stream = connect(addr).await?;
   write_bytes(&mut stream, b"PING\r\n").await?;
@@ -261,7 +265,7 @@ fn binary_half_packets_preserve_order_and_exact_metering() -> TestResult {
     if METERING_ENABLED {
       assert_eq!(
         totals,
-        (data.len() as u64, expected_data.len() as u64),
+        (request.len() as u64, expected.len() as u64),
         "metered bytes must match encoded frames"
       );
     } else {
@@ -287,6 +291,7 @@ fn normal_and_error_replies_meter_exact_encoded_bytes() -> TestResult {
     );
     let request = b"SET p:x 1\r\nGET p:x\r\nNOPE\r\nSET p:x\r\n";
     let expected = b"+OK\r\n$1\r\n1\r\n-ERR unsupported command\r\n-ERR syntax error\r\n";
+    let auth_bytes = auth_len(&fixture);
     let client = async {
       let mut stream = connect(addr).await?;
       auth(&mut stream, &fixture).await?;
@@ -305,7 +310,10 @@ fn normal_and_error_replies_meter_exact_encoded_bytes() -> TestResult {
     if METERING_ENABLED {
       assert_eq!(
         totals,
-        (request.len() as u64, expected.len() as u64),
+        (
+          (auth_bytes + request.len()) as u64,
+          (5 + expected.len()) as u64
+        ),
         "normal and error replies must be charged by exact encoding length"
       );
     } else {
@@ -536,8 +544,9 @@ fn oversized_single_response_is_rejected_and_metered() -> TestResult {
         Either::Right(()) => return Err("oversized connection was not closed".into()),
       }
 
-      let input = (set_ok.len() + get_ok.len() + set_big.len() + get_big.len()) as u64;
-      let output = (5 + reply_ok.len() + 5 + err_reply.len()) as u64;
+      let input =
+        (auth_len(&fixture) + set_ok.len() + get_ok.len() + set_big.len() + get_big.len()) as u64;
+      let output = (5 + 5 + reply_ok.len() + 5 + err_reply.len()) as u64;
       stop.abort();
       Ok::<_, Box<dyn Error>>((input, output))
     };
@@ -608,8 +617,10 @@ fn output_limit_accepts_exact_boundary_and_rejects_one_byte_over() -> TestResult
         }
         Either::Right(()) => return Err("oversized connection was not closed".into()),
       }
-      let input = (set_exact.len() + set_over.len() + get_exact.len() + get_over.len()) as u64;
-      let output = (5 + 5 + reply_exact.len() + err_reply.len()) as u64;
+      let input =
+        (auth_len(&fixture) + set_exact.len() + set_over.len() + get_exact.len() + get_over.len())
+          as u64;
+      let output = (5 + 5 + 5 + reply_exact.len() + err_reply.len()) as u64;
       stop.abort();
       Ok::<_, Box<dyn Error>>((input, output))
     };
@@ -668,8 +679,8 @@ fn same_batch_prefix_is_delivered_when_later_reply_is_oversize() -> TestResult {
         }
         Either::Right(()) => return Err("oversized connection was not closed".into()),
       }
-      let input = (set_big.len() + batch.len()) as u64;
-      let output = (5 + expected.len()) as u64;
+      let input = (auth_len(&fixture) + set_big.len() + batch.len()) as u64;
+      let output = (5 + 5 + expected.len()) as u64;
       stop.abort();
       Ok::<_, Box<dyn Error>>((input, output))
     };

@@ -150,24 +150,24 @@ fn pcall_and_xpcall_reject_missing_arguments() {
   let nested = text("local ok, err = pcall(pcall) return tostring(ok) .. ':' .. err");
   assert_eq!(
     nested,
-    Box::from(b"false:bad argument #1 to 'pcall' (value expected)".as_slice())
+    Box::from(b"false:lua runtime: bad argument #1 to 'pcall' (value expected)".as_slice())
   );
   let nil_target = text("local ok, err = pcall(nil) return tostring(ok) .. ':' .. err");
   assert_eq!(
     nil_target,
-    Box::from(b"false:attempt to call a non-function value".as_slice())
+    Box::from(b"false:lua runtime: attempt to call a non-function value".as_slice())
   );
   let coro = text(
     "local ok, err = coroutine.resume(coroutine.create(pcall)) return tostring(ok) .. ':' .. err",
   );
   assert_eq!(
     coro,
-    Box::from(b"false:bad argument #1 to 'pcall' (value expected)".as_slice())
+    Box::from(b"false:lua runtime: bad argument #1 to 'pcall' (value expected)".as_slice())
   );
   let gsub =
     text("local ok, err = pcall(string.gsub, 'a', 'a', xpcall) return tostring(ok) .. ':' .. err");
   assert_eq!(
     gsub,
-    Box::from(b"false:bad argument #2 to 'xpcall' (value expected)".as_slice())
+    Box::from(b"false:lua runtime: bad argument #2 to 'xpcall' (value expected)".as_slice())
   );
 }
