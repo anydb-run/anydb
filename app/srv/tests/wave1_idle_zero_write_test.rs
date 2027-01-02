@@ -284,7 +284,8 @@ mod kv_idle {
         PassThroughCache,
         HotCfg::default(),
       )?
-      .with_clock_ms(Rc::clone(clock)),
+      .with_clock_ms(Rc::clone(clock))
+      .with_wall_clock_ms(Rc::clone(clock)),
     );
     let mut client = RemoteLeaseClient::new(Rc::clone(&mgr), SimLeaseAuth::new(Rc::clone(clock)));
     let epoch = client.acquire(shard_id).await?.epoch;

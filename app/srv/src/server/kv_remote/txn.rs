@@ -32,7 +32,7 @@ pub struct RemoteKvTxn<S: KvLocalStore + 'static = super::super::kv_adapter::Nod
   commit_wake: Option<Rc<Notify>>,
   txn_id: u64,
   start_ts: HlcTs,
-  txn_source: u8,
+  txn_source: u64,
   pub(in crate::server) write_map: BTreeMap<Vec<u8>, WriteItem>,
   held_lock_map: BTreeMap<Vec<u8>, HeldLockMeta>,
   lock_ts_map: BTreeMap<Vec<u8>, HlcTs>,
@@ -329,7 +329,7 @@ impl<S: KvLocalStore + 'static> KvTxn for RemoteKvTxn<S> {
   }
 
   fn set_txn_source(&mut self, txn_source: u64) {
-    self.txn_source = (txn_source & 0xFF) as u8;
+    self.txn_source = txn_source;
   }
 
   async fn lock_keys(

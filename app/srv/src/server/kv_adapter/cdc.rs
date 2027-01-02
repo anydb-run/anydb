@@ -72,17 +72,16 @@ impl<S: KvLocalStore + 'static> CdcSource for GenericRemoteKvStore<S> {
         limit: u32::try_from(limit).unwrap_or(u32::MAX),
         include_same_ts: false,
       };
+      let ep = target.shard_epoch.unwrap_or_else(|| Epoch::new(0));
       let resp = self
         .client
         .poll_cdc_shard_with_budget(target, req, budget, now_ms)
         .await
-        .map_err(|err| {
-          log_kv_err(
-            "poll_cdc",
-            map_rpc_to_kv_err(err, target.shard_epoch.unwrap_or_else(|| Epoch::new(0))),
-          )
-        })?;
-      return Ok(resp.into_page_and_resolved().0);
+        .map_err(|err| log_kv_err("poll_cdc", map_rpc_to_kv_err(err, ep)))?;
+      let (page, _) = resp
+        .try_into_page_and_resolved()
+        .map_err(|err| log_kv_err("poll_cdc", map_rpc_to_kv_err(err, ep)))?;
+      return Ok(page);
     }
 
     let include_same_ts = after > CdcCursor::ZERO && after.seq > 0;
@@ -112,7 +111,9 @@ impl<S: KvLocalStore + 'static> CdcSource for GenericRemoteKvStore<S> {
           .poll_cdc_shard_with_budget(target, req, budget, now_ms)
           .await
           .map_err(|err| log_kv_err("poll_cdc_multi", map_rpc_to_kv_err(err, ep)))?;
-        let (page, resolved_ts) = resp.into_page_and_resolved();
+        let (page, resolved_ts) = resp
+          .try_into_page_and_resolved()
+          .map_err(|err| log_kv_err("poll_cdc_multi", map_rpc_to_kv_err(err, ep)))?;
         Ok((target, page, resolved_ts))
       }
     })
@@ -218,7 +219,9 @@ impl<S: KvLocalStore + 'static> CdcSource for GenericRemoteKvStore<S> {
           .poll_cdc_shard_with_budget(target, cont_req, budget, now_ms)
           .await
           .map_err(|err| log_kv_err("poll_cdc_cont", map_rpc_to_kv_err(err, ep)))?;
-        let (next_page, next_res) = cont.into_page_and_resolved();
+        let (next_page, next_res) = cont
+          .try_into_page_and_resolved()
+          .map_err(|err| log_kv_err("poll_cdc_cont", map_rpc_to_kv_err(err, ep)))?;
         min_resolved = min_resolved.min(next_res);
         next_cursors[shard_idx] = next_page.next_cursor;
         shard_has_more[shard_idx] = next_page.has_more;
