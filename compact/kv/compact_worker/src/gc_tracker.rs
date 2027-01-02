@@ -14,6 +14,10 @@ use crate::usage_acc::{read_le, read_u32_le};
 const GC_PENDING_MAGIC: [u8; 4] = *b"AGCP";
 
 const GC_PENDING_MAX_BYTES: usize = 256 * 1024;
+const GC_PENDING_HDR_LEN: usize = 12;
+const GC_PENDING_ENTRY_LEN: usize = 16;
+const GC_PENDING_MAX_ENTRIES: usize =
+  (GC_PENDING_MAX_BYTES - GC_PENDING_HDR_LEN) / GC_PENDING_ENTRY_LEN;
 pub(crate) const DEFAULT_GC_MAX_ENTRIES: usize = 65_536;
 pub(crate) const DEFAULT_GC_SCOPE_QUOTA: usize = 4_096;
 
@@ -441,54 +445,46 @@ pub(crate) fn gc_pending_key(scope: &str) -> CompactResult<ObjKey> {
   ObjKey::parse(&format!("compactions/{scope}/gc_pending.acmp")).map_err(map_obj_err)
 }
 
-fn encode_gc_pending(entries: &[(u64, u64)]) -> Vec<u8> {
-  let body = icode::encode(entries);
-  let sum = crc32c(&body);
-  let mut out = Vec::with_capacity(8 + body.len());
+fn encode_gc_pending_bounded(entries: &[(u64, u64)]) -> Vec<u8> {
+  let take_cnt = entries.len().min(GC_PENDING_MAX_ENTRIES);
+  let body_len = 4 + take_cnt * GC_PENDING_ENTRY_LEN;
+  let mut out = Vec::with_capacity(8 + body_len);
   out.extend_from_slice(&GC_PENDING_MAGIC);
-  out.extend_from_slice(&sum.to_le_bytes());
-  out.extend_from_slice(&body);
+  out.extend_from_slice(&0_u32.to_le_bytes());
+  out.extend_from_slice(&(take_cnt as u32).to_le_bytes());
+  for &(id, first_seen_ms) in &entries[..take_cnt] {
+    out.extend_from_slice(&id.to_le_bytes());
+    out.extend_from_slice(&first_seen_ms.to_le_bytes());
+  }
+  let sum = crc32c(&out[8..]);
+  out[4..8].copy_from_slice(&sum.to_le_bytes());
   out
 }
 
-fn encode_gc_pending_bounded(entries: &[(u64, u64)]) -> Vec<u8> {
-  let mut lo = 0_usize;
-  let mut hi = entries.len();
-  let mut probe = 1_usize;
-  while probe <= entries.len() {
-    let bytes = encode_gc_pending(&entries[..probe]);
-    if bytes.len() <= GC_PENDING_MAX_BYTES {
-      lo = probe;
-      if probe == entries.len() {
-        return bytes;
-      }
-      probe = probe.saturating_mul(2).max(probe.saturating_add(1));
-    } else {
-      hi = probe.saturating_sub(1);
-      break;
-    }
-  }
-  while lo < hi {
-    let mid = lo + (hi - lo).div_ceil(2);
-    if encode_gc_pending(&entries[..mid]).len() <= GC_PENDING_MAX_BYTES {
-      lo = mid;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  encode_gc_pending(&entries[..lo])
-}
-
 fn decode_gc_pending(raw: &[u8]) -> CompactResult<Vec<(u64, u64)>> {
-  if raw.len() < 8 || read_le::<4>(raw, 0)? != GC_PENDING_MAGIC {
+  if raw.len() < GC_PENDING_HDR_LEN || read_le::<4>(raw, 0)? != GC_PENDING_MAGIC {
     return Err(CompactErr::CorruptFormat);
   }
   let expected = read_u32_le(raw, 4)?;
-  let body = &raw[8..];
-  if crc32c(body) != expected {
+  if crc32c(&raw[8..]) != expected {
     return Err(CompactErr::CorruptFormat);
   }
-  icode::decode(body).map_err(|_| CompactErr::CorruptFormat)
+  let cnt = read_u32_le(raw, 8)? as usize;
+  let expected_len = cnt
+    .checked_mul(GC_PENDING_ENTRY_LEN)
+    .and_then(|n| n.checked_add(GC_PENDING_HDR_LEN))
+    .ok_or(CompactErr::CorruptFormat)?;
+  if raw.len() != expected_len {
+    return Err(CompactErr::CorruptFormat);
+  }
+  let mut out = Vec::with_capacity(cnt);
+  for idx in 0..cnt {
+    let off = GC_PENDING_HDR_LEN + idx * GC_PENDING_ENTRY_LEN;
+    let id = u64::from_le_bytes(read_le::<8>(raw, off)?);
+    let ts = u64::from_le_bytes(read_le::<8>(raw, off + 8)?);
+    out.push((id, ts));
+  }
+  Ok(out)
 }
 
 pub(crate) async fn load_gc_pending<O: ObjStore>(

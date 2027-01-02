@@ -11,6 +11,7 @@ use anydb_spi_obj::{Checksum, ChecksumAlg, ObjErr, ObjResult};
 use eliasfano::EliasFano;
 use hio_fs::OpenOpt;
 use prefix_block::BlockRef;
+use xor_filter::{Bf8, Ribbon};
 use zerocopy::FromBytes;
 
 use crate::{
@@ -87,16 +88,135 @@ impl LoadedLeaf {
   }
 }
 
+const FILTER_KIND_RIBBON: u8 = 1;
+const FILTER_KIND_BF8: u8 = 2;
+const RIBBON_HDR_LEN: usize = 14;
+const BF8_HDR_LEN: usize = 21;
+
+pub(crate) enum SegmentFilter {
+  Ribbon(Ribbon),
+  Bf8(Bf8),
+}
+
+impl SegmentFilter {
+  #[inline]
+  pub(crate) fn contains_key(&self, key: &[u8]) -> bool {
+    match self {
+      Self::Ribbon(r) => r.contains_key(key),
+      Self::Bf8(b) => b.contains_key(key),
+    }
+  }
+
+  pub(crate) fn encode(&self) -> Vec<u8> {
+    match self {
+      Self::Ribbon(r) => {
+        let data = r.as_bytes();
+        let mut out = Vec::with_capacity(RIBBON_HDR_LEN + data.len());
+        out.push(FILTER_KIND_RIBBON);
+        out.extend_from_slice(&r.seed().to_le_bytes());
+        out.extend_from_slice(&r.slot_n().to_le_bytes());
+        out.push(r.bits());
+        out.extend_from_slice(data);
+        out
+      }
+      Self::Bf8(b) => {
+        let desc = b.desc();
+        let fps = b.fingerprint_li();
+        let mut out = Vec::with_capacity(BF8_HDR_LEN + fps.len());
+        out.push(FILTER_KIND_BF8);
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(&desc.seed.to_le_bytes());
+        out.extend_from_slice(&desc.seg_len.to_le_bytes());
+        out.extend_from_slice(&desc.seg_count_len.to_le_bytes());
+        out.extend_from_slice(fps);
+        out
+      }
+    }
+  }
+
+  fn decode(raw: &[u8], expected_len: u32) -> ObjResult<Self> {
+    let Some(&kind) = raw.first() else {
+      return Err(ObjErr::Corrupt {
+        expected: expected_len,
+        actual: 0,
+      });
+    };
+    match kind {
+      FILTER_KIND_RIBBON => {
+        if raw.len() < RIBBON_HDR_LEN {
+          return Err(ObjErr::Corrupt {
+            expected: RIBBON_HDR_LEN as u32,
+            actual: raw.len() as u32,
+          });
+        }
+        let seed = u64::from_le_bytes([
+          raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8],
+        ]);
+        let slot_n = u32::from_le_bytes([raw[9], raw[10], raw[11], raw[12]]);
+        if slot_n == 0 {
+          return Err(ObjErr::Corrupt {
+            expected: 1,
+            actual: 0,
+          });
+        }
+        let bits = raw[13];
+        let data = Box::<[u8]>::from(&raw[RIBBON_HDR_LEN..]);
+        Ribbon::from_parts(seed, slot_n, bits, data)
+          .map(Self::Ribbon)
+          .map_err(|_| ObjErr::Corrupt {
+            expected: expected_len,
+            actual: raw.len() as u32,
+          })
+      }
+      FILTER_KIND_BF8 => {
+        if raw.len() < BF8_HDR_LEN {
+          return Err(ObjErr::Corrupt {
+            expected: BF8_HDR_LEN as u32,
+            actual: raw.len() as u32,
+          });
+        }
+        let n = u32::from_le_bytes([raw[1], raw[2], raw[3], raw[4]]);
+        if n == 0 {
+          return Err(ObjErr::Corrupt {
+            expected: 1,
+            actual: 0,
+          });
+        }
+        let seed = u64::from_le_bytes([
+          raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11], raw[12],
+        ]);
+        let seg_len = u32::from_le_bytes([raw[13], raw[14], raw[15], raw[16]]);
+        let seg_count_len = u32::from_le_bytes([raw[17], raw[18], raw[19], raw[20]]);
+        let fps = Box::<[u8]>::from(&raw[BF8_HDR_LEN..]);
+        Bf8::from_parts(n, seed, seg_len, seg_count_len, fps)
+          .map(Self::Bf8)
+          .map_err(|_| ObjErr::Corrupt {
+            expected: expected_len,
+            actual: raw.len() as u32,
+          })
+      }
+      _ => Err(ObjErr::Corrupt {
+        expected: u32::from(FILTER_KIND_RIBBON),
+        actual: u32::from(kind),
+      }),
+    }
+  }
+}
+
 async fn read_index_tail(
   file: &File,
   footer: &IdxFooter,
-) -> ObjResult<(EliasFano, Vec<(String, u64)>)> {
+) -> ObjResult<(EliasFano, Vec<(String, u64)>, Option<SegmentFilter>)> {
   let flen = footer.fence_len as usize;
   let elen = footer.ef_len as usize;
-  let total = flen.checked_add(elen).ok_or(ObjErr::Corrupt {
-    expected: u32::MAX,
-    actual: 0,
-  })?;
+  let xlen = footer.filter_len as usize;
+  let total = flen
+    .checked_add(elen)
+    .and_then(|v| v.checked_add(xlen))
+    .ok_or(ObjErr::Corrupt {
+      expected: u32::MAX,
+      actual: 0,
+    })?;
   let (res, raw) = file
     .read_exact_at(vec![0_u8; total], footer.fence_off)
     .await;
@@ -110,10 +230,28 @@ async fn read_index_tail(
       actual: 0,
     })?
   };
-  let offsets = EliasFano::from_bytes(&raw[flen..]).map_err(|_| ObjErr::Corrupt {
+  let ef_end = flen + elen;
+  let offsets = EliasFano::from_bytes(&raw[flen..ef_end]).map_err(|_| ObjErr::Corrupt {
     expected: footer.ef_len,
     actual: 0,
   })?;
+  let filter = if xlen == 0 {
+    if footer.total_entries != 0 {
+      return Err(ObjErr::Corrupt {
+        expected: 1,
+        actual: 0,
+      });
+    }
+    None
+  } else {
+    if footer.total_entries == 0 {
+      return Err(ObjErr::Corrupt {
+        expected: 0,
+        actual: footer.filter_len,
+      });
+    }
+    Some(SegmentFilter::decode(&raw[ef_end..], footer.filter_len)?)
+  };
   let expected_len = match (footer.leaf_cnt, footer.tree_height) {
     (0, 0) => 1_usize,
     (0, _) => {
@@ -136,7 +274,7 @@ async fn read_index_tail(
       actual: offsets.len() as u32,
     });
   }
-  Ok((offsets, fences))
+  Ok((offsets, fences, filter))
 }
 
 /// On-disk persistent B+ tree index keeping footer, fence snapshot, `EliasFano` offsets, and an open read handle.
@@ -145,6 +283,7 @@ pub struct CatalogIndex {
   file: File,
   footer: IdxFooter,
   offsets: EliasFano,
+  filter: Option<SegmentFilter>,
   fences: Rc<Vec<(String, u64)>>,
   file_bytes: u64,
   tombstone_cnt: u64,
@@ -152,7 +291,7 @@ pub struct CatalogIndex {
 }
 
 impl CatalogIndex {
-  /// Opens an existing catalog index file, validating its 64-byte footer, tail CRC32C, and `EliasFano` table.
+  /// Opens an existing catalog index file, validating its 68-byte footer, tail CRC32C, filter, and `EliasFano` table.
   pub async fn open(path: PathBuf) -> ObjResult<Self> {
     let file = OpenOpt::new(crate::current_driver_obj()?)
       .read(true)
@@ -183,7 +322,7 @@ impl CatalogIndex {
       }
     };
     let tail = read_index_tail(&file, &footer).await;
-    let (offsets, fences) = match tail {
+    let (offsets, fences, filter) = match tail {
       Ok(v) => v,
       Err(err) => {
         let _ = file.close().await;
@@ -195,6 +334,7 @@ impl CatalogIndex {
       file,
       footer,
       offsets,
+      filter,
       fences: Rc::new(fences),
       file_bytes: stat.size,
       tombstone_cnt: 0,
@@ -433,6 +573,11 @@ impl CatalogIndex {
     key: &[u8],
     stats: &mut CatalogScanStats,
   ) -> ObjResult<Option<CatalogSlot>> {
+    if let Some(ref filter) = self.filter
+      && !filter.contains_key(key)
+    {
+      return Ok(None);
+    }
     let Some(leaf_id) = self.seek_leaf_id(key, stats).await? else {
       return Ok(None);
     };

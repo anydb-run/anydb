@@ -97,8 +97,8 @@ impl AsyncSeqWriter {
 pub(crate) const FRAME_HEAD_LEN: usize = size_of::<FrameHead>();
 pub(crate) const FRAME_CRC_LEN: usize = size_of::<U32>();
 pub(crate) const IDX_MAGIC: [u8; 4] = *b"CATX";
-pub(crate) const IDX_VERSION: u16 = 5;
-pub(crate) const IDX_FOOTER_LEN: usize = 64;
+pub(crate) const IDX_VERSION: u16 = 6;
+pub(crate) const IDX_FOOTER_LEN: usize = 68;
 const MAX_U48: u64 = (1_u64 << 48) - 1;
 
 const FLAG_TOMBSTONE: u8 = 1 << 7;
@@ -208,7 +208,7 @@ pub(crate) fn decode_frame(raw: &[u8], magic: [u8; 4], version: u16) -> ObjResul
   Ok(&raw[FRAME_HEAD_LEN..crc_off])
 }
 
-/// Fixed 64-byte zero-copy footer anchored at the end of every catalog LSM segment.
+/// Fixed 68-byte zero-copy footer anchored at the end of every catalog LSM segment.
 #[derive(
   Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
 )]
@@ -225,6 +225,7 @@ pub(crate) struct IdxFooterWire {
   pub(crate) idx_gen: U64,
   pub(crate) ef_len: U32,
   pub(crate) fence_len: U32,
+  pub(crate) filter_len: U32,
   pub(crate) tail_crc32c: U32,
   pub(crate) footer_crc32c: U32,
 }
@@ -241,6 +242,7 @@ pub(crate) struct IdxFooter {
   pub(crate) ef_len: u32,
   pub(crate) fence_off: u64,
   pub(crate) fence_len: u32,
+  pub(crate) filter_len: u32,
   pub(crate) tail_crc32c: u32,
 }
 
@@ -381,10 +383,11 @@ pub(crate) fn encode_footer(f: &IdxFooter) -> [u8; IDX_FOOTER_LEN] {
     idx_gen: U64::new(f.idx_gen),
     ef_len: U32::new(f.ef_len),
     fence_len: U32::new(f.fence_len),
+    filter_len: U32::new(f.filter_len),
     tail_crc32c: U32::new(f.tail_crc32c),
     footer_crc32c: U32::new(0),
   };
-  let crc = Checksum::crc32c(&wire.as_bytes()[..60]).value;
+  let crc = Checksum::crc32c(&wire.as_bytes()[..IDX_FOOTER_LEN - 4]).value;
   wire.footer_crc32c = U32::new(crc);
   let mut out = [0_u8; IDX_FOOTER_LEN];
   out.copy_from_slice(wire.as_bytes());
@@ -416,7 +419,7 @@ pub(crate) fn decode_footer(raw: &[u8], file_len: u64) -> ObjResult<IdxFooter> {
     });
   }
   let want_crc = wire.footer_crc32c.get();
-  let got_crc = Checksum::crc32c(&raw[..60]).value;
+  let got_crc = Checksum::crc32c(&raw[..IDX_FOOTER_LEN - 4]).value;
   if got_crc != want_crc {
     return Err(ObjErr::Corrupt {
       expected: want_crc,
@@ -425,8 +428,10 @@ pub(crate) fn decode_footer(raw: &[u8], file_len: u64) -> ObjResult<IdxFooter> {
   }
   let ef_len = wire.ef_len.get();
   let fence_len = wire.fence_len.get();
+  let filter_len = wire.filter_len.get();
   let tail_bytes = u64::from(ef_len)
     .checked_add(u64::from(fence_len))
+    .and_then(|v| v.checked_add(u64::from(filter_len)))
     .and_then(|v| v.checked_add(IDX_FOOTER_LEN as u64))
     .ok_or(ObjErr::Corrupt {
       expected: u32::MAX,
@@ -447,6 +452,7 @@ pub(crate) fn decode_footer(raw: &[u8], file_len: u64) -> ObjResult<IdxFooter> {
     ef_len,
     fence_off,
     fence_len,
+    filter_len,
     tail_crc32c: wire.tail_crc32c.get(),
   })
 }

@@ -3,11 +3,14 @@
 use anydb_spi_obj::{CodecKind, ListCursor, ListPageReq, ObjErr, ObjStore, PutCond};
 use anydb_spi_type::SetId;
 use hio_ctrl::cas_backoff_wait;
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::ClusterState;
 use crate::{
-  catalog::{PersistedPoolMeta, PersistedSetMeta, PersistedTopo, topo_gen_key, topo_head_key},
+  catalog::{
+    PersistedPoolMeta, PersistedSetMeta, PersistedTopo, cluster_id_key, decode_cluster_id,
+    encode_cluster_id, gen_nonzero_cluster_uuid, topo_gen_key, topo_head_key,
+  },
   error::{PoolErr, PoolResult},
   types::{ErasureSetCfg, POOL_ALG_EC_SIMD, PoolCfg},
 };
@@ -187,6 +190,25 @@ pub(super) async fn persist_topo_cas<M: ObjStore>(
   Err(PoolErr::Obj(ObjErr::Backend("topo head cas limit".into())))
 }
 
+pub(crate) async fn ensure_persisted_cluster_uuid<M: ObjStore>(meta: &M) -> PoolResult<[u8; 16]> {
+  let key = cluster_id_key()?;
+  match meta.get(&key).await {
+    Ok(obj) => return decode_cluster_id(&obj.data),
+    Err(ObjErr::NotFound) => {}
+    Err(err) => return Err(err.into()),
+  }
+  let candidate = gen_nonzero_cluster_uuid()?;
+  let cond = PutCond::if_absent().with_codec(CodecKind::Raw);
+  match meta.put(&key, &encode_cluster_id(candidate), cond).await {
+    Ok(_) => Ok(candidate),
+    Err(ObjErr::AlreadyExists) => {
+      let obj = meta.get(&key).await?;
+      decode_cluster_id(&obj.data)
+    }
+    Err(err) => Err(err.into()),
+  }
+}
+
 pub(super) fn validate_persisted_pool_topology<B>(
   pmeta: &PersistedPoolMeta,
   local: &PoolCfg<B>,
@@ -236,6 +258,51 @@ pub(super) fn validate_persisted_pool_topology<B>(
           pmeta.pool_id.0, pset.set_id.0, drv.endpoint
         );
         return Err(topo_mismatch(msg));
+      }
+    }
+  }
+  Ok(())
+}
+
+pub(super) fn validate_persisted_expand<B>(
+  candidate: &PersistedTopo,
+  cfg: &PoolCfg<B>,
+  expected_drives: usize,
+) -> PoolResult<()> {
+  if cfg.weight == 0 {
+    return Err(PoolErr::ZeroWeight);
+  }
+  if cfg.set_li.is_empty() {
+    return Err(PoolErr::EmptyConfig);
+  }
+  if candidate.pools.iter().any(|p| p.pool_id == cfg.pool_id) {
+    return Err(PoolErr::DuplicatePool(cfg.pool_id));
+  }
+  let mut seen_endpoint = HashSet::new();
+  for pool in &candidate.pools {
+    for set in &pool.sets {
+      for endpoint in &set.endpoints {
+        seen_endpoint.insert(endpoint.clone());
+      }
+    }
+  }
+  let mut seen_set = HashSet::new();
+  for set in &cfg.set_li {
+    if !seen_set.insert(set.set_id) {
+      return Err(PoolErr::EmptyConfig);
+    }
+    if set.drive_li.len() != expected_drives {
+      return Err(PoolErr::DriveCountMismatch {
+        expected: expected_drives,
+        actual: set.drive_li.len(),
+      });
+    }
+    for drive in &set.drive_li {
+      if !drive.online {
+        return Err(PoolErr::DriveOffline(drive.endpoint.clone()));
+      }
+      if !seen_endpoint.insert(drive.endpoint.clone()) {
+        return Err(PoolErr::DuplicateEndpoint(drive.endpoint.clone()));
       }
     }
   }

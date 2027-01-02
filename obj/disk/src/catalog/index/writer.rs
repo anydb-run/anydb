@@ -5,10 +5,12 @@ use std::{cell::RefCell, mem::take, path::PathBuf, rc::Rc};
 use anydb_spi_obj::{ChecksumAlg, ChecksumHasher, ObjErr, ObjResult};
 use eliasfano::EliasFano;
 use hio_fs::{AtomicWrite, OpenOpt};
+use ihash::hash64;
 use prefix_block::BlockBuilder;
+use xor_filter::{Bf8, Ribbon};
 use zerocopy::IntoBytes;
 
-use super::{CatalogIndex, CheckpointMeta};
+use super::{CatalogIndex, CheckpointMeta, SegmentFilter};
 use crate::{
   HioFile as File,
   catalog::{
@@ -37,6 +39,7 @@ struct FinishedSegment {
   file: File,
   footer: IdxFooter,
   offsets: EliasFano,
+  filter: Option<SegmentFilter>,
   bounds: Option<(Vec<u8>, Vec<u8>)>,
   tombstone_entries: u64,
 }
@@ -123,6 +126,7 @@ pub(crate) struct SortedSegmentWriter {
   next_block_id: u32,
   total_entries: u64,
   tombstone_entries: u64,
+  key_hashes: Vec<u64>,
   min_key: Option<Vec<u8>>,
   prev_key: Option<Vec<u8>>,
   scratch: Vec<u8>,
@@ -142,6 +146,7 @@ impl SortedSegmentWriter {
       next_block_id: 0,
       total_entries: 0,
       tombstone_entries: 0,
+      key_hashes: Vec::new(),
       min_key: None,
       prev_key: None,
       scratch: Vec::with_capacity(12 * 1024),
@@ -193,6 +198,7 @@ impl SortedSegmentWriter {
       .push(key, &[])
       .map_err(|e| ObjErr::Backend(format!("prefix_block push failed: {e:?}").into()))?;
     self.leaf_rows.push(LeafRow::from_slot(slot)?);
+    self.key_hashes.push(hash64(key));
     self.total_entries = self.total_entries.saturating_add(1);
     if matches!(slot, CatalogSlot::Tombstone { .. }) {
       self.tombstone_entries = self.tombstone_entries.saturating_add(1);
@@ -306,9 +312,28 @@ impl SortedSegmentWriter {
       .map_err(|_| ObjErr::Backend("catalog offset index exceeds u32".into()))?;
     self.writer.write_all(&ef_bytes).await?;
 
+    let (filter, filter_bytes) = if self.key_hashes.is_empty() {
+      (None, Vec::new())
+    } else {
+      let seg_filter = match Ribbon::from_hashes(&self.key_hashes) {
+        Ok(r) => SegmentFilter::Ribbon(r),
+        Err(_) => {
+          let bf = Bf8::try_from_hashes(&self.key_hashes)
+            .map_err(|e| ObjErr::Backend(format!("segment filter build failed: {e}").into()))?;
+          SegmentFilter::Bf8(bf)
+        }
+      };
+      let encoded = seg_filter.encode();
+      (Some(seg_filter), encoded)
+    };
+    let filter_len = u32::try_from(filter_bytes.len())
+      .map_err(|_| ObjErr::Backend("catalog segment filter exceeds u32".into()))?;
+    self.writer.write_all(&filter_bytes).await?;
+
     let mut tail_hasher = ChecksumHasher::new(ChecksumAlg::Crc32c);
     tail_hasher.update(&fence_bytes);
     tail_hasher.update(&ef_bytes);
+    tail_hasher.update(&filter_bytes);
     let tail_crc32c = tail_hasher.finalize().value;
 
     let footer = IdxFooter {
@@ -322,6 +347,7 @@ impl SortedSegmentWriter {
       ef_len,
       fence_off,
       fence_len,
+      filter_len,
       tail_crc32c,
     };
     self.writer.write_all(&encode_footer(&footer)).await?;
@@ -332,6 +358,7 @@ impl SortedSegmentWriter {
       file,
       footer,
       offsets: ef,
+      filter,
       bounds,
       tombstone_entries: self.tombstone_entries,
     })
@@ -367,6 +394,7 @@ impl SortedSegmentWriter {
         file,
         footer: finished.footer,
         offsets: finished.offsets,
+        filter: finished.filter,
         fences: Rc::new(fences.to_vec()),
         file_bytes,
         tombstone_cnt: finished.tombstone_entries,

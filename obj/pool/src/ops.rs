@@ -10,7 +10,6 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::Epoch;
 use hio_exec::{now_instant, yield_now};
-use ihash::hash128;
 
 use crate::{
   catalog::{
@@ -364,39 +363,14 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     Ok(loc_to_meta(key.clone(), loc))
   }
 
-  /// Returns a canonical non-zero 16-byte cluster identity derived from the attached
-  /// pool topology (`pool_id`, `K+M` profile, `set_id`, and ordered drive endpoints).
+  /// Returns the persistent CSPRNG 128-bit cluster UUID once at least one pool is attached.
   #[must_use]
   pub fn cluster_identity(&self) -> Option<[u8; 16]> {
-    let mut st = self.state.borrow_mut();
+    let st = self.state.borrow();
     if st.pool_li.is_empty() {
       return None;
     }
-    if let Some(id) = st.identity_cache {
-      return Some(id);
-    }
-    let mut buf = Vec::new();
-    buf.extend_from_slice(b"ec-pool-v1");
-    for pool in &st.pool_li {
-      let profile = pool.codec.profile();
-      buf.extend_from_slice(&pool.pool_id.0.to_le_bytes());
-      buf.push(profile.data_cnt);
-      buf.push(profile.parity_cnt);
-      for set in &pool.set_li {
-        buf.extend_from_slice(&set.set_id.0.to_le_bytes());
-        for drive in &set.drive_li {
-          let ep = drive.endpoint.as_bytes();
-          buf.extend_from_slice(&(ep.len() as u32).to_le_bytes());
-          buf.extend_from_slice(ep);
-        }
-      }
-    }
-    let mut out = hash128(&buf).to_le_bytes();
-    if out == [0; 16] {
-      out[0] = 1;
-    }
-    st.identity_cache = Some(out);
-    Some(out)
+    st.cluster_uuid
   }
 
   /// Lists live objects matching `req.prefix` strictly after `req.start_after` in key order.

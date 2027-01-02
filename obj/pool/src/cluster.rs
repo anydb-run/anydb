@@ -20,7 +20,10 @@ pub use self::sync::{TopoPoolResolver, TopoSyncReport};
 pub(crate) use self::topology::load_persisted_topo;
 use self::{
   sync::{collect_pool_locators, register_locators},
-  topology::{persist_topo_cas, snapshot_topology_from, validate_persisted_pool_topology},
+  topology::{
+    ensure_persisted_cluster_uuid, persist_topo_cas, snapshot_topology_from,
+    validate_persisted_pool_topology,
+  },
 };
 use crate::{
   catalog::{DriveLocator, PersistedSetMeta, PersistedTopo},
@@ -86,7 +89,7 @@ pub(crate) struct ClusterState<B, M> {
   pub(crate) gc_seen_at: GcSeenTable,
   pub(crate) pinned_extents: Rc<RefCell<ExtentPinTable>>,
   pub(crate) drop_gc_queue: Rc<RefCell<DropGcQueue>>,
-  pub(crate) identity_cache: Option<[u8; 16]>,
+  pub(crate) cluster_uuid: Option<[u8; 16]>,
   pub(crate) node_epoch: u64,
   pub(crate) local_seq: u64,
   pub(crate) max_allocated_ver: u64,
@@ -145,7 +148,7 @@ impl<B, M> PoolCluster<B, M> {
         gc_seen_at: GcSeenTable::new(),
         pinned_extents: Rc::new(RefCell::new(ExtentPinTable::default())),
         drop_gc_queue: Rc::new(RefCell::new(DropGcQueue::new())),
-        identity_cache: None,
+        cluster_uuid: None,
         node_epoch: 0,
         local_seq: 1,
         max_allocated_ver: 0,
@@ -522,7 +525,6 @@ fn attach_pool<B, M>(
   }
   let pool_idx = state.pool_li.len();
   state.pool_idx_map.insert(cfg.pool_id, pool_idx);
-  state.identity_cache = None;
   let set_swrr_weights = vec![0_i128; cfg.set_li.len()];
   state.pool_li.push(ActivePool {
     pool_id: cfg.pool_id,
@@ -593,51 +595,6 @@ fn apply_persisted_drive_online<B>(
     };
     for (drive, &online) in local_set.drive_li.iter_mut().zip(&set_meta.online_li) {
       drive.online = online;
-    }
-  }
-  Ok(())
-}
-
-fn validate_persisted_expand<B>(
-  candidate: &PersistedTopo,
-  cfg: &PoolCfg<B>,
-  expected_drives: usize,
-) -> PoolResult<()> {
-  if cfg.weight == 0 {
-    return Err(PoolErr::ZeroWeight);
-  }
-  if cfg.set_li.is_empty() {
-    return Err(PoolErr::EmptyConfig);
-  }
-  if candidate.pools.iter().any(|p| p.pool_id == cfg.pool_id) {
-    return Err(PoolErr::DuplicatePool(cfg.pool_id));
-  }
-  let mut seen_endpoint = HashSet::new();
-  for pool in &candidate.pools {
-    for set in &pool.sets {
-      for endpoint in &set.endpoints {
-        seen_endpoint.insert(endpoint.clone());
-      }
-    }
-  }
-  let mut seen_set = HashSet::new();
-  for set in &cfg.set_li {
-    if !seen_set.insert(set.set_id) {
-      return Err(PoolErr::EmptyConfig);
-    }
-    if set.drive_li.len() != expected_drives {
-      return Err(PoolErr::DriveCountMismatch {
-        expected: expected_drives,
-        actual: set.drive_li.len(),
-      });
-    }
-    for drive in &set.drive_li {
-      if !drive.online {
-        return Err(PoolErr::DriveOffline(drive.endpoint.clone()));
-      }
-      if !seen_endpoint.insert(drive.endpoint.clone()) {
-        return Err(PoolErr::DuplicateEndpoint(drive.endpoint.clone()));
-      }
     }
   }
   Ok(())
@@ -718,6 +675,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
             attach_pool(&mut st, extra, PoolState::Active)?;
           }
         }
+        let uuid = ensure_persisted_cluster_uuid(&meta_store).await?;
+        cluster.state.borrow_mut().cluster_uuid = Some(uuid);
         cluster.recover_open_state().await?;
         return Ok(cluster);
       }
@@ -727,8 +686,10 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       }
 
       if !initial_pools.is_empty() {
+        let uuid = ensure_persisted_cluster_uuid(&meta_store).await?;
         let topo = {
           let mut st = cluster.state.borrow_mut();
+          st.cluster_uuid = Some(uuid);
           register_locators(&mut st, locators);
           for p in initial_pools.iter().cloned() {
             attach_pool(&mut st, p, PoolState::Active)?;

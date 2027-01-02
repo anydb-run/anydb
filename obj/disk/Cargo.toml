@@ -32,6 +32,7 @@ prefix_block.workspace = true
 thiserror.workspace = true
 tier_codec.workspace = true
 wsieve.workspace = true
+xor_filter.workspace = true
 zerocopy.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

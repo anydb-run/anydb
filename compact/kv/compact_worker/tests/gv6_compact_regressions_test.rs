@@ -530,3 +530,70 @@ fn gv6_44_gc_tracker_dirty_gen_skips_clean_and_syncs_dirty() -> TestResult {
     Ok(())
   }))
 }
+
+#[test]
+fn gv6_55_gc_pending_single_pass_bound_and_roundtrip() -> TestResult {
+  Runtime::new()?.block_on(Box::pin(async {
+    let obj = CountingPendingObjStore::default();
+    let scope = "55";
+    let manifest = Manifest {
+      shard_id: 55,
+      epoch: 1,
+      edit_seq: 1,
+      next_sst_id: 25_000,
+      wal_flushed_seq: 0,
+      low_watermark_seq: 0,
+      sst_li: Vec::new(),
+      checkpoints: Vec::new(),
+      reserved_sst_floor: 0,
+      wal_replay_seq: 0,
+    };
+    obj
+      .put(
+        &ObjKey::parse(&shard_manifest_key(55))?,
+        &encode_manifest(&manifest)?,
+        PutCond::overwrite(),
+      )
+      .await?;
+
+    let mut builder = SstBuilder::new(MIN_BLOCK_SIZE).with_level(0)?;
+    builder.push(b"k1", EntryKind::Put, b"v1")?;
+    let built = builder.finish()?;
+    for id in 1..=17_000_u64 {
+      obj
+        .put(
+          &sst_obj_key(scope, SstId(id))?,
+          &built.bytes,
+          PutCond::if_absent(),
+        )
+        .await?;
+    }
+
+    let store = CompactionsStore::new(obj.clone(), scope).with_manifest_fence(1, 1);
+    let gc = SafeGc::new(store);
+    let mut tracker = ScopeGcTracker::new(20_000).with_scope_quota(20_000);
+    let rep1 = gc
+      .sweep_scope_if_manifest(100, 500, &mut tracker)
+      .await?
+      .ok_or("missing round 1 report")?;
+    assert!(rep1.deleted_sst_li.is_empty());
+    assert_eq!(obj.pending_put_cnt.get(), 1);
+    let pending_bytes = obj
+      .get(&ObjKey::parse(&format!(
+        "compactions/{scope}/gc_pending.acmp"
+      ))?)
+      .await?
+      .data;
+    assert!(pending_bytes.len() <= 256 * 1024);
+    assert_eq!(pending_bytes.len(), 12 + 16_383 * 16);
+
+    // Fresh tracker after simulated restart must hydrate the bounded entries and reclaim them.
+    let mut restarted = ScopeGcTracker::new(20_000).with_scope_quota(20_000);
+    let rep2 = gc
+      .sweep_scope_if_manifest(650, 500, &mut restarted)
+      .await?
+      .ok_or("missing round 2 report")?;
+    assert!(!rep2.deleted_sst_li.is_empty());
+    Ok(())
+  }))
+}

@@ -11,6 +11,8 @@ use std::{
 
 use anydb_spi_obj::{PinnedClone, PinnedSource, VolErr, VolResult};
 use hio_buf::AlignedBuf;
+#[cfg(feature = "test-support")]
+use hio_trait::ReclaimHook;
 
 use super::DirSegVol;
 use crate::{

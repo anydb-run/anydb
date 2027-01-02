@@ -237,9 +237,21 @@ impl<D: FsExtDriver, A: AdmissionPicker> Drop for DrainGuard<'_, D, A> {
             .is_some_and(|e| !e.invalidated && e.seq == item.seq);
           if !still_current {
             self.scratch.stale_key_li.push(item.raw_key);
-          } else if self.scratch.results.get(idx).is_some_and(Result::is_err) {
-            // Do not requeue items that already failed in put_batch_if_live.
-            failed_cnt += 1;
+          } else if let Some(res) = self.scratch.results.get(idx) {
+            if res.is_err() {
+              // Do not requeue items that already failed in put_batch_if_live.
+              failed_cnt += 1;
+            } else if matches!(res, Ok(true))
+              && !q.closed
+              && let Some(entry) = entry
+              && !self.sink.disk.is_all_quarantined()
+              && !self.sink.disk.contains(&item.raw_key)
+            {
+              self
+                .scratch
+                .requeue_li
+                .push((item.seq, item.raw_key, entry.val));
+            }
           } else if !q.closed
             && let Some(entry) = entry
             && !self.sink.disk.is_all_quarantined()

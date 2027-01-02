@@ -416,25 +416,29 @@ where
           .await
           {
             Ok(meta_failures) => {
+              let has_meta_failures = !meta_failures.is_empty();
               for (scope, err) in &meta_failures {
                 (event_c.borrow_mut())(WorkerLoopEvent::GcScopeFailed {
                   scope: scope.as_ref(),
                   err,
                 });
               }
+              if (round.batch.deleted_cnt == 0
+                && round.batch.kept_cnt == 0
+                && round.batch.skipped_scope_cnt == 0)
+                || !failed_sst_scopes.is_empty()
+                || has_meta_failures
+              {
+                gc_wait = gc_backoff.next_equal_jitter();
+              } else {
+                gc_backoff.reset();
+                gc_wait = Duration::from_millis(sweep_ms);
+              }
             }
             Err(err) => {
               (event_c.borrow_mut())(WorkerLoopEvent::GcBatchFailed { err: &err });
+              gc_wait = gc_backoff.next_equal_jitter();
             }
-          }
-          if round.batch.deleted_cnt == 0
-            && round.batch.kept_cnt == 0
-            && round.batch.skipped_scope_cnt == 0
-          {
-            gc_wait = gc_backoff.next_equal_jitter();
-          } else {
-            gc_backoff.reset();
-            gc_wait = Duration::from_millis(sweep_ms);
           }
         }
         Err(err) => {
@@ -593,6 +597,7 @@ where
     }
 
     let mut stop_now: Option<S::Output> = None;
+    let mut loop_err: Option<CompactErr> = None;
     let scope_cnt = known_scope_li.len();
     if scope_cnt > 0 {
       let start_idx = scope_offset % scope_cnt;
@@ -605,7 +610,14 @@ where
             .entry(scope.clone())
             .or_insert_with(|| ScopeTrack::new(&obj, scope.as_str(), base_poll_ms)),
         };
-        if track.next_retry_ms > now_mono {
+        let track_check_mono = match now_mono_ms() {
+          Ok(ms) => ms,
+          Err(err) => {
+            loop_err = Some(err);
+            break;
+          }
+        };
+        if track.next_retry_ms > track_check_mono {
           continue;
         }
 
@@ -625,7 +637,10 @@ where
             Err(err) => {
               drop(guard);
               discovery.on_scope_error(scope.as_str(), &err);
-              apply_track_failure(track, now_mono);
+              match now_mono_ms() {
+                Ok(cur_mono) => apply_track_failure(track, cur_mono),
+                Err(mono_err) => loop_err = Some(mono_err),
+              }
               break;
             }
           };
@@ -663,14 +678,20 @@ where
             }
             Ok(None) => {
               drop(guard);
-              apply_track_idle(track, now_mono);
+              match now_mono_ms() {
+                Ok(cur_mono) => apply_track_idle(track, cur_mono),
+                Err(mono_err) => loop_err = Some(mono_err),
+              }
               break;
             }
             Err(CompactErr::CasConflict) => {
               drop(guard);
               cas_retries = cas_retries.saturating_add(1);
               if cas_retries > CLAIM_CAS_RETRY_LIMIT {
-                apply_track_failure(track, now_mono);
+                match now_mono_ms() {
+                  Ok(cur_mono) => apply_track_failure(track, cur_mono),
+                  Err(mono_err) => loop_err = Some(mono_err),
+                }
                 break;
               }
               let _ = cas_backoff_wait(cas_retries.saturating_sub(1), None).await;
@@ -678,17 +699,23 @@ where
             Err(err) => {
               drop(guard);
               discovery.on_scope_error(scope.as_str(), &err);
-              apply_track_failure(track, now_mono);
+              match now_mono_ms() {
+                Ok(cur_mono) => apply_track_failure(track, cur_mono),
+                Err(mono_err) => loop_err = Some(mono_err),
+              }
               break;
             }
           }
         }
-        if stop_now.is_some() {
+        if stop_now.is_some() || loop_err.is_some() {
           break;
         }
       }
     }
 
+    if let Some(err) = loop_err {
+      break Err(err);
+    }
     if let Some(exit_val) = stop_now {
       break Ok(exit_val);
     }
@@ -711,9 +738,11 @@ where
 
   let release_res = drain_and_release(&obj, &gate, &released, &known_scope_set, cfg).await;
   for h in handle_li {
-    if h.is_finished() {
-      let _ = h.await;
+    if !h.is_finished() {
+      h.cancel();
     }
+    // reason: best-effort join of cancelled shutdown task
+    let _ = h.await;
   }
   release_res?;
   loop_res

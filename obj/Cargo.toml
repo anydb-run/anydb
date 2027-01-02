@@ -127,6 +127,10 @@ version = "2.0.21"
 path = "../alg/hash/ihash"
 version = "0.3.1"
 
+[workspace.dependencies.xor_filter]
+path = "../alg/hash/xor_filter"
+version = "0.2.4"
+
 [workspace.dependencies.zerocopy]
 version = "0.8.66"
 features = ["derive"]

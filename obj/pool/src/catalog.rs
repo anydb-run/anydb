@@ -24,8 +24,11 @@ const STATS_MAGIC: [u8; 4] = *b"PSTA";
 const STATS_VERSION: u16 = 2;
 const HANDOFF_MAGIC: [u8; 4] = *b"PGCH";
 const HANDOFF_VERSION: u16 = 1;
+const CLUSTER_ID_MAGIC: [u8; 4] = *b"PCID";
+const CLUSTER_ID_VERSION: u16 = 1;
 
 const HEAD_KEY: &str = "sys/pool/topo/head";
+const CLUSTER_ID_KEY: &str = "sys/pool/cluster_id";
 const STATS_AUX_KEY: &str = "sys/pool/stats/aux";
 pub(crate) const OBJ_ENTRY_PREFIX: &str = "sys/pool/obj/";
 pub(crate) const OBJ_POOL_IDX_PREFIX: &str = "sys/pool/idx/";
@@ -57,6 +60,45 @@ fn push_compact_u64(out: &mut String, mut v: u64) {
 
 pub(crate) fn topo_head_key() -> PoolResult<ObjKey> {
   Ok(ObjKey::parse(HEAD_KEY)?)
+}
+
+pub(crate) fn cluster_id_key() -> PoolResult<ObjKey> {
+  Ok(ObjKey::parse(CLUSTER_ID_KEY)?)
+}
+
+pub(crate) fn gen_nonzero_cluster_uuid() -> PoolResult<[u8; 16]> {
+  let mut id = [0_u8; 16];
+  getrandom::fill(&mut id)
+    .map_err(|err| PoolErr::Obj(ObjErr::Backend(format!("csprng failed: {err}").into())))?;
+  if id == [0; 16] {
+    id[0] = 1;
+  }
+  Ok(id)
+}
+
+pub(crate) fn encode_cluster_id(id: [u8; 16]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(6 + 16 + 4);
+  out.extend_from_slice(&CLUSTER_ID_MAGIC);
+  out.extend_from_slice(&CLUSTER_ID_VERSION.to_le_bytes());
+  out.extend_from_slice(&id);
+  finish_frame(out)
+}
+
+pub(crate) fn decode_cluster_id(raw: &[u8]) -> PoolResult<[u8; 16]> {
+  let body = verify_frame(raw, CLUSTER_ID_MAGIC, CLUSTER_ID_VERSION)?;
+  let id: [u8; 16] = body.try_into().map_err(|_| {
+    PoolErr::Obj(ObjErr::Corrupt {
+      expected: 16,
+      actual: body.len().min(u32::MAX as usize) as u32,
+    })
+  })?;
+  if id == [0; 16] {
+    return Err(PoolErr::Obj(ObjErr::Corrupt {
+      expected: 1,
+      actual: 0,
+    }));
+  }
+  Ok(id)
 }
 
 pub(crate) fn stats_aux_key() -> PoolResult<ObjKey> {

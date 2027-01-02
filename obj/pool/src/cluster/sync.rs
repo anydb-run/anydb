@@ -8,7 +8,9 @@ use ihash::{HashMap, HashSet, HashSetExt};
 
 use super::{
   ClusterState, PoolCluster, apply_persisted_drive_online, attach_pool,
-  topology::{load_persisted_topo, validate_persisted_pool_topology},
+  topology::{
+    ensure_persisted_cluster_uuid, load_persisted_topo, validate_persisted_pool_topology,
+  },
 };
 use crate::{
   catalog::{DriveLocator, PersistedPoolMeta, PersistedTopo, TopoPoolDesc},
@@ -148,7 +150,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let Some(persisted) = load_persisted_topo(&meta_store).await? else {
       return Err(PoolErr::StaleTicket);
     };
-    let cluster = Self::with_meta_store(meta_store, cfg);
+    let cluster = Self::with_meta_store(meta_store.clone(), cfg);
     let mut resolved = Vec::new();
     for pmeta in &persisted.pools {
       if pmeta.state == PoolState::Decommissioned {
@@ -174,6 +176,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         register_locators(&mut st, &collect_pool_locators(pmeta));
       }
     }
+    let uuid = ensure_persisted_cluster_uuid(&meta_store).await?;
+    cluster.state.borrow_mut().cluster_uuid = Some(uuid);
     cluster.recover_open_state().await?;
     Ok(cluster)
   }
@@ -199,9 +203,13 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     F: FnMut(&TopoPoolDesc) -> Fut,
     Fut: Future<Output = PoolResult<PoolCfg<B>>>,
   {
-    let (meta, mem_gen) = {
+    let (meta, mem_gen, has_uuid) = {
       let st = self.state.borrow();
-      (st.meta_store.clone(), st.cluster_gen)
+      (
+        st.meta_store.clone(),
+        st.cluster_gen,
+        st.cluster_uuid.is_some(),
+      )
     };
     let Some(persisted) = load_persisted_topo(&meta).await? else {
       return Ok(TopoSyncReport {
@@ -215,6 +223,11 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         ..TopoSyncReport::default()
       });
     }
+    let resolved_uuid = if has_uuid {
+      None
+    } else {
+      Some(ensure_persisted_cluster_uuid(&meta).await?)
+    };
 
     let missing_li: Vec<PersistedPoolMeta> = {
       let st = self.state.borrow();
@@ -247,6 +260,11 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       });
     }
     st.cfg.max_ec_width = st.cfg.max_ec_width.max(persisted.max_ec_width);
+    if st.cluster_uuid.is_none()
+      && let Some(uuid) = resolved_uuid
+    {
+      st.cluster_uuid = Some(uuid);
+    }
 
     let mut report = TopoSyncReport {
       generation: persisted.cluster_gen,

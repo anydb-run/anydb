@@ -269,3 +269,49 @@ fn peer_draining_and_transient_rpc_codes_roundtrip() {
   );
   assert!(custom_decoded.is_retryable());
 }
+
+#[test]
+fn fixed_width_numeric_error_payloads_roundtrip_and_reject_colon_text() {
+  use anydb_obj_server::{
+    ERR_CORRUPT, ERR_PAYLOAD_TOO_LARGE, ERR_STALE_EPOCH, ERR_VERSION_CONFLICT,
+  };
+  use anydb_spi_obj::ChecksumAlg;
+
+  let cases = [
+    ObjErr::VersionConflict {
+      expected: 7,
+      actual: 42,
+    },
+    ObjErr::StaleEpoch {
+      expected: Epoch(19),
+      actual: Epoch(3),
+    },
+    ObjErr::Corrupt {
+      expected: 0xdead_beef,
+      actual: 0x0102_0304,
+    },
+    ObjErr::ChecksumAlgMismatch {
+      expected: ChecksumAlg::Crc32c,
+      actual: ChecksumAlg::Crc32,
+    },
+    ObjErr::UnknownChecksumAlg { tag: 77 },
+    ObjErr::PayloadTooLarge {
+      limit: 65_536,
+      actual: 131_072,
+    },
+  ];
+  for err in cases {
+    let (code, detail) = encode_obj_err(&err);
+    assert!(!detail.contains(':'), "legacy delimiter leaked: {detail}");
+    let decoded = decode_obj_err(code, &detail);
+    assert_eq!(format!("{decoded:?}"), format!("{err:?}"));
+  }
+  for (code, legacy) in [
+    (ERR_VERSION_CONFLICT, "7:42"),
+    (ERR_STALE_EPOCH, "19:3"),
+    (ERR_CORRUPT, "100:200"),
+    (ERR_PAYLOAD_TOO_LARGE, "65536:131072"),
+  ] {
+    assert!(matches!(decode_obj_err(code, legacy), ObjErr::Protocol(_)));
+  }
+}

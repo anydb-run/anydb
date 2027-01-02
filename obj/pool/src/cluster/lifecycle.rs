@@ -6,8 +6,9 @@ use anydb_spi_type::PoolId;
 use super::{
   DriveOnlineChange, PoolCluster, attach_pool,
   sync::{register_locators, validate_no_vol_uuid_conflict},
-  topology::{load_persisted_topo, persist_topo_cas},
-  validate_persisted_expand,
+  topology::{
+    ensure_persisted_cluster_uuid, load_persisted_topo, persist_topo_cas, validate_persisted_expand,
+  },
 };
 use crate::{
   catalog::{DriveLocator, PersistedPoolMeta, PersistedSetMeta, PersistedTopo},
@@ -92,8 +93,14 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         .collect(),
     });
     persist_topo_cas(&meta, &candidate).await?;
+    let uuid = if let Some(id) = self.state.borrow().cluster_uuid {
+      id
+    } else {
+      ensure_persisted_cluster_uuid(&meta).await?
+    };
 
     let mut st = self.state.borrow_mut();
+    st.cluster_uuid = Some(uuid);
     st.cfg.max_ec_width = width;
     register_locators(&mut st, locators);
     attach_pool(&mut st, cfg, PoolState::Active)?;

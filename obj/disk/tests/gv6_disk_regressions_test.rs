@@ -19,12 +19,15 @@ use std::{
 
 use anydb_mock_obj::MemVolStore;
 use anydb_obj_disk::{
-  CATALOG_DIR, DiskCfg, DiskObjStore, ReclaimBudget, SyncPolicy, seg_proto::SUPERBLOCK_GUARD_SIZE,
+  CATALOG_DIR, CATALOG_IDX_FILE, CatalogEntry, CatalogIndex, CatalogScanStats, CheckpointMeta,
+  DiskCfg, DiskObjStore, ReclaimBudget, STANDALONE_VOL_ID, SyncPolicy,
+  seg_proto::SUPERBLOCK_GUARD_SIZE,
 };
 use anydb_spi_obj::{
-  ChecksumAlg, CodecKind, DeleteCond, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec,
-  UnsupportedPinned, VolKind, VolResult, VolStore,
+  Checksum, ChecksumAlg, CodecKind, DeleteCond, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec,
+  StreamClass, UnsupportedPinned, VolKind, VolResult, VolStore,
 };
+use anydb_spi_type::Epoch;
 use crc32c_simd::crc32c;
 use hio::Runtime;
 
@@ -378,6 +381,201 @@ fn gv6_114_and_gv7_69_lsm_pruning_binary_search_and_strict_manifest() -> TestRes
       .err()
       .ok_or("truncated catalog.man must fail strict decode")?;
     assert!(matches!(err, ObjErr::Corrupt { .. }), "got {err:?}");
+    Ok(())
+  }))
+}
+
+#[test]
+fn gv6_114_ribbon_filter_rejects_missing_keys_with_zero_tree_reads_and_validates_tail() -> TestResult
+{
+  let dir = CleanDir(temp_root("ribbon-filter"));
+  fs::create_dir_all(&dir.0)?;
+  let rt = Runtime::new()?;
+  rt.block_on(Box::pin(async {
+    let entries: Vec<(String, CatalogEntry)> = (0..512_u64)
+      .map(|i| {
+        (
+          format!("k/{:06}", i * 2),
+          CatalogEntry {
+            vol_id: STANDALONE_VOL_ID,
+            offset: i * 128,
+            size_byte: 64,
+            stored_len: 64,
+            key_len: 8,
+            obj_gen: i + 1,
+            etag: i + 1,
+            checksum: Checksum::new(ChecksumAlg::Crc32c, i as u32),
+            epoch: Epoch(1),
+            lsn: i + 1,
+            codec: CodecKind::Raw,
+            high_entropy_hint: false,
+            stream_class: StreamClass::Fresh,
+          },
+        )
+      })
+      .collect();
+    let idx = CatalogIndex::write_sorted_checkpoint(
+      &dir.0,
+      entries.clone(),
+      &[],
+      CheckpointMeta {
+        checkpoint_lsn: 512,
+        max_version: 512,
+        idx_gen: 1,
+      },
+      SyncPolicy::Buffered,
+    )
+    .await?;
+    drop(idx);
+
+    let idx_path = dir.0.join(CATALOG_IDX_FILE);
+    let reopened = CatalogIndex::open(idx_path.clone()).await?;
+    let mut pos_stats = CatalogScanStats::default();
+    for (k_str, expected) in &entries {
+      let got = reopened.get(k_str.as_bytes(), &mut pos_stats).await?;
+      assert_eq!(got.as_ref(), Some(expected));
+    }
+
+    // Query 512 missing odd keys inside `[min_key, max_key]`: Ribbon (~0.78% FP) avoids
+    // almost all B+ tree node reads (`tree_nodes_visited` stays well below 5% of 2 * 512).
+    let mut neg_stats = CatalogScanStats::default();
+    for i in 0..512_u64 {
+      let missing = format!("k/{:06}", i * 2 + 1);
+      assert_eq!(
+        reopened.get(missing.as_bytes(), &mut neg_stats).await?,
+        None
+      );
+    }
+    assert!(
+      neg_stats.tree_nodes_visited <= 40,
+      "expected ribbon filter to skip >95% of negative lookups, visited {} tree nodes",
+      neg_stats.tree_nodes_visited
+    );
+    drop(reopened);
+
+    // Flipping a byte in the filter tail just before the 68-byte footer must fail open.
+    let mut raw = fs::read(&idx_path)?;
+    let probe = raw.len() - 72;
+    raw[probe] ^= 0xFF;
+    fs::write(&idx_path, raw)?;
+    let err = CatalogIndex::open(idx_path)
+      .await
+      .err()
+      .ok_or("corrupt ribbon filter tail must fail CatalogIndex::open")?;
+    assert!(matches!(err, ObjErr::Corrupt { .. }), "got {err:?}");
+    Ok(())
+  }))
+}
+
+#[test]
+fn gv6_114_rejects_degenerate_zero_slot_filter_with_valid_crc() -> TestResult {
+  let dir = CleanDir(temp_root("ribbon-degenerate"));
+  fs::create_dir_all(&dir.0)?;
+  let rt = Runtime::new()?;
+  rt.block_on(Box::pin(async {
+    let entries: Vec<(String, CatalogEntry)> = (0..64_u64)
+      .map(|i| {
+        (
+          format!("d/{i:04}"),
+          CatalogEntry {
+            vol_id: STANDALONE_VOL_ID,
+            offset: i * 64,
+            size_byte: 32,
+            stored_len: 32,
+            key_len: 6,
+            obj_gen: i + 1,
+            etag: i + 1,
+            checksum: Checksum::new(ChecksumAlg::Crc32c, i as u32),
+            epoch: Epoch(1),
+            lsn: i + 1,
+            codec: CodecKind::Raw,
+            high_entropy_hint: false,
+            stream_class: StreamClass::Fresh,
+          },
+        )
+      })
+      .collect();
+    let idx = CatalogIndex::write_sorted_checkpoint(
+      &dir.0,
+      entries.clone(),
+      &[],
+      CheckpointMeta {
+        checkpoint_lsn: 64,
+        max_version: 64,
+        idx_gen: 1,
+      },
+      SyncPolicy::Buffered,
+    )
+    .await?;
+    drop(idx);
+
+    let idx_path = dir.0.join(CATALOG_IDX_FILE);
+    let orig = fs::read(&idx_path)?;
+    let footer_off = orig.len() - 68;
+    let ef_len = u32::from_le_bytes(orig[footer_off + 48..footer_off + 52].try_into()?) as usize;
+    let fence_len = u32::from_le_bytes(orig[footer_off + 52..footer_off + 56].try_into()?) as usize;
+    let old_filter_len =
+      u32::from_le_bytes(orig[footer_off + 56..footer_off + 60].try_into()?) as usize;
+    let tail_start = footer_off - ef_len - fence_len - old_filter_len;
+    let filter_start = tail_start + fence_len + ef_len;
+
+    let rewrite_with_filter = |bad_filter: &[u8]| -> Vec<u8> {
+      let mut out = Vec::with_capacity(filter_start + bad_filter.len() + 68);
+      out.extend_from_slice(&orig[..filter_start]);
+      out.extend_from_slice(bad_filter);
+      out.extend_from_slice(&orig[footer_off..]);
+      let new_footer_off = filter_start + bad_filter.len();
+      out[new_footer_off + 56..new_footer_off + 60]
+        .copy_from_slice(&(bad_filter.len() as u32).to_le_bytes());
+      let tail_crc = crc32c(&out[tail_start..new_footer_off]);
+      out[new_footer_off + 60..new_footer_off + 64].copy_from_slice(&tail_crc.to_le_bytes());
+      let footer_crc = crc32c(&out[new_footer_off..new_footer_off + 64]);
+      out[new_footer_off + 64..new_footer_off + 68].copy_from_slice(&footer_crc.to_le_bytes());
+      out
+    };
+
+    // Valid-CRC degenerate Ribbon header (`slot_n = 0`) on non-empty segment must fail closed.
+    let bad_ribbon = [1_u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7];
+    fs::write(&idx_path, rewrite_with_filter(&bad_ribbon))?;
+    let err_ribbon = CatalogIndex::open(idx_path.clone())
+      .await
+      .err()
+      .ok_or("slot_n == 0 ribbon filter with valid CRC must fail open")?;
+    assert!(
+      matches!(err_ribbon, ObjErr::Corrupt { .. }),
+      "got {err_ribbon:?}"
+    );
+
+    // Valid-CRC degenerate Bf8 header (`n = 0`) on non-empty segment must fail closed.
+    let bad_bf8 = [2_u8; 21];
+    let mut bad_bf8_zero = bad_bf8;
+    bad_bf8_zero[1..].fill(0);
+    fs::write(&idx_path, rewrite_with_filter(&bad_bf8_zero))?;
+    let err_bf8 = CatalogIndex::open(idx_path.clone())
+      .await
+      .err()
+      .ok_or("n == 0 bf8 filter with valid CRC must fail open")?;
+    assert!(matches!(err_bf8, ObjErr::Corrupt { .. }), "got {err_bf8:?}");
+
+    // Valid-CRC empty filter (`filter_len = 0`) on non-empty segment must fail closed.
+    fs::write(&idx_path, rewrite_with_filter(&[]))?;
+    let err_empty = CatalogIndex::open(idx_path.clone())
+      .await
+      .err()
+      .ok_or("missing filter on non-empty segment must fail open")?;
+    assert!(
+      matches!(err_empty, ObjErr::Corrupt { .. }),
+      "got {err_empty:?}"
+    );
+
+    // Positive control: restoring the valid segment reopens and resolves keys cleanly.
+    fs::write(&idx_path, orig)?;
+    let reopened = CatalogIndex::open(idx_path).await?;
+    let mut stats = CatalogScanStats::default();
+    assert_eq!(
+      reopened.get(entries[0].0.as_bytes(), &mut stats).await?,
+      Some(entries[0].1)
+    );
     Ok(())
   }))
 }

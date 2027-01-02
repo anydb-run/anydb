@@ -1,320 +1,25 @@
 //! Regression tests for GV6_20, GV6_22, and GV6_51 in `hio_cache`.
 
 mod common;
+#[path = "gv6_cache_regressions_test/fault_driver.rs"]
+mod fault_driver;
 #[path = "k04_reclaim_hybrid/harness.rs"]
 mod harness;
 
-use core::{
-  cell::{Cell, RefCell},
-  future::{Future, poll_fn},
-  mem::take,
-  pin::{Pin, pin},
-  task::{Context, Poll, Waker},
-  time::Duration,
-};
-use std::{io::Error as IoError, rc::Rc};
+use core::{future::poll_fn, mem::take, pin::pin, task::Poll};
+use std::rc::Rc;
 
 use common::mk_key;
+use fault_driver::{FaultFsDriver, read_region_epoch_from_disk, truncate_region_file};
 use hio_buf::io_align;
 use hio_cache::{
-  AlwaysAdmit, CacheBytes, CacheHint, HybridCache, HybridCfg, REGION_HDR_LEN, REGION_MAGIC,
-  RecoverMode, RegionCache, RegionCfg, WritePolicy,
+  AlwaysAdmit, CacheBytes, CacheHint, HybridCache, HybridCfg, RecoverMode, RegionCache, RegionCfg,
+  WritePolicy,
 };
 use hio_exec::Executor;
-use hio_mock::{MockDriver, MockFile, MockWake};
-use hio_trait::{
-  Advise, BufResult, Cap, Clock, DirEntry, DriverCfg, FileStat, FsDriver, FsExtDriver, IoBuf,
-  IoBufMut, IoDriver, IoError as HioIoError, IoResult, IoSliceRaw, IoVecBuf, IoVecBufMut,
-  OpenOpt as DriverOpenOpt, PathOwned, PathView, SyncMode,
-};
+use hio_trait::{FsDriver, PathView};
 
 use crate::harness::{FixedMockDriver, IoGate};
-
-struct FaultFsDriver {
-  inner: Rc<MockDriver>,
-  read_cnt: Cell<usize>,
-  write_fault: Cell<usize>,
-  rename_fault: Cell<usize>,
-  rename_gate: Rc<RefCell<IoGate>>,
-}
-
-impl FaultFsDriver {
-  fn new() -> Self {
-    let (inner, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
-    Self {
-      inner,
-      read_cnt: Cell::new(0),
-      write_fault: Cell::new(0),
-      rename_fault: Cell::new(0),
-      rename_gate: IoGate::open(),
-    }
-  }
-}
-
-struct GateWait<'a> {
-  gate: &'a Rc<RefCell<IoGate>>,
-  counted: bool,
-}
-
-impl Future for GateWait<'_> {
-  type Output = ();
-
-  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    let mut notify_enter: Option<Waker> = None;
-    let res = {
-      let mut g = self.gate.borrow_mut();
-      if !self.counted {
-        g.entered += 1;
-        self.counted = true;
-        notify_enter = g.on_enter.take();
-      }
-      match g.permits {
-        None => Poll::Ready(()),
-        Some(n) if n > 0 => {
-          g.permits = Some(n - 1);
-          Poll::Ready(())
-        }
-        Some(_) => {
-          g.wakers.push(cx.waker().clone());
-          Poll::Pending
-        }
-      }
-    };
-    if let Some(w) = notify_enter {
-      w.wake();
-    }
-    res
-  }
-}
-
-impl Clock for FaultFsDriver {
-  fn now_ns(&self) -> u64 {
-    self.inner.now_ns()
-  }
-}
-
-impl IoDriver for FaultFsDriver {
-  type Wake = MockWake;
-
-  fn cap(&self) -> Cap {
-    self.inner.cap()
-  }
-
-  fn flush_submit(&self) -> IoResult<usize> {
-    self.inner.flush_submit()
-  }
-
-  fn submit_wait(&self, timeout: Option<Duration>) -> IoResult<usize> {
-    self.inner.submit_wait(timeout)
-  }
-
-  fn local_wake(&self) -> Self::Wake {
-    self.inner.local_wake()
-  }
-}
-
-impl FsDriver for FaultFsDriver {
-  type File = MockFile;
-
-  async fn file_open(&self, path: PathView<'_>, opt: DriverOpenOpt) -> IoResult<MockFile> {
-    self.inner.file_open(path, opt).await
-  }
-
-  async fn file_read_at<B: IoBufMut>(
-    &self,
-    file: &MockFile,
-    buf: B,
-    off: u64,
-  ) -> BufResult<usize, B> {
-    self.read_cnt.set(self.read_cnt.get() + 1);
-    self.inner.file_read_at(file, buf, off).await
-  }
-
-  async fn file_write_at<B: IoBuf>(
-    &self,
-    file: &MockFile,
-    buf: B,
-    off: u64,
-  ) -> BufResult<usize, B> {
-    let fault = self.write_fault.get();
-    if fault > 0 {
-      self.write_fault.set(fault - 1);
-      return (
-        Err(HioIoError::from(IoError::other("injected write fault"))),
-        buf,
-      );
-    }
-    self.inner.file_write_at(file, buf, off).await
-  }
-
-  async fn file_sync(&self, file: &MockFile, mode: SyncMode) -> IoResult<()> {
-    self.inner.file_sync(file, mode).await
-  }
-
-  async fn file_set_len(&self, file: &MockFile, len: u64) -> IoResult<()> {
-    self.inner.file_set_len(file, len).await
-  }
-
-  async fn file_alloc(&self, file: &MockFile, off: u64, len: u64) -> IoResult<()> {
-    self.inner.file_alloc(file, off, len).await
-  }
-
-  async fn file_advise(&self, file: &MockFile, off: u64, len: u64, mode: Advise) -> IoResult<()> {
-    self.inner.file_advise(file, off, len, mode).await
-  }
-
-  async fn file_stat(&self, file: &MockFile) -> IoResult<FileStat> {
-    self.inner.file_stat(file).await
-  }
-
-  async fn file_close(&self, file: MockFile) -> IoResult<()> {
-    self.inner.file_close(file).await
-  }
-
-  fn file_drop(&self, file: MockFile) {
-    self.inner.file_drop(file);
-  }
-
-  async fn fs_stat(&self, path: PathView<'_>) -> IoResult<FileStat> {
-    self.inner.fs_stat(path).await
-  }
-
-  async fn fs_mkdir(&self, path: PathView<'_>) -> IoResult<()> {
-    self.inner.fs_mkdir(path).await
-  }
-
-  async fn fs_mkdir_all(&self, path: PathView<'_>) -> IoResult<()> {
-    self.inner.fs_mkdir_all(path).await
-  }
-
-  async fn fs_unlink(&self, path: PathView<'_>) -> IoResult<()> {
-    self.inner.fs_unlink(path).await
-  }
-
-  async fn fs_rmdir(&self, path: PathView<'_>) -> IoResult<()> {
-    self.inner.fs_rmdir(path).await
-  }
-
-  async fn fs_rename(&self, src: PathView<'_>, dst: PathView<'_>) -> IoResult<()> {
-    if self.rename_gate.borrow().permits.is_some() {
-      GateWait {
-        gate: &self.rename_gate,
-        counted: false,
-      }
-      .await;
-    }
-    let fault = self.rename_fault.get();
-    if fault > 0 {
-      self.rename_fault.set(fault - 1);
-      return Err(HioIoError::from(IoError::other("injected rename fault")));
-    }
-    self.inner.fs_rename(src, dst).await
-  }
-
-  async fn fs_sync_dir(&self, path: PathView<'_>) -> IoResult<()> {
-    self.inner.fs_sync_dir(path).await
-  }
-
-  async fn fs_read_dir(&self, path: PathView<'_>) -> IoResult<Vec<DirEntry>> {
-    self.inner.fs_read_dir(path).await
-  }
-}
-
-impl FsExtDriver for FaultFsDriver {
-  type RawHandle = u64;
-
-  unsafe fn register_buf_li(&self, buf_li: &[IoSliceRaw]) -> IoResult<()> {
-    // SAFETY: delegated to `MockDriver`.
-    unsafe { self.inner.register_buf_li(buf_li) }
-  }
-
-  unsafe fn unregister_buf_li(&self) -> IoResult<()> {
-    // SAFETY: delegated to `MockDriver`.
-    unsafe { self.inner.unregister_buf_li() }
-  }
-
-  unsafe fn file_from_raw(&self, raw: Self::RawHandle) -> IoResult<MockFile> {
-    // SAFETY: delegated to `MockDriver`.
-    unsafe { self.inner.file_from_raw(raw) }
-  }
-
-  async fn file_readv_at<B: IoVecBufMut>(
-    &self,
-    file: &MockFile,
-    buf: B,
-    off: u64,
-  ) -> BufResult<usize, B> {
-    self.inner.file_readv_at(file, buf, off).await
-  }
-
-  async fn file_writev_at<B: IoVecBuf>(
-    &self,
-    file: &MockFile,
-    buf: B,
-    off: u64,
-  ) -> BufResult<usize, B> {
-    self.inner.file_writev_at(file, buf, off).await
-  }
-
-  async fn file_try_lock_range(
-    &self,
-    file: &MockFile,
-    off: u64,
-    len: u64,
-    exclusive: bool,
-  ) -> IoResult<bool> {
-    self
-      .inner
-      .file_try_lock_range(file, off, len, exclusive)
-      .await
-  }
-
-  async fn file_unlock_range(&self, file: &MockFile, off: u64, len: u64) -> IoResult<()> {
-    self.inner.file_unlock_range(file, off, len).await
-  }
-
-  async fn fs_read_link(&self, path: PathView<'_>) -> IoResult<PathOwned> {
-    self.inner.fs_read_link(path).await
-  }
-
-  async fn fs_symlink(&self, src: PathView<'_>, dst: PathView<'_>) -> IoResult<()> {
-    self.inner.fs_symlink(src, dst).await
-  }
-
-  async fn fs_hard_link(&self, src: PathView<'_>, dst: PathView<'_>) -> IoResult<()> {
-    self.inner.fs_hard_link(src, dst).await
-  }
-
-  async fn fs_set_time(
-    &self,
-    path: PathView<'_>,
-    atime_ns: Option<i64>,
-    mtime_ns: Option<i64>,
-  ) -> IoResult<()> {
-    self.inner.fs_set_time(path, atime_ns, mtime_ns).await
-  }
-}
-
-async fn read_region_epoch_from_disk(driver: &FaultFsDriver, path: &str) -> u64 {
-  let mut out = [0_u8; REGION_HDR_LEN];
-  let f = driver
-    .file_open(
-      PathView::new(path.as_bytes()),
-      DriverOpenOpt {
-        read: true,
-        ..DriverOpenOpt::new()
-      },
-    )
-    .await
-    .expect("open region");
-  let (res, buf) = driver.file_read_at(&f, vec![0_u8; out.len()], 0).await;
-  res.expect("read hdr");
-  let n = out.len();
-  out.copy_from_slice(&buf[..n]);
-  driver.file_close(f).await.expect("close");
-  assert_eq!(&out[0..4], &REGION_MAGIC);
-  u64::from_le_bytes(out[12..20].try_into().expect("epoch bytes"))
-}
 
 #[test]
 fn gv6_20_flush_cancel_does_not_requeue_failed_entries() {
@@ -486,22 +191,6 @@ fn gv6_22_in_place_reclaim_failure_advances_next_gen() {
     assert_eq!(epoch, 4, "failed new_gen=3 must never be reused");
     cache.close().await.expect("close");
   }));
-}
-
-async fn truncate_region_file(driver: &FaultFsDriver, path: &str, new_len: u64) {
-  let f = driver
-    .file_open(
-      PathView::new(path.as_bytes()),
-      DriverOpenOpt {
-        read: true,
-        write: true,
-        ..DriverOpenOpt::new()
-      },
-    )
-    .await
-    .expect("open region for resize");
-  driver.file_set_len(&f, new_len).await.expect("set_len");
-  driver.file_close(f).await.expect("close");
 }
 
 #[test]
@@ -710,6 +399,89 @@ fn gv6_51_reinsert_coalesces_adjacent_hot_reads() {
         Some([i as u8 + 1; 256].as_slice())
       );
     }
+    cache.close().await.expect("close");
+  }));
+}
+
+#[test]
+fn gv6_20_flush_cancel_does_not_requeue_ok_false_entries() {
+  let driver = Rc::new(FixedMockDriver::new());
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(hio_exec::cold_pin(|| async {
+    let align = io_align();
+    let cfg = RegionCfg::new("/gv6_20_ok_false", 2, (8 * align) as u64)
+      .with_direct(false)
+      .with_write_buf_byte(align)
+      .with_recover_mode(RecoverMode::None);
+    let disk = RegionCache::open(Rc::clone(&driver), cfg)
+      .await
+      .expect("open");
+    let cache = HybridCache::with_cfg(
+      HybridCfg::new(0)
+        .with_write_policy(WritePolicy::WriteOnEviction)
+        .with_write_queue_bounds(64, 16 * 1024 * 1024),
+      disk,
+      AlwaysAdmit,
+    );
+    let k_first = mk_key(22, 0, 128);
+    let k_rejected = mk_key(22, 128, 128);
+    let k_ok = mk_key(22, 256, 128);
+    cache.insert_admitted_bytes(
+      k_first,
+      CacheBytes::Slice(Rc::from(vec![0x11_u8; align - 64])),
+      CacheHint::Normal,
+    );
+    cache.insert_admitted_bytes(
+      k_rejected,
+      CacheBytes::Slice(Rc::from(vec![0x22_u8; 128])),
+      CacheHint::Normal,
+    );
+    cache.insert_admitted_bytes(
+      k_ok,
+      CacheBytes::Slice(Rc::from(vec![0x33_u8; 128])),
+      CacheHint::Normal,
+    );
+    IoGate::set_permits(&driver.write_gate, Some(0));
+    {
+      let mut drain_fut = pin!(cache.try_drain_writes());
+      let mut wait_first = pin!(IoGate::wait_entered(&driver.write_gate, 1));
+      poll_fn(|cx| {
+        if wait_first.as_mut().poll(cx).is_ready() {
+          return Poll::Ready(());
+        }
+        assert!(drain_fut.as_mut().poll(cx).is_pending());
+        wait_first.as_mut().poll(cx)
+      })
+      .await;
+      assert!(cache.invalidate(k_rejected));
+      IoGate::set_permits(&driver.write_gate, Some(1));
+      let mut wait_second = pin!(IoGate::wait_entered(&driver.write_gate, 2));
+      poll_fn(|cx| {
+        if wait_second.as_mut().poll(cx).is_ready() {
+          return Poll::Ready(());
+        }
+        assert!(drain_fut.as_mut().poll(cx).is_pending());
+        wait_second.as_mut().poll(cx)
+      })
+      .await;
+    }
+    IoGate::set_permits(&driver.write_gate, None);
+    assert_eq!(cache.stats().write_failed, 0);
+    assert_eq!(cache.try_drain_writes().await.expect("second drain"), 1);
+    assert!(
+      cache
+        .get_cached_bytes(k_rejected, CacheHint::Normal)
+        .await
+        .expect("k_rejected")
+        .is_none()
+    );
+    assert!(
+      cache
+        .get_cached_bytes(k_ok, CacheHint::Normal)
+        .await
+        .expect("k_ok")
+        .is_some()
+    );
     cache.close().await.expect("close");
   }));
 }

@@ -7,13 +7,11 @@
 //! `GV6_49` (4-state `DriveHealth`, `ShardReadCost`, `2*P95` range hedge & sticky repair),
 //! and `GV6_77` (multi-node `mrf_cnt` resync & batched `read_page` repair queue reload).
 
-use core::{error::Error, future::Future, task::Poll, time::Duration};
-use std::{
-  cell::{Cell, RefCell},
-  future::poll_fn,
-  rc::Rc,
-  time::Instant,
-};
+#[path = "gv6_pool_regressions_test/support.rs"]
+mod support;
+
+use core::{error::Error, future::Future, time::Duration};
+use std::{cell::Cell, rc::Rc, time::Instant};
 
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_pool::{
@@ -21,12 +19,14 @@ use anydb_obj_pool::{
   HealthCfg, PoolCfg, PoolCluster, PoolErr, ShardReadCost,
 };
 use anydb_spi_obj::{
-  CodecKind, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
-  ObjStore, ObjStreamStore, PutCond, RangeSpec, ReadPage, ReadPageReq, StreamPutInit,
+  CodecKind, DeleteCond, ListPageReq, ObjKey, ObjStore, ObjStreamStore, PutCond, RangeSpec,
+  ReadPageReq, StreamPutInit,
 };
-use anydb_spi_type::{Epoch, PoolId, SetId};
+use anydb_spi_type::{PoolId, SetId};
 use ec_stripe::EcProfile;
 use hio::{Either, Runtime, select, time::sleep};
+
+use self::support::{ControlledMeta, InstrumentedDrive};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -66,202 +66,6 @@ fn make_4p2_pool<B: Clone>(
       drive_li: specs,
     }],
   ))
-}
-
-#[derive(Clone)]
-struct ControlledMeta {
-  inner: MemObjStore,
-  fail_gc_and_handoff: Rc<Cell<bool>>,
-  fail_pool_idx: Rc<Cell<bool>>,
-  fail_keylist_invalid_arg: Rc<Cell<bool>>,
-  max_keylist_chunk: Rc<Cell<usize>>,
-  scan_prefixes: Rc<RefCell<Vec<String>>>,
-  get_cnt: Rc<Cell<usize>>,
-}
-
-impl ControlledMeta {
-  fn new() -> Self {
-    Self {
-      inner: MemObjStore::new(),
-      fail_gc_and_handoff: Rc::new(Cell::new(false)),
-      fail_pool_idx: Rc::new(Cell::new(false)),
-      fail_keylist_invalid_arg: Rc::new(Cell::new(false)),
-      max_keylist_chunk: Rc::new(Cell::new(0)),
-      scan_prefixes: Rc::new(RefCell::new(Vec::new())),
-      get_cnt: Rc::new(Cell::new(0)),
-    }
-  }
-}
-
-impl ObjStore for ControlledMeta {
-  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-    let raw = key.as_str();
-    if self.fail_gc_and_handoff.get()
-      && (raw.starts_with("sys/pool/gc/") || raw.starts_with("sys/pool/handoff/"))
-    {
-      return Err(ObjErr::Backend("injected gc/handoff meta error".into()));
-    }
-    if self.fail_pool_idx.get() && raw.starts_with("sys/pool/idx/") {
-      return Err(ObjErr::Backend("injected pool idx meta error".into()));
-    }
-    self.inner.put(key, data, cond).await
-  }
-
-  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
-    self.get_cnt.set(self.get_cnt.get().saturating_add(1));
-    self.inner.get(key).await
-  }
-
-  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
-    self.inner.range_read(key, range).await
-  }
-
-  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
-    self.inner.head(key).await
-  }
-
-  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
-    self.inner.delete(key, cond).await
-  }
-
-  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
-    self
-      .scan_prefixes
-      .borrow_mut()
-      .push(req.prefix.as_ref().to_owned());
-    self.inner.list_page(req).await
-  }
-
-  async fn read_page(&self, req: ReadPageReq<'_>) -> ObjResult<ReadPage> {
-    match req {
-      ReadPageReq::Scan(scan) => {
-        self
-          .scan_prefixes
-          .borrow_mut()
-          .push(scan.prefix.as_ref().to_owned());
-      }
-      ReadPageReq::KeyList(keys) => {
-        if keys.len() > self.max_keylist_chunk.get() {
-          self.max_keylist_chunk.set(keys.len());
-        }
-        if self.fail_keylist_invalid_arg.get() {
-          return Err(ObjErr::InvalidArg("simulated page budget exceeded".into()));
-        }
-      }
-    }
-    self.inner.read_page(req).await
-  }
-
-  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
-    self.inner.fence_epoch(scope, epoch).await
-  }
-}
-
-#[derive(Clone)]
-struct InstrumentedDrive {
-  inner: MemObjStore,
-  get_cnt: Rc<Cell<usize>>,
-  range_cnt: Rc<Cell<usize>>,
-  put_delay_ms: Rc<Cell<u64>>,
-  get_delay_ms: Rc<Cell<u64>>,
-  inflight_puts: Rc<Cell<usize>>,
-  max_inflight_puts: Rc<Cell<usize>>,
-  gate_puts_until: Rc<Cell<usize>>,
-  corrupt_reads: Rc<Cell<bool>>,
-}
-
-impl InstrumentedDrive {
-  fn new() -> Self {
-    Self {
-      inner: MemObjStore::new(),
-      get_cnt: Rc::new(Cell::new(0)),
-      range_cnt: Rc::new(Cell::new(0)),
-      put_delay_ms: Rc::new(Cell::new(0)),
-      get_delay_ms: Rc::new(Cell::new(0)),
-      inflight_puts: Rc::new(Cell::new(0)),
-      max_inflight_puts: Rc::new(Cell::new(0)),
-      gate_puts_until: Rc::new(Cell::new(0)),
-      corrupt_reads: Rc::new(Cell::new(false)),
-    }
-  }
-}
-
-impl ObjStore for InstrumentedDrive {
-  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-    let cur = self.inflight_puts.get() + 1;
-    self.inflight_puts.set(cur);
-    if cur > self.max_inflight_puts.get() {
-      self.max_inflight_puts.set(cur);
-    }
-    let gate = self.gate_puts_until.get();
-    if gate > 0 {
-      poll_fn(|cx| {
-        if self.inflight_puts.get() >= gate {
-          self.gate_puts_until.set(0);
-          Poll::Ready(())
-        } else {
-          cx.waker().wake_by_ref();
-          Poll::Pending
-        }
-      })
-      .await;
-    }
-    let delay = self.put_delay_ms.get();
-    if delay > 0 {
-      sleep(Duration::from_millis(delay)).await;
-    }
-    let res = self.inner.put(key, data, cond).await;
-    self
-      .inflight_puts
-      .set(self.inflight_puts.get().saturating_sub(1));
-    res
-  }
-
-  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
-    self.get_cnt.set(self.get_cnt.get().saturating_add(1));
-    let delay = self.get_delay_ms.get();
-    if delay > 0 {
-      sleep(Duration::from_millis(delay)).await;
-    }
-    let mut obj = self.inner.get(key).await?;
-    if self.corrupt_reads.get() && !obj.data.is_empty() {
-      obj.data[0] ^= 0xff;
-    }
-    Ok(obj)
-  }
-
-  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
-    self.range_cnt.set(self.range_cnt.get().saturating_add(1));
-    let delay = self.get_delay_ms.get();
-    if delay > 0 {
-      sleep(Duration::from_millis(delay)).await;
-    }
-    let mut buf = self.inner.range_read(key, range).await?;
-    if self.corrupt_reads.get() && !buf.is_empty() {
-      buf[0] ^= 0xff;
-    }
-    Ok(buf)
-  }
-
-  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
-    self.inner.head(key).await
-  }
-
-  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
-    self.inner.delete(key, cond).await
-  }
-
-  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
-    self.inner.list_page(req).await
-  }
-
-  async fn read_page(&self, req: ReadPageReq<'_>) -> ObjResult<ReadPage> {
-    self.inner.read_page(req).await
-  }
-
-  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
-    self.inner.fence_epoch(scope, epoch).await
-  }
 }
 
 #[test]
@@ -671,6 +475,100 @@ fn gv6_47_reverse_index_and_capacity_latency_aware_placement() -> TestResult {
       .await?;
     assert!(cleaned.item_li.is_empty());
     assert!(meta.max_keylist_chunk.get() <= ReadPageReq::MAX_ITEM);
+    Ok(())
+  })
+}
+
+#[test]
+fn gv6_61_cluster_identity_is_csprng_and_invariant_across_expand_and_reopen() -> TestResult {
+  run_test(async {
+    let meta = MemObjStore::new();
+    let d1: Vec<_> = (0..6).map(|_| MemObjStore::new()).collect();
+    let d2: Vec<_> = (0..6).map(|_| MemObjStore::new()).collect();
+    let p1 = make_4p2_pool(1, "gv6-61-p1", &d1, 1)?;
+    let p2 = make_4p2_pool(2, "gv6-61-p2", &d2, 1)?;
+
+    let empty =
+      PoolCluster::<MemObjStore, _>::open(meta.clone(), ClusterCfg::default(), vec![]).await?;
+    assert_eq!(empty.cluster_identity(), None);
+
+    let cluster = PoolCluster::open(meta.clone(), ClusterCfg::default(), vec![p1.clone()]).await?;
+    let id_initial = cluster
+      .cluster_identity()
+      .ok_or("expected non-empty cluster_identity")?;
+    assert_ne!(id_initial, [0; 16]);
+
+    // Expanding the pool topology or toggling drives must never mutate cluster_identity.
+    let ticket = cluster.preflight_expand(p2.clone())?;
+    let _gen = cluster.commit_expand_persisted(ticket).await?;
+    assert_eq!(cluster.cluster_identity(), Some(id_initial));
+    assert!(cluster.set_drive_online("gv6-61-p1-d0", false));
+    assert_eq!(cluster.cluster_identity(), Some(id_initial));
+
+    // Reopening from the same meta_store preserves the exact persisted CSPRNG UUID.
+    let reopened =
+      PoolCluster::open_existing(meta.clone(), ClusterCfg::default(), vec![p1, p2]).await?;
+    assert_eq!(reopened.cluster_identity(), Some(id_initial));
+
+    // A separate cluster with identical topology gets a distinct CSPRNG UUID.
+    let meta_other = MemObjStore::new();
+    let p1_other = make_4p2_pool(1, "gv6-61-p1", &d1, 1)?;
+    let other = PoolCluster::open(meta_other, ClusterCfg::default(), vec![p1_other]).await?;
+    assert_ne!(other.cluster_identity(), Some(id_initial));
+    Ok(())
+  })
+}
+
+#[test]
+fn gv6_61_empty_open_sync_persisted_topo_loads_and_persists_cluster_uuid() -> TestResult {
+  run_test(async {
+    let meta = MemObjStore::new();
+    let d1: Vec<_> = (0..6).map(|_| MemObjStore::new()).collect();
+    let p1 = make_4p2_pool(1, "gv6-61-sync-p1", &d1, 1)?;
+
+    // Node B boots empty (`vec![]`) before any persisted `PTOP` exists (`cluster_uuid == None`).
+    let node_b =
+      PoolCluster::<MemObjStore, _>::open(meta.clone(), ClusterCfg::default(), vec![]).await?;
+    assert_eq!(node_b.cluster_identity(), None);
+
+    // Cluster A initializes persisted topology and `sys/pool/cluster_id`, then Node B syncs.
+    let node_a = PoolCluster::open(meta.clone(), ClusterCfg::default(), vec![p1.clone()]).await?;
+    let id_a = node_a
+      .cluster_identity()
+      .ok_or("expected cluster_identity on node_a")?;
+    let cid_key = k("sys/pool/cluster_id")?;
+    let cid_blob = meta.get(&cid_key).await?.data;
+
+    let p1_sync = p1.clone();
+    let report = node_b
+      .sync_persisted_topo(|_| {
+        let cfg = p1_sync.clone();
+        async move { Ok(cfg) }
+      })
+      .await?;
+    assert_eq!(report.mounted_pools, 1);
+    assert_eq!(node_b.cluster_identity(), Some(id_a));
+
+    // If `sys/pool/cluster_id` is absent when a fresh `with_meta_store` node runs
+    // `sync_persisted_topo`, it persists one atomically so restarts see the identical UUID.
+    meta.delete(&cid_key, DeleteCond::any()).await?;
+    let node_c =
+      PoolCluster::<MemObjStore, _>::with_meta_store(meta.clone(), ClusterCfg::default());
+    assert_eq!(node_c.cluster_identity(), None);
+    let p1_sync2 = p1.clone();
+    let report_c = node_c
+      .sync_persisted_topo(|_| {
+        let cfg = p1_sync2.clone();
+        async move { Ok(cfg) }
+      })
+      .await?;
+    assert_eq!(report_c.mounted_pools, 1);
+    let id_c = node_c
+      .cluster_identity()
+      .ok_or("expected persisted cluster_identity after sync")?;
+    let reopened = PoolCluster::open_existing(meta, ClusterCfg::default(), vec![p1]).await?;
+    assert_eq!(reopened.cluster_identity(), Some(id_c));
+    assert!(!cid_blob.is_empty());
     Ok(())
   })
 }
