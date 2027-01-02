@@ -1629,6 +1629,7 @@ name = "mail_auth_core"
 version = "0.1.0"
 dependencies = [
  "byte_b64",
+ "chunk_aead",
  "crypto_base",
  "ed25519-dalek",
  "getrandom 0.4.4",

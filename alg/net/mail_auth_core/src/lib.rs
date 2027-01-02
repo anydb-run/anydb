@@ -41,7 +41,8 @@ pub use dkim::{
 };
 pub use dkim::{
   DkimAlg, DkimCanon, DkimKey, ED25519_PUB_LEN, ED25519_SEED_LEN, Ed25519KeyPair, RSA_EXP,
-  RSA_PQ_LEN, RSA_PRIME_LEN, RsaKeyPair, ed25519_from_seed, rsa_pq_from_bytes, rsa_pq_to_bytes,
+  RSA_PQ_LEN, RSA_PRIME_LEN, RsaKeyPair, Zeroizing, dkim_txt_value_from_secret, ed25519_from_seed,
+  open_dkim_secret, rsa_pq_from_bytes, rsa_pq_to_bytes, seal_dkim_secret,
 };
 #[cfg(feature = "verify")]
 pub use dmarc::{

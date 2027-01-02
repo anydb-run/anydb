@@ -27,6 +27,7 @@ rustc-args = ["-C", "target-feature=+aes"]
 
 [dependencies]
 byte_b64 = { version = "0.1.0", path = "../../codec/byte_b64" }
+chunk_aead = { version = "0.1.0", path = "../../codec/chunk_aead" }
 crypto_base = { version = "0.1.0", path = "../../hash/crypto_base", features = ["hash"] }
 ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }
 getrandom = { version = "0.4.4", optional = true }

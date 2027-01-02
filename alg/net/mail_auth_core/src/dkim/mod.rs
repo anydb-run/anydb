@@ -2,6 +2,7 @@
 
 #[cfg(any(feature = "send", feature = "verify"))]
 pub(crate) mod canon;
+mod secret;
 #[cfg(feature = "send")]
 mod sign;
 #[cfg(feature = "verify")]
@@ -16,6 +17,7 @@ use rsa::{
   pkcs8::EncodePublicKey,
   traits::{PrivateKeyParts, PublicKeyParts},
 };
+pub use secret::{Zeroizing, dkim_txt_value_from_secret, open_dkim_secret, seal_dkim_secret};
 #[cfg(feature = "send")]
 pub use sign::DkimSigner;
 #[cfg(feature = "verify")]
@@ -59,6 +61,15 @@ pub enum DkimAlg {
 }
 
 impl DkimAlg {
+  /// Parses the numeric DKIM algorithm tag (`1` = RSA-2048, `2` = Ed25519).
+  pub const fn from_tag_byte(alg: u8) -> Result<Self> {
+    match alg {
+      1 => Ok(Self::Rsa2048Sha256),
+      2 => Ok(Self::Ed25519Sha256),
+      _ => Err(Error::UnsupportedAlg),
+    }
+  }
+
   /// Returns the RFC 6376 / RFC 8463 `a=` tag value.
   pub const fn as_str(self) -> &'static str {
     match self {

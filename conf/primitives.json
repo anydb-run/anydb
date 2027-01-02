@@ -2327,10 +2327,9 @@
         "dkim::DkimSigner",
         "dkim::ED25519_SIG_LEN",
         "dkim::{ DEFAULT_MIN_RSA_BITS, DkimPublicKey, DkimSigCheck, DkimSignature, DkimTxtRecord, DkimVerifyOpts, verify_dkim_all, verify_dkim_msg, verify_dkim_raw, verify_dkim_signature, verify_dkim_signature_with_opts, verify_dkim_txt, verify_dkim_with_opts, }",
-        "dkim::{ DkimAlg, DkimCanon, DkimKey, ED25519_PUB_LEN, ED25519_SEED_LEN, Ed25519KeyPair, RSA_EXP, RSA_PQ_LEN, RSA_PRIME_LEN, RsaKeyPair, ed25519_from_seed, rsa_pq_from_bytes, rsa_pq_to_bytes, }",
+        "dkim::{ DkimAlg, DkimCanon, DkimKey, ED25519_PUB_LEN, ED25519_SEED_LEN, Ed25519KeyPair, RSA_EXP, RSA_PQ_LEN, RSA_PRIME_LEN, RsaKeyPair, Zeroizing, dkim_txt_value_from_secret, ed25519_from_seed, open_dkim_secret, rsa_pq_from_bytes, rsa_pq_to_bytes, seal_dkim_secret, }",
         "dmarc::{ DMARC_MAX_TREE_WALK, DmarcAlignMode, DmarcDnsAnswer, DmarcEval, DmarcEvalOpts, DmarcEvalOutcome, DmarcPolicy, DmarcPolicyAction, DmarcPsd, DmarcResult, DmarcStep, check_domain_align, fallback_org_domain, select_dmarc_txt, }",
-        "envelope::seal_dkim_secret",
-        "envelope::{ DKIM_AAD_LEN, DKIM_ENVELOPE_OVERHEAD, DKIM_NONCE_LEN, DKIM_TAG_LEN, DkimKeyring, dkim_aad, open_dkim_secret, seal_dkim_secret_with_nonce, }",
+        "envelope::{ DKIM_AAD_LEN, DkimKeyring, dkim_aad }",
         "error::{Error, Result}",
         "spf::{ SPF_MAX_DNS_LOOKUP, SPF_MAX_VOID_LOOKUP, SpfDnsAnswer, SpfEval, SpfOutcome, SpfQueryKind, SpfStep, }",
         "srs::SrsCodec"
@@ -2340,8 +2339,8 @@
         "send",
         "verify"
       ],
-      "src_files": 15,
-      "src_lines": 4905,
+      "src_files": 16,
+      "src_lines": 4976,
       "is_micro_crate": false,
       "prod_callers_count": 6,
       "dev_callers_count": 0,

@@ -9,6 +9,7 @@
     ["alg/text", 1, "alg-text"],
     ["alg/codec/byte_b64", 1, "alg-codec"],
     ["alg/codec/byte_varint", 1, "alg-codec"],
+    ["alg/codec/chunk_aead", 1, "alg-codec"],
     ["alg/codec/civil_date", 1, "alg-codec"],
     ["alg/codec/crc32c_simd", 1, "alg-codec"],
     ["alg/codec/x509_lite", 1, "alg-codec"],

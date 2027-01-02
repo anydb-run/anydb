@@ -1,11 +1,8 @@
 //! Authenticated keyring-backed `CENV v2` envelope storage and DKIM key material generation.
 
-pub use chunk_aead::Zeroizing;
-use chunk_aead::{
-  CENV_V2_PREFIX_LEN, CHUNK_TAG_LEN, KWP_WRAPPED_DEK_LEN, open_cenv_v2_secret, seal_cenv_v2_secret,
-};
-pub use mail_auth_core::{DkimKeyring, dkim_aad};
-use mail_auth_core::{RsaKeyPair, ed25519_from_seed, rsa_pq_from_bytes};
+use chunk_aead::{CENV_V2_PREFIX_LEN, CHUNK_TAG_LEN, KWP_WRAPPED_DEK_LEN};
+pub use mail_auth_core::{DkimKeyring, Zeroizing, dkim_aad};
+use mail_auth_core::{RsaKeyPair, rsa_pq_from_bytes};
 
 use crate::{
   error::{Error, Result},
@@ -28,8 +25,7 @@ pub fn encrypt_secret(
   aad: &[u8],
   plaintext: &[u8],
 ) -> Result<Vec<u8>> {
-  let master_key = keyring.get(enc_key_ver).ok_or(Error::Crypto)?;
-  seal_cenv_v2_secret(master_key, tenant_id, kek_id, enc_key_ver, aad, plaintext)
+  mail_auth_core::seal_dkim_secret(keyring, tenant_id, kek_id, enc_key_ver, aad, plaintext)
     .map_err(|_| Error::Crypto)
 }
 
@@ -42,13 +38,8 @@ pub fn decrypt_secret(
   aad: &[u8],
   blob: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>> {
-  open_cenv_v2_secret(tenant_id, aad, blob, |env_kek_id, ver| {
-    if env_kek_id != kek_id || ver != enc_key_ver {
-      return None;
-    }
-    keyring.get(ver)
-  })
-  .map_err(|_| Error::Crypto)
+  mail_auth_core::open_dkim_secret(keyring, tenant_id, kek_id, enc_key_ver, aad, blob)
+    .map_err(|_| Error::Crypto)
 }
 
 /// Plaintext (auto-zeroizing) and encrypted secret byte pair.
@@ -82,18 +73,11 @@ pub struct DkimEnsureResult {
 
 /// Derives a `v=DKIM1; ...` TXT value from decrypted key material according to `alg`.
 pub fn dkim_txt_value_from_secret(alg: u8, secret: &[u8]) -> Result<String> {
-  match alg {
-    DKIM_ALG_RSA2048 => {
-      let pq: &[u8; RSA_PQ_SECRET_LEN] = secret.try_into().map_err(|_| Error::Crypto)?;
-      let pair = rsa_pq_from_bytes(pq)?;
-      Ok(pair.dkim_txt_value()?)
-    }
-    DKIM_ALG_ED25519 => {
-      let raw: &[u8; ED25519_SEED_LEN] = secret.try_into().map_err(|_| Error::Crypto)?;
-      Ok(ed25519_from_seed(raw).dkim_txt_value())
-    }
-    _ => Err(Error::InvalidRow("unsupported dkim algorithm")),
-  }
+  mail_auth_core::dkim_txt_value_from_secret(alg, secret).map_err(|err| match err {
+    mail_auth_core::Error::UnsupportedAlg => Error::InvalidRow("unsupported dkim algorithm"),
+    mail_auth_core::Error::InvalidKeySize => Error::Crypto,
+    other => Error::Dkim(other),
+  })
 }
 
 /// Derives the DKIM DNS TXT record value (`v=DKIM1; k=rsa; p=...`) from RSA `(p, q)` bytes.
