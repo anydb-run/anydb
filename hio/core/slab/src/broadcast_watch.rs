@@ -14,6 +14,17 @@ use crate::{
   wait::{WaitId, WaitSet},
 };
 
+/// Outcome of polling a dirty-flag broadcast watch slot.
+pub enum DirtyPoll {
+  /// Slot is no longer live.
+  Closed,
+  /// A pending dirty notification was consumed.
+  Dirty,
+  /// Caller was parked under `WaitId`, returning any displaced waker to drop
+  /// outside the owner borrow.
+  Parked(WaitId, Option<Waker>),
+}
+
 /// Outcome of polling a slot against a caller's observed generation stamp.
 pub enum GenPoll {
   /// Slot recorded a kernel error code that the caller should surface.
@@ -100,20 +111,16 @@ impl BroadcastWatchTable {
   }
 
   /// Consumes a pending dirty notification on `key` or parks `waker` under `wait_id`.
-  ///
-  /// Returns `None` when `key` is no longer live.
-  pub fn take_dirty_or_park(
-    &mut self,
-    key: ReadyKey,
-    wait_id: WaitId,
-    waker: &Waker,
-  ) -> Option<Option<(WaitId, Option<Waker>)>> {
-    let slot = self.slab.get_mut(key)?;
+  pub fn take_dirty_or_park(&mut self, key: ReadyKey, wait_id: WaitId, waker: &Waker) -> DirtyPoll {
+    let Some(slot) = self.slab.get_mut(key) else {
+      return DirtyPoll::Closed;
+    };
     if slot.dirty {
       slot.dirty = false;
-      return Some(None);
+      return DirtyPoll::Dirty;
     }
-    Some(Some(slot.wait.park(wait_id, waker)))
+    let (id, stale) = slot.wait.park(wait_id, waker);
+    DirtyPoll::Parked(id, stale)
   }
 
   /// Polls `key` against `observed_gen` or parks `waker` under `wait_id`.

@@ -14,7 +14,7 @@
   reason = "the contract test crosses a real thread boundary to exercise a !Send driver"
 )]
 
-#[cfg(not(miri))]
+#[cfg(all(feature = "std", not(miri)))]
 pub(super) use std::net::TcpListener;
 #[cfg(feature = "std")]
 pub(super) use std::net::{TcpStream, UdpSocket};

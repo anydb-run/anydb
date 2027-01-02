@@ -6,6 +6,7 @@
 
 use core::{
   cell::UnsafeCell,
+  marker::PhantomData,
   ops::{Deref, DerefMut},
   sync::atomic::{AtomicBool, Ordering},
 };
@@ -27,7 +28,12 @@ unsafe impl<T: Send> Send for SpinMutex<T> {}
 /// Guard releasing a [`SpinMutex`] lock on drop.
 pub struct SpinMutexGuard<'a, T> {
   lock: &'a SpinMutex<T>,
+  _marker: PhantomData<*mut T>,
 }
+
+// SAFETY: `SpinMutexGuard` only permits `&T` sharing across threads via `Sync`;
+// shared references to `T` are sound across threads iff `T: Sync`.
+unsafe impl<T: Sync> Sync for SpinMutexGuard<'_, T> {}
 
 impl<T> SpinMutex<T> {
   /// Creates an unlocked [`SpinMutex`] wrapping `val`.
@@ -53,7 +59,10 @@ impl<T> SpinMutex<T> {
         backoff.snooze();
       }
     }
-    SpinMutexGuard { lock: self }
+    SpinMutexGuard {
+      lock: self,
+      _marker: PhantomData,
+    }
   }
 }
 

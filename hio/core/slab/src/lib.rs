@@ -24,7 +24,7 @@ pub mod wait;
 mod waker;
 mod weak_hook;
 
-pub use broadcast_watch::{BroadcastWatchTable, GenPoll};
+pub use broadcast_watch::{BroadcastWatchTable, DirtyPoll, GenPoll};
 pub use defer::{DeferOwner, DeferQueue};
 pub use gen_slab::GenSlab;
 /// Contract crate re-export used by [`impl_idle_poll_driver`] expansions.

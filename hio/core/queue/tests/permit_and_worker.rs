@@ -1,8 +1,63 @@
-//! Unit tests for `PermitQuota` and `SpscWorkerChannel` (`CG1_10`).
+//! Unit tests for `PermitQuota`, `SpinMutex`, and `SpscWorkerChannel` (`CG1_10` / `GV8_17`).
 
-use core::task::Waker;
+use core::{cell::Cell, task::Waker};
 
-use hio_queue::PermitQuota;
+use hio_queue::{PermitQuota, SpinMutex, SpinMutexGuard};
+
+trait AmbiguousIfSend<A> {
+  fn is_send() {}
+}
+
+impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+impl<T: Send + ?Sized> AmbiguousIfSend<(u8,)> for T {}
+
+trait AmbiguousIfSync<A> {
+  fn is_sync() {}
+}
+
+impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+impl<T: Sync + ?Sized> AmbiguousIfSync<(u8,)> for T {}
+
+fn assert_send<T: Send>() {}
+fn assert_sync<T: Sync>() {}
+
+#[test]
+fn spin_mutex_guard_enforces_send_and_sync_soundness_bounds() {
+  assert_send::<SpinMutex<Cell<u32>>>();
+  assert_sync::<SpinMutex<Cell<u32>>>();
+  assert_sync::<SpinMutexGuard<'_, u32>>();
+
+  // Guard must never be `Send` even when `T: Send + Sync`.
+  <SpinMutexGuard<'static, u32> as AmbiguousIfSend<_>>::is_send();
+  // Guard must not be `Sync` when `T: !Sync` (prevents sharing `&Cell<u32>`).
+  <SpinMutexGuard<'static, Cell<u32>> as AmbiguousIfSync<_>>::is_sync();
+}
+
+#[cfg(feature = "std")]
+#[expect(
+  clippy::disallowed_methods,
+  reason = "cross-thread mutual exclusion test spawns worker threads"
+)]
+#[test]
+fn spin_mutex_excludes_concurrent_threads() {
+  use std::{sync::Arc, thread};
+
+  let mutex = Arc::new(SpinMutex::new(0_u64));
+  let mut handle_li = Vec::new();
+  for _ in 0..4 {
+    let m = Arc::clone(&mutex);
+    handle_li.push(thread::spawn(move || {
+      for _ in 0..2_000 {
+        let mut g = m.lock();
+        *g += 1;
+      }
+    }));
+  }
+  for h in handle_li {
+    h.join().expect("worker join");
+  }
+  assert_eq!(*mutex.lock(), 8_000);
+}
 
 #[test]
 fn permit_quota_preserves_fifo_and_cancellation() {
@@ -35,6 +90,10 @@ fn permit_quota_preserves_fifo_and_cancellation() {
 }
 
 #[cfg(feature = "std")]
+#[expect(
+  clippy::disallowed_methods,
+  reason = "cross-thread SPSC channel test spawns a worker thread"
+)]
 #[test]
 fn spsc_worker_channel_delivers_jobs_and_coalesces_wakes() {
   use std::{
@@ -59,9 +118,9 @@ fn spsc_worker_channel_delivers_jobs_and_coalesces_wakes() {
       worked = true;
       // SAFETY: single producer of `done`.
       unsafe {
-        ch_w.push_done(v * 2, || {
+        ch_w.push_done(v * 2, || -> Result<(), ()> {
           wakes_w.fetch_add(1, Ordering::Relaxed);
-          true
+          Ok(())
         });
       }
     }

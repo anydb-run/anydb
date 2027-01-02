@@ -82,7 +82,7 @@ impl<J, D> SpscWorkerChannel<J, D> {
   /// # Safety
   /// Only the single worker thread may call this method concurrently.
   #[inline]
-  pub unsafe fn push_done(&self, done: D, notify_wake: impl FnMut() -> bool) {
+  pub unsafe fn push_done<E>(&self, done: D, notify_wake: impl FnOnce() -> Result<(), E>) {
     // SAFETY: caller upholds the single-producer contract of `done`.
     unsafe { self.done.push(done) };
     if self.wake_gate.notify(notify_wake) {

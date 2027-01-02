@@ -19,7 +19,7 @@ use std::{
 };
 
 use hio_linux_sys::mount::{LinuxMountWatch, snapshot_mount_li};
-use hio_slab::{BroadcastWatchTable, ReadyKey, wait::WaitId};
+use hio_slab::{BroadcastWatchTable, DirtyPoll, ReadyKey, wait::WaitId};
 use hio_trait::{
   IoError, IoResult, MountEvent, MountWatchDriver, TXT_FOREIGN_HANDLE, foreign_handle,
 };
@@ -179,9 +179,9 @@ async fn wait_change(driver: &EpollDriver, watch: &EpollMountWatch) -> IoResult<
         .table
         .take_dirty_or_park(watch.slot, guard.wait, cx.waker())
       {
-        None => return Poll::Ready(Err(IoError::closed())),
-        Some(None) => return Poll::Ready(Ok(())),
-        Some(Some((id, stale))) => {
+        DirtyPoll::Closed => return Poll::Ready(Err(IoError::closed())),
+        DirtyPoll::Dirty => return Poll::Ready(Ok(())),
+        DirtyPoll::Parked(id, stale) => {
           guard.wait = id;
           (Poll::Pending, stale)
         }

@@ -24,11 +24,12 @@ use std::{
 
 use fs::File;
 use hio_mac::MacDriver;
+use hio_queue::SpinMutex;
 use hio_trait::{DriverCfg, PathView, ProcSignal, ProcSpawnDriver, SpawnOpt, StdioMode};
 use libc::{
-  EBADF, F_GETFD, F_SETFD, FD_CLOEXEC, SIGKILL, SIGSTOP, STDOUT_FILENO, WEXITSTATUS, WIFEXITED,
-  WIFSIGNALED, WIFSTOPPED, WSTOPSIG, WTERMSIG, WUNTRACED, c_char, fcntl, getcwd, pid_t, pipe,
-  waitpid, write,
+  EBADF, F_DUPFD_CLOEXEC, F_GETFD, F_SETFD, FD_CLOEXEC, SIGKILL, SIGSTOP, STDIN_FILENO,
+  STDOUT_FILENO, WEXITSTATUS, WIFEXITED, WIFSIGNALED, WIFSTOPPED, WSTOPSIG, WTERMSIG, WUNTRACED,
+  c_char, close, dup2, fcntl, getcwd, pid_t, pipe, waitpid, write,
 };
 
 /// Environment variable selecting the child helper branch.
@@ -169,6 +170,7 @@ fn spawn_env_cwd_pipe_and_inherit_allowlist() {
   if env::var_os(CHILD_MODE).is_some() {
     child_allowlist_entry();
   }
+  let _guard = LOW_FD_LOCK.lock();
   let tmp = TempDir::new("spawn");
   let canon_dir = fs::canonicalize(&tmp.dir).expect("canonicalize");
   let (driver, _wake) = MacDriver::new(&DriverCfg::new()).expect("driver");
@@ -264,6 +266,7 @@ fn spawn_env_cwd_pipe_and_inherit_allowlist() {
 
 #[test]
 fn suspend_and_resume_process() {
+  let _guard = LOW_FD_LOCK.lock();
   let (driver, _wake) = MacDriver::new(&DriverCfg::new()).expect("driver");
   let arg_li = [vp(OsStr::new("30"))];
   let opt = SpawnOpt::new()
@@ -302,6 +305,7 @@ fn suspend_and_resume_process() {
 
 #[test]
 fn spawn_lifted_pipes_preserve_stdin_and_stdout() {
+  let _guard = LOW_FD_LOCK.lock();
   let (driver, _wake) = MacDriver::new(&DriverCfg::new()).expect("driver");
   let opt = SpawnOpt::new()
     .with_stdin(StdioMode::Pipe)
@@ -310,10 +314,12 @@ fn spawn_lifted_pipes_preserve_stdin_and_stdout() {
   let child = driver
     .proc_spawn(vp(Path::new("/bin/cat")), &opt, &[])
     .expect("spawn cat");
+  // SAFETY: reading spawned child stdin/stdout pipes.
   let mut in_file = unsafe { File::from_raw_fd(child.stdin.expect("stdin pipe")) };
   in_file.write_all(b"lifted-pipe-ok").expect("write stdin");
   drop(in_file);
 
+  // SAFETY: reading spawned child stdout pipe.
   let mut out_file = unsafe { File::from_raw_fd(child.stdout.expect("stdout pipe")) };
   let mut out = String::new();
   out_file.read_to_string(&mut out).expect("read stdout");
@@ -325,4 +331,118 @@ fn spawn_lifted_pipes_preserve_stdin_and_stdout() {
   assert_eq!(waited, child.pid as pid_t);
   assert!(WIFEXITED(st));
   assert_eq!(WEXITSTATUS(st), 0);
+}
+
+static LOW_FD_LOCK: SpinMutex<()> = SpinMutex::new(());
+
+struct StdFdGuard {
+  saved_in: Option<OwnedFd>,
+  saved_out: Option<OwnedFd>,
+}
+
+impl StdFdGuard {
+  fn save_and_close_0_1() -> Self {
+    fn save_fd(fd: RawFd) -> Option<OwnedFd> {
+      // SAFETY: probing and duplicating `fd` above stderr if currently open.
+      let dup_fd = unsafe { fcntl(fd, F_DUPFD_CLOEXEC, 3) };
+      if dup_fd >= 0 {
+        // SAFETY: `dup_fd` is a newly created descriptor owned here.
+        Some(unsafe { OwnedFd::from_raw_fd(dup_fd) })
+      } else {
+        None
+      }
+    }
+
+    let saved_in = save_fd(STDIN_FILENO);
+    let saved_out = save_fd(STDOUT_FILENO);
+    // SAFETY: closing standard input/output inside `LOW_FD_LOCK` for this test.
+    unsafe {
+      let _ = close(STDIN_FILENO);
+      let _ = close(STDOUT_FILENO);
+    }
+    Self {
+      saved_in,
+      saved_out,
+    }
+  }
+}
+
+impl Drop for StdFdGuard {
+  fn drop(&mut self) {
+    for (orig, saved) in [
+      (STDIN_FILENO, self.saved_in.take()),
+      (STDOUT_FILENO, self.saved_out.take()),
+    ] {
+      if let Some(fd) = saved {
+        // SAFETY: restoring original standard descriptor saved in `save_fd`.
+        let _ = unsafe { dup2(fd.as_raw_fd(), orig) };
+      } else {
+        // SAFETY: descriptor was originally closed; ensure it stays closed.
+        let _ = unsafe { close(orig) };
+      }
+    }
+  }
+}
+
+#[test]
+fn spawn_stderr_pipe_with_low_fds_closed_does_not_clobber_or_eof() {
+  let _guard = LOW_FD_LOCK.lock();
+  let _std_guard = StdFdGuard::save_and_close_0_1();
+  let (driver, _wake) = MacDriver::new(&DriverCfg::new()).expect("driver");
+
+  // Case 1: stdin = Null, stdout = Null, stderr = Pipe.
+  let arg_null = [
+    vp(OsStr::new("-c")),
+    vp(OsStr::new("printf 'gv6_95_null_null_pipe' >&2")),
+  ];
+  let opt1 = SpawnOpt::new()
+    .with_arg_li(&arg_null)
+    .with_stdin(StdioMode::Null)
+    .with_stdout(StdioMode::Null)
+    .with_stderr(StdioMode::Pipe);
+  let child1 = driver
+    .proc_spawn(vp(Path::new("/bin/sh")), &opt1, &[])
+    .expect("spawn null/null/pipe");
+  assert!(child1.stdin.is_none());
+  assert!(child1.stdout.is_none());
+  // SAFETY: `child1.stderr` is an owned parent read end of the child stderr pipe.
+  let mut err1 = unsafe { File::from_raw_fd(child1.stderr.expect("stderr pipe 1")) };
+  let mut buf1 = Vec::new();
+  err1.read_to_end(&mut buf1).expect("read stderr 1");
+  assert_eq!(buf1, b"gv6_95_null_null_pipe");
+  let mut st1 = 0;
+  // SAFETY: reaping spawned child pid.
+  let waited1 = unsafe { waitpid(child1.pid as pid_t, &raw mut st1, 0) };
+  assert_eq!(waited1, child1.pid as pid_t);
+  assert!(WIFEXITED(st1));
+  assert_eq!(WEXITSTATUS(st1), 0);
+
+  // Case 2: stdin = Pipe, stdout = Null, stderr = Pipe.
+  let arg_pipe = [vp(OsStr::new("-c")), vp(OsStr::new("cat >&2"))];
+  let opt2 = SpawnOpt::new()
+    .with_arg_li(&arg_pipe)
+    .with_stdin(StdioMode::Pipe)
+    .with_stdout(StdioMode::Null)
+    .with_stderr(StdioMode::Pipe);
+  let child2 = driver
+    .proc_spawn(vp(Path::new("/bin/sh")), &opt2, &[])
+    .expect("spawn pipe/null/pipe");
+  assert!(child2.stdout.is_none());
+  // SAFETY: `child2.stdin` is an owned parent write end of the child stdin pipe.
+  let mut in2 = unsafe { File::from_raw_fd(child2.stdin.expect("stdin pipe 2")) };
+  in2
+    .write_all(b"gv6_95_pipe_null_pipe")
+    .expect("write stdin 2");
+  drop(in2);
+  // SAFETY: `child2.stderr` is an owned parent read end of the child stderr pipe.
+  let mut err2 = unsafe { File::from_raw_fd(child2.stderr.expect("stderr pipe 2")) };
+  let mut buf2 = Vec::new();
+  err2.read_to_end(&mut buf2).expect("read stderr 2");
+  assert_eq!(buf2, b"gv6_95_pipe_null_pipe");
+  let mut st2 = 0;
+  // SAFETY: reaping spawned child pid.
+  let waited2 = unsafe { waitpid(child2.pid as pid_t, &raw mut st2, 0) };
+  assert_eq!(waited2, child2.pid as pid_t);
+  assert!(WIFEXITED(st2));
+  assert_eq!(WEXITSTATUS(st2), 0);
 }
