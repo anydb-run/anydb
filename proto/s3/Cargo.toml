@@ -214,6 +214,7 @@ version = "0.1.0"
 [workspace.dependencies.chunk_aead]
 path = "../../alg/codec/chunk_aead"
 version = "0.1.0"
+features = ["mp", "coalescer"]
 
 [workspace.dependencies.iam_policy]
 path = "../../alg/text/iam_policy"

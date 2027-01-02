@@ -1,270 +1,58 @@
 //! Regression tests for W3-B pack lifecycle, Undetermined fault safety, and grace invariants:
 //! - `GV6_86`: Compaction `KvErr::Undetermined` preserves sealed target volume & ownership claim
 //! - `GV6_90`: Dropped writer does not bypass the retired-pack grace window
-//! - `GV6_104`: `arm_packed_intent` `KvErr::Undetermined` avoids double-free of needle `live_byte`
-//! - `GV6_110`: `seal_pack_chunk` pre-armed intent survives `Undetermined` & refuses non-empty pack delete
+//! - `GV6_104`: `arm_packed_intent` `KvErr::Undetermined` avoids double-free on `PUT` and `CopyObject`
+//! - `GV6_110`: `seal_pack_chunk` survives `Undetermined` without `pack_live_delta` pollution and
+//!   reclaims orphan volumes via `flush_retired_packs` after future drop
 
 mod common;
 #[path = "common/gw_plane.rs"]
 mod gw_plane;
+#[path = "w3b_s3_pack_safety/harness.rs"]
+mod harness;
 #[path = "common/pack_intent.rs"]
 mod pack_intent;
 #[path = "os2_02_pack_e2e/pack_store.rs"]
 mod pack_store;
 
-use core::{cell::Cell, error::Error};
-use std::{net::SocketAddr, rc::Rc};
+use core::{error::Error, pin::pin, time::Duration};
+use std::rc::Rc;
 
-use anydb_mock_kv::{MemKvStore, MemKvTxn};
-use anydb_net::Shutdown;
 use anydb_obj_s3::{
   PackCatalogRecord,
-  key::{OBJ_CLEANUP_PENDING, OBJ_PACK_CATALOG, OBJ_PREFIX, OBJ_WRITE_INTENT, pack_catalog_key},
+  key::{OBJ_CLEANUP_PENDING, OBJ_PREFIX, pack_catalog_key},
 };
 use anydb_s3_gateway::{
-  S3ErrCode, S3GatewayCfg, S3Store, bind_s3_gateway, meta::WriteIntentRecord,
+  S3ErrCode, S3Store,
+  meta::{
+    BLOB_KIND_OBJECT, DEFAULT_BUCKET_NS, ScopedBlobCoord, WriteIntentRecord, WriteIntentState,
+  },
 };
-use anydb_spi_kv::{
-  CdcCursor, CdcPage, CdcSource, CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore,
-  KvTxn, LockMode, LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
-  WriteOp,
-};
-use anydb_spi_obj::{ObjKey, ObjStore};
-use anydb_spi_type::{DeadlineMs, Epoch, HlcTs};
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
+use anydb_spi_obj::{ObjStorageStats, ObjStore};
+use anydb_spi_type::EngineId;
 use common::{send_signed, setup_tenant_owner};
 use gw_plane::init_plane;
-use hio::spawn_local;
+use harness::{
+  FaultKind, PackFaultKv, PackFaultObjStore, pack_vol_key, scan_pack_catalogs, scan_write_intents,
+  start_gw,
+};
+use hio::{
+  Either, select,
+  sync::Notify,
+  time::{sleep, timeout},
+};
 use pack_intent::expire_retired_pack_intents;
-use pack_store::PackMemObjStore;
-
-async fn start_gw(
-  kv: PackFaultKv,
-  obj: PackMemObjStore,
-) -> Result<(SocketAddr, String, Shutdown, hio::JoinHandle<()>), Box<dyn Error>> {
-  let stop = Shutdown::new();
-  let cfg = S3GatewayCfg {
-    max_skew_secs: None,
-    ..Default::default()
-  };
-  let bound = bind_s3_gateway("127.0.0.1:0".parse()?, kv, obj, cfg, stop.clone())?;
-  let addr = bound.local_addr()?;
-  let host = addr.to_string();
-  let srv = spawn_local(async move {
-    bound.serve().await.expect("serve");
-  });
-  Ok((addr, host, stop, srv))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FaultKind {
-  CatalogUndeterminedRollback,
-  CompactCommitUndeterminedRollback,
-  IntentUndeterminedCommitted,
-}
-
-#[derive(Clone, Default)]
-struct PackFaultKv {
-  inner: MemKvStore,
-  armed: Rc<Cell<Option<FaultKind>>>,
-}
-
-impl PackFaultKv {
-  fn arm(&self, kind: FaultKind) {
-    self.armed.set(Some(kind));
-  }
-}
-
-struct PackFaultTxn {
-  inner: MemKvTxn,
-  armed: Rc<Cell<Option<FaultKind>>>,
-  puts_catalog: bool,
-  deletes_catalog: bool,
-  puts_intent: bool,
-}
-
-macro_rules! fwd_fault_kv {
-  ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
-    $(async fn $name(&self, $($arg: $ty),*) -> $ret { self.inner.$name($($arg),*).await })*
-  };
-}
-
-impl KvStore for PackFaultKv {
-  type Txn = PackFaultTxn;
-
-  fn epoch(&self) -> Epoch {
-    self.inner.epoch()
-  }
-
-  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
-    self.inner.shard_fence(key)
-  }
-
-  fwd_fault_kv! {
-    get(k: &[u8], ts: Option<HlcTs>, dl: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>>;
-    get_versioned(k: &[u8], ts: Option<HlcTs>, dl: Option<DeadlineMs>) -> KvResult<Option<VersionedVal>>;
-    batch_get(ks: &[&[u8]], ts: Option<HlcTs>, dl: Option<DeadlineMs>) -> KvResult<Vec<Option<Vec<u8>>>>;
-    scan(r: &KeyRange, ts: Option<HlcTs>, dl: Option<DeadlineMs>) -> KvResult<Vec<KvPair>>;
-    scan_into(r: &KeyRange, ts: Option<HlcTs>, out: &mut KvBatch, dl: Option<DeadlineMs>) -> KvResult<ScanStatus>;
-    delete_range(f: &[ShardFence], s: &[u8], e: &[u8], dl: Option<DeadlineMs>) -> KvResult<u64>;
-  }
-
-  async fn write_batch(
-    &self,
-    f: &[ShardFence],
-    items: &[WriteItem],
-    dl: Option<DeadlineMs>,
-  ) -> KvResult<HlcTs> {
-    let puts_catalog = items.iter().any(|it| {
-      it.key.starts_with(&[OBJ_PREFIX, OBJ_PACK_CATALOG]) && matches!(it.op, WriteOp::Put(_))
-    });
-    let deletes_catalog = items.iter().any(|it| {
-      it.key.starts_with(&[OBJ_PREFIX, OBJ_PACK_CATALOG]) && matches!(it.op, WriteOp::Delete)
-    });
-    let puts_intent = items.iter().any(|it| {
-      it.key.starts_with(&[OBJ_PREFIX, OBJ_WRITE_INTENT]) && matches!(it.op, WriteOp::Put(_))
-    });
-    match self.armed.get() {
-      Some(FaultKind::CatalogUndeterminedRollback) if puts_catalog && !deletes_catalog => {
-        self.armed.set(None);
-        return Err(KvErr::Undetermined);
-      }
-      Some(FaultKind::IntentUndeterminedCommitted) if puts_intent => {
-        self.armed.set(None);
-        self.inner.write_batch(f, items, dl).await?;
-        return Err(KvErr::Undetermined);
-      }
-      _ => {}
-    }
-    self.inner.write_batch(f, items, dl).await
-  }
-
-  async fn begin(&self, dl: Option<DeadlineMs>) -> KvResult<Self::Txn> {
-    Ok(PackFaultTxn {
-      inner: self.inner.begin(dl).await?,
-      armed: Rc::clone(&self.armed),
-      puts_catalog: false,
-      deletes_catalog: false,
-      puts_intent: false,
-    })
-  }
-}
-
-impl CdcSource for PackFaultKv {
-  async fn poll_cdc(
-    &self,
-    after: CdcCursor,
-    limit: usize,
-    dl: Option<DeadlineMs>,
-  ) -> KvResult<CdcPage> {
-    self.inner.poll_cdc(after, limit, dl).await
-  }
-}
-
-impl KvTxn for PackFaultTxn {
-  fn start_ts(&self) -> HlcTs {
-    self.inner.start_ts()
-  }
-
-  fwd_fault_kv! {
-    get(k: &[u8], dl: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>>;
-    batch_get(ks: &[&[u8]], dl: Option<DeadlineMs>) -> KvResult<Vec<Option<Vec<u8>>>>;
-    scan(r: &KeyRange, dl: Option<DeadlineMs>) -> KvResult<Vec<KvPair>>;
-    scan_into(r: &KeyRange, out: &mut KvBatch, dl: Option<DeadlineMs>) -> KvResult<ScanStatus>;
-  }
-
-  async fn unlock_keys(&mut self, ks: &[&[u8]]) -> KvResult<()> {
-    self.inner.unlock_keys(ks).await
-  }
-
-  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
-    if key.starts_with(&[OBJ_PREFIX, OBJ_PACK_CATALOG]) {
-      self.puts_catalog = true;
-    } else if key.starts_with(&[OBJ_PREFIX, OBJ_WRITE_INTENT]) {
-      self.puts_intent = true;
-    }
-    self.inner.put(key, val)
-  }
-
-  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
-    if key.starts_with(&[OBJ_PREFIX, OBJ_PACK_CATALOG]) {
-      self.puts_catalog = true;
-    } else if key.starts_with(&[OBJ_PREFIX, OBJ_WRITE_INTENT]) {
-      self.puts_intent = true;
-    }
-    self.inner.put_cond(key, val, cond)
-  }
-
-  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
-    if key.starts_with(&[OBJ_PREFIX, OBJ_PACK_CATALOG]) {
-      self.deletes_catalog = true;
-    }
-    self.inner.delete(key)
-  }
-
-  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
-    if key.starts_with(&[OBJ_PREFIX, OBJ_PACK_CATALOG]) {
-      self.deletes_catalog = true;
-    }
-    self.inner.delete_cond(key, cond)
-  }
-
-  fn set_txn_source(&mut self, source: u64) {
-    self.inner.set_txn_source(source);
-  }
-
-  async fn lock_keys(
-    &mut self,
-    key_li: &[&[u8]],
-    mode: LockMode,
-    wait: LockWaitPolicy,
-    dl: Option<DeadlineMs>,
-  ) -> KvResult<()> {
-    self.inner.lock_keys(key_li, mode, wait, dl).await
-  }
-
-  async fn commit(self, fence_li: &[ShardFence], dl: Option<DeadlineMs>) -> KvResult<CommitRes> {
-    match self.armed.get() {
-      Some(FaultKind::CatalogUndeterminedRollback)
-        if self.puts_catalog && !self.deletes_catalog =>
-      {
-        self.armed.set(None);
-        self.inner.rollback().await?;
-        return Err(KvErr::Undetermined);
-      }
-      Some(FaultKind::CompactCommitUndeterminedRollback)
-        if self.puts_catalog && self.deletes_catalog =>
-      {
-        self.armed.set(None);
-        self.inner.rollback().await?;
-        return Err(KvErr::Undetermined);
-      }
-      Some(FaultKind::IntentUndeterminedCommitted) if self.puts_intent => {
-        self.armed.set(None);
-        self.inner.commit(fence_li, dl).await?;
-        return Err(KvErr::Undetermined);
-      }
-      _ => {}
-    }
-    self.inner.commit(fence_li, dl).await
-  }
-
-  async fn rollback(self) -> KvResult<()> {
-    self.inner.rollback().await
-  }
-}
-
-fn pack_vol_key(pack_id: u64) -> ObjKey {
-  ObjKey::parse(&format!("pack/{pack_id:016x}")).expect("pack obj key")
-}
 
 #[hio::test]
-async fn gv6_90_104_110_retired_grace_and_undetermined_pack_safety() -> Result<(), Box<dyn Error>> {
+async fn gv6_90_110_retired_grace_undetermined_catalog_and_future_drop()
+-> Result<(), Box<dyn Error>> {
   let kv = PackFaultKv::default();
-  let obj = PackMemObjStore::default();
+  let obj = PackFaultObjStore::default();
   let inner_kv = kv.inner.clone();
 
-  // 1. GV6_110: Undetermined failure on seal_pack_chunk catalog commit retains retired_pack_intent
-  //    and leaves the physical volume intact until explicit expired flush_retired_packs.
+  // 1. GV6_110 (Rollback + GV6_90 grace): Undetermined failure on seal_pack_chunk catalog write
+  //    retains retired_pack_intent and leaves the physical volume intact until expired flush.
   let writer = S3Store::new(kv.clone(), obj.clone())?;
   kv.arm(FaultKind::CatalogUndeterminedRollback);
   let fail_seal = writer
@@ -329,50 +117,249 @@ async fn gv6_90_104_110_retired_grace_and_undetermined_pack_safety() -> Result<(
   assert!(peer.flush_retired_packs().await? >= 1);
   assert!(obj.head(&pack_vol).await.is_err());
 
-  // 2. GV6_104: Undetermined arm_packed_intent on HTTP PUT skips immediate live_byte deduction.
-  let plane = init_plane(inner_kv.clone()).await;
-  let (_tid, _sess, ak, sk) = setup_tenant_owner(&plane, "gvp", "gvp", b"gvp-sec").await;
-  let (addr, host, stop, srv) = start_gw(kv.clone(), obj.clone()).await?;
-  let creds = (ak.as_str(), sk.as_slice());
-  assert_eq!(
-    send_signed((addr, &host), "PUT", "/p-bkt", creds, &[], b"")
-      .await
-      .status,
-    200
-  );
-  kv.arm(FaultKind::IntentUndeterminedCommitted);
-  let put_u = send_signed(
-    (addr, &host),
-    "PUT",
-    "/p-bkt/und.bin",
-    creds,
-    &[],
-    &vec![0x5a_u8; 24 * 1024],
-  )
-  .await;
+  // 2. GV6_110 (Committed catalog + Undetermined): pack_key is NOT deleted and subsequent GC
+  //    emits exactly one cancelling -live_byte delta without polluting pack_live_delta.
+  let kv_c = PackFaultKv::default();
+  let obj_c = PackFaultObjStore::default();
+  let inner_kv_c = kv_c.inner.clone();
+  let store_c = S3Store::new(kv_c.clone(), obj_c.clone())?;
+  let _ = obj_c.take_pack_deltas();
+  kv_c.arm(FaultKind::CatalogUndeterminedCommitted);
+  let res_c = store_c
+    .submit_packed_needle(202, vec![0x22_u8; 20 * 1024])
+    .await;
+  assert!(res_c.is_err(), "Undetermined catalog write must error");
+  let cats_c = scan_pack_catalogs(&inner_kv_c).await?;
+  assert_eq!(cats_c.len(), 1);
+  assert_eq!(cats_c[0].live_byte, 20 * 1024);
+  let pack_vol_c = pack_vol_key(cats_c[0].pack_id);
   assert!(
-    put_u.status >= 500,
-    "Undetermined intent must return 5xx, got {}",
-    put_u.status
+    obj_c.head(&pack_vol_c).await.is_ok(),
+    "pack_key must not be deleted on Undetermined catalog commit"
   );
-  let cats = inner_kv
+  assert!(
+    obj_c.take_pack_deltas().is_empty(),
+    "no pack_live_delta emitted before GC"
+  );
+  assert_eq!(obj_c.stats().pack_live_bytes, 20 * 1024);
+
+  // Compaction GC observes zero live PackObjRefs and emits exactly -(20 * 1024) once.
+  assert_eq!(
+    store_c
+      .compact_packed_volume_by_id(cats_c[0].pack_id)
+      .await?,
+    None
+  );
+  let gc_deltas = obj_c.take_pack_deltas();
+  assert_eq!(gc_deltas, vec![(0, -(20 * 1024))]);
+  assert_eq!(obj_c.stats().pack_live_bytes, 0);
+  expire_retired_pack_intents(&inner_kv_c).await;
+  assert!(store_c.flush_retired_packs().await? >= 1);
+  assert!(obj_c.head(&pack_vol_c).await.is_err());
+  assert_eq!(obj_c.stats(), ObjStorageStats::default());
+
+  // 3. GV6_110 (Future drop): drop submit_packed_needle after put_packed_batch completes and before
+  //    write_pack_catalog_row returns; flush_retired_packs reclaims the orphan pack_key after grace.
+  let kv_d = PackFaultKv::default();
+  let obj_d = PackFaultObjStore::default();
+  let inner_kv_d = kv_d.inner.clone();
+  let store_d = S3Store::new(kv_d.clone(), obj_d.clone())?;
+  let ready = Rc::new(Notify::new());
+  kv_d.arm(FaultKind::PauseCatalogWrite(Rc::clone(&ready)));
+  {
+    let mut submit_fut = pin!(store_d.submit_packed_needle(303, vec![0x33_u8; 24 * 1024]));
+    let mut wait_ready = pin!(timeout(Duration::from_secs(3), ready.notified()));
+    match select(submit_fut.as_mut(), wait_ready.as_mut()).await {
+      Either::Left(_) => panic!("submit_packed_needle must pause in write_pack_catalog_row"),
+      Either::Right(res) => res.expect("write_pack_catalog_row entered write_batch"),
+    }
+    // Dropping submit_fut here simulates cancelling leader after put_packed_batch completed.
+  }
+  assert!(scan_pack_catalogs(&inner_kv_d).await?.is_empty());
+  let orphan_intents = inner_kv_d
     .scan(
       &KeyRange::forward(
-        vec![OBJ_PREFIX, OBJ_PACK_CATALOG],
-        vec![OBJ_PREFIX, OBJ_PACK_CATALOG + 1],
+        vec![OBJ_PREFIX, OBJ_CLEANUP_PENDING, 2],
+        vec![OBJ_PREFIX, OBJ_CLEANUP_PENDING, 3],
         16,
       ),
       None,
       None,
     )
     .await?;
-  assert_eq!(cats.len(), 1);
-  let cat_after: PackCatalogRecord = icode::decode(&cats[0].val)?;
+  assert_eq!(orphan_intents.len(), 1);
+  let orphan_rec: WriteIntentRecord = icode::decode(&orphan_intents[0].val)?;
+  let orphan_vol = pack_vol_key(orphan_rec.coord.ver);
+  assert!(obj_d.head(&orphan_vol).await.is_ok());
+
+  // Before grace expires, flush_retired_packs keeps the volume; after grace, it deletes it.
+  assert_eq!(store_d.flush_retired_packs().await?, 0);
+  assert!(obj_d.head(&orphan_vol).await.is_ok());
+  expire_retired_pack_intents(&inner_kv_d).await;
+  assert!(store_d.flush_retired_packs().await? >= 1);
+  assert!(obj_d.head(&orphan_vol).await.is_err());
+
+  Ok(())
+}
+
+#[hio::test]
+async fn gv6_104_arm_packed_intent_undetermined_put_and_copy_no_double_free()
+-> Result<(), Box<dyn Error>> {
+  let kv = PackFaultKv::default();
+  let obj = PackFaultObjStore::default();
+  let inner_kv = kv.inner.clone();
+  let plane = init_plane(inner_kv.clone()).await;
+  let (tid, _sess, ak, sk) = setup_tenant_owner(&plane, "gvp", "gvp", b"gvp-sec").await;
+  let (addr, host, stop, srv) = start_gw(kv.clone(), obj.clone(), Some((64 * 1024, 50))).await?;
+  let sweeper = S3Store::new(kv.clone(), obj.clone())?;
+  let creds = (ak.as_str(), sk.as_slice());
+
   assert_eq!(
-    cat_after.live_byte,
-    24 * 1024,
-    "Undetermined write intent must not immediately decrement live_byte"
+    send_signed((addr, &host), "PUT", "/p-bkt", creds, &[], b"")
+      .await
+      .status,
+    200
   );
+  let res = plane
+    .resource_by_name(tid, DEFAULT_BUCKET_NS, EngineId::S3.get(), "p-bkt")
+    .await?
+    .ok_or("missing bucket")?;
+  let bucket_id = res.resource_id;
+
+  // Path 1: PUT (`pack_ingest`) sharing one pack volume between live `a.bin` and aborted `b.bin`.
+  let payload_a = vec![0x5a_u8; 24 * 1024];
+  let payload_b = vec![0x6b_u8; 24 * 1024];
+  let b_hash = ScopedBlobCoord::new(tid, bucket_id, BLOB_KIND_OBJECT, "b.bin", 0).key_hash;
+  kv.arm(FaultKind::IntentUndeterminedCommitted(b_hash));
+
+  let (resp_a, resp_b) = hio::join(
+    send_signed((addr, &host), "PUT", "/p-bkt/a.bin", creds, &[], &payload_a),
+    send_signed((addr, &host), "PUT", "/p-bkt/b.bin", creds, &[], &payload_b),
+  )
+  .await;
+  assert_eq!(resp_a.status, 200, "live PUT must succeed");
+  assert!(
+    resp_b.status >= 500,
+    "Undetermined intent PUT must return 5xx, got {}",
+    resp_b.status
+  );
+
+  let cats_1 = scan_pack_catalogs(&inner_kv).await?;
+  assert_eq!(cats_1.len(), 1, "both needles must share one pack volume");
+  let pack1_id = cats_1[0].pack_id;
+  assert_eq!(
+    cats_1[0].live_byte,
+    48 * 1024,
+    "Undetermined arm_packed_write_intent must NOT prematurely decrement cat.live_byte"
+  );
+  assert_eq!(scan_write_intents(&inner_kv).await?.len(), 1);
+
+  // Round 1 sweep: Armed -> Revoked, live_byte remains 48 KiB.
+  assert_eq!(sweeper.sweep_write_intents().await?, 1);
+  let intents_r1 = scan_write_intents(&inner_kv).await?;
+  assert_eq!(intents_r1.len(), 1);
+  assert_eq!(intents_r1[0].state, WriteIntentState::Revoked);
+  let cats_r1 = scan_pack_catalogs(&inner_kv).await?;
+  assert_eq!(cats_r1[0].live_byte, 48 * 1024);
+
+  // Round 2 sweep: Revoked releases needle B once -> cat.live_byte == 24 KiB, pack intact, A readable.
+  assert_eq!(sweeper.sweep_write_intents().await?, 1);
+  assert!(scan_write_intents(&inner_kv).await?.is_empty());
+  let cats_r2 = scan_pack_catalogs(&inner_kv).await?;
+  assert_eq!(cats_r2.len(), 1);
+  assert_eq!(cats_r2[0].pack_id, pack1_id);
+  assert_eq!(cats_r2[0].live_byte, 24 * 1024);
+  assert!(obj.head(&pack_vol_key(pack1_id)).await.is_ok());
+  let got_a = send_signed((addr, &host), "GET", "/p-bkt/a.bin", creds, &[], b"").await;
+  assert_eq!(got_a.status, 200);
+  assert_eq!(got_a.body, payload_a);
+
+  // Path 2: CopyObject (`pack_ops`) sharing one pack volume between live `ca.bin` and aborted `cb.bin`.
+  let src_plain = vec![0x7c_u8; 24 * 1024];
+  assert_eq!(
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/p-bkt/src.bin",
+      creds,
+      &[],
+      &src_plain
+    )
+    .await
+    .status,
+    200
+  );
+
+  let payload_ca = vec![0x8d_u8; 24 * 1024];
+  let cb_hash = ScopedBlobCoord::new(tid, bucket_id, BLOB_KIND_OBJECT, "cb.bin", 0).key_hash;
+  // SSE-C destination triggers re-encrypting copy through pack_ops::write_packed_for_copy.
+  let copy_hdrs = [
+    ("x-amz-copy-source", "/p-bkt/src.bin"),
+    ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
+    (
+      "x-amz-server-side-encryption-customer-key",
+      "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=",
+    ),
+    (
+      "x-amz-server-side-encryption-customer-key-MD5",
+      "SaaDheEjzuynJH8eW6AEpQ==",
+    ),
+  ];
+  kv.arm(FaultKind::IntentUndeterminedCommitted(cb_hash));
+  let (resp_ca, resp_cb) = hio::join(
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/p-bkt/ca.bin",
+      creds,
+      &[],
+      &payload_ca,
+    ),
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/p-bkt/cb.bin",
+      creds,
+      &copy_hdrs,
+      b"",
+    ),
+  )
+  .await;
+  assert_eq!(resp_ca.status, 200, "live PUT in copy batch must succeed");
+  assert!(
+    resp_cb.status >= 500,
+    "Undetermined intent CopyObject must return 5xx, got {}",
+    resp_cb.status
+  );
+
+  // CHKAEAD1 36B header + 24 KiB plaintext + 16B GCM tag = 24_628B.
+  let cb_stored_len = 24 * 1024 + 36 + 16;
+  let cats_c0 = scan_pack_catalogs(&inner_kv).await?;
+  let shared_cat = cats_c0
+    .iter()
+    .find(|c| c.live_byte == 24 * 1024 + cb_stored_len)
+    .ok_or("missing shared pack catalog for CopyObject batch")?;
+  let pack2_id = shared_cat.pack_id;
+
+  // Two rounds of sweep_write_intents release only cb.bin, leaving ca.bin intact and readable.
+  assert_eq!(sweeper.sweep_write_intents().await?, 1);
+  assert_eq!(sweeper.sweep_write_intents().await?, 1);
+  assert!(scan_write_intents(&inner_kv).await?.is_empty());
+
+  let cats_c2 = scan_pack_catalogs(&inner_kv).await?;
+  let pack2_cat = cats_c2
+    .iter()
+    .find(|c| c.pack_id == pack2_id)
+    .ok_or("shared CopyObject pack_id must not be deleted")?;
+  assert_eq!(pack2_cat.live_byte, 24 * 1024);
+  assert!(obj.head(&pack_vol_key(pack2_id)).await.is_ok());
+
+  let got_ca = send_signed((addr, &host), "GET", "/p-bkt/ca.bin", creds, &[], b"").await;
+  assert_eq!(got_ca.status, 200);
+  assert_eq!(got_ca.body, payload_ca);
+
+  // Small sleep allows any background tasks to settle cleanly before shutdown.
+  sleep(Duration::from_millis(5)).await;
   stop.trigger();
   srv.await.expect("join srv");
   Ok(())
@@ -382,11 +369,11 @@ async fn gv6_90_104_110_retired_grace_and_undetermined_pack_safety() -> Result<(
 async fn gv6_86_compaction_undetermined_retains_target_volume_and_claim()
 -> Result<(), Box<dyn Error>> {
   let kv = PackFaultKv::default();
-  let obj = PackMemObjStore::default();
+  let obj = PackFaultObjStore::default();
   let inner_kv = kv.inner.clone();
   let plane = init_plane(inner_kv.clone()).await;
   let (_tid, _sess, ak, sk) = setup_tenant_owner(&plane, "gvc", "gvc", b"gvc-sec").await;
-  let (addr, host, stop, srv) = start_gw(kv.clone(), obj.clone()).await?;
+  let (addr, host, stop, srv) = start_gw(kv.clone(), obj.clone(), None).await?;
   let creds = (ak.as_str(), sk.as_slice());
 
   assert_eq!(
@@ -425,22 +412,12 @@ async fn gv6_86_compaction_undetermined_retains_target_volume_and_claim()
       204
     );
   }
-  let cats = inner_kv
-    .scan(
-      &KeyRange::forward(
-        vec![OBJ_PREFIX, OBJ_PACK_CATALOG],
-        vec![OBJ_PREFIX, OBJ_PACK_CATALOG + 1],
-        16,
-      ),
-      None,
-      None,
-    )
-    .await?;
+  let cats = scan_pack_catalogs(&inner_kv).await?;
   assert_eq!(cats.len(), 1);
-  let old_cat: PackCatalogRecord = icode::decode(&cats[0].val)?;
+  let old_cat = cats[0].clone();
 
   let compactor = S3Store::new(kv.clone(), obj.clone())?;
-  let dels_before = obj.deletes.get();
+  let dels_before = obj.deletes();
   kv.arm(FaultKind::CompactCommitUndeterminedRollback);
   let res = compactor.compact_packed_volume_by_id(old_cat.pack_id).await;
   assert!(
@@ -466,7 +443,7 @@ async fn gv6_86_compaction_undetermined_retains_target_volume_and_claim()
     "CompactTarget claim must remain intact across KvErr::Undetermined"
   );
   assert_eq!(
-    obj.deletes.get(),
+    obj.deletes(),
     dels_before,
     "target volume delete must not run on Undetermined"
   );

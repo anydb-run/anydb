@@ -2,21 +2,22 @@
 //! version/key-bound AADv2, and chunked AEAD helpers (`FD2_44`).
 
 mod chunked;
-mod kwp;
 
 use std::env;
 
-use anydb_base::crypto::hmac_sha256;
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_type::TenantId;
 use byte_hex::decode_hex_array;
-use chunk_aead::{DEFAULT_CHUNK_PLAIN_LEN, Dek, Error as ChunkAeadError};
+pub use chunk_aead::{
+  CENV_V2_PREFIX_LEN, CenvV2Header, KWP_WRAPPED_DEK_LEN, aes_kwp_unwrap, aes_kwp_wrap,
+};
+use chunk_aead::{
+  CenvV2Wrapper, DEFAULT_CHUNK_PLAIN_LEN, Dek, EnvelopeAadV2, Error as ChunkAeadError,
+};
 pub(crate) use chunked::chunked_sealed_total_len;
 pub use chunked::{open_sse_c_stored, seal_sse_c_chunked};
 use ihash::HashMap;
-use kwp::{aes256_kwp_unwrap_dek, aes256_kwp_wrap_dek};
-pub use kwp::{aes256_kwp_unwrap_slice, aes256_kwp_wrap_slice};
 
 use crate::{
   checksum::base64_decode,
@@ -28,24 +29,22 @@ use crate::{
 /// Plaintext chunk granularity for chunked AEAD containers (`64 KiB`).
 pub(crate) const SSEC_CHUNK_BYTE: usize = DEFAULT_CHUNK_PLAIN_LEN as usize;
 
-const ENV_V2_MAGIC: [u8; 4] = *b"CENV";
-const ENV_V2_VER: u8 = 2;
-const ENV_V2_ALG_KWP: u8 = 1;
-const ENV_V2_WRAPPED_LEN: usize = 40;
-const ENV_V2_HDR_LEN: usize = 4 + 1 + 1 + 4 + 8 + 2;
-const ENV_V2_TOTAL_LEN: usize = ENV_V2_HDR_LEN + ENV_V2_WRAPPED_LEN;
-const AAD_V2_DOMAIN: &[u8] = b"anydb-cenv2-aad-v1";
+const SSE_KEY_VER: u32 = 1;
 
 /// Maps `chunk_aead::Error` into an S3 protocol error, failing closed on auth/integrity mismatches.
 pub(crate) fn map_chunk_err(err: ChunkAeadError) -> S3Error {
   match err {
-    ChunkAeadError::AuthFailed => S3Error::new(
+    ChunkAeadError::AuthFailed | ChunkAeadError::InvalidEnvelope => S3Error::new(
       S3ErrCode::AccessDenied,
       "encrypted payload authentication or DEK unwrap failed",
     ),
     ChunkAeadError::UnknownKeyVersion(v) => S3Error::new(
       S3ErrCode::AccessDenied,
       format!("unknown encryption master key version: {v}"),
+    ),
+    ChunkAeadError::ActiveKeyVersion(v) => S3Error::new(
+      S3ErrCode::InvalidArgument,
+      format!("cannot retire active encryption key version: {v}"),
     ),
     other => S3Error::new(
       S3ErrCode::InternalError,
@@ -144,148 +143,43 @@ fn sse_envelope_aad_v2(
   kms_key_id: &str,
   scope: SseEnvScope<'_>,
 ) -> S3Result<Vec<u8>> {
-  let (domain, v0, v1, key) = match scope {
+  let (domain, incarnation, ver_seq_or_upload_id, key) = match scope {
     SseEnvScope::Object {
       key,
       hlc_ms,
       ver_seq,
     } => (2_u8, hlc_ms, ver_seq, key),
-    SseEnvScope::MultipartUpload { key, upload_id } => (3_u8, upload_id, 0_u64, key),
+    SseEnvScope::MultipartUpload { key, upload_id } => (3_u8, 0_u64, upload_id, key),
   };
   let kms_len = checked_aad_len(kms_key_id.len(), "KMS key id")?;
   let key_len = checked_aad_len(key.len(), "object key")?;
-  let mut aad = Vec::with_capacity(AAD_V2_DOMAIN.len() + 46 + kms_key_id.len() + key.len());
-  aad.extend_from_slice(AAD_V2_DOMAIN);
-  aad.extend_from_slice(&tenant_id.to_be_bytes());
-  aad.extend_from_slice(&bucket_id.to_be_bytes());
-  aad.extend_from_slice(&kek_id.to_be_bytes());
-  aad.push(domain);
-  aad.push(alg.tag());
-  aad.extend_from_slice(&v0.to_be_bytes());
-  aad.extend_from_slice(&v1.to_be_bytes());
-  aad.extend_from_slice(&kms_len.to_be_bytes());
-  aad.extend_from_slice(kms_key_id.as_bytes());
-  aad.extend_from_slice(&key_len.to_be_bytes());
-  aad.extend_from_slice(key.as_bytes());
-  Ok(aad)
+  let mut key_bytes = Vec::with_capacity(8 + key.len() + kms_key_id.len());
+  key_bytes.extend_from_slice(&key_len.to_le_bytes());
+  key_bytes.extend_from_slice(key.as_bytes());
+  key_bytes.extend_from_slice(&kms_len.to_le_bytes());
+  key_bytes.extend_from_slice(kms_key_id.as_bytes());
+  EnvelopeAadV2 {
+    cluster_id: [0_u8; 16],
+    tenant_id,
+    bucket_or_table_id: bucket_id,
+    incarnation,
+    ver_seq_or_upload_id,
+    alg_flags: (u16::from(domain) << 8) | u16::from(alg.tag()),
+    key_bytes: &key_bytes,
+    kek_id,
+  }
+  .encode()
+  .map_err(map_chunk_err)
 }
 
-/// Decoded CENV v2 header fields (`kek_id`, `tenant_id`, 40-byte AES-KWP ciphertext).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CenvV2Header {
-  /// Master/tenant KEK identifier used to wrap the DEK.
-  pub kek_id: u32,
-  /// Owning tenant namespace (`0` when unscoped).
-  pub tenant_id: u64,
-  /// Compact 40-byte RFC 5649 AES-256-KWP wrapped DEK.
-  pub wrapped_dek: [u8; ENV_V2_WRAPPED_LEN],
-}
-
-impl CenvV2Header {
-  /// Encodes CENV v2 header (`magic(4) | ver=2(1) | alg=1(1) | kek_id(4) | tenant_id(8) | len=40(2) | ct(40)`).
-  #[must_use]
-  pub fn encode(&self) -> Vec<u8> {
-    let mut out = Vec::with_capacity(ENV_V2_TOTAL_LEN);
-    out.extend_from_slice(&ENV_V2_MAGIC);
-    out.push(ENV_V2_VER);
-    out.push(ENV_V2_ALG_KWP);
-    out.extend_from_slice(&self.kek_id.to_be_bytes());
-    out.extend_from_slice(&self.tenant_id.to_be_bytes());
-    out.extend_from_slice(&(ENV_V2_WRAPPED_LEN as u16).to_be_bytes());
-    out.extend_from_slice(&self.wrapped_dek);
-    out
+fn validate_nonzero_kek(kek_id: u32) -> S3Result<()> {
+  if kek_id == 0 {
+    return Err(S3Error::new(
+      S3ErrCode::InvalidArgument,
+      "encryption kek_id must be non-zero",
+    ));
   }
-
-  /// Strictly decodes a CENV v2 envelope, rejecting legacy v1 or malformed/truncated payloads.
-  pub fn decode(raw: &[u8]) -> S3Result<Self> {
-    if raw.len() != ENV_V2_TOTAL_LEN
-      || raw.get(..4) != Some(ENV_V2_MAGIC.as_slice())
-      || raw[4] != ENV_V2_VER
-      || raw[5] != ENV_V2_ALG_KWP
-    {
-      return Err(S3Error::new(
-        S3ErrCode::AccessDenied,
-        "invalid or unsupported CENV v2 encryption envelope",
-      ));
-    }
-    let kek_id = u32::from_be_bytes([raw[6], raw[7], raw[8], raw[9]]);
-    if kek_id == 0 {
-      return Err(S3Error::new(
-        S3ErrCode::AccessDenied,
-        "CENV v2 envelope missing kek_id",
-      ));
-    }
-    let tenant_id = u64::from_be_bytes([
-      raw[10], raw[11], raw[12], raw[13], raw[14], raw[15], raw[16], raw[17],
-    ]);
-    let wlen = usize::from(u16::from_be_bytes([raw[18], raw[19]]));
-    if wlen != ENV_V2_WRAPPED_LEN {
-      return Err(S3Error::new(
-        S3ErrCode::AccessDenied,
-        "invalid CENV v2 wrapped DEK length",
-      ));
-    }
-    let mut wrapped_dek = [0_u8; ENV_V2_WRAPPED_LEN];
-    wrapped_dek.copy_from_slice(&raw[ENV_V2_HDR_LEN..ENV_V2_TOTAL_LEN]);
-    Ok(Self {
-      kek_id,
-      tenant_id,
-      wrapped_dek,
-    })
-  }
-}
-
-#[derive(Debug, Clone)]
-struct KekRing {
-  active_kek_id: u32,
-  keys: Vec<(u32, [u8; 32])>,
-}
-
-impl KekRing {
-  fn new(kek_id: u32, key: [u8; 32]) -> S3Result<Self> {
-    if kek_id == 0 {
-      return Err(S3Error::new(
-        S3ErrCode::InvalidArgument,
-        "encryption kek_id must be non-zero",
-      ));
-    }
-    Ok(Self {
-      active_kek_id: kek_id,
-      keys: vec![(kek_id, key)],
-    })
-  }
-
-  fn upsert(&mut self, kek_id: u32, key: [u8; 32], make_active: bool) -> S3Result<()> {
-    if kek_id == 0 {
-      return Err(S3Error::new(
-        S3ErrCode::InvalidArgument,
-        "encryption kek_id must be non-zero",
-      ));
-    }
-    if let Some((_, slot)) = self.keys.iter_mut().find(|(id, _)| *id == kek_id) {
-      *slot = key;
-    } else {
-      self.keys.push((kek_id, key));
-    }
-    if make_active {
-      self.active_kek_id = kek_id;
-    }
-    Ok(())
-  }
-
-  fn get(&self, kek_id: u32) -> S3Result<&[u8; 32]> {
-    self
-      .keys
-      .iter()
-      .find(|(id, _)| *id == kek_id)
-      .map(|(_, k)| k)
-      .ok_or_else(|| {
-        S3Error::new(
-          S3ErrCode::AccessDenied,
-          format!("unknown encryption kek_id: {kek_id}"),
-        )
-      })
-  }
+  Ok(())
 }
 
 /// Scoping parameters identifying tenant, KEK, bucket, SSE algorithm, and object scope.
@@ -306,13 +200,13 @@ pub struct SseTargetScope<'a> {
 }
 
 /// Static-dispatched CENV v2 key-wrapping provider for `SSE-S3` (`AES256`) and `SSE-KMS` (`aws:kms`),
-/// supporting per-tenant KEK rings and online metadata-only KEK rotation.
+/// supporting per-tenant KEK rings backed by `chunk_aead::CenvV2Wrapper` and online metadata-only KEK rotation.
 #[derive(Debug, Clone, Default)]
 pub struct SseKeyProvider {
-  sse_s3: Option<KekRing>,
-  kms_keys: Vec<(String, KekRing)>,
+  sse_s3: Option<CenvV2Wrapper>,
+  kms_keys: Vec<(String, CenvV2Wrapper)>,
   default_kms_key_id: Option<String>,
-  tenant_keks: HashMap<u64, KekRing>,
+  tenant_keks: HashMap<u64, CenvV2Wrapper>,
 }
 
 fn parse_master_key_32(raw: &str) -> S3Result<[u8; 32]> {
@@ -369,9 +263,10 @@ impl SseKeyProvider {
     key: [u8; 32],
     make_active: bool,
   ) -> S3Result<()> {
+    validate_nonzero_kek(key_ver)?;
     match &mut self.sse_s3 {
-      None => self.sse_s3 = Some(KekRing::new(key_ver, key)?),
-      Some(ring) => ring.upsert(key_ver, key, make_active)?,
+      None => self.sse_s3 = Some(CenvV2Wrapper::new(key_ver, SSE_KEY_VER, key)),
+      Some(ring) => ring.upsert_key(key_ver, SSE_KEY_VER, key, make_active),
     }
     Ok(())
   }
@@ -384,15 +279,54 @@ impl SseKeyProvider {
     key: [u8; 32],
     make_active: bool,
   ) -> S3Result<()> {
+    validate_nonzero_kek(kek_id)?;
     match self.tenant_keks.get_mut(&tenant_id.get()) {
-      Some(ring) => ring.upsert(kek_id, key, make_active),
+      Some(ring) => ring.upsert_key(kek_id, SSE_KEY_VER, key, make_active),
       None => {
-        self
-          .tenant_keks
-          .insert(tenant_id.get(), KekRing::new(kek_id, key)?);
-        Ok(())
+        self.tenant_keks.insert(
+          tenant_id.get(),
+          CenvV2Wrapper::new(kek_id, SSE_KEY_VER, key),
+        );
       }
     }
+    Ok(())
+  }
+
+  /// Promotes an already-registered tenant KEK to active for new wraps.
+  pub fn promote_tenant_kek(&mut self, tenant_id: TenantId, kek_id: u32) -> S3Result<()> {
+    validate_nonzero_kek(kek_id)?;
+    let ring = self.tenant_keks.get_mut(&tenant_id.get()).ok_or_else(|| {
+      S3Error::new(
+        S3ErrCode::AccessDenied,
+        "tenant has no registered KEK keyring",
+      )
+    })?;
+    ring.promote_key(kek_id, SSE_KEY_VER).map_err(|_| {
+      S3Error::new(
+        S3ErrCode::AccessDenied,
+        format!("unknown encryption kek_id: {kek_id}"),
+      )
+    })
+  }
+
+  /// Retires and zeroizes a non-active historical tenant KEK.
+  pub fn retire_tenant_kek(&mut self, tenant_id: TenantId, kek_id: u32) -> S3Result<()> {
+    validate_nonzero_kek(kek_id)?;
+    let ring = self.tenant_keks.get_mut(&tenant_id.get()).ok_or_else(|| {
+      S3Error::new(
+        S3ErrCode::AccessDenied,
+        "tenant has no registered KEK keyring",
+      )
+    })?;
+    ring
+      .retire_key(kek_id, SSE_KEY_VER)
+      .map_err(|err| match err {
+        ChunkAeadError::UnknownKeyVersion(_) => S3Error::new(
+          S3ErrCode::AccessDenied,
+          format!("unknown encryption kek_id: {kek_id}"),
+        ),
+        other => map_chunk_err(other),
+      })
   }
 
   /// Registers a KMS KEK version bound to `kms_key_id`.
@@ -410,12 +344,13 @@ impl SseKeyProvider {
         "KMS key id must not be empty",
       ));
     }
+    validate_nonzero_kek(key_ver)?;
     if let Some((_, ring)) = self.kms_keys.iter_mut().find(|(k, _)| k == &id) {
-      ring.upsert(key_ver, key, true)?;
+      ring.upsert_key(key_ver, SSE_KEY_VER, key, true);
     } else {
       self
         .kms_keys
-        .push((id.clone(), KekRing::new(key_ver, key)?));
+        .push((id.clone(), CenvV2Wrapper::new(key_ver, SSE_KEY_VER, key)));
     }
     if set_default || self.default_kms_key_id.is_none() {
       self.default_kms_key_id = Some(id);
@@ -437,14 +372,14 @@ impl SseKeyProvider {
           ))
         }
       }
-      SseAlg::AwsKms => {
-        let _ = self.resolve_kms_entry(requested_kms_id)?;
-        Ok(())
-      }
+      SseAlg::AwsKms => self.resolve_kms_entry(requested_kms_id).map(|_| ()),
     }
   }
 
-  fn resolve_kms_entry<'a>(&'a self, requested_kms_id: &str) -> S3Result<(&'a str, &'a KekRing)> {
+  fn resolve_kms_entry<'a>(
+    &'a self,
+    requested_kms_id: &str,
+  ) -> S3Result<(&'a str, &'a CenvV2Wrapper)> {
     if self.kms_keys.is_empty() {
       return Err(S3Error::new(
         S3ErrCode::NotImplemented,
@@ -480,7 +415,7 @@ impl SseKeyProvider {
     preferred_kek_id: u32,
     alg: SseAlg,
     requested_kms_id: &str,
-  ) -> S3Result<(String, u32, &[u8; 32])> {
+  ) -> S3Result<(String, u32, &CenvV2Wrapper)> {
     let (eff_kms_id, ring) = match alg {
       SseAlg::None => {
         return Err(S3Error::new(
@@ -509,26 +444,22 @@ impl SseKeyProvider {
     let kek_id = if preferred_kek_id != 0 {
       preferred_kek_id
     } else {
-      ring.active_kek_id
+      ring.active_kek_id()
     };
-    let kek = ring.get(kek_id)?;
-    Ok((eff_kms_id, kek_id, kek))
+    Ok((eff_kms_id, kek_id, ring))
   }
 
   fn resolve_ring_for_unwrap(
     &self,
     tenant_id: u64,
-    kek_id: u32,
     alg: SseAlg,
     kms_key_id: &str,
-  ) -> S3Result<&[u8; 32]> {
-    let ring = match alg {
-      SseAlg::None => {
-        return Err(S3Error::new(
-          S3ErrCode::InternalError,
-          "missing SSE algorithm for wrapped DEK",
-        ));
-      }
+  ) -> S3Result<&CenvV2Wrapper> {
+    match alg {
+      SseAlg::None => Err(S3Error::new(
+        S3ErrCode::InternalError,
+        "missing SSE algorithm for wrapped DEK",
+      )),
       SseAlg::Aes256 => self
         .tenant_keks
         .get(&tenant_id)
@@ -538,10 +469,9 @@ impl SseKeyProvider {
             S3ErrCode::NotImplemented,
             "SSE-S3 master key provider unavailable to decrypt object",
           )
-        })?,
-      SseAlg::AwsKms => self.resolve_kms_entry(kms_key_id)?.1,
-    };
-    ring.get(kek_id)
+        }),
+      SseAlg::AwsKms => self.resolve_kms_entry(kms_key_id).map(|(_, r)| r),
+    }
   }
 
   /// Generates a fresh 256-bit DEK and resolves the effective KMS key id for `tenant_id`.
@@ -561,13 +491,13 @@ impl SseKeyProvider {
     self.generate_dek_for_tenant(0, alg, requested_kms_id)
   }
 
-  /// Wraps `dek` into a compact 60-byte CENV v2 AES-KWP envelope bound to `target.tenant_id` and `kek_id`.
+  /// Wraps `dek` into a compact 66-byte unified `CENV v2` AES-KWP envelope bound to `target.tenant_id` and `kek_id`.
   pub fn wrap_dek_for_tenant(
     &self,
     target: SseTargetScope<'_>,
     dek: &[u8; 32],
   ) -> S3Result<Vec<u8>> {
-    let (eff_kms_id, kek_id, kek) = self.resolve_ring_for_wrap(
+    let (eff_kms_id, kek_id, ring) = self.resolve_ring_for_wrap(
       target.tenant_id,
       target.preferred_kek_id,
       target.alg,
@@ -581,17 +511,16 @@ impl SseKeyProvider {
       &eff_kms_id,
       target.scope,
     )?;
-    let wrap_key = hmac_sha256(kek, &aad);
-    let wrapped_dek = aes256_kwp_wrap_dek(&wrap_key, dek)
-      .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "CENV v2 AES-KWP wrap failed"))?;
-    Ok(
-      CenvV2Header {
-        kek_id,
-        tenant_id: target.tenant_id,
-        wrapped_dek,
-      }
-      .encode(),
-    )
+    let hdr = ring
+      .wrap_dek_with(kek_id, SSE_KEY_VER, target.tenant_id, &aad, dek)
+      .map_err(|err| match err {
+        ChunkAeadError::UnknownKeyVersion(_) => S3Error::new(
+          S3ErrCode::AccessDenied,
+          format!("unknown encryption kek_id: {kek_id}"),
+        ),
+        other => map_chunk_err(other),
+      })?;
+    hdr.encode().map_err(map_chunk_err)
   }
 
   /// Wraps `dek` for unscoped callers (`tenant_id = 0`, active provider `kek_id`).
@@ -651,7 +580,7 @@ impl SseKeyProvider {
     })
   }
 
-  /// Unwraps a CENV v2 AES-KWP envelope while strictly verifying `tenant_id` and `AADv2`.
+  /// Unwraps a `CENV v2` AES-KWP envelope while strictly verifying `tenant_id` and `AADv2`.
   pub fn unwrap_dek_for_tenant(
     &self,
     tenant_id: u64,
@@ -661,26 +590,38 @@ impl SseKeyProvider {
     scope: SseEnvScope<'_>,
     env_bytes: &[u8],
   ) -> S3Result<Dek> {
-    let hdr = CenvV2Header::decode(env_bytes)?;
+    let hdr = CenvV2Header::decode(env_bytes).map_err(|_| {
+      S3Error::new(
+        S3ErrCode::AccessDenied,
+        "invalid or unsupported CENV v2 encryption envelope",
+      )
+    })?;
+    if hdr.kek_id == 0 {
+      return Err(S3Error::new(
+        S3ErrCode::AccessDenied,
+        "CENV v2 envelope missing kek_id",
+      ));
+    }
     if hdr.tenant_id != tenant_id {
       return Err(S3Error::new(
         S3ErrCode::AccessDenied,
         "CENV v2 envelope tenant namespace mismatch",
       ));
     }
-    let kek = self.resolve_ring_for_unwrap(tenant_id, hdr.kek_id, alg, kms_key_id)?;
+    let ring = self.resolve_ring_for_unwrap(tenant_id, alg, kms_key_id)?;
     let aad = sse_envelope_aad_v2(tenant_id, hdr.kek_id, bucket_id, alg, kms_key_id, scope)?;
-    let wrap_key = hmac_sha256(kek, &aad);
-    let plain = aes256_kwp_unwrap_dek(&wrap_key, &hdr.wrapped_dek).ok_or_else(|| {
-      S3Error::new(
-        S3ErrCode::AccessDenied,
-        "encrypted payload authentication or DEK unwrap failed",
-      )
-    })?;
-    Ok(Dek::from_bytes(plain))
+    ring
+      .unwrap_dek(tenant_id, &aad, &hdr)
+      .map_err(|err| match err {
+        ChunkAeadError::UnknownKeyVersion(_) => S3Error::new(
+          S3ErrCode::AccessDenied,
+          format!("unknown encryption kek_id: {}", hdr.kek_id),
+        ),
+        other => map_chunk_err(other),
+      })
   }
 
-  /// Unwraps a persisted CENV v2 envelope for unscoped callers (`tenant_id = 0`).
+  /// Unwraps a persisted `CENV v2` envelope for unscoped callers (`tenant_id = 0`).
   pub fn unwrap_dek(
     &self,
     bucket_id: u64,
@@ -692,7 +633,7 @@ impl SseKeyProvider {
     self.unwrap_dek_for_tenant(0, bucket_id, alg, kms_key_id, scope, env_bytes)
   }
 
-  /// Re-wraps an existing CENV v2 DEK under `target.preferred_kek_id` without touching object data.
+  /// Re-wraps an existing `CENV v2` DEK under `target.preferred_kek_id` without touching object data.
   pub fn rewrap_dek_for_tenant(
     &self,
     target: SseTargetScope<'_>,

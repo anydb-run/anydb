@@ -26,7 +26,7 @@ anydb_spi_obj.workspace = true
 anydb_spi_worker.workspace = true
 anydb_worker_trigger = { path = "../trigger", version = "0.1.0" }
 byte_b64.workspace = true
-chunk_aead.workspace = true
+chunk_aead = { workspace = true, default-features = false, features = ["secret"] }
 getrandom.workspace = true
 hio_buf.workspace = true
 hio_dns = { path = "../../hio/net/dns", version = "0.2.2" }

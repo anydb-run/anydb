@@ -14,15 +14,49 @@ include = ["/src/", "/examples/", "/tests/", "/benches/", "/README.md"]
 [lints]
 workspace = true
 
+[features]
+default = ["aead", "envelope"]
+aead = ["dep:ring", "dep:zeroize", "dep:crc32c_simd"]
+envelope = ["aead", "dep:ring", "dep:zeroize"]
+mp = ["dep:crc32c_simd"]
+secret = ["aead", "dep:ring", "dep:zeroize"]
+coalescer = ["aead", "dep:crc32c_simd", "dep:zeroize"]
+
+[[example]]
+name = "main"
+path = "examples/main.rs"
+required-features = ["aead", "envelope", "coalescer"]
+
 [[bench]]
 name = "main"
 harness = false
+required-features = ["aead", "envelope", "coalescer"]
+
+[[test]]
+name = "chunk_aead_test"
+path = "tests/chunk_aead_test.rs"
+required-features = ["aead", "coalescer"]
+
+[[test]]
+name = "fd2_02_test"
+path = "tests/fd2_02_test.rs"
+required-features = ["aead", "envelope"]
+
+[[test]]
+name = "mp_envelope_test"
+path = "tests/mp_envelope_test.rs"
+required-features = ["aead", "envelope", "mp"]
+
+[[test]]
+name = "secret_envelope_test"
+path = "tests/secret_envelope_test.rs"
+required-features = ["aead", "secret"]
 
 [dependencies]
-crc32c_simd = { version = "0.1.0", path = "../crc32c_simd" }
-ring = "0.17.14"
+crc32c_simd = { version = "0.1.0", path = "../crc32c_simd", optional = true }
+ring = { version = "0.17.14", optional = true }
 thiserror = "2"
-zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"], optional = true }
 
 [package.metadata.docs.rs]
 all-features = true

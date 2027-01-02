@@ -243,6 +243,7 @@ impl AeadKey {
     Ok(())
   }
 
+  #[cfg(feature = "envelope")]
   #[inline]
   pub(crate) fn open_ct_tag_exact(
     &self,

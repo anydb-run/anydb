@@ -47,7 +47,7 @@ pub struct CenvV2Header {
 impl CenvV2Header {
   /// Serializes this `CENV v2` header into canonical little-endian wire bytes.
   pub fn encode(&self) -> Result<Vec<u8>, Error> {
-    if self.alg_tag == 0 || self.wrapped_dek.is_empty() {
+    if self.alg_tag == 0 || self.flags != 0 || self.wrapped_dek.is_empty() {
       return Err(Error::InvalidEnvelope);
     }
     let wlen = u16::try_from(self.wrapped_dek.len()).map_err(|_| Error::InvalidEnvelope)?;
@@ -166,22 +166,99 @@ impl CenvV2Wrapper {
     Ok(())
   }
 
-  /// Wraps a 256-bit DEK into a compact 40-byte RFC 5649 AES-KWP `CenvV2Header`.
+  /// Returns the currently active `(kek_id)` used for wrapping.
+  #[must_use]
+  pub const fn active_kek_id(&self) -> u32 {
+    self.active_kek_id
+  }
+
+  /// Returns the currently active `enc_key_ver` used for wrapping.
+  #[must_use]
+  pub const fn active_key_ver(&self) -> u32 {
+    self.active_key_ver
+  }
+
+  /// Registers or updates `(kek_id, enc_key_ver)` and optionally switches it to active.
+  pub fn upsert_key(&mut self, kek_id: u32, enc_key_ver: u32, key: [u8; 32], make_active: bool) {
+    if let Some((_, _, slot)) = self
+      .keys
+      .iter_mut()
+      .find(|(k, v, _)| *k == kek_id && *v == enc_key_ver)
+    {
+      *slot = Dek::from_bytes(key);
+    } else {
+      self.keys.push((kek_id, enc_key_ver, Dek::from_bytes(key)));
+    }
+    if make_active {
+      self.active_kek_id = kek_id;
+      self.active_key_ver = enc_key_ver;
+    }
+  }
+
+  /// Switches the active wrapping key to an already-registered `(kek_id, enc_key_ver)`.
+  pub fn promote_key(&mut self, kek_id: u32, enc_key_ver: u32) -> Result<(), Error> {
+    if self.lookup(kek_id, enc_key_ver).is_ok() {
+      self.active_kek_id = kek_id;
+      self.active_key_ver = enc_key_ver;
+      Ok(())
+    } else {
+      Err(Error::UnknownKeyVersion(enc_key_ver))
+    }
+  }
+
+  /// Retires and zeroizes a non-active `(kek_id, enc_key_ver)` key.
+  pub fn retire_key(&mut self, kek_id: u32, enc_key_ver: u32) -> Result<(), Error> {
+    if kek_id == self.active_kek_id && enc_key_ver == self.active_key_ver {
+      return Err(Error::ActiveKeyVersion(enc_key_ver));
+    }
+    let pos = self
+      .keys
+      .iter()
+      .position(|(k, v, _)| *k == kek_id && *v == enc_key_ver)
+      .ok_or(Error::UnknownKeyVersion(enc_key_ver))?;
+    drop(self.keys.swap_remove(pos));
+    Ok(())
+  }
+
+  /// Wraps a 256-bit DEK under the currently active `(kek_id, enc_key_ver)`.
   pub fn wrap_dek(
     &self,
     tenant_id: u64,
     aad: &[u8],
     dek: &[u8; 32],
   ) -> Result<CenvV2Header, Error> {
-    let master = self.lookup(self.active_kek_id, self.active_key_ver)?;
-    wrap_dek_with_master(
-      master.as_bytes(),
-      tenant_id,
-      self.active_kek_id,
-      self.active_key_ver,
-      aad,
-      dek,
-    )
+    self.wrap_dek_with(self.active_kek_id, self.active_key_ver, tenant_id, aad, dek)
+  }
+
+  /// Wraps a 256-bit DEK using an explicit registered `(kek_id, enc_key_ver)`.
+  pub fn wrap_dek_with(
+    &self,
+    kek_id: u32,
+    enc_key_ver: u32,
+    tenant_id: u64,
+    aad: &[u8],
+    dek: &[u8; 32],
+  ) -> Result<CenvV2Header, Error> {
+    let master = self.lookup(kek_id, enc_key_ver)?;
+    wrap_dek_with_master(master.as_bytes(), tenant_id, kek_id, enc_key_ver, aad, dek)
+  }
+
+  /// Metadata-only KEK rotation: unwraps `env` under `old_aad` and re-wraps under `target`
+  /// (or the currently active `(kek_id, enc_key_ver)` when `target` is `None`) with `new_aad`.
+  pub fn rewrap_dek(
+    &self,
+    tenant_id: u64,
+    old_aad: &[u8],
+    new_aad: &[u8],
+    env: &CenvV2Header,
+    target: Option<(u32, u32)>,
+  ) -> Result<CenvV2Header, Error> {
+    let dek = self.unwrap_dek(tenant_id, old_aad, env)?;
+    let (kek_id, enc_key_ver) = match target {
+      Some(pair) => pair,
+      None => (self.active_kek_id, self.active_key_ver),
+    };
+    self.wrap_dek_with(kek_id, enc_key_ver, tenant_id, new_aad, dek.as_bytes())
   }
 
   /// Unwraps a `CenvV2Header` under `(tenant_id, aad)` into a zeroized [`Dek`].

@@ -217,6 +217,8 @@ fn cenv_v2_compact_wrap_rotation_and_secret_isolation() -> Result<(), Box<dyn St
 
   // Key rotation across 32-bit kek_id and enc_key_ver (e.g. > u8::MAX).
   wrapper.set_active_key(2002, 70_000, kek_v2)?;
+  assert_eq!(wrapper.active_kek_id(), 2002);
+  assert_eq!(wrapper.active_key_ver(), 70_000);
   let hdr_v2 = wrapper.wrap_dek(888, &env_aad, dek.as_bytes())?;
   assert_eq!(hdr_v2.kek_id, 2002);
   assert_eq!(hdr_v2.enc_key_ver, 70_000);
@@ -227,6 +229,93 @@ fn cenv_v2_compact_wrap_rotation_and_secret_isolation() -> Result<(), Box<dyn St
   assert_eq!(
     wrapper.unwrap_dek(888, &env_aad, &hdr_v1)?.as_bytes(),
     dek.as_bytes()
+  );
+
+  // Explicit wrap_dek_with, rewrap_dek, promote_key, retire_key, and fault cases.
+  let hdr_re = wrapper.rewrap_dek(888, &env_aad, &env_aad, &hdr_v1, Some((2002, 70_000)))?;
+  assert_eq!(hdr_re.kek_id, 2002);
+  assert_eq!(hdr_re.enc_key_ver, 70_000);
+  assert_eq!(
+    wrapper.unwrap_dek(888, &env_aad, &hdr_re)?.as_bytes(),
+    dek.as_bytes()
+  );
+  // Missing target KEK during rewrap fails closed.
+  assert_eq!(
+    wrapper.rewrap_dek(888, &env_aad, &env_aad, &hdr_v1, Some((9999, 1))),
+    Err(Error::UnknownKeyVersion(1))
+  );
+  // Promote back to v1 and retire v2, then verify active-key retire guard & retired unwrap failure.
+  wrapper.promote_key(1001, 1)?;
+  assert_eq!(wrapper.active_kek_id(), 1001);
+  assert_eq!(wrapper.retire_key(1001, 1), Err(Error::ActiveKeyVersion(1)));
+  wrapper.retire_key(2002, 70_000)?;
+  assert_eq!(
+    wrapper.unwrap_dek(888, &env_aad, &hdr_re),
+    Err(Error::UnknownKeyVersion(70_000))
+  );
+
+  // Boundary overflow, truncation, trailing bytes, unknown required flags, and legacy ver=1 rejection.
+  for bad_flag in [1_u16, 0x0080, 0x8000, u16::MAX] {
+    let mut bad_enc = decoded.clone();
+    bad_enc.flags = bad_flag;
+    assert_eq!(bad_enc.encode(), Err(Error::InvalidEnvelope));
+
+    let mut bad_wire = wire.clone();
+    bad_wire[6..8].copy_from_slice(&bad_flag.to_le_bytes());
+    assert_eq!(CenvV2Header::decode(&bad_wire), Err(Error::InvalidEnvelope));
+    assert_eq!(
+      CenvV2Header::decode_prefix(&bad_wire),
+      Err(Error::InvalidEnvelope)
+    );
+  }
+  let overflow_hdr = CenvV2Header {
+    alg_tag: CENV_V2_ALG_AES256_KWP,
+    flags: 0,
+    tenant_id: 888,
+    kek_id: 1,
+    enc_key_ver: 1,
+    wrapped_dek: vec![0x11_u8; usize::from(u16::MAX) + 1],
+  };
+  assert_eq!(overflow_hdr.encode(), Err(Error::InvalidEnvelope));
+  let empty_hdr = CenvV2Header {
+    wrapped_dek: Vec::new(),
+    ..overflow_hdr.clone()
+  };
+  assert_eq!(empty_hdr.encode(), Err(Error::InvalidEnvelope));
+  let zero_alg_hdr = CenvV2Header {
+    alg_tag: 0,
+    wrapped_dek: vec![0x22_u8; 40],
+    ..overflow_hdr
+  };
+  assert_eq!(zero_alg_hdr.encode(), Err(Error::InvalidEnvelope));
+
+  for cut in 0..wire.len() {
+    assert_eq!(
+      CenvV2Header::decode(&wire[..cut]),
+      Err(Error::Truncated),
+      "cut={cut}"
+    );
+  }
+  let mut trailing = wire.clone();
+  trailing.push(0);
+  assert_eq!(CenvV2Header::decode(&trailing), Err(Error::InvalidEnvelope));
+  let mut zero_wlen = wire.clone();
+  zero_wlen[24..26].copy_from_slice(&0_u16.to_le_bytes());
+  assert_eq!(
+    CenvV2Header::decode(&zero_wlen),
+    Err(Error::InvalidEnvelope)
+  );
+  let mut legacy_v1_wire = wire.clone();
+  legacy_v1_wire[4] = 1;
+  assert_eq!(
+    CenvV2Header::decode(&legacy_v1_wire),
+    Err(Error::InvalidEnvelope)
+  );
+  let mut bad_alg_wire = wire.clone();
+  bad_alg_wire[5] = 0;
+  assert_eq!(
+    CenvV2Header::decode(&bad_alg_wire),
+    Err(Error::InvalidEnvelope)
   );
 
   // Control-plane secret envelope with 32-bit enc_key_ver and tenant binding.

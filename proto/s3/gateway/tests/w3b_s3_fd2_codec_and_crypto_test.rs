@@ -2,7 +2,7 @@
 //! - `FD2_22`: AK2 full-u64 credential encoding/verification, STS3 scope tokens, anti-enumeration
 //! - `FD2_23`: Lock-free `EpochAllocWindow` version coords and 29-byte URL-safe base64url version IDs
 //! - `FD2_43`: Elimination of `0x23` PackBackRef and `ObjectExtTail`, binary `S3ObjectEventV2` payloads
-//! - `FD2_44`: RFC 5649 AES-256-KWP, CENV v2 60-byte header, AADv2 cross-scope tamper checks, KEK rotation
+//! - `FD2_44`: RFC 5649 AES-256-KWP, CENV v2 66-byte header, AADv2 cross-scope tamper checks, KEK rotation
 
 mod common;
 #[path = "common/gw_base.rs"]
@@ -27,8 +27,8 @@ use anydb_s3_gateway::{
   },
   bind_s3_gateway,
   checksum::{
-    CenvV2Header, SseEnvScope, SseKeyProvider, SseTargetScope, aes256_kwp_unwrap_slice,
-    aes256_kwp_wrap_slice,
+    CENV_V2_PREFIX_LEN, CenvV2Header, KWP_WRAPPED_DEK_LEN, SseEnvScope, SseKeyProvider,
+    SseTargetScope, aes_kwp_unwrap, aes_kwp_wrap,
   },
   meta::{DEFAULT_BUCKET_NS, ObjectExtraMeta, SseAlg, SseMeta, parse_version_id},
 };
@@ -120,28 +120,32 @@ fn fd2_22_ak2_full_u64_tamper_and_rfc5649_kwp_vectors() {
       .try_into()
       .expect("32B");
   let p_20 = decode_hex("c37b7e6492584340bed12207808941155068f738");
-  let wrapped_20 = aes256_kwp_wrap_slice(&sec6_kek, &p_20).expect("wrap 20B");
+  let wrapped_20 = aes_kwp_wrap(&sec6_kek, &p_20).expect("wrap 20B");
   assert_eq!(wrapped_20.len(), 32);
   assert_eq!(
-    aes256_kwp_unwrap_slice(&sec6_kek, &wrapped_20).expect("unwrap 20B"),
-    p_20
+    aes_kwp_unwrap(&sec6_kek, &wrapped_20)
+      .expect("unwrap 20B")
+      .as_slice(),
+    p_20.as_slice()
   );
 
   // Official RFC 5649 Sec 6 192/256-bit pattern: 256-bit KEK = 0001..1f, 32-byte DEK.
   let nist_kek: [u8; 32] = from_fn(|i| i as u8);
   let dek_32: [u8; 32] = from_fn(|i| 0x80_u8.wrapping_add(i as u8));
-  let wrapped_40 = aes256_kwp_wrap_slice(&nist_kek, &dek_32).expect("wrap 32B");
+  let wrapped_40 = aes_kwp_wrap(&nist_kek, &dek_32).expect("wrap 32B");
   assert_eq!(wrapped_40.len(), 40);
   assert_eq!(
-    aes256_kwp_unwrap_slice(&nist_kek, &wrapped_40).expect("unwrap 32B"),
-    dek_32
+    aes_kwp_unwrap(&nist_kek, &wrapped_40)
+      .expect("unwrap 32B")
+      .as_slice(),
+    dek_32.as_slice()
   );
   // Single bit flip in KWP ciphertext or truncated ciphertext must reject with ICV failure.
   let mut bad_ct = wrapped_40.clone();
   bad_ct[0] ^= 0x01;
-  assert!(aes256_kwp_unwrap_slice(&nist_kek, &bad_ct).is_none());
-  assert!(aes256_kwp_unwrap_slice(&kek_arr, &wrapped_40).is_none());
-  assert!(aes256_kwp_unwrap_slice(&nist_kek, &wrapped_40[..24]).is_none());
+  assert!(aes_kwp_unwrap(&nist_kek, &bad_ct).is_err());
+  assert!(aes_kwp_unwrap(&kek_arr, &wrapped_40).is_err());
+  assert!(aes_kwp_unwrap(&nist_kek, &wrapped_40[..24]).is_err());
 }
 
 #[hio::test]
@@ -334,7 +338,7 @@ async fn fd2_44_cenv2_aad_isolation_and_tenant_kek_rotation() -> Result<(), Box<
   provider.register_tenant_kek(tid_a, 101, [0x22_u8; 32], true)?;
   provider.register_tenant_kek(tid_b, 201, [0x33_u8; 32], true)?;
 
-  // Verify CENV v2 60-byte header layout, AADv2 cross-tenant/bucket/key tamper, and v1 rejection.
+  // Verify CENV v2 66-byte header layout, AADv2 cross-tenant/bucket/key tamper, and v1 rejection.
   let scope_a = SseEnvScope::Object {
     key: "secret.txt",
     hlc_ms: 1_760_000_000_000,
@@ -358,11 +362,11 @@ async fn fd2_44_cenv2_aad_isolation_and_tenant_kek_rotation() -> Result<(), Box<
       .as_bytes(),
     t_dek.as_bytes()
   );
-  assert_eq!(env_101.len(), 60);
+  assert_eq!(env_101.len(), CENV_V2_PREFIX_LEN + KWP_WRAPPED_DEK_LEN);
   let hdr_101 = CenvV2Header::decode(&env_101)?;
   assert_eq!(hdr_101.kek_id, 101);
   assert_eq!(hdr_101.tenant_id, tid_a.get());
-  assert_eq!(hdr_101.wrapped_dek.len(), 40);
+  assert_eq!(hdr_101.wrapped_dek.len(), KWP_WRAPPED_DEK_LEN);
 
   let unwrapped =
     provider.unwrap_dek_for_tenant(tid_a.get(), 10, SseAlg::Aes256, "", scope_a, &env_101)?;
@@ -397,8 +401,41 @@ async fn fd2_44_cenv2_aad_isolation_and_tenant_kek_rotation() -> Result<(), Box<
   legacy_v1[4] = 1;
   assert!(CenvV2Header::decode(&legacy_v1).is_err());
 
+  // Unknown required flag bits, truncated payload, and trailing bytes are strictly rejected.
+  let mut bad_flags = env_101.clone();
+  bad_flags[6] |= 0x01;
+  assert!(CenvV2Header::decode(&bad_flags).is_err());
+  assert!(
+    provider
+      .unwrap_dek_for_tenant(tid_a.get(), 10, SseAlg::Aes256, "", scope_a, &bad_flags)
+      .is_err()
+  );
+  assert!(CenvV2Header::decode(&env_101[..env_101.len() - 1]).is_err());
+  let mut trailing_env = env_101.clone();
+  trailing_env.push(0);
+  assert!(CenvV2Header::decode(&trailing_env).is_err());
+
   // Online KEK rotation to kek_id = 102 preserving payload and re-wrapping metadata only.
   provider.register_tenant_kek(tid_a, 102, [0x44_u8; 32], false)?;
+  // Fault injection: rotating to an unregistered KEK fails closed without corrupting old envelope.
+  assert!(
+    provider
+      .rewrap_dek_for_tenant(
+        SseTargetScope {
+          preferred_kek_id: 999,
+          ..target_101
+        },
+        &env_101,
+      )
+      .is_err()
+  );
+  assert_eq!(
+    provider
+      .unwrap_dek_for_tenant(tid_a.get(), 10, SseAlg::Aes256, "", scope_a, &env_101)?
+      .as_bytes(),
+    dek_101.as_bytes()
+  );
+
   let env_102 = provider.rewrap_dek_for_tenant(
     SseTargetScope {
       preferred_kek_id: 102,
@@ -411,7 +448,24 @@ async fn fd2_44_cenv2_aad_isolation_and_tenant_kek_rotation() -> Result<(), Box<
     provider.unwrap_dek_for_tenant(tid_a.get(), 10, SseAlg::Aes256, "", scope_a, &env_102)?;
   assert_eq!(unwrapped_102.as_bytes(), dek_101.as_bytes());
 
-  // End-to-end SSE-S3 over gateway writes 60B CENV v2 bound to tenant KEK id.
+  // Promote 102 -> active, verify retiring active fails, retiring 101 blocks old envelope unwrap.
+  let mut rot_provider = provider.clone();
+  rot_provider.promote_tenant_kek(tid_a, 102)?;
+  assert!(rot_provider.retire_tenant_kek(tid_a, 102).is_err());
+  rot_provider.retire_tenant_kek(tid_a, 101)?;
+  assert!(
+    rot_provider
+      .unwrap_dek_for_tenant(tid_a.get(), 10, SseAlg::Aes256, "", scope_a, &env_101)
+      .is_err()
+  );
+  assert_eq!(
+    rot_provider
+      .unwrap_dek_for_tenant(tid_a.get(), 10, SseAlg::Aes256, "", scope_a, &env_102)?
+      .as_bytes(),
+    dek_101.as_bytes()
+  );
+
+  // End-to-end SSE-S3 over gateway writes 66B CENV v2 bound to tenant KEK id.
   let cfg = S3GatewayCfg {
     max_skew_secs: None,
     sse_key_provider: Some(provider),

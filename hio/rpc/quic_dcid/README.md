@@ -21,7 +21,7 @@ An eight-byte server DCID:
 - Byte 2: worker core id.
 - Bytes 3 to 7: suffix opaque to routing, filled with a random value by the QUIC stack to keep connections on one core distinct.
 
-Only the three-byte tag prefix is encoded and decoded. `DcidRoute` is the routing view: it encodes and decodes the prefix and computes the slot in the dual-generation socket array. A 1-RTT packet carries the prefix right after its first header byte, so a caller reads it at `SHORT_TAG_OFF`.
+Only the three-byte tag prefix is encoded and decoded. `DcidRoute` is the routing view: it encodes and decodes the prefix and computes the slot in the dual-generation socket array. A 1-RTT packet carries the prefix right after its first header byte, so a caller reads it at `SHORT_TAG_OFF`. Callers decoding a full server-issued DCID buffer must use `DcidRoute::decode_exact`, which strictly requires `DCID_LEN` (8 bytes).
 
 ## Usage
 
@@ -32,17 +32,19 @@ use hio_quic_dcid::DcidRoute;
 let route = DcidRoute::new(1, 9);
 let prefix = route.encode_prefix();
 
-// Decode the prefix, then map it to a socket slot.
+// Decode the prefix (or full 8-byte DCID via decode_exact), then map it to a socket slot.
 let mut raw = [0_u8; 8];
 raw[..prefix.len()].copy_from_slice(&prefix);
 let parsed = DcidRoute::decode_prefix(&raw).expect("route");
+let exact = DcidRoute::decode_exact(&raw).expect("exact route");
 assert_eq!(parsed, route);
+assert_eq!(exact, route);
 assert_eq!(parsed.sock_index(), 64 + 9);
 ```
 
 ## Interfaces
 
-- `DcidRoute`: `new`, `encode_prefix`, `decode_prefix`, `sock_index`.
+- `DcidRoute`: `new`, `encode_prefix`, `decode_prefix`, `decode_exact`, `sock_index`.
 - `DCID_LEN`, `DCID_MAGIC`, `DCID_VER`, `DCID_TAG`, `SUFFIX_OFF`, `SUFFIX_LEN`: the DCID layout constants.
 - `GEN_CNT`, `CORE_SLOT_CNT`: generation count and slots reserved per generation.
 - `SHORT_TAG_OFF`, `SHORT_GEN_OFF`, `SHORT_CORE_OFF`, `SHORT_PREFIX_LEN`: prefix positions inside a 1-RTT packet.
