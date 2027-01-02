@@ -1,5 +1,6 @@
 //! Per-core `!Send` asynchronous S3 HTTP/1.1 gateway built on `hio::srv`.
 
+mod cold;
 mod serve;
 
 use core::{cell::Cell, net::SocketAddr, time::Duration};
@@ -10,7 +11,7 @@ use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use hio::{
   PlatDriver, current_net_core,
-  srv::{Ctx, Method, RawServer, Response, Server, SrvCfg, StatusCode},
+  srv::{Ctx, Method, RawServer, Response, Server, SrvCfg},
   tcp::TcpListener,
   time::timeout,
 };
@@ -26,13 +27,8 @@ use crate::{
   direct_file::{DirectFileBody, DirectFileDuplicate},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{DEFAULT_STREAM_RANGE_WINDOW_BYTE, S3Store},
-  multipart::PartTarget,
-  multipart_complete::CompleteMultipartMaxBytesReq,
   object::PutStreamTarget,
-  object_copy::CopyObjectReq,
   object_get::ObjectGetReq,
-  object_meta_ops::ObjectMetaWriteReq,
-  pack_ops::UploadPartCopyMaxBytesReq,
   policy_eval::CallerSession,
   post_object::{PostObjectReq, parse_single_multipart_content_type},
   sigv4::{SigV4AuthOpts, authenticate_sigv4_stream_or_anon},
@@ -492,9 +488,8 @@ impl<
         return Err(err);
       }
     };
-    self
-      .store
-      .post_object_form(
+    debug_cold_pin(|| {
+      self.store.post_object_form(
         ctx,
         PostObjectReq {
           content_type: req.content_type,
@@ -506,221 +501,8 @@ impl<
         },
         cors_hint,
       )
-      .await
-  }
-
-  #[inline(never)]
-  async fn dispatch_cold(&self, req: ColdDispatchReq<'_, Self>) -> S3Result<Response> {
-    let store = &self.store;
-    let caller = req.caller;
-    let session = caller.session;
-    let (ctx, query, body) = (req.ctx, req.query, req.body);
-    let max_body = Some(self.cfg.max_body_len as u64);
-    let unsupported = || {
-      S3Error::new(
-        S3ErrCode::MethodNotAllowed,
-        "unsupported S3 request method or subresource",
-      )
-    };
-
-    match (req.bucket, req.key) {
-      (None, None) if ctx.method() == Method::Get => store.list_buckets(session).await,
-      (None, None) if ctx.method() == Method::Head => Ok(Response::new(StatusCode::OK)),
-      (None, _) => Err(S3Error::new(
-        S3ErrCode::MethodNotAllowed,
-        "unsupported service-level method",
-      )),
-      // Bucket-level subresources and operations
-      (Some(b), None) => match ctx.method() {
-        Method::Get if query.has("notification") => store.get_notification(session, b).await,
-        Method::Put if query.has("notification") => store.put_notification(session, b, body).await,
-        Method::Get if query.has("location") => store.get_bucket_location(session, b).await,
-        Method::Get if query.has("cors") => store.get_bucket_cors(session, b).await,
-        Method::Put if query.has("cors") => store.put_bucket_cors(session, b, body).await,
-        Method::Delete if query.has("cors") => store.delete_bucket_cors(session, b).await,
-        Method::Get if query.has("tagging") => store.get_bucket_tagging(session, b).await,
-        Method::Put if query.has("tagging") => store.put_bucket_tagging(session, b, body).await,
-        Method::Delete if query.has("tagging") => store.delete_bucket_tagging(session, b).await,
-        Method::Get if query.has("policy") => store.get_bucket_policy(session, b).await,
-        Method::Put if query.has("policy") => store.put_bucket_policy(session, b, body).await,
-        Method::Delete if query.has("policy") => store.delete_bucket_policy(session, b).await,
-        Method::Get if query.has("policyStatus") => {
-          store.get_bucket_policy_status(session, b).await
-        }
-        Method::Get if query.has("publicAccessBlock") => {
-          store.get_public_access_block(session, b).await
-        }
-        Method::Put if query.has("publicAccessBlock") => {
-          store.put_public_access_block(session, b, body).await
-        }
-        Method::Delete if query.has("publicAccessBlock") => {
-          store.delete_public_access_block(session, b).await
-        }
-        Method::Get if query.has("versioning") => store.get_bucket_versioning(session, b).await,
-        Method::Put if query.has("versioning") => {
-          store.put_bucket_versioning(session, b, body).await
-        }
-        Method::Get if query.has("versions") => {
-          store.list_object_versions_caller(caller, b, query).await
-        }
-        Method::Get if query.has("lifecycle") => store.get_bucket_lifecycle(session, b).await,
-        Method::Put if query.has("lifecycle") => store.put_bucket_lifecycle(session, b, body).await,
-        Method::Delete if query.has("lifecycle") => store.delete_bucket_lifecycle(session, b).await,
-        Method::Get if query.has("encryption") => store.get_bucket_encryption(session, b).await,
-        Method::Put if query.has("encryption") => {
-          store.put_bucket_encryption(session, b, body).await
-        }
-        Method::Delete if query.has("encryption") => {
-          store.delete_bucket_encryption(session, b).await
-        }
-        Method::Get if query.has("object-lock") => store.get_object_lock(session, b).await,
-        Method::Put if query.has("object-lock") => store.put_object_lock(session, b, body).await,
-        Method::Get if query.has("quota") => store.get_bucket_quota(session, b).await,
-        Method::Put if query.has("quota") => store.put_bucket_quota(session, b, body).await,
-        Method::Delete if query.has("quota") => store.delete_bucket_quota(session, b).await,
-        Method::Get if query.has("usage") => store.get_bucket_usage(session, b).await,
-        Method::Get if query.has("uploads") => {
-          store.list_multipart_uploads(session, b, query).await
-        }
-        Method::Get => store.list_objects_caller(caller, b, query).await,
-        Method::Put => {
-          let lock_enabled = ctx
-            .header("x-amz-bucket-object-lock-enabled")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-          store.create_bucket(session, b, lock_enabled).await
-        }
-        Method::Head => store.head_bucket_caller(caller, b).await,
-        Method::Delete => store.delete_bucket(session, b).await,
-        Method::Post if query.has("delete") => store.delete_objects(ctx, session, b, body).await,
-        _ => Err(unsupported()),
-      },
-      // Object-level subresources & multipart
-      (Some(b), Some(k)) => {
-        let meta = || ObjectMetaWriteReq {
-          bucket: b,
-          key: k,
-          query,
-          body,
-        };
-        match ctx.method() {
-          Method::Get if query.has("tagging") => {
-            store.get_object_tagging(session, b, k, query).await
-          }
-          Method::Put if query.has("tagging") => {
-            store.put_object_tagging(ctx, session, meta()).await
-          }
-          Method::Delete if query.has("tagging") => {
-            store.delete_object_tagging(session, b, k, query).await
-          }
-          Method::Get if query.has("retention") => {
-            store.get_object_retention(session, b, k, query).await
-          }
-          Method::Put if query.has("retention") => {
-            store.put_object_retention(ctx, session, meta()).await
-          }
-          Method::Get if query.has("legal-hold") => {
-            store.get_object_legal_hold(session, b, k, query).await
-          }
-          Method::Put if query.has("legal-hold") => {
-            store
-              .put_object_legal_hold(session, b, k, query, body)
-              .await
-          }
-          Method::Get if query.has("attributes") => {
-            store.get_object_attributes(session, b, k, query).await
-          }
-          Method::Post if query.has("uploads") => {
-            store.create_multipart_upload(ctx, session, b, k).await
-          }
-          Method::Post if let Some(upload_id) = query.get("uploadId") => {
-            if let Some(max_bytes) = req.scoped_max_bytes {
-              store
-                .check_complete_multipart_max_bytes(
-                  session,
-                  CompleteMultipartMaxBytesReq {
-                    bucket: b,
-                    key: k,
-                    upload_id_raw: upload_id,
-                    body,
-                    max_object_bytes: max_bytes,
-                  },
-                )
-                .await?;
-            }
-            store
-              .complete_multipart_upload(session, b, k, upload_id, body)
-              .await
-          }
-          Method::Put if let Some(upload_id) = query.get("uploadId") => {
-            let part_raw = query.get("partNumber").ok_or_else(|| {
-              S3Error::new(
-                S3ErrCode::InvalidArgument,
-                "missing partNumber query parameter",
-              )
-            })?;
-            let part_num = part_raw.parse::<u32>().map_err(|_| {
-              S3Error::new(
-                S3ErrCode::InvalidArgument,
-                "invalid partNumber query parameter",
-              )
-            })?;
-            let target_part = PartTarget {
-              bucket: b,
-              key: k,
-              part_number: part_num,
-              upload_id,
-            };
-            if let Some(copy_src) = ctx.header("x-amz-copy-source") {
-              if let Some(max_bytes) = req.scoped_max_bytes {
-                store
-                  .check_upload_part_copy_max_bytes(
-                    session,
-                    UploadPartCopyMaxBytesReq {
-                      dst_bucket: b,
-                      dst_key: k,
-                      upload_id_raw: upload_id,
-                      copy_source: copy_src,
-                      max_object_bytes: max_bytes,
-                    },
-                  )
-                  .await?;
-              }
-              store
-                .upload_part_copy(ctx, session, target_part, copy_src)
-                .await
-            } else {
-              let stream = req.payload.take().ok_or_else(|| {
-                S3Error::new(S3ErrCode::InternalError, "missing streaming upload body")
-              })?;
-              store
-                .upload_part_stream(ctx, session, target_part, max_body, stream)
-                .await
-            }
-          }
-          Method::Get if let Some(upload_id) = query.get("uploadId") => {
-            store.list_parts(session, b, k, upload_id, query).await
-          }
-          Method::Delete if let Some(upload_id) = query.get("uploadId") => {
-            store.abort_multipart_upload(session, b, k, upload_id).await
-          }
-          Method::Put if let Some(copy_src) = ctx.header("x-amz-copy-source") => {
-            store
-              .copy_object_with_limit(
-                ctx,
-                session,
-                CopyObjectReq {
-                  dst_bucket: b,
-                  dst_key: k,
-                  copy_source: copy_src,
-                  max_object_bytes: req.scoped_max_bytes,
-                },
-              )
-              .await
-          }
-          _ => Err(unsupported()),
-        }
-      }
-    }
+    })
+    .await
   }
 }
 
@@ -731,15 +513,15 @@ struct PostFormDispatchReq<'a> {
   trace_id: u64,
 }
 
-struct ColdDispatchReq<'a, G> {
-  ctx: &'a Ctx<G>,
-  caller: CallerSession<'a>,
-  bucket: Option<&'a str>,
-  key: Option<&'a str>,
-  query: &'a QueryParams,
-  body: &'a [u8],
-  payload: &'a mut Option<ReqPayloadStream>,
-  scoped_max_bytes: Option<u64>,
+pub(super) struct ColdDispatchReq<'a, G> {
+  pub(super) ctx: &'a Ctx<G>,
+  pub(super) caller: CallerSession<'a>,
+  pub(super) bucket: Option<&'a str>,
+  pub(super) key: Option<&'a str>,
+  pub(super) query: &'a QueryParams,
+  pub(super) body: &'a [u8],
+  pub(super) payload: &'a mut Option<ReqPayloadStream>,
+  pub(super) scoped_max_bytes: Option<u64>,
 }
 
 /// Bound S3 HTTP/1.1 listener ready to drive its accept loop.

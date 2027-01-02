@@ -15,7 +15,7 @@ use anydb_spi_proto::{EventTxnSink, ProtoErr, ProtoResult};
 use anydb_spi_tenant::{AuthSession, CapMask};
 use anydb_spi_type::{EngineId, ResourceId};
 use anydb_tenant::{TenantPlane, is_grant_active};
-use hio_exec::try_join;
+use hio_exec::{cold::debug_cold_pin, try_join};
 use icode::{Decode, Encode};
 
 pub(crate) use self::helpers::validate_blob_placement;
@@ -432,8 +432,8 @@ impl<
         "invalid bucket name",
       ));
     }
-    retry_s3_kv(8, || async {
-      self.prepare_bucket_auth_once(caller, bucket, cap).await
+    retry_s3_kv(8, || {
+      debug_cold_pin(|| self.prepare_bucket_auth_once(caller, bucket, cap))
     })
     .await
   }
@@ -495,11 +495,11 @@ impl<
     let (rbac_ok, policy_ctx) = if caller.is_anonymous {
       (
         false,
-        self.load_policy_ctx(session, res.resource_id, true).await?,
+        debug_cold_pin(|| self.load_policy_ctx(session, res.resource_id, true)).await?,
       )
     } else {
       let g = self.has_bucket_grant(session, rid, cap);
-      let p = self.load_policy_ctx(session, res.resource_id, false);
+      let p = debug_cold_pin(|| self.load_policy_ctx(session, res.resource_id, false));
       try_join(g, p).await?
     };
     Ok(PreparedBucketAuth {
