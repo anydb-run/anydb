@@ -495,7 +495,9 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
           if !covered {
             entry.committed_bytes = apply_signed(entry.committed_bytes, delta_bytes);
             entry.committed_objs = apply_signed(entry.committed_objs, delta_objs);
-            entry.pending_mp_bytes = entry.pending_mp_bytes.saturating_sub(spec.pending_mp_drop);
+            if uncertain_bound.is_none() {
+              entry.pending_mp_bytes = entry.pending_mp_bytes.saturating_sub(spec.pending_mp_drop);
+            }
             let (freed_b, freed_o) = spec.cfg.credit(
               delta_bytes.min(0).unsigned_abs(),
               delta_objs.min(0).unsigned_abs(),

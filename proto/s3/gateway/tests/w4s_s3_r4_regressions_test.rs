@@ -12,6 +12,8 @@ mod common;
 mod gw_plane;
 #[path = "os2_02_pack_e2e/pack_store.rs"]
 mod pack_store;
+#[path = "w4s_s3_r4_regressions/undetermined_kv.rs"]
+mod undetermined_kv;
 
 use core::error::Error;
 use std::net::SocketAddr;
@@ -36,7 +38,7 @@ use anydb_s3_gateway::{
   },
   xml_config::{parse_encryption_xml, parse_object_lock_xml, render_retention_xml},
 };
-use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_spi_kv::{CdcSource, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_spi_type::EngineId;
 use anydb_tenant::TenantPlane;
 use common::{send_signed, setup_tenant_owner, xml_tag};
@@ -44,7 +46,7 @@ use gw_plane::init_plane;
 use icode::{Decode, Encode};
 use pack_store::PackMemObjStore;
 
-fn make_bytes(seed: u8, len: usize) -> Vec<u8> {
+pub(crate) fn make_bytes(seed: u8, len: usize) -> Vec<u8> {
   (0..len)
     .map(|i| seed.wrapping_add((i % 251) as u8).wrapping_mul(17))
     .collect()
@@ -62,8 +64,8 @@ async fn write_raw_kv(kv: &MemKvStore, key: Vec<u8>, val: Vec<u8>) -> Result<(),
   Ok(())
 }
 
-async fn start_gateway(
-  kv: MemKvStore,
+pub(crate) async fn start_gateway<K: KvStore + CdcSource + Clone + 'static>(
+  kv: K,
   obj: PackMemObjStore,
 ) -> Result<(SocketAddr, String, Shutdown, hio::JoinHandle<()>), Box<dyn Error>> {
   let sse = SseKeyProvider::with_local_master_key(1, [0x44_u8; 32])?;
