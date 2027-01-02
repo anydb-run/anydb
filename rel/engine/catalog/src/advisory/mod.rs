@@ -13,6 +13,7 @@
 
 mod named;
 mod state;
+mod state_named;
 
 use core::cell::RefCell;
 use std::rc::Rc;
@@ -23,15 +24,15 @@ use hio_exec::timeout;
 use hio_sync::KeyGate;
 use ihash::{HashMap, HashMapExt};
 use named::NamedHeldKey;
-use state::{ClearClass, HeldKey, HeldLock, HeldState};
+use state::{ClearClass, HeldKey, HeldState};
 
 /// One synchronously queued durable release: owner and shared flag mask.
-type PendingRelease = (LeaseOwnerId, u8);
+pub(super) type PendingRelease = (LeaseOwnerId, u8);
 pub use state::{LockMode, LockReq, LockWake, MeshLockWake};
 
 use crate::{
-  AdvisoryLock, AdvisoryLockId, Catalog, Error, LeaseOwnerKind, Result, error::timeout_err,
-  lease::advisory_owner_raw,
+  AdvisoryLock, AdvisoryLockId, Catalog, Error, LeaseOwnerKind, Result,
+  catalog::coordination::AdvisorySweepKey, error::timeout_err, lease::advisory_owner_raw,
 };
 
 /// Rows the cleanup sweep reads in one bounded page.
@@ -60,8 +61,8 @@ pub struct AdvisoryLockManager<B: KvStore> {
   /// Leases a disconnected session released synchronously, keyed so repeated
   /// disconnects or a same-core re-acquire never race a queued release.
   pending: RefCell<HashMap<HeldKey, PendingRelease>>,
-  /// Per-core active named advisory locks keyed by exact UTF-8 lock name.
-  named_held: RefCell<HashMap<NamedHeldKey, HeldLock>>,
+  /// Pending disconnect releases for exact-name advisory locks.
+  named_pending: RefCell<HashMap<NamedHeldKey, PendingRelease>>,
   /// In-flight serializer for exact-name advisory lock awaits.
   named_in_flight: KeyGate<NamedHeldKey>,
 }
@@ -97,7 +98,7 @@ impl<B: KvStore> AdvisoryLockManager<B> {
       state: RefCell::new(HeldState::default()),
       in_flight: KeyGate::new(),
       pending: RefCell::new(HashMap::default()),
-      named_held: RefCell::new(HashMap::default()),
+      named_pending: RefCell::new(HashMap::default()),
       named_in_flight: KeyGate::new(),
     }
   }
@@ -123,7 +124,17 @@ impl<B: KvStore> AdvisoryLockManager<B> {
   /// Number of leases currently tracked by this core.
   #[inline]
   pub fn held_cnt(&self) -> usize {
-    self.state.borrow().held.len() + self.named_held.borrow().len()
+    self.state.borrow().total_held_cnt()
+  }
+
+  /// Total staged disconnect releases across numeric and named advisory locks.
+  #[inline]
+  pub(super) fn total_pending_len(&self) -> usize {
+    self
+      .pending
+      .borrow()
+      .len()
+      .saturating_add(self.named_pending.borrow().len())
   }
 
   /// Current store physical millisecond.
@@ -139,6 +150,8 @@ impl<B: KvStore> AdvisoryLockManager<B> {
     let mut state = self.state.borrow_mut();
     let mut pending = self.pending.borrow_mut();
     state.stage_release_all(org_id, db_id, session, &mut pending);
+    let mut named_pending = self.named_pending.borrow_mut();
+    state.stage_named_release_all(org_id, db_id, session, &mut named_pending);
   }
 
   /// Flushes a single pending disconnect release while holding the key slot for `key`.
@@ -188,7 +201,7 @@ impl<B: KvStore> AdvisoryLockManager<B> {
       let (_lock, _) = slot.lock().await;
       self.flush_key_locked(key, budget).await?;
     }
-    Ok(())
+    self.flush_named_pending(budget).await
   }
 
   /// Attempts one non-blocking acquisition.
@@ -207,7 +220,7 @@ impl<B: KvStore> AdvisoryLockManager<B> {
         .get(&key)
         .is_none_or(|entry| entry.compatible(req.session, req.shared));
       if ok {
-        let pending_len = self.pending.borrow().len();
+        let pending_len = self.total_pending_len();
         state.check_acquire_cap(key, req, pending_len)?;
       }
       ok
@@ -218,7 +231,7 @@ impl<B: KvStore> AdvisoryLockManager<B> {
     let Some(owner) = self.acquire_durable(req, budget).await? else {
       return Ok(false);
     };
-    let pending_len = self.pending.borrow().len();
+    let pending_len = self.total_pending_len();
     let mut state = self.state.borrow_mut();
     state.check_acquire_cap(key, req, pending_len)?;
     Ok(state.record(key, owner, req))
@@ -519,6 +532,11 @@ impl<B: KvStore> AdvisoryLockManager<B> {
         }
       }
     }
+    if !xact {
+      self
+        .release_named_matching(org_id, db_id, session, budget, &mut first_err)
+        .await;
+    }
     match first_err {
       Some(err) => Err(err),
       None => Ok(()),
@@ -578,7 +596,7 @@ impl<B: KvStore> AdvisoryLockManager<B> {
           .prune_key(key, (shared_alive, excl_alive));
       }
     }
-    Ok(())
+    self.renew_all_named(budget).await
   }
 
   /// Deletes every lease whose recorded holder node is no longer live.
@@ -638,7 +656,7 @@ impl<B: KvStore> AdvisoryLockManager<B> {
     let mut reclaimed = 0_u32;
     let (lock_li, next) = self
       .catalog
-      .list_advisory_lock_page_li(cursor, page_limit, budget)
+      .list_advisory_any_lock_page_li(cursor, page_limit, budget)
       .await?;
     if lock_li.is_empty() {
       return Ok((0, next));
@@ -647,7 +665,7 @@ impl<B: KvStore> AdvisoryLockManager<B> {
       Some(now_ms) => now_ms,
       None => self.now_ms().await?,
     };
-    for (org_id, db_id, id, lock) in lock_li {
+    for (org_id, db_id, target, lock) in lock_li {
       let live = match live_map.get(&lock.owner_id) {
         Some(live) => *live,
         None => {
@@ -659,11 +677,21 @@ impl<B: KvStore> AdvisoryLockManager<B> {
       if live {
         continue;
       }
-      if self
-        .catalog
-        .delete_advisory_lock_if_owner(org_id, db_id, id, lock.owner_id, budget)
-        .await?
-      {
+      let deleted = match target {
+        AdvisorySweepKey::Numeric(id) => {
+          self
+            .catalog
+            .delete_advisory_lock_if_owner(org_id, db_id, id, lock.owner_id, budget)
+            .await?
+        }
+        AdvisorySweepKey::Named(name) => {
+          self
+            .catalog
+            .delete_advisory_named_lock_if_owner(org_id, db_id, &name, lock.owner_id, budget)
+            .await?
+        }
+      };
+      if deleted {
         reclaimed = reclaimed.saturating_add(1);
       }
     }

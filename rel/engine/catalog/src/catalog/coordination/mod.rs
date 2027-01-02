@@ -1,6 +1,8 @@
 mod advisory;
 mod advisory_named;
 
+pub(crate) use advisory::AdvisorySweepKey;
+
 use super::*;
 use crate::{ADVISORY_LOCK_LEN, GC_LEASE_LEN, NODE_LEASE_LEN, SUB_LEASE_LEN};
 

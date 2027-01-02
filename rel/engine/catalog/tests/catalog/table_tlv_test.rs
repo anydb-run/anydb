@@ -108,8 +108,10 @@ fn extension_trailer_round_trips_alongside_fixed_header() -> TestResult {
   let ext_hdr = ObjHeader::decode(&extended)?;
   assert_eq!(plain_hdr.table_version, ext_hdr.table_version);
   assert_eq!(plain_hdr.catalog_epoch, ext_hdr.catalog_epoch);
+  // AnyFrame v1 payload_len covers the 16B extended header + body (total minus 24B base header).
+  const ANYFRAME_HDR_LEN: usize = OBJ_HEADER_LEN - 16;
   assert_eq!(
-    usize::try_from(ext_hdr.payload_len).unwrap_or(0) + OBJ_HEADER_LEN,
+    usize::try_from(ext_hdr.payload_len).unwrap_or(0) + ANYFRAME_HDR_LEN,
     extended.len()
   );
   let (decoded, decoded_ext) = TableMeta::decode_with_ext(&extended)?;

@@ -5,10 +5,10 @@ mod sst_decode;
 
 use core::error::Error;
 
-use anydb_kv_compact_spi::{CompactionsStore, PlanJobOpts};
+use anydb_kv_compact_spi::{CompactionRange, CompactionsStore, PlanJobOpts};
 use anydb_kv_compact_worker::{
-  CompactStreamCfg, SpaceEntryKind, SpaceKey, SpaceKeyClassifier, decode_bottommost_usage_report,
-  sst_obj_key, stream_compact_with_tier_and_usage,
+  CompactStreamCfg, SpaceEntryKind, SpaceKey, SpaceKeyClassifier, sst_obj_key,
+  stream_compact_with_tier_and_usage,
 };
 use anydb_kv_format::{
   EntryKind, FilterKeyDomain, MIN_BLOCK_SIZE, MVCC_VAL_INCOMPAT_TXN_SOURCE, MVCC_VAL_TAG_DELETE,
@@ -19,7 +19,7 @@ use anydb_kv_format::{
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_compact::{CompactionManifestFence, SstId};
 use anydb_spi_obj::{ObjStore, PutCond};
-use anydb_spi_type::{Epoch, JobId, TSO_LOGICAL_BIT, tso_to_hlc_u64};
+use anydb_spi_type::{Epoch, ShardId, TSO_LOGICAL_BIT, tso_to_hlc_u64};
 use hio::Runtime;
 use sst_decode::decode_sst;
 
@@ -66,8 +66,8 @@ fn encode_mvcc_key(user_key: &[u8], ms: u64) -> Vec<u8> {
 struct ConstClassifier;
 
 impl SpaceKeyClassifier for ConstClassifier {
-  fn classify(&self, user_key: &[u8]) -> Option<(SpaceKey, SpaceEntryKind)> {
-    if user_key.is_empty() {
+  fn classify(&self, key: &[u8], _val: &[u8]) -> Option<(SpaceKey, SpaceEntryKind)> {
+    if key.is_empty() {
       return None;
     }
     Some((
@@ -171,55 +171,91 @@ fn gv9_11_compaction_gc_and_usage_meter_handle_ext_tags_0x04_and_0x05() -> TestR
       )
       .await?;
 
-    let non_bm_opts = PlanJobOpts::default()
-      .with_input_level_li(vec![(1, SstId(1))])
-      .with_can_drop_tombstones(false);
-    let non_bm = stream_compact_with_tier_and_usage(
+    let non_bm_opts = PlanJobOpts {
+      shard: ShardId::new(1),
+      input_sst_li: vec![SstId(1)],
+      target_level: 2,
+      fence: CompactionManifestFence {
+        compactor_epoch: Epoch(1),
+        manifest_ver: 10,
+        min_l0_ulid_ms: 0,
+      },
+      tier_spec: None,
+      key_range: CompactionRange::full(),
+      max_output_bytes: 0,
+      can_drop_tombstones: false,
+      input_level_li: vec![(1, SstId(1))],
+      now_ms: 10,
+    };
+    let _ = store.plan_job_with_meta(non_bm_opts).await?;
+    let non_bm_job = store.claim_job("w-gv9-11", 11).await?.ok_or("claim non_bm")?;
+    let (_, non_bm_report) = stream_compact_with_tier_and_usage(
       &store,
-      JobId::new(1).ok_or("job id")?,
-      Epoch(1),
-      vec![SstId(1)],
-      2,
-      &[SstId(10)],
+      &non_bm_job,
       CompactStreamCfg {
         worker_id: "w-gv9-11",
         bottommost_level: 3,
         tier_cfg: None,
         key_range: None,
       },
-      &non_bm_opts,
-      None,
+      &ConstClassifier,
+      |_| {},
     )
-    .await?;
+    .await?
+    .ok_or("expected non_bm output")?;
     assert_eq!(
-      non_bm.report.mvcc_tombstone_cnt, 1,
+      non_bm_report.mvcc_tombstone_cnt, 1,
       "0x04 extended tombstone must be counted in mvcc_tombstone_cnt"
     );
 
-    let bm_opts = PlanJobOpts::default()
-      .with_input_level_li(vec![(1, SstId(1))])
-      .with_can_drop_tombstones(true)
-      .with_gc_safe_point_ts(450);
-    let bm = stream_compact_with_tier_and_usage(
-      &store,
-      JobId::new(2).ok_or("job id")?,
-      Epoch(1),
-      vec![SstId(1)],
-      3,
-      &[SstId(20)],
+    let bm_scope = "gv9-11-ext-bm";
+    obj
+      .put(
+        &sst_obj_key(bm_scope, SstId(1))?,
+        &built.bytes,
+        PutCond::if_absent(),
+      )
+      .await?;
+    let bm_store = CompactionsStore::new(obj.clone(), bm_scope).with_manifest_fence(1, 10);
+    let safe_point_ts = 450_u64 << TSO_LOGICAL_BIT;
+    bm_store.publish_mvcc_safe_point(safe_point_ts).await?;
+    let bm_opts = PlanJobOpts {
+      shard: ShardId::new(1),
+      input_sst_li: vec![SstId(1)],
+      target_level: 3,
+      fence: CompactionManifestFence {
+        compactor_epoch: Epoch(1),
+        manifest_ver: 10,
+        min_l0_ulid_ms: 0,
+      },
+      tier_spec: None,
+      key_range: CompactionRange::full(),
+      max_output_bytes: 0,
+      can_drop_tombstones: true,
+      input_level_li: vec![(1, SstId(1))],
+      now_ms: 20,
+    };
+    let _ = bm_store
+      .plan_job_at_safe_point(bm_opts, Some(safe_point_ts))
+      .await?;
+    let bm_job = bm_store.claim_job("w-gv9-11", 21).await?.ok_or("claim bm")?;
+    let mut deltas = Vec::new();
+    let (out_bytes, _) = stream_compact_with_tier_and_usage(
+      &bm_store,
+      &bm_job,
       CompactStreamCfg {
         worker_id: "w-gv9-11",
         bottommost_level: 3,
         tier_cfg: None,
         key_range: None,
       },
-      &bm_opts,
-      Some(&ConstClassifier),
+      &ConstClassifier,
+      |delta| deltas.push(delta),
     )
-    .await?;
+    .await?
+    .ok_or("expected bm output")?;
 
-    let out_raw = obj.get(&sst_obj_key(scope, SstId(20))?).await?;
-    let out_entries = decode_sst(&out_raw.data)?;
+    let out_entries = decode_sst(&out_bytes)?;
     assert_eq!(
       out_entries.len(),
       2,
@@ -228,14 +264,11 @@ fn gv9_11_compaction_gc_and_usage_meter_handle_ext_tags_0x04_and_0x05() -> TestR
     assert_eq!(out_entries[0].key, k_fold_new);
     assert_eq!(out_entries[1].key, k_live_new);
 
-    let report_key = bm.usage_report_key.ok_or("expected .ausg report key")?;
-    let report_raw = obj.get(&report_key).await?;
-    let (_, deltas) = decode_bottommost_usage_report(&report_raw.data)?;
     assert_eq!(deltas.len(), 1);
     assert_eq!(deltas[0].obj_cnt, 2);
     // Only logical user keys + logical payload bytes are metered (b_fold + "fold_val", c_live + "live_hi").
     let expected_bytes =
-      i64::try_from(b"b_fold".len() + b"fold_val".len() + b"c_live".len() + b"live_hi".len())?;
+      u64::try_from(b"b_fold".len() + b"fold_val".len() + b"c_live".len() + b"live_hi".len())?;
     assert_eq!(deltas[0].data_byte, expected_bytes);
 
     // Ensure MVCC_VAL_TAG_DELETE constant is reachable for sanity.

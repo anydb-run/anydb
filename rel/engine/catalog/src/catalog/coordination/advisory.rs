@@ -22,6 +22,18 @@ pub type AdvisoryLockPageEntry = (u64, u64, AdvisoryLockId, AdvisoryLock);
 /// One page of advisory lock entries paired with an optional resume cursor.
 pub type AdvisoryLockPage = (Vec<AdvisoryLockPageEntry>, Option<Vec<u8>>);
 
+/// Target of a swept advisory holder row across both numeric and named key spaces.
+pub(crate) enum AdvisorySweepKey {
+  Numeric(AdvisoryLockId),
+  Named(String),
+}
+
+/// One page of mixed numeric and named advisory holder rows for expiry sweep.
+pub(crate) type AdvisorySweepPage = (
+  Vec<(u64, u64, AdvisorySweepKey, AdvisoryLock)>,
+  Option<Vec<u8>>,
+);
+
 fn advisory_lock_prefix(org_id: u64, db_id: u64, tag: u8, id: AdvisoryLockId) -> Vec<u8> {
   let mut out = crate::table_prefix_with(SYS_ADVISORY_LOCK, ID_LEN * 3 + 1);
   out.extend_from_slice(&org_id.to_be_bytes());
@@ -118,7 +130,10 @@ fn parse_advisory_holder_key(key: &[u8]) -> Option<AdvisoryHolderRow> {
   if *tail.get(ID_LEN * 2)? != ADVISORY_HOLDER_TAG {
     return None;
   }
-  let kind = AdvisoryKind::from_repr(*tail.get(ID_LEN * 2 + 1)?)?;
+  let kind = match AdvisoryKind::from_repr(*tail.get(ID_LEN * 2 + 1)?)? {
+    kind @ (AdvisoryKind::Big | AdvisoryKind::Pair) => kind,
+    AdvisoryKind::Named => return None,
+  };
   let value = u64::from_be_bytes(tail.get(ID_LEN * 2 + 2..ID_LEN * 3 + 2)?.try_into().ok()?);
   let owner_off = ID_LEN * 3 + 2;
   let owner_raw: [u8; ADVISORY_OWNER_LEN] = tail
@@ -480,6 +495,47 @@ impl<B: KvStore> Catalog<B> {
         continue;
       };
       lock_li.push((org_id, db_id, id, AdvisoryLock::decode(raw)?));
+    }
+    Ok((lock_li, next))
+  }
+
+  /// Lists at most `limit` numeric or named advisory holder rows after `cursor`.
+  pub(crate) async fn list_advisory_any_lock_page_li(
+    &self,
+    cursor: Option<&[u8]>,
+    limit: u32,
+    budget: TimeoutBudget,
+  ) -> Result<AdvisorySweepPage> {
+    let limit = limit.max(1);
+    let begin = cursor.map_or_else(advisory_lock_table_prefix, <[u8]>::to_vec);
+    let end = prefix_end(&advisory_lock_table_prefix()).ok_or(Error::CorruptKey)?;
+    let deadline = budget.effective_deadline_checked()?;
+    let probe_range = KeyRange::forward(begin.clone(), end.clone(), 1);
+    let probe = self.backend.scan(&probe_range, None, deadline).await?;
+    if probe.is_empty() {
+      return Ok((Vec::new(), None));
+    }
+    let ts = self.store_ts_u64(budget).await?;
+    let (pair_li, next) = self.scan_page_at(begin, end, ts, limit, budget).await?;
+    let mut lock_li = Vec::with_capacity(pair_li.len());
+    for (key, raw) in &pair_li {
+      if let Some((org_id, db_id, id, ..)) = parse_advisory_holder_key(key) {
+        lock_li.push((
+          org_id,
+          db_id,
+          AdvisorySweepKey::Numeric(id),
+          AdvisoryLock::decode(raw)?,
+        ));
+      } else if let Some((org_id, db_id, name, ..)) =
+        super::advisory_named::parse_advisory_named_holder_key(key)
+      {
+        lock_li.push((
+          org_id,
+          db_id,
+          AdvisorySweepKey::Named(name.to_owned()),
+          AdvisoryLock::decode(raw)?,
+        ));
+      }
     }
     Ok((lock_li, next))
   }

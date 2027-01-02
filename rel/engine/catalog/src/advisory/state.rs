@@ -6,6 +6,7 @@ use anydb_base::{Error as BaseError, LeaseOwnerId};
 use hio_sync::Notify;
 use ihash::{HashMap, HashSet};
 
+use super::named::NamedHeldKey;
 use crate::{AdvisoryLockId, Error, Result};
 
 /// Maximum distinct advisory lock keys held concurrently by one session.
@@ -496,17 +497,47 @@ impl HeldLock {
   }
 }
 
-type SessionKey = (u64, u64, u64);
+pub(super) type SessionKey = (u64, u64, u64);
 
 /// Indexed per-core advisory lock table with O(session locks) disconnect cleanup.
 #[derive(Default)]
 pub(super) struct HeldState {
   pub(super) held: HashMap<HeldKey, HeldLock>,
   session_keys: HashMap<SessionKey, HashSet<HeldKey>>,
-  org_counts: HashMap<u64, usize>,
+  pub(super) named_held: HashMap<NamedHeldKey, HeldLock>,
+  pub(super) named_session_keys: HashMap<SessionKey, HashSet<NamedHeldKey>>,
+  pub(super) org_counts: HashMap<u64, usize>,
 }
 
 impl HeldState {
+  #[inline]
+  pub(super) fn session_lock_cnt(&self, org_id: u64, db_id: u64, session: u64) -> usize {
+    let sk = (org_id, db_id, session);
+    let numeric = self.session_keys.get(&sk).map_or(0, HashSet::len);
+    let named = self.named_session_keys.get(&sk).map_or(0, HashSet::len);
+    numeric.saturating_add(named)
+  }
+
+  #[inline]
+  pub(super) fn total_held_cnt(&self) -> usize {
+    self.held.len().saturating_add(self.named_held.len())
+  }
+
+  pub(super) fn inc_org_count(&mut self, org_id: u64) {
+    *self.org_counts.entry(org_id).or_insert(0) += 1;
+  }
+
+  pub(super) fn dec_org_count(&mut self, org_id: u64) {
+    let zero = if let Some(cnt) = self.org_counts.get_mut(&org_id) {
+      *cnt = cnt.saturating_sub(1);
+      *cnt == 0
+    } else {
+      false
+    };
+    if zero {
+      self.org_counts.remove(&org_id);
+    }
+  }
   fn remove_session_key(&mut self, org_id: u64, db_id: u64, session: u64, key: HeldKey) {
     let sk = (org_id, db_id, session);
     let empty = if let Some(set) = self.session_keys.get_mut(&sk) {
@@ -523,16 +554,7 @@ impl HeldState {
   fn remove_held_if_empty(&mut self, key: HeldKey) {
     if self.held.get(&key).is_some_and(HeldLock::is_empty) {
       self.held.remove(&key);
-      let org_id = key.0;
-      let zero = if let Some(cnt) = self.org_counts.get_mut(&org_id) {
-        *cnt = cnt.saturating_sub(1);
-        *cnt == 0
-      } else {
-        false
-      };
-      if zero {
-        self.org_counts.remove(&org_id);
-      }
+      self.dec_org_count(key.0);
     }
   }
 
@@ -543,10 +565,7 @@ impl HeldState {
     pending_len: usize,
   ) -> Result<()> {
     let session = req.session;
-    let session_cnt = self
-      .session_keys
-      .get(&(key.0, key.1, session))
-      .map_or(0, HashSet::len);
+    let session_cnt = self.session_lock_cnt(key.0, key.1, session);
     if let Some(entry) = self.held.get(&key) {
       if !entry.compatible(session, req.shared) || entry.holds(session) {
         return Ok(());
@@ -563,7 +582,7 @@ impl HeldState {
       }
       return Ok(());
     }
-    if self.held.len().saturating_add(pending_len) >= ADVISORY_CORE_LOCK_CAP {
+    if self.total_held_cnt().saturating_add(pending_len) >= ADVISORY_CORE_LOCK_CAP {
       return Err(Error::Wire(BaseError::LimitExceeded(
         "advisory lock core limit exceeded",
       )));
@@ -594,7 +613,7 @@ impl HeldState {
     }
     let entry = self.held.entry(key).or_default();
     if is_new_key {
-      *self.org_counts.entry(key.0).or_insert(0) += 1;
+      self.inc_org_count(key.0);
     }
     entry.owner_id = Some(owner);
     entry.record(req.session, req.shared, req.mode.is_transaction());
@@ -644,10 +663,15 @@ impl HeldState {
 
   #[inline]
   pub(super) fn session_holds(&self, org_id: u64, db_id: u64, session: u64) -> bool {
+    let sk = (org_id, db_id, session);
     self
       .session_keys
-      .get(&(org_id, db_id, session))
+      .get(&sk)
       .is_some_and(|set| !set.is_empty())
+      || self
+        .named_session_keys
+        .get(&sk)
+        .is_some_and(|set| !set.is_empty())
   }
 
   pub(super) fn commit_release(&mut self, key: HeldKey, req: LockReq, alive: (bool, bool)) {

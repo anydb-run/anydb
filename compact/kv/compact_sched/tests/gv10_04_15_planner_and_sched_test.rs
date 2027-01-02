@@ -1,7 +1,12 @@
 //! Regression tests for GV10_04 (planner bounds, non-bottommost tombstone cascade guard,
 //! byte-weighted subcompaction cuts) and GV10_15 (O(J+E) settled watermark indexing).
 
-use core::error::Error;
+use core::{
+  error::Error,
+  future::Future,
+  pin::pin,
+  task::{Context, Poll, Waker},
+};
 use std::collections::BTreeSet;
 
 use anydb_kv_compact_sched::{
@@ -12,9 +17,19 @@ use anydb_kv_compact_spi::CompactionsStore;
 use anydb_kv_format::FilterKeyDomain;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_compact::{CompactScheduler, PublishedManifestProof, SstId};
-use hio::Runtime;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+  let waker = Waker::noop();
+  let mut cx = Context::from_waker(waker);
+  let mut pinned = pin!(fut);
+  loop {
+    if let Poll::Ready(val) = pinned.as_mut().poll(&mut cx) {
+      return val;
+    }
+  }
+}
 
 fn mk_sst(
   id: u64,
@@ -158,8 +173,7 @@ fn gv10_04_split_subcompactions_balances_by_size_byte() -> TestResult {
 
 #[test]
 fn gv10_15_settled_watermarks_index_handles_multiple_committed_jobs() -> TestResult {
-  let rt = Runtime::new()?;
-  rt.block_on(Box::pin(async {
+  block_on(async {
     let obj = MemObjStore::new();
     let store = CompactionsStore::new(obj, "gv10-15").with_manifest_fence(1, 0);
     let policy = SchedPolicy {
@@ -218,5 +232,5 @@ fn gv10_15_settled_watermarks_index_handles_multiple_committed_jobs() -> TestRes
       "both committed bottommost outputs must hit settled_watermarks at safe_point=500"
     );
     Ok(())
-  }))
+  })
 }

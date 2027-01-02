@@ -44,7 +44,7 @@ fn advisory_named_holder_key(
 
 type NamedHolderRow<'a> = (u64, u64, &'a str, LeaseOwnerId, bool);
 
-fn parse_advisory_named_holder_key(key: &[u8]) -> Option<NamedHolderRow<'_>> {
+pub(super) fn parse_advisory_named_holder_key(key: &[u8]) -> Option<NamedHolderRow<'_>> {
   if crate::table_id_of(key) != Some(SYS_ADVISORY_LOCK) {
     return None;
   }
@@ -172,6 +172,54 @@ impl<B: KvStore> Catalog<B> {
             WriteCond::IfAbsent
           },
         ));
+        Ok(AdvisoryStep::Commit(mutation_li, Some(next)))
+      }
+      .await;
+      if let Some(value) = self.settle_advisory_attempt(txn, step, budget).await? {
+        return Ok(value);
+      }
+    }
+    Ok(None)
+  }
+
+  /// Renews one mode row of a named advisory lock owned by `template.owner_id`.
+  pub async fn renew_advisory_named_holder(
+    &self,
+    scope: (u64, u64),
+    name: &str,
+    template: AdvisoryLock,
+    shared: bool,
+    ttl_ms: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Option<AdvisoryLock>> {
+    let (org_id, db_id) = scope;
+    check_ttl(ttl_ms)?;
+    let guard_key = crate::advisory_named_lock_key(org_id, db_id, name);
+    let holder_key = advisory_named_holder_key(org_id, db_id, name, template.owner_id, shared)?;
+    for _ in 0..UPDATE_CONFLICT_RETRY_MAX {
+      let deadline = budget.effective_deadline_checked()?;
+      let txn = self.begin_txn(budget).await?;
+      let step: Result<AdvisoryStep<_>> = async {
+        let now_ms = txn.start_ts().physical_ms;
+        let Some(raw) = txn.get(&holder_key, deadline).await? else {
+          return Ok(AdvisoryStep::Return(None));
+        };
+        let current = AdvisoryLock::decode(&raw)?;
+        if !current.is_live(now_ms)
+          || current.owner_id != template.owner_id
+          || current.kind != AdvisoryKind::Named
+        {
+          return Ok(AdvisoryStep::Return(None));
+        }
+        let next = AdvisoryLock {
+          expire_ts_ms: now_ms.saturating_add(ttl_ms),
+          ..current
+        };
+        let guard_raw = txn.get(&guard_key, deadline).await?;
+        let mutation_li = vec![
+          advisory_guard_put(&guard_key, guard_raw.as_deref())?,
+          CatalogMutation::put(&holder_key, &next.encode()).with_cond(WriteCond::IfPresent),
+        ];
         Ok(AdvisoryStep::Commit(mutation_li, Some(next)))
       }
       .await;

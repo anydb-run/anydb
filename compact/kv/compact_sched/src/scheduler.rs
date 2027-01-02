@@ -1,7 +1,7 @@
 //! Coordinator scheduler submitting plans, reclaiming expired leases, and committing results.
 
 use core::future::Future;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anydb_kv_compact_spi::{
   CompactionRange, CompactionsRecord, CompactionsStore, JobTierSpec, PlanJobOpts,
@@ -399,7 +399,7 @@ impl<B: ObjStore> CompactionScheduler<B> {
     Fut: Future<Output = CompactResult<PublishedManifestProof>>,
   {
     let rec = self.store.load_record().await?;
-    let job_by_id: std::collections::BTreeMap<JobId, usize> = rec
+    let job_by_id: BTreeMap<JobId, usize> = rec
       .state
       .job_li
       .iter()
@@ -548,12 +548,9 @@ fn collect_in_flight_ssts(job_li: &[CompactionJob]) -> BTreeSet<SstId> {
   in_flight
 }
 
-fn collect_settled_watermarks(
-  rec: &CompactionsRecord,
-  max_level: u8,
-) -> std::collections::BTreeMap<SstId, u64> {
+fn collect_settled_watermarks(rec: &CompactionsRecord, max_level: u8) -> BTreeMap<SstId, u64> {
   let ext_by_job: HashMap<JobId, _> = rec.job_ext_li.iter().map(|ext| (ext.job_id, ext)).collect();
-  let mut out = std::collections::BTreeMap::new();
+  let mut out = BTreeMap::new();
   for job in &rec.state.job_li {
     if job.state != CompactionJobState::Committed || job.target_level < max_level {
       continue;
