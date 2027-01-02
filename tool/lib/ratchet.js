@@ -1,10 +1,10 @@
 // Zero-dependency monotonic quality ratchet scanner and ledger verifier for anydb/.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import {
   REDLINE_PATTERN_MAP,
   SWALLOW_BREAKDOWN_PATTERNS,
-  auditTestFileZeroDep,
+  auditTestFilesCrateZeroDep,
   countFileLines,
   hasReasonAnnotation,
   isGatedTestSeam,
@@ -24,8 +24,7 @@ const LINE_METRIC_KEYS = [...SWALLOW_METRIC_KEYS, 'expect_attr']
 const TEST_QUALITY_METRIC_KEYS = [
   'no_assert',
   'change_detectors',
-  'ungated_prod_test_seam',
-  'dup_test_clusters'
+  'ungated_prod_test_seam'
 ]
 const RATCHET_METRIC_KEYS = [...LINE_METRIC_KEYS, ...TEST_QUALITY_METRIC_KEYS]
 const MAYBE_PATTERN_RE =
@@ -159,6 +158,7 @@ const scanRatchetState = (anydbDir, opt = {}) => {
     if (docHiddenCount > 0) docHiddenUnsorted[rel] = docHiddenCount
   }
 
+  const testByMod = new Map()
   for (const { fp, rel } of testFiles) {
     const rawText = readFileSync(fp, 'utf8')
     const lineCount = countFileLines(rawText)
@@ -168,9 +168,14 @@ const scanRatchetState = (anydbDir, opt = {}) => {
       nearLimitUnsorted[rel] = lineCount
     }
     const mod = modKeyOf(rel)
+    if (!testByMod.has(mod)) testByMod.set(mod, [])
+    testByMod.get(mod).push({ rel, rawText })
+  }
+
+  for (const [mod, modTests] of testByMod.entries()) {
     if (!workspacesMap.has(mod)) workspacesMap.set(mod, emptyWorkspaceMetrics())
     const ws = workspacesMap.get(mod)
-    const ta = auditTestFileZeroDep(rel, rawText)
+    const ta = auditTestFilesCrateZeroDep(modTests)
     ws.no_assert += ta.no_assert.length
     ws.change_detectors += ta.change_detectors.length
   }
@@ -500,11 +505,6 @@ const loadRatchetJson = (ratchetPath) => {
   return JSON.parse(readFileSync(ratchetPath, 'utf8'))
 }
 
-const writeRatchetJson = (ratchetPath, data) => {
-  mkdirSync(dirname(ratchetPath), { recursive: true })
-  writeFileSync(ratchetPath, JSON.stringify(data, null, 2) + '\n')
-}
-
 export {
   DEFAULT_MAX_LINES,
   DEFAULT_NEAR_LIMIT_MIN,
@@ -517,6 +517,5 @@ export {
   loadRatchetJson,
   resolveAnydbAndRatchetPaths,
   scanRatchetFile,
-  scanRatchetState,
-  writeRatchetJson
+  scanRatchetState
 }

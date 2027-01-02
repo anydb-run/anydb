@@ -318,8 +318,9 @@ const findOrphanFiles = (root_dir, crate) => {
     let src
     try {
       src = readFileSync(cur_abs, 'utf8')
-    } catch {
-      continue
+    } catch (err) {
+      if (err?.code === 'ENOENT') continue
+      throw err
     }
     const { mod_decls, includes } = scanRustModRefs(src)
     for (const decl of mod_decls) {

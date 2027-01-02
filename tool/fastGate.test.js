@@ -18,8 +18,7 @@ import {
   checkRatchetIncremental,
   evaluateRatchet,
   loadRatchetJson,
-  scanRatchetState,
-  writeRatchetJson
+  scanRatchetState
 } from './lib/ratchet.js'
 
 const ANYDB_ROOT = resolve(import.meta.dirname, '..')
@@ -91,14 +90,21 @@ const withGitWorkspace = async (fn) => {
       `pub fn serve(v: u64) -> u64 { alg_hash_a::hash_u64(v) }\n`
     )
     const state = scanRatchetState(anydb)
-    writeRatchetJson(join(anydb, 'conf/ratchet.json'), {
-      version: 1,
-      thresholds: state.thresholds,
-      totals: state.totals,
-      workspaces: state.workspaces,
-      doc_hidden_whitelist: {},
-      near_limit_files: {}
-    })
+    writeText(
+      join(anydb, 'conf/ratchet.json'),
+      JSON.stringify(
+        {
+          version: 1,
+          thresholds: state.thresholds,
+          totals: state.totals,
+          workspaces: state.workspaces,
+          doc_hidden_whitelist: {},
+          near_limit_files: {}
+        },
+        null,
+        2
+      ) + '\n'
+    )
     gitSync(anydb, 'add', '-A')
     gitSync(anydb, 'commit', '-q', '-m', 'init workspace')
 
@@ -284,4 +290,93 @@ test('live anydb fastGate --diff HEAD passes under 2s', async () => {
   expect(res.ok).toBe(true)
   expect(res.violations).toEqual([])
   expect(res.elapsedMs).toBeLessThan(2000)
+})
+
+test('Gate-2 regressions: multi-line cfg test-support seam, not(test), #[path] forwarder, and cross-file helper tests', async () => {
+  await withGitWorkspace(async ({ anydb, ratchetPath }) => {
+    writeText(
+      join(anydb, 'app/srv/src/gated.rs'),
+      `#[cfg(all(
+  feature = "test-support",
+  feature = "std"
+))]
+pub mod __test_gated_multiline {
+  pub fn reset() {}
+}
+
+#[cfg(not(test))]
+pub fn prod_only() -> u8 { 1 }
+
+#[cfg(all(feature = "net", not(test)))]
+pub fn prod_net() -> u8 { 2 }
+
+#[cfg(all(test, feature = "net"))]
+#[path = "../../tests/unit/forward.rs"]
+mod forwarded_tests;
+`
+    )
+    writeText(
+      join(anydb, 'app/srv/src/lib.rs'),
+      `pub mod gated;\npub fn serve(v: u64) -> u64 { v }\n`
+    )
+    writeText(
+      join(anydb, 'app/srv/tests/helpers.rs'),
+      `pub fn verify_flow() { assert_eq!(1 + 1, 2); }\npub fn inner_run() { let x = Some(1); assert_eq!(x.unwrap(), 1); }\npub fn run_with(f: fn()) { f(); }\n`
+    )
+    writeText(
+      join(anydb, 'app/srv/tests/unit/forward.rs'),
+      `#[test]\nfn forwarded_ok() { assert_eq!(2, 2); }\n`
+    )
+    writeText(
+      join(anydb, 'app/srv/tests/contract_test.rs'),
+      `mod helpers;
+
+#[test]
+fn passes_via_callback_and_unwrap() {
+  helpers::run_with(helpers::inner_run);
+}
+
+#[test]
+#[ignore = "spawned helper"]
+fn ignored_helper() {
+  let _ = 1;
+}
+
+#[test]
+fn turbofish_assert_helper() {
+  fn assert_bounds<T>() {}
+  assert_bounds::<u8>();
+}
+`
+    )
+    gitSync(anydb, 'add', '-A')
+    const stagedRes = await runFastGate({
+      anydb,
+      ratchet: ratchetPath,
+      staged: true
+    })
+    expect(
+      stagedRes.violations.filter((v) => v.kind === 'ungated_test_seam')
+    ).toEqual([])
+    expect(
+      stagedRes.violations.filter((v) => v.kind === 'empty_no_assert_test')
+    ).toEqual([])
+    expect(
+      stagedRes.violations
+        .filter((v) => v.kind === 'cfg_test_in_src')
+        .map((v) => v.line)
+    ).toEqual([15])
+
+    gitSync(anydb, 'commit', '-q', '-m', 'add forwarder and multi-line seam')
+    const allRes = await runFastGate({
+      anydb,
+      ratchet: ratchetPath,
+      all: true
+    })
+    expect(allRes.ok).toBe(true)
+    expect(allRes.violations).toEqual([])
+    expect(
+      allRes.warnings.some((w) => w.kind === 'cfg_test_path_forwarder')
+    ).toBe(true)
+  })
 })

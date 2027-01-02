@@ -50,9 +50,7 @@ const runFullBaselineGate = async (anydbDir, ratchetPath, opt = {}) => {
   let ratchetTotals = null
   if (ratchet) {
     const state = scanRatchetState(anydbDir, ratchet.thresholds)
-    const evalRes = evaluateRatchet(ratchet, state, {
-      skipMetrics: ['dup_test_clusters']
-    })
+    const evalRes = evaluateRatchet(ratchet, state)
     violations.push(...evalRes.violations)
     ratchetTotals = state.totals
   }
@@ -93,12 +91,16 @@ const runFullBaselineGate = async (anydbDir, ratchetPath, opt = {}) => {
         })
       }
       if (isSrc && hasCfgTestAttr(ln)) {
-        violations.push({
-          kind: 'cfg_test_in_src',
+        const nextWin = `${strippedLines[i + 1] ?? ''}\n${strippedLines[i + 2] ?? ''}`
+        const isPathForward = /#\[\s*path\s*=/.test(nextWin)
+        const item = {
+          kind: isPathForward ? 'cfg_test_path_forwarder' : 'cfg_test_in_src',
           file: rel,
           line: i + 1,
-          detail: `${rel}:${i + 1}: 存在 src/ 内联 #[cfg(test)]`
-        })
+          detail: `${rel}:${i + 1}: 存在 src/ ${isPathForward ? '#[path] 挂载测试入口' : '内联 #[cfg(test)]'}`
+        }
+        if (isPathForward) warnings.push(item)
+        else violations.push(item)
       }
       if (isSrc && REDLINE_PATTERN_MAP.std_hashmap.test(ln)) {
         violations.push({
@@ -317,8 +319,6 @@ const parseCliArgs = (argv) => {
     files: [],
     all: false,
     json: false,
-    noOxlint: false,
-    strictClippy: false,
     strictFacade: false,
     help: false
   }
@@ -328,8 +328,6 @@ const parseCliArgs = (argv) => {
     else if (a === '--staged') opt.staged = true
     else if (a === '--all') opt.all = true
     else if (a === '--json') opt.json = true
-    else if (a === '--no-oxlint') opt.noOxlint = true
-    else if (a === '--strict-clippy') opt.strictClippy = true
     else if (a === '--strict-facade') opt.strictFacade = true
     else if (a === '--diff' && i + 1 < argv.length) opt.diff = argv[++i]
     else if (a.startsWith('--diff=')) opt.diff = a.slice(7)

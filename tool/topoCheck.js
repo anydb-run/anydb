@@ -37,8 +37,9 @@ const walkCargoFiles = (root, dir, out_li) => {
   let entries
   try {
     entries = readdirSync(dir, { withFileTypes: true })
-  } catch {
-    return
+  } catch (err) {
+    if (err?.code === 'ENOENT') return
+    throw err
   }
   const ext_root = join(root, EXTERNAL)
   const ext_anydb = join(ext_root, 'anydb')
@@ -60,8 +61,9 @@ const collectRsFiles = (dir, out_li) => {
   let entries
   try {
     entries = readdirSync(dir, { withFileTypes: true })
-  } catch {
-    return
+  } catch (err) {
+    if (err?.code === 'ENOENT') return
+    throw err
   }
   for (const entry of entries) {
     if (entry.isDirectory()) {
@@ -102,22 +104,16 @@ const collectEntryRsPaths = (dir, doc) => {
           if (existsSync(main_rs)) out_set.add(main_rs)
         }
       }
-    } catch {
-      // Ignore unreadable src/bin
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err
     }
   }
   return [...out_set]
 }
 
-const collectWorkspaceMeta = (cargo_path_li) => {
+const collectWorkspaceMeta = (parsed_manifests) => {
   const ws_map = new Map()
-  for (const cargo_path of cargo_path_li) {
-    let doc
-    try {
-      doc = Bun.TOML.parse(readFileSync(cargo_path, 'utf8'))
-    } catch {
-      continue
-    }
+  for (const { cargo_path, doc } of parsed_manifests) {
     if (!doc.workspace) continue
     const ws_dir = dirname(cargo_path)
     const dep_map = new Map()
@@ -222,20 +218,22 @@ export const topoCheck = (base = ROOT) => {
   const root = resolve(base)
   const cargo_path_li = []
   walkCargoFiles(root, root, cargo_path_li)
-  const ws_map = collectWorkspaceMeta(cargo_path_li)
+  const parsed_manifests = []
+  const parse_errors = []
+  for (const cargo_path of cargo_path_li) {
+    try {
+      const doc = Bun.TOML.parse(readFileSync(cargo_path, 'utf8'))
+      parsed_manifests.push({ cargo_path, doc })
+    } catch (err) {
+      parse_errors.push({ path: relative(root, cargo_path), err: String(err) })
+    }
+  }
+  const ws_map = collectWorkspaceMeta(parsed_manifests)
   const crate_li = []
   const by_dir = new Map()
   const by_name = new Map()
-  const parse_errors = []
 
-  for (const cargo_path of cargo_path_li) {
-    let doc
-    try {
-      doc = Bun.TOML.parse(readFileSync(cargo_path, 'utf8'))
-    } catch (err) {
-      parse_errors.push({ path: relative(root, cargo_path), err: String(err) })
-      continue
-    }
+  for (const { cargo_path, doc } of parsed_manifests) {
     if (!doc.package?.name) continue
     const dir = dirname(cargo_path)
     const rel_dir = relative(root, dir).replaceAll('\\', '/')

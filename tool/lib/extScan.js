@@ -19,8 +19,9 @@ const SKIP = new Set([
     try {
       await access(path)
       return true
-    } catch {
-      return false
+    } catch (err) {
+      if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return false
+      throw err
     }
   },
   walkManifests = async (root, dir, manifest, workerdRoot) => {

@@ -1,12 +1,6 @@
 // Zero-dependency Rust source scanner for fastGate and ratchet checks.
 // Preserves newline positions when stripping comments, literals, and attributes.
-import {
-  existsSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  statSync
-} from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 
 const SKIP_DIRS = new Set([
@@ -39,14 +33,22 @@ const ICODE_DEFAULT_RE = /#\s*\[\s*icode\s*\([^)]*\bdefault\b/
 
 const TEST_ATTR_RE = /^#\[(?:[A-Za-z0-9_]+::)*test\b/
 const SHOULD_PANIC_RE = /^#\[should_panic\b/
-const TEST_SEAM_FEATURE_RE =
-  /cfg\s*\(\s*(?:all|any)?\s*\(?[^)]*(?:feature\s*=\s*"(?:test-support|test-hooks|test-util)"|\btest\b)/
+const IGNORE_ATTR_RE = /^#\[ignore\b/
+const CFG_ATTR_RE = /#\[\s*cfg\s*\(([^[\]]+)\)\s*\]/g
+const TEST_SEAM_CFG_RE =
+  /#\[\s*cfg\s*\([^)]*(?:feature\s*=\s*"(?:test-support|test-hooks|test-util)"|\btest\b)/
 const ASSERT_MACRO_RE =
   /\b(?:(?:debug_)?assert(?:_[A-Za-z0-9_]+)?|ensure|panic|unreachable|proptest|quickcheck)\s*!/
+const HAS_EXPECT_UNWRAP_RE = /\.(?:expect|unwrap|unwrap_err|expect_err)\s*\(/
 const HELPER_ASSERT_NAME_RE =
   /^(?:(?:verify|check|assert|require|expect|ensure|validate|roundtrip|conformance|must|should)(?:_|$)|run_(?:backend|drop_round|txn_backend_case|compact_job_and_verify|mock|width|case|suite|conformance)|replay_)/i
 const HELPER_ASSERT_SUFFIX_RE =
   /_(?:verify|check|assert|roundtrip|conformance|parity|matches)$/i
+const GENERIC_HELPER_SKIP = new Set(
+  'new default clone from into get set put len is_empty push pop ok err unwrap expect run open close read write encode decode parse fmt drop main'.split(
+    ' '
+  )
+)
 const RESULT_RET_RE = /\b(?:[A-Za-z0-9_]*(?:Result|Res)|Void|Outcome)\b/
 const ASSERT_EQ_HEAD_RE =
   /^(?:assert_eq|assert_ne|debug_assert_eq|debug_assert_ne)\s*!\s*\(([\s\S]+)\)$/
@@ -58,15 +60,6 @@ const CONST_LEN_RE =
 const LITERAL_RE =
   /^(?:true|false|-?(?:0x[0-9a-fA-F_]+|0b[01_]+|\d[\d_]*(?:\.\d+)?)(?:[ui](?:8|16|32|64|128|size)|f(?:32|64))?|"[^"]*"|b"[^"]*")$/
 const SIZE_OF_RE = /\b(?:size_of|align_of)\s*::</
-
-const RUST_TOK_KEEP = new Set(
-  'as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while Ok Err Some None Vec String Box Rc Arc Result Option Path PathBuf Duration Instant'.split(
-    ' '
-  )
-)
-const TWO_CHAR_OPS = new Set(
-  ':: -> => .. == != <= >= && || += -= *= /= << >>'.split(' ')
-)
 
 const walkFiles = (dir, pred, acc = [], opt = null) => {
   if (!existsSync(dir)) return acc
@@ -97,28 +90,37 @@ const isWorkerdAdapterRel = (rel) => rel.startsWith('worker/workerd/anydb/rs/')
 
 const isProdSrcRel = (rel) => {
   if (isWorkerdUpstream(rel) && !isWorkerdAdapterRel(rel)) return false
-  if (rel.startsWith('sh/')) return false
+  if (
+    rel.startsWith('sh/') ||
+    rel.includes('/tests/') ||
+    rel.startsWith('tests/') ||
+    rel.includes('/benches/') ||
+    rel.startsWith('benches/') ||
+    rel.includes('/mock/') ||
+    rel.startsWith('mock/')
+  ) {
+    return false
+  }
   return rel.includes('/src/') || rel.startsWith('src/')
 }
 
 const isTestRel = (rel) => {
   if (isWorkerdUpstream(rel) && !isWorkerdAdapterRel(rel)) return false
   if (rel.startsWith('sh/')) return false
-  return (
-    rel.includes('/tests/') ||
-    rel.startsWith('tests/') ||
-    rel.includes('/benches/') ||
-    rel.startsWith('benches/')
-  )
+  return rel.includes('/tests/') || rel.startsWith('tests/')
 }
 
 const isBenchOrTestRel = (rel) =>
   isTestRel(rel) ||
-  rel.startsWith('app/tests/') ||
-  rel.startsWith('app/demo/') ||
-  rel.includes('/bench/') ||
-  rel.startsWith('bench/') ||
-  rel.startsWith('mock/')
+  rel.includes('/mock/') ||
+  rel.startsWith('mock/') ||
+  rel.includes('/demo/') ||
+  rel.startsWith('demo/') ||
+  rel.includes('/benches/') ||
+  rel.startsWith('benches/') ||
+  rel.includes('_bench/src/') ||
+  rel.includes('/bench/src/') ||
+  rel.startsWith('bench/')
 
 const countFileLines = (text) => {
   if (!text) return 0
@@ -140,7 +142,8 @@ const walkAnydbRsFiles = (anydbDir, opt = {}) => {
     'workerd',
     'i18n',
     'issue',
-    'sh'
+    'sh',
+    ...(kind === 'src' ? ['tests', 'benches', 'mock'] : [])
   ])
   for (const fp of walkFiles(anydbDir, (_, n) => n.endsWith('.rs'), [], {
     skipDirs: skip
@@ -342,11 +345,13 @@ const stripRustCode = (text, { stripAttrs = false } = {}) => {
   return out
 }
 
-const hasCfgTestAttr = (ln) => {
-  if (!/#\s*\[\s*cfg\s*\(/.test(ln)) return false
-  if (/#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]/.test(ln)) return true
-  if (/#\s*\[\s*cfg\s*\(\s*(?:all|any)\s*\(/.test(ln) && /\btest\b/.test(ln))
-    return true
+const hasCfgTestAttr = (strippedLine) => {
+  CFG_ATTR_RE.lastIndex = 0
+  let m
+  while ((m = CFG_ATTR_RE.exec(strippedLine)) !== null) {
+    const body = m[1].replace(/\bnot\s*\(\s*test\s*\)/g, '')
+    if (/(?<![-_"])\btest\b(?![-_"])/.test(body)) return true
+  }
   return false
 }
 
@@ -362,19 +367,14 @@ const hasReasonAnnotation = (rawLines, idx) => {
 }
 
 const isGatedTestSeam = (rawLines, idx) => {
-  for (let back = 1; back <= 8 && idx - back >= 0; back++) {
+  const attrLines = []
+  for (let back = 1; back <= 12 && idx - back >= 0; back++) {
     const prev = (rawLines[idx - back] ?? '').trim()
     if (!prev || prev.startsWith('//')) continue
-    if (!prev.startsWith('#')) break
-    if (
-      /cfg\s*\(\s*(?:all|any)?\s*\(?[^)]*(?:feature\s*=\s*"(?:test-support|test-hooks|test-util)"|\btest\b)/.test(
-        prev
-      )
-    ) {
-      return true
-    }
+    if (prev.endsWith(';') || prev.endsWith('}') || prev.endsWith('{')) break
+    attrLines.unshift(prev)
   }
-  return false
+  return TEST_SEAM_CFG_RE.test(attrLines.join('\n'))
 }
 
 const classifyClippyConfig = (rel, rawTxt) => {
@@ -501,10 +501,10 @@ const extractRustFunctions = (rawText) => {
     const m = fnHeadRe.exec(trimmed)
     if (!m) continue
     const attrs = []
-    for (let k = i - 1; k >= 0 && attrs.length < 10; k--) {
+    for (let k = i - 1; k >= 0 && k >= i - 12; k--) {
       const prev = lines[k].trim()
       if (!prev) continue
-      if (!prev.startsWith('#')) break
+      if (prev.endsWith(';') || prev.endsWith('}') || prev.endsWith('{')) break
       attrs.unshift(prev)
     }
     let pos = 0
@@ -537,41 +537,106 @@ const extractRustFunctions = (rawText) => {
   return fns
 }
 
-// Zero-dependency test quality audit for changed test files (no_assert, const_tautology, change_detectors).
-const auditTestFileZeroDep = (rel, rawText) => {
-  const fns = extractRustFunctions(rawText)
-  const helperHasAssert = new Map()
-  const calleesOf = new Map()
-
-  for (const fn of fns) {
-    const isTest = fn.attrs.some((a) => TEST_ATTR_RE.test(a))
-    const hasShouldPanic = fn.attrs.some((a) => SHOULD_PANIC_RE.test(a))
-    const hasDirectAssert =
-      ASSERT_MACRO_RE.test(fn.body) ||
-      hasShouldPanic ||
-      RESULT_RET_RE.test(
-        fn.sig.slice(
-          fn.sig.indexOf('->') >= 0 ? fn.sig.indexOf('->') : fn.sig.length
-        )
-      )
-    helperHasAssert.set(fn.name, hasDirectAssert)
-    const calls = new Set()
-    for (const cm of fn.body.matchAll(/\b([a-z_][a-z0-9_]*)\s*\(/g)) {
-      calls.add(cm[1])
+const extractCallRefs = (body) => {
+  const refs = new Set()
+  const callRe = /\b([a-z_][a-z0-9_]*)\s*(?:::\s*<[^>]*>)?\s*\(/g
+  let m
+  while ((m = callRe.exec(body)) !== null) {
+    refs.add(m[1])
+    let depth = 1
+    let pos = m.index + m[0].length
+    const argStart = pos
+    while (pos < body.length && depth > 0) {
+      if (body[pos] === '(') depth++
+      else if (body[pos] === ')') depth--
+      pos++
     }
-    calleesOf.set(fn.name, { isTest, calls })
+    const argsText = body.slice(argStart, Math.max(argStart, pos - 1))
+    for (const idm of argsText.matchAll(/\b([a-z_][a-z0-9_]*)\b/g)) {
+      if (!GENERIC_HELPER_SKIP.has(idm[1])) refs.add(idm[1])
+    }
+  }
+  return refs
+}
+
+const hasErrorPropagationBody = (body) => {
+  if (
+    /\?/.test(body) ||
+    /\breturn\s+Err\s*\(|\bErr\s*\([^)]+\)\s*(?:\}|$)/.test(body) ||
+    /\.(?:map_err|ok_or|ok_or_else)\s*\(|\b(?:bail|ensure)\s*!/.test(body)
+  ) {
+    return true
+  }
+  const inner = body.trim().slice(1, -1).trim()
+  return (
+    /[A-Za-z0-9_>)]\s*\(\s*[^)]*\)\s*(?:\.await)?$/.test(inner) &&
+    !/\bOk\s*\([^)]*\)$/.test(inner)
+  )
+}
+
+// Zero-dependency test quality audit across all test files of a crate/workspace.
+const auditTestFilesCrateZeroDep = (files) => {
+  const allFns = []
+  const byFileName = new Map()
+  const byQualName = new Map()
+  const byUniqueName = new Map()
+  const hopMap = new Map()
+  const pushMap = (m, k, v) => {
+    if (!m.has(k)) m.set(k, [])
+    m.get(k).push(v)
   }
 
-  for (let hop = 0; hop < 2; hop++) {
-    for (const [name, { calls }] of calleesOf.entries()) {
-      if (helperHasAssert.get(name)) continue
-      for (const c of calls) {
-        if (
-          helperHasAssert.get(c) ||
-          HELPER_ASSERT_NAME_RE.test(c) ||
-          HELPER_ASSERT_SUFFIX_RE.test(c)
-        ) {
-          helperHasAssert.set(name, true)
+  for (const { rel, rawText } of files) {
+    for (const fn of extractRustFunctions(rawText)) {
+      const isTest = fn.attrs.some((a) => TEST_ATTR_RE.test(a))
+      const skipTest = fn.attrs.some(
+        (a) => SHOULD_PANIC_RE.test(a) || IGNORE_ATTR_RE.test(a)
+      )
+      const retIdx = fn.sig.indexOf('->')
+      const returnsResult =
+        retIdx >= 0 && RESULT_RET_RE.test(fn.sig.slice(retIdx))
+      const hasDirectAssert =
+        ASSERT_MACRO_RE.test(fn.body) ||
+        HAS_EXPECT_UNWRAP_RE.test(fn.body) ||
+        fn.attrs.some((a) => SHOULD_PANIC_RE.test(a)) ||
+        (returnsResult && hasErrorPropagationBody(fn.body))
+      const item = {
+        ...fn,
+        rel,
+        isTest,
+        skipTest,
+        callees: extractCallRefs(fn.body)
+      }
+      allFns.push(item)
+      byFileName.set(`${rel}::${fn.name}`, item)
+      pushMap(byQualName, fn.name, item)
+      if (!GENERIC_HELPER_SKIP.has(fn.name)) {
+        pushMap(byUniqueName, fn.name, item)
+      }
+      if (hasDirectAssert) hopMap.set(item, 0)
+    }
+  }
+
+  const calleeHasAssert = (caller, cal, maxHop) => {
+    if (HELPER_ASSERT_NAME_RE.test(cal) || HELPER_ASSERT_SUFFIX_RE.test(cal))
+      return true
+    const sameFile = byFileName.get(`${caller.rel}::${cal}`)
+    if (sameFile && (hopMap.get(sameFile) ?? 99) < maxHop) return true
+    if ((byQualName.get(cal) ?? []).some((t) => (hopMap.get(t) ?? 99) < maxHop))
+      return true
+    if (!GENERIC_HELPER_SKIP.has(cal)) {
+      const list = byUniqueName.get(cal) ?? []
+      if (list.some((t) => (hopMap.get(t) ?? 99) < maxHop)) return true
+    }
+    return false
+  }
+
+  for (let hop = 1; hop <= 2; hop++) {
+    for (const fn of allFns) {
+      if (hopMap.has(fn)) continue
+      for (const cal of fn.callees) {
+        if (calleeHasAssert(fn, cal, hop)) {
+          hopMap.set(fn, hop)
           break
         }
       }
@@ -583,12 +648,20 @@ const auditTestFileZeroDep = (rel, rawText) => {
   const change_detectors = []
   const macroCallRe = /\b((?:debug_)?assert(?:_eq|_ne)?)\s*!\s*\(/g
 
-  for (const fn of fns) {
-    if (!fn.attrs.some((a) => TEST_ATTR_RE.test(a))) continue
-    const hasAssert = helperHasAssert.get(fn.name)
-    if (!hasAssert) {
+  for (const fn of allFns) {
+    if (!fn.isTest || fn.skipTest) continue
+    let hasHelper = (hopMap.get(fn) ?? 99) <= 2
+    if (!hasHelper) {
+      for (const cal of fn.callees) {
+        if (calleeHasAssert(fn, cal, 3)) {
+          hasHelper = true
+          break
+        }
+      }
+    }
+    if (!hasHelper) {
       no_assert.push({
-        file: rel,
+        file: fn.rel,
         line: fn.line,
         endLine: fn.endLine,
         name: fn.name,
@@ -619,7 +692,7 @@ const auditTestFileZeroDep = (rel, rawText) => {
           .trim()
         const hitLine = fn.line + offset
         if (TRUE_TAUTOLOGY_RE.test(mtxt)) {
-          const_tautology.push({ file: rel, line: hitLine, name: fn.name })
+          const_tautology.push({ file: fn.rel, line: hitLine, name: fn.name })
           continue
         }
         const eqM = ASSERT_EQ_HEAD_RE.exec(mtxt)
@@ -629,13 +702,17 @@ const auditTestFileZeroDep = (rel, rawText) => {
             const a = args[0].trim(),
               b = args[1].trim()
             if (isConstOrLit(a) && isConstOrLit(b)) {
-              const_tautology.push({ file: rel, line: hitLine, name: fn.name })
+              const_tautology.push({
+                file: fn.rel,
+                line: hitLine,
+                name: fn.name
+              })
             }
             const clA = CONST_LEN_RE.exec(a),
               clB = CONST_LEN_RE.exec(b)
             if ((clA && LITERAL_RE.test(b)) || (clB && LITERAL_RE.test(a))) {
               change_detectors.push({
-                file: rel,
+                file: fn.rel,
                 line: hitLine,
                 name: fn.name,
                 kind: 'const_len',
@@ -646,7 +723,7 @@ const auditTestFileZeroDep = (rel, rawText) => {
               (UPPER_CONST_RE.test(b) && LITERAL_RE.test(a))
             ) {
               change_detectors.push({
-                file: rel,
+                file: fn.rel,
                 line: hitLine,
                 name: fn.name,
                 kind: 'const_literal',
@@ -661,7 +738,7 @@ const auditTestFileZeroDep = (rel, rawText) => {
           const args = splitTopLevelArgs(boolM[1])
           const cmp = args[0]?.match(/^(.+?)\s*(?:==|!=|<=|>=|<|>)\s*(.+)$/)
           if (cmp && isConstOrLit(cmp[1]) && isConstOrLit(cmp[2])) {
-            const_tautology.push({ file: rel, line: hitLine, name: fn.name })
+            const_tautology.push({ file: fn.rel, line: hitLine, name: fn.name })
           }
         }
       }
@@ -671,13 +748,15 @@ const auditTestFileZeroDep = (rel, rawText) => {
   return { no_assert, const_tautology, change_detectors }
 }
 
+const auditTestFileZeroDep = (rel, rawText) =>
+  auditTestFilesCrateZeroDep([{ rel, rawText }])
+
 export {
   ICODE_DEFAULT_RE,
   REDLINE_PATTERN_MAP,
-  RUST_TOK_KEEP,
   SWALLOW_BREAKDOWN_PATTERNS,
-  TWO_CHAR_OPS,
   auditTestFileZeroDep,
+  auditTestFilesCrateZeroDep,
   classifyClippyConfig,
   countFileLines,
   hasCfgTestAttr,

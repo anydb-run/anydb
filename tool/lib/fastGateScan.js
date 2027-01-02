@@ -5,7 +5,7 @@ import cargoPathCheck from './cargoPathCheck.js'
 import {
   ICODE_DEFAULT_RE,
   REDLINE_PATTERN_MAP,
-  auditTestFileZeroDep,
+  auditTestFilesCrateZeroDep,
   countFileLines,
   hasCfgTestAttr,
   hasReasonAnnotation,
@@ -15,7 +15,8 @@ import {
   isTestRel,
   isWorkerdAdapterRel,
   isWorkerdUpstream,
-  stripRustCode
+  stripRustCode,
+  walkFiles
 } from './rustScan.js'
 import topoCheck from '../topoCheck.js'
 
@@ -395,48 +396,82 @@ const checkAddedTestsViaAudit = (
   opt = {}
 ) => {
   const violations = []
+  const testsRootOf = (rel) => {
+    const idx = rel.indexOf('/tests/')
+    if (idx >= 0) return rel.slice(0, idx + '/tests'.length)
+    return rel.startsWith('tests/') ? 'tests' : ''
+  }
+  const byTestsDir = new Map()
   for (const rel of changedTestRels) {
     if (isWorkerdUpstream(rel) && !isWorkerdAdapterRel(rel)) continue
-    const text =
-      opt.fileCache?.get(rel) ??
-      (existsSync(join(anydbDir, rel))
-        ? readFileSync(join(anydbDir, rel), 'utf8')
-        : null)
-    if (text === null) continue
-    const added = addedLinesByFile.get(rel)
-    if (!added || added.size === 0) continue
-    const isTouched = (line, endLine = line + 40) => {
+    const dirRel = testsRootOf(rel) || '.'
+    if (!byTestsDir.has(dirRel)) byTestsDir.set(dirRel, [])
+    byTestsDir.get(dirRel).push(rel)
+  }
+
+  for (const [dirRel, relList] of byTestsDir.entries()) {
+    const crateFiles = []
+    const seen = new Set()
+    for (const rel of relList) {
+      const text =
+        opt.fileCache?.get(rel) ??
+        (existsSync(join(anydbDir, rel))
+          ? readFileSync(join(anydbDir, rel), 'utf8')
+          : null)
+      if (text === null) continue
+      seen.add(rel)
+      crateFiles.push({ rel, rawText: text })
+    }
+    if (dirRel !== '.') {
+      const absTestsDir = join(anydbDir, dirRel)
+      for (const fp of walkFiles(absTestsDir, (_, n) => n.endsWith('.rs'))) {
+        const siblingRel = fp.slice(anydbDir.length + 1).replaceAll('\\', '/')
+        if (seen.has(siblingRel)) continue
+        seen.add(siblingRel)
+        crateFiles.push({
+          rel: siblingRel,
+          rawText: opt.fileCache?.get(siblingRel) ?? readFileSync(fp, 'utf8')
+        })
+      }
+    }
+    if (crateFiles.length === 0) continue
+
+    const changedSet = new Set(relList)
+    const isTouched = (rel, line, endLine = line + 40) => {
+      if (!changedSet.has(rel)) return false
+      const added = addedLinesByFile.get(rel)
+      if (!added || added.size === 0) return false
       for (let ln = line; ln <= endLine; ln++) if (added.has(ln)) return true
       return false
     }
-    const ta = auditTestFileZeroDep(rel, text)
+    const ta = auditTestFilesCrateZeroDep(crateFiles)
     for (const item of ta.no_assert) {
-      if (isTouched(item.line, item.endLine)) {
+      if (isTouched(item.file, item.line, item.endLine)) {
         violations.push({
           kind: 'empty_no_assert_test',
-          file: rel,
+          file: item.file,
           line: item.line,
-          detail: `${rel}:${item.line}: 新增无断言空跑测试 ${item.name} (${item.reason})`
+          detail: `${item.file}:${item.line}: 新增无断言空跑测试 ${item.name} (${item.reason})`
         })
       }
     }
     for (const item of ta.const_tautology) {
-      if (isTouched(item.line, item.line)) {
+      if (isTouched(item.file, item.line, item.line)) {
         violations.push({
           kind: 'const_tautology_test',
-          file: rel,
+          file: item.file,
           line: item.line,
-          detail: `${rel}:${item.line}: 新增常量自证测试 ${item.name}`
+          detail: `${item.file}:${item.line}: 新增常量自证测试 ${item.name}`
         })
       }
     }
     for (const item of ta.change_detectors) {
-      if (isTouched(item.line, item.line)) {
+      if (isTouched(item.file, item.line, item.line)) {
         violations.push({
           kind: 'change_detector_test',
-          file: rel,
+          file: item.file,
           line: item.line,
-          detail: `${rel}:${item.line}: 新增变更探测器测试 ${item.name} (${item.detail})`
+          detail: `${item.file}:${item.line}: 新增变更探测器测试 ${item.name} (${item.detail})`
         })
       }
     }

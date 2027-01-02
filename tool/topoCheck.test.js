@@ -80,8 +80,16 @@ test('detects cycles, R01 reverse-layer, cross-frontend, and hio facade violatio
         detail: 'hio_bad 依赖门面 hio'
       }
     ])
-    expect(res.violations.some((v) => v.kind === 'cross_frontend' && v.from === 'db/valkey/srv')).toBe(true)
-    expect(res.violations.some((v) => v.kind === 'reverse_layer' && v.from === 'alg/hash/low')).toBe(true)
+    expect(
+      res.violations.some(
+        (v) => v.kind === 'cross_frontend' && v.from === 'db/valkey/srv'
+      )
+    ).toBe(true)
+    expect(
+      res.violations.some(
+        (v) => v.kind === 'reverse_layer' && v.from === 'alg/hash/low'
+      )
+    ).toBe(true)
   })
 })
 
@@ -124,12 +132,35 @@ const S: &str = "mod in_string;";
 
 test('skips external workerd Bazel subrepo except worker/workerd/anydb/rs', () => {
   withTempRoot((dir) => {
-    put(dir, 'worker/workerd/src/foo/Cargo.toml', '[package]\nname = "bazel_junk"\n')
+    put(
+      dir,
+      'worker/workerd/src/foo/Cargo.toml',
+      '[package]\nname = "bazel_junk"\n'
+    )
     put(dir, 'worker/workerd/src/foo/src/lib.rs', 'pub fn x() {}\n')
-    put(dir, 'worker/workerd/anydb/rs/Cargo.toml', '[package]\nname = "anydb_worker_workerd"\n')
+    put(
+      dir,
+      'worker/workerd/anydb/rs/Cargo.toml',
+      '[package]\nname = "anydb_worker_workerd"\n'
+    )
     put(dir, 'worker/workerd/anydb/rs/src/lib.rs', 'pub fn ok() {}\n')
 
     const res = topoCheck(dir)
     expect(res.crate_count).toBe(1)
+  })
+})
+
+test('reports corrupt Cargo.toml in parse_errors and propagates non-ENOENT directory errors', () => {
+  withTempRoot((dir) => {
+    put(dir, 'app/bad/Cargo.toml', '[package\nname = "broken"')
+    const badRes = topoCheck(dir)
+    expect(badRes.parse_errors).toHaveLength(1)
+    expect(badRes.parse_errors[0].path).toBe('app/bad/Cargo.toml')
+
+    // Replace src/bin directory with a regular file to trigger ENOTDIR deterministically even as root.
+    put(dir, 'app/ok/Cargo.toml', '[package]\nname = "ok_pkg"\n')
+    put(dir, 'app/ok/src/lib.rs', 'pub fn x() {}\n')
+    put(dir, 'app/ok/src/bin', 'not-a-directory')
+    expect(() => topoCheck(dir)).toThrow()
   })
 })
