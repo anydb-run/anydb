@@ -1,5 +1,5 @@
 use std::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   net::{IpAddr, Ipv4Addr, Ipv6Addr},
   rc::Rc,
   time::Duration,
@@ -18,8 +18,10 @@ use anydb_store::KvRelEngine;
 use anydb_worker_host::{EgressPolicy, EmailHostAdapter, HioSocketHost, interleave_addrs_rfc8305};
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
-  tcp,
-  time::timeout,
+  current_net_core,
+  net::SockCfg,
+  tcp::{self, DEFAULT_BACKLOG, TcpListener},
+  time::{sleep, timeout},
 };
 
 #[test]
@@ -373,15 +375,93 @@ async fn gv5_61_socket_read_caps_chunk_and_shares_write_deadline() {
   assert!(!first.is_empty());
   assert!(first.len() <= 64 * 1024);
 
-  // Zero-duration write_all must expire immediately under the shared EgressDeadline.
+  // Zero-duration write_all must expire immediately under the shared EgressDeadline
+  // without closing the socket, so subsequent I/O on the stream still succeeds.
   let err = stream
     .write_all(b"expired", Duration::ZERO)
     .await
     .expect_err("zero deadline must time out");
   assert_eq!(err, WorkerErr::Timeout);
+  assert!(
+    stream
+      .read(0, Duration::from_secs(1))
+      .await
+      .expect("read(0) remains open after pre-write timeout")
+      .is_empty()
+  );
+  stream
+    .write_all(b"ok", Duration::from_secs(2))
+    .await
+    .expect("stream remains writable after pre-write timeout");
+  stream
+    .shutdown_write()
+    .await
+    .expect("shutdown_write succeeds after pre-write timeout");
   drop(stream);
   timeout(Duration::from_secs(2), srv)
     .await
     .expect("server task should exit after stream drop")
+    .expect("server task join");
+}
+
+#[hio::test]
+async fn gv5_61_socket_mid_write_timeout_closes_stream() {
+  let cfg = SockCfg::new()
+    .with_reuse_addr(true)
+    .with_rcv_buf(Some(4096));
+  let listener = TcpListener::bind_with_opt(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    &cfg,
+    DEFAULT_BACKLOG,
+  )
+  .expect("listen");
+  let port = listener.local_addr().expect("addr").port();
+  let done = Rc::new(Cell::new(false));
+  let done_srv = Rc::clone(&done);
+  let srv = hio::spawn_local(async move {
+    let (_sock, _) = listener.accept().await.expect("accept");
+    while !done_srv.get() {
+      sleep(Duration::from_millis(5)).await;
+    }
+  });
+
+  let dialer = HioSocketHost::new(EgressPolicy::loopback_only());
+  let mut stream = dialer
+    .connect_tcp("127.0.0.1", port, Duration::from_secs(2))
+    .await
+    .expect("connect");
+
+  // Write enough data to fill the peer's small receive window so write_all
+  // enters kernel I/O and times out mid-flight rather than before starting.
+  let payload = vec![0xAB_u8; 8 * 1024 * 1024];
+  let err = stream
+    .write_all(&payload, Duration::from_millis(50))
+    .await
+    .expect_err("stalled write_all must time out");
+  assert_eq!(err, WorkerErr::Timeout);
+
+  // Once an in-flight write times out, the stream is closed and all operations fail closed.
+  assert!(matches!(
+    stream.read(0, Duration::from_secs(1)).await,
+    Err(WorkerErr::InvalidState(_))
+  ));
+  assert!(matches!(
+    stream.read(1, Duration::from_secs(1)).await,
+    Err(WorkerErr::InvalidState(_))
+  ));
+  assert!(matches!(
+    stream.write_all(b"after", Duration::from_secs(1)).await,
+    Err(WorkerErr::InvalidState(_))
+  ));
+  assert!(matches!(
+    stream.shutdown_write().await,
+    Err(WorkerErr::InvalidState(_))
+  ));
+
+  done.set(true);
+  timeout(Duration::from_secs(2), srv)
+    .await
+    .expect("server task should exit")
     .expect("server task join");
 }

@@ -65,13 +65,13 @@ async fn write_and_flush_stream<S: AsyncWriteRent>(
 
 impl SocketStream for HioSocketStream {
   async fn read(&mut self, max_len: usize, dur: Duration) -> WorkerResult<Vec<u8>> {
-    if max_len == 0 {
-      return Ok(Vec::new());
-    }
     let inner = self
       .inner
       .as_mut()
       .ok_or_else(|| WorkerErr::InvalidState(Box::from(CLOSED_AFTER_WRITE_TIMEOUT)))?;
+    if max_len == 0 {
+      return Ok(Vec::new());
+    }
     let mut buf = mem::take(&mut self.read_buf);
     buf.resize(max_len.min(MAX_READ_CHUNK), 0);
     let (res, returned) = match inner {
