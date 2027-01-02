@@ -1,6 +1,6 @@
 //! Portable safe SIMD common-prefix and common-suffix stripping powered by `fearless_simd`.
 
-pub use common_prefix::{common_prefix_len, common_prefix_len_scalar};
+pub use anydb_alg_base::common_prefix::{common_prefix_len, common_prefix_len_scalar};
 use fearless_simd::{Level, Simd, SimdBase, SimdMask, dispatch, u8x16, u8x32};
 
 /// Returns the active `fearless_simd` dispatch level.

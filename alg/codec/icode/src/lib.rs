@@ -1,5 +1,5 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
-#![doc = "Columnar binary serializer: endian-stable, extensible structs."]
+#![doc = "Columnar binary serializer: endian-stable, extensible structs.\n\nWire Contract Note (Non-Canonical Encoding): `icode` encodes adaptive representations (for example `SHORT_ZERO`/`CONST`/`SHORT_U8`/`RAW` for integer runs and adaptive `DICT`/`RAW` modes for strings). Multiple distinct byte streams can decode to the same logical value, so callers MUST NOT hash raw `icode::encode` bytes as a canonical cluster identity or deduplication digest."]
 
 mod buffer;
 mod builtin;

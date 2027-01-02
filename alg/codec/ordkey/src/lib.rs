@@ -14,6 +14,7 @@ extern crate alloc;
 mod bytes;
 mod cursor;
 mod error;
+mod grouped;
 mod prefix;
 mod prim;
 mod simd;
@@ -27,6 +28,11 @@ pub use bytes::{
 };
 pub use cursor::KeyCursor;
 pub use error::Error;
+pub use grouped::{
+  GroupedBytesEncoder, decode_bytes_grouped, decode_bytes_grouped_desc,
+  decode_bytes_grouped_desc_into, decode_bytes_grouped_into, encode_bytes_grouped,
+  encode_bytes_grouped_desc, encoded_bytes_grouped_len, scan_bytes_grouped_len,
+};
 pub use prefix::{bytes_prefix_bounds, next_key, prefix_end, prefix_end_in_place, prefix_end_into};
 pub use prim::{
   decode_f32_arr, decode_f32_desc_arr, decode_f64_arr, decode_f64_desc_arr, decode_i8_arr,

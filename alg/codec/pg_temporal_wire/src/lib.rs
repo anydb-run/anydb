@@ -5,14 +5,15 @@
 #![deny(missing_docs)]
 
 pub mod error;
+mod interval;
 mod parse;
 mod types;
 mod wire;
 
 pub use error::{Error, Result};
+pub use interval::parse_interval;
 pub use parse::{
-  parse_date, parse_interval, parse_time, parse_time_tz, parse_timestamp, parse_timestamp_tz,
-  split_tz_offset,
+  parse_date, parse_time, parse_time_tz, parse_timestamp, parse_timestamp_tz, split_tz_offset,
 };
 pub use types::{
   PgDate, PgInterval, PgTimestamp, civil_from_day, day_from_civil, day_in_month, is_leap_year,
@@ -52,3 +53,15 @@ pub const PG_TIMESTAMP_NEG_INFINITY: i64 = i64::MIN;
 /// PostgreSQL binary wire sentinel for `+infinity` `timestamp` / `timestamptz`
 /// (`DT_NOEND`).
 pub const PG_TIMESTAMP_POS_INFINITY: i64 = i64::MAX;
+
+/// Minimum finite PostgreSQL `timestamp` (`-4713-11-24 00:00:00`, PG-epoch microseconds).
+pub const PG_TIMESTAMP_MIN_MICRO: i64 = -211_813_488_000_000_000;
+
+/// Exclusive upper bound on finite PostgreSQL `timestamp` (`294277-01-01 00:00:00`, PG-epoch microseconds).
+pub const PG_TIMESTAMP_END_MICRO: i64 = 9_223_371_331_200_000_000;
+
+/// Minimum finite PostgreSQL `date` (`4714-11-24 BC`, PG-epoch days).
+pub const PG_DATE_MIN_PG_DAY: i32 = -2_451_545;
+
+/// Exclusive upper bound on finite PostgreSQL `date` (`5874898-01-01`, PG-epoch days).
+pub const PG_DATE_END_PG_DAY: i32 = 2_145_031_949;

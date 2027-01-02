@@ -51,8 +51,8 @@ transmutes_expressible_as_ptr_casts = "deny"
 path = "combining_diacritical"
 version = "0.1.0"
 
-[workspace.dependencies.common_prefix]
-path = "../struct/common_prefix"
+[workspace.dependencies.anydb_alg_base]
+path = "../base"
 version = "0.1.0"
 default-features = false
 

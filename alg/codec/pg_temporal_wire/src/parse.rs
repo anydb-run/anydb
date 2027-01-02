@@ -2,7 +2,7 @@
 //! `timestamptz`, and `interval`.
 
 use crate::{
-  MICRO_PER_DAY, MICRO_PER_SEC, PgDate, PgInterval, PgTimestamp, day_from_civil,
+  MICRO_PER_DAY, MICRO_PER_SEC, PgDate, PgTimestamp, day_from_civil,
   error::{Error, Result},
 };
 
@@ -36,10 +36,7 @@ pub fn parse_date(text: &str) -> Result<PgDate> {
 }
 
 /// Parses a PostgreSQL `time` literal (`00:00:00` through `24:00:00`) into
-/// microseconds since midnight.
-///
-/// Rejects leading `+`/`-` signs and truncates fractional digits beyond six
-/// places without rounding.
+/// microseconds since midnight, rounding fractional digits beyond six places.
 pub fn parse_time(text: &str) -> Result<i64> {
   let micro = parse_clock_parts(text, false).ok_or(Error::InvalidTime)?;
   if !(0..=MICRO_PER_DAY).contains(&micro) {
@@ -131,41 +128,6 @@ pub fn split_tz_offset(text: &str) -> Result<(&str, i32)> {
   Ok((text[..index].trim_ascii(), offset))
 }
 
-/// Parses a PostgreSQL `interval` literal into [`PgInterval`].
-///
-/// Supports `year`/`years`, `mon`/`mons`/`month`/`months`, `day`/`days`,
-/// `hour`/`hours`, `min`/`mins`/`minute`/`minutes`, `sec`/`secs`/`second`/`seconds`,
-/// `millisecond`/`milliseconds`/`ms`, `microsecond`/`microseconds`/`us`, and
-/// signed `HH:MM[:SS[.ffffff]]` clock tokens with checked overflow checks.
-pub fn parse_interval(text: &str) -> Result<PgInterval> {
-  let mut interval = PgInterval::default();
-  let mut pending: Option<i64> = None;
-  let mut saw_token = false;
-  for token in text.split_ascii_whitespace() {
-    saw_token = true;
-    if token.contains(':') {
-      if pending.is_some() {
-        return Err(Error::InvalidInterval);
-      }
-      let micro = parse_clock_parts(token, true).ok_or(Error::InvalidInterval)?;
-      interval.micro = interval.micro.checked_add(micro).ok_or(Error::OutOfRange)?;
-      continue;
-    }
-    if let Ok(value) = token.parse::<i64>() {
-      if pending.replace(value).is_some() {
-        return Err(Error::InvalidInterval);
-      }
-      continue;
-    }
-    let value = pending.take().ok_or(Error::InvalidInterval)?;
-    apply_interval_unit(&mut interval, token, value)?;
-  }
-  if pending.is_some() || !saw_token {
-    return Err(Error::InvalidInterval);
-  }
-  Ok(interval)
-}
-
 #[derive(Clone, Copy)]
 enum InfinitySign {
   Pos,
@@ -183,7 +145,7 @@ fn parse_infinity_kind(text: &str) -> Option<InfinitySign> {
 }
 
 #[inline]
-fn is_ascii_digit_run(text: &str) -> bool {
+pub(crate) fn is_ascii_digit_run(text: &str) -> bool {
   !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
@@ -247,7 +209,7 @@ fn parse_local_timestamp_micro(body: &str, bc: bool) -> Option<i64> {
   day.checked_mul(MICRO_PER_DAY)?.checked_add(time)
 }
 
-fn parse_clock_parts(text: &str, wide_hour: bool) -> Option<i64> {
+pub(crate) fn parse_clock_parts(text: &str, wide_hour: bool) -> Option<i64> {
   let text = text.trim_ascii();
   let (negative, body) = match text.strip_prefix('-') {
     Some(_) if !wide_hour => return None,
@@ -293,23 +255,26 @@ fn parse_clock_parts(text: &str, wide_hour: bool) -> Option<i64> {
     }
     None => 0,
   };
-  if !(0..60).contains(&minute) || !(0..60).contains(&second) {
+  // PostgreSQL allows leap second `:60` (`0..=60`).
+  if !(0..60).contains(&minute) || !(0..=60).contains(&second) {
     return None;
   }
-  let fraction_micro = parse_fraction(fraction);
+  let (fraction_micro, carry) = parse_fraction(fraction);
   if !wide_hour {
     if hour > 24 {
       return None;
     }
-    if hour == 24 && (minute != 0 || second != 0 || fraction_micro != 0) {
+    if hour == 24 && (minute != 0 || second != 0 || fraction_micro != 0 || carry) {
       return None;
     }
   }
+  let carry_us = if carry { MICRO_PER_SEC } else { 0 };
   let total = hour
     .checked_mul(3_600_000_000)?
     .checked_add(minute.checked_mul(60_000_000)?)?
     .checked_add(second.checked_mul(1_000_000)?)?
-    .checked_add(fraction_micro)?;
+    .checked_add(fraction_micro)?
+    .checked_add(carry_us)?;
   if negative {
     total.checked_neg()
   } else {
@@ -317,18 +282,25 @@ fn parse_clock_parts(text: &str, wide_hour: bool) -> Option<i64> {
   }
 }
 
-/// Parses fractional-second ASCII digits into microseconds, truncating beyond
-/// six digits without rounding.
-fn parse_fraction(fraction: &str) -> i64 {
+/// Parses fractional-second ASCII digits into microseconds, rounding half-up at
+/// the 7th fractional digit to match PostgreSQL `TSROUND`.
+fn parse_fraction(fraction: &str) -> (i64, bool) {
+  let bytes = fraction.as_bytes();
   let mut micro = 0_i64;
   let mut scale = 100_000_i64;
-  for byte in fraction.bytes() {
-    if scale > 0 {
-      micro += i64::from(byte - b'0') * scale;
-      scale /= 10;
+  for &byte in bytes.iter().take(6) {
+    micro += i64::from(byte - b'0') * scale;
+    scale /= 10;
+  }
+  if let Some(&seventh) = bytes.get(6)
+    && seventh >= b'5'
+  {
+    micro += 1;
+    if micro == MICRO_PER_SEC {
+      return (0, true);
     }
   }
-  micro
+  (micro, false)
 }
 
 fn parse_utc_offset(sign: u8, offset_text: &str) -> Result<i32> {
@@ -385,59 +357,4 @@ fn parse_offset_two_digits(text: &str) -> Result<i32> {
     return Err(Error::InvalidTimeZoneOffset);
   }
   text.parse().map_err(|_| Error::InvalidTimeZoneOffset)
-}
-
-fn apply_interval_unit(interval: &mut PgInterval, unit: &str, value: i64) -> Result<()> {
-  if unit.eq_ignore_ascii_case("year") || unit.eq_ignore_ascii_case("years") {
-    add_interval_i32(&mut interval.month, value, 12)
-  } else if unit.eq_ignore_ascii_case("mon")
-    || unit.eq_ignore_ascii_case("mons")
-    || unit.eq_ignore_ascii_case("month")
-    || unit.eq_ignore_ascii_case("months")
-  {
-    add_interval_i32(&mut interval.month, value, 1)
-  } else if unit.eq_ignore_ascii_case("day") || unit.eq_ignore_ascii_case("days") {
-    add_interval_i32(&mut interval.day, value, 1)
-  } else if unit.eq_ignore_ascii_case("hour") || unit.eq_ignore_ascii_case("hours") {
-    add_interval_i64(&mut interval.micro, value, 3_600_000_000)
-  } else if unit.eq_ignore_ascii_case("min")
-    || unit.eq_ignore_ascii_case("mins")
-    || unit.eq_ignore_ascii_case("minute")
-    || unit.eq_ignore_ascii_case("minutes")
-  {
-    add_interval_i64(&mut interval.micro, value, 60_000_000)
-  } else if unit.eq_ignore_ascii_case("sec")
-    || unit.eq_ignore_ascii_case("secs")
-    || unit.eq_ignore_ascii_case("second")
-    || unit.eq_ignore_ascii_case("seconds")
-  {
-    add_interval_i64(&mut interval.micro, value, 1_000_000)
-  } else if unit.eq_ignore_ascii_case("millisecond")
-    || unit.eq_ignore_ascii_case("milliseconds")
-    || unit.eq_ignore_ascii_case("ms")
-  {
-    add_interval_i64(&mut interval.micro, value, 1_000)
-  } else if unit.eq_ignore_ascii_case("microsecond")
-    || unit.eq_ignore_ascii_case("microseconds")
-    || unit.eq_ignore_ascii_case("us")
-  {
-    add_interval_i64(&mut interval.micro, value, 1)
-  } else {
-    Err(Error::InvalidInterval)
-  }
-}
-
-fn add_interval_i32(target: &mut i32, value: i64, factor: i64) -> Result<()> {
-  let scaled = value
-    .checked_mul(factor)
-    .and_then(|product| i32::try_from(product).ok())
-    .ok_or(Error::OutOfRange)?;
-  *target = target.checked_add(scaled).ok_or(Error::OutOfRange)?;
-  Ok(())
-}
-
-fn add_interval_i64(target: &mut i64, value: i64, factor: i64) -> Result<()> {
-  let scaled = value.checked_mul(factor).ok_or(Error::OutOfRange)?;
-  *target = target.checked_add(scaled).ok_or(Error::OutOfRange)?;
-  Ok(())
 }

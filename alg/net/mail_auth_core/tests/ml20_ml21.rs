@@ -629,4 +629,92 @@ Hello world payload.\r\n";
       Err(Error::SrsInvalid(_))
     ));
   }
+
+  #[test]
+  fn gv6_16_spf_mx_limit_and_macro_bounds() {
+    let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+
+    // > 10 MX hosts must fail with PermError per RFC 7208 section 4.6.4.
+    let mut spf_over = SpfEval::new(ip, "example.com");
+    assert_eq!(
+      spf_over.step(),
+      SpfStep::NeedDns {
+        qtype: SpfQueryKind::Txt,
+        name: "example.com".to_owned(),
+      }
+    );
+    spf_over.feed_dns(SpfDnsAnswer::Txt(vec!["v=spf1 mx -all".to_owned()]));
+    assert_eq!(
+      spf_over.step(),
+      SpfStep::NeedDns {
+        qtype: SpfQueryKind::Mx,
+        name: "example.com".to_owned(),
+      }
+    );
+    let mx_11: Vec<String> = (1..=11).map(|i| format!("mx{i}.example.com")).collect();
+    spf_over.feed_dns(SpfDnsAnswer::MxList(mx_11));
+    assert_eq!(spf_over.step(), SpfStep::Done(SpfOutcome::PermError));
+
+    // Exactly 10 MX hosts must proceed cleanly to A/AAAA lookup and Pass on match.
+    let mut spf_10 = SpfEval::new(ip, "example.com");
+    let _ = spf_10.step();
+    spf_10.feed_dns(SpfDnsAnswer::Txt(vec!["v=spf1 mx -all".to_owned()]));
+    let _ = spf_10.step();
+    let mx_10: Vec<String> = (1..=10).map(|i| format!("mx{i}.example.com")).collect();
+    spf_10.feed_dns(SpfDnsAnswer::MxList(mx_10));
+    for i in 1..=9 {
+      assert_eq!(
+        spf_10.step(),
+        SpfStep::NeedDns {
+          qtype: SpfQueryKind::A,
+          name: format!("mx{i}.example.com"),
+        }
+      );
+      spf_10.feed_dns(SpfDnsAnswer::AddrList(vec![]));
+    }
+    assert_eq!(
+      spf_10.step(),
+      SpfStep::NeedDns {
+        qtype: SpfQueryKind::A,
+        name: "mx10.example.com".to_owned(),
+      }
+    );
+    spf_10.feed_dns(SpfDnsAnswer::AddrList(vec![ip]));
+    assert_eq!(spf_10.step(), SpfStep::Done(SpfOutcome::Pass));
+
+    // Zero macro digit count (e.g. %{d0} or %{i0}) must return PermError, not all labels.
+    for bad_macro in [
+      "v=spf1 exists:%{d0}._spf.example.com -all",
+      "v=spf1 a:%{i0}._spf.example.com -all",
+    ] {
+      let mut spf_zero = SpfEval::new(ip, "example.com");
+      let _ = spf_zero.step();
+      spf_zero.feed_dns(SpfDnsAnswer::Txt(vec![bad_macro.to_owned()]));
+      assert_eq!(spf_zero.step(), SpfStep::Done(SpfOutcome::PermError));
+    }
+
+    // Macro expansion exceeding RFC 1035 255-byte domain limit must return PermError.
+    let long_helo = format!("{}.{}.example.com", "a".repeat(60), "b".repeat(60));
+    let mut spf_long = SpfEval::new(ip, "example.com").with_helo(long_helo);
+    let _ = spf_long.step();
+    spf_long.feed_dns(SpfDnsAnswer::Txt(vec![
+      "v=spf1 exists:%{h}.%{h}._spf.example.com -all".to_owned(),
+    ]));
+    assert_eq!(spf_long.step(), SpfStep::Done(SpfOutcome::PermError));
+  }
+
+  #[test]
+  fn gv6_53_dkim_fold_before_b_handles_utf8_boundaries_without_panic() {
+    // Place a 3-byte UTF-8 character straddling byte offset 77 (DKIM_FOLD_COLS - 1).
+    let long_utf8_domain = format!("{}测试测试.example", "a".repeat(74));
+    let signer = DkimSigner::new(
+      long_utf8_domain,
+      "sel1",
+      DkimKey::Ed25519(ed25519_from_seed(&[9u8; 32])),
+    );
+    let signed = signer.sign(MSG).unwrap();
+    assert!(signed.starts_with("DKIM-Signature:"));
+    assert!(signed.contains("\r\n\t测试测试.example"));
+    assert!(signed.contains(";\r\n\tb="));
+  }
 }

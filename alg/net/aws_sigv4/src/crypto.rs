@@ -1,5 +1,5 @@
+pub(crate) use anydb_alg_base::crc32c::Crc32cHasher;
 pub(crate) use byte_hex::{encode_hex, encode_hex_32};
-pub(crate) use crc32c_simd::Crc32cHasher;
 pub use crypto_base::{ct_eq, hmac_sha256, sha256};
 pub(crate) use crypto_base::{hmac_sha256_parts, wipe_bytes};
 

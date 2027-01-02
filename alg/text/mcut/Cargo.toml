@@ -33,7 +33,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 rustc-args = ["-C", "target-feature=+aes"]
 
 [dependencies]
-byte_varint = { version = "0.1.0", path = "../../codec/byte_varint" }
+anydb_alg_base = { version = "0.1.0", path = "../../base" }
 combining_diacritical.workspace = true
 fearless_simd = { version = "1.4.0", default-features = false, features = [
   "libm"

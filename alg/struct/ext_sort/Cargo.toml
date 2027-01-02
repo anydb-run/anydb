@@ -13,7 +13,6 @@ include = ["/src/", "/tests/"]
 workspace = true
 
 [dependencies]
-byte_varint = { version = "0.1.0", path = "../../codec/byte_varint" }
-crc32c_simd = { version = "0.1.0", path = "../../codec/crc32c_simd" }
+anydb_alg_base = { version = "0.1.0", path = "../../base" }
 loser_tree = { version = "0.1.0", path = "../loser_tree" }
 thiserror = "2.0.23"

@@ -1,8 +1,10 @@
 //! Hardware-accelerated ARMv8 CRC32C (`__crc32cd` + 3-way parallel stream folding).
 
 use core::arch::aarch64::{__crc32cb, __crc32cd, __crc32ch, __crc32cw};
+#[cfg(all(not(target_feature = "crc"), feature = "std"))]
+use std::arch;
 
-use crate::scalar::{LANE_BYTES, fold_3way_1024};
+use super::scalar::{LANE_BYTES, fold_3way_1024};
 
 #[inline(always)]
 pub(crate) fn has_hw_crc() -> bool {
@@ -12,7 +14,7 @@ pub(crate) fn has_hw_crc() -> bool {
   }
   #[cfg(all(not(target_feature = "crc"), feature = "std"))]
   {
-    std::arch::is_aarch64_feature_detected!("crc")
+    arch::is_aarch64_feature_detected!("crc")
   }
   #[cfg(all(not(target_feature = "crc"), not(feature = "std")))]
   {

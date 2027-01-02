@@ -1,0 +1,71 @@
+cargo-features = ["panic-immediate-abort"]
+
+[workspace]
+resolver = "3"
+members = []
+
+[workspace.package]
+edition = "2024"
+license = "MulanPSL-2.0"
+repository = "https://atomgit.com/anydb/alg-base"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_unsafe = "deny"
+
+[workspace.lints.clippy]
+disallowed_types = "deny"
+disallowed_methods = "deny"
+disallowed_macros = "deny"
+undocumented_unsafe_blocks = "deny"
+absolute_paths = "deny"
+ptr_as_ptr = "deny"
+ptr_cast_constness = "deny"
+ref_as_ptr = "deny"
+borrow_as_ptr = "deny"
+as_ptr_cast_mut = "deny"
+cast_ptr_alignment = "deny"
+transmute_ptr_to_ptr = "deny"
+useless_transmute = "deny"
+transmutes_expressible_as_ptr_casts = "deny"
+
+[package]
+name = "anydb_alg_base"
+description = "Leaf no_std primitives shared across AnyDB algorithm workspaces"
+keywords = ["no-std", "varint", "crc32c", "simd", "encoding"]
+categories = ["algorithms", "encoding", "no-std"]
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage = "https://anydb.run"
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+alloc = []
+std = ["alloc", "fearless_simd/std"]
+
+[dependencies]
+fearless_simd = { version = "1.4.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+panic = "immediate-abort"
+overflow-checks = false
+debug = false
+strip = "symbols"
+split-debuginfo = "off"
+
+[profile.bench]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+strip = "none"
+panic = "unwind"

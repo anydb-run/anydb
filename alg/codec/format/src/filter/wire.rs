@@ -196,6 +196,11 @@ fn validate_chunk_bounds(
   fk: &[u8],
   lk: &[u8],
 ) -> FormatResult<()> {
+  if key_domain == FilterKeyDomain::UserKeyPrefix && (fk.len() < 13 || lk.len() < 13) {
+    return Err(FormatErr::InvalidBlock(Box::from(
+      "UserKeyPrefix filter chunk bound shorter than 13-byte MVCC trailer",
+    )));
+  }
   if key_domain.cmp_keys(fk, lk) == Ordering::Greater {
     return Err(FormatErr::InvalidBlock(Box::from(
       "filter chunk bounds out of order",

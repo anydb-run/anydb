@@ -15,7 +15,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-byte_varint = { version = "0.1.0", path = "../../codec/byte_varint" }
+anydb_alg_base = { version = "0.1.0", path = "../../base" }
 hipstr = "0.9.2"
 ihash = { version = "0.3.1", path = "../../hash/ihash" }
 itoa = "1.0.19"

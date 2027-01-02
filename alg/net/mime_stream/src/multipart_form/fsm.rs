@@ -8,11 +8,9 @@ use super::{
   header::{has_raw_header_ctl, is_http_tchar, parse_http_form_disposition},
 };
 use crate::{
-  Error, Result,
+  Error, MAX_BOUNDARY_LWS_BYTE, Result,
   header::{LineMode, split_header_colon},
 };
-
-const MAX_BOUNDARY_LWS_BYTE: usize = 128;
 
 impl MultipartFormParser {
   pub(super) fn charge_preamble(&mut self, add: usize) -> Result<()> {

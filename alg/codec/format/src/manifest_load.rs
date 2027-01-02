@@ -113,6 +113,13 @@ where
     }
 
     edit_keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for pair in edit_keys.windows(2) {
+      if pair[0].0 == pair[1].0 {
+        return Err(ManifestLoadErr::Format(FormatErr::InvalidBlock(
+          format!("duplicate manifest edit sequence {}", pair[0].0).into(),
+        )));
+      }
+    }
     let mut edits_since_ckpt = 0_u64;
     let mut need_retry = false;
 
@@ -169,7 +176,7 @@ where
   )))
 }
 
-/// Executes `op` across `items` in bounded concurrent batches without `Arc` or `Send` bounds.
+/// Executes `op` across `items` using a bounded sliding concurrency window without `Arc` or `Send` bounds.
 pub async fn join_bounded<T, R, E, F, Fut>(
   items: &[T],
   concurrency: usize,
@@ -179,49 +186,58 @@ where
   F: FnMut(&T) -> Fut,
   Fut: Future<Output = Result<R, E>>,
 {
-  let width = concurrency.max(1);
-  let mut out = Vec::with_capacity(items.len());
-  for chunk in items.chunks(width) {
-    let mut futs: Vec<Option<Pin<Box<Fut>>>> = Vec::with_capacity(chunk.len());
-    let mut results: Vec<Option<R>> = (0..chunk.len()).map(|_| None).collect();
-    for item in chunk {
-      futs.push(Some(Box::pin(op(item))));
-    }
-    let mut remaining = futs.len();
-    let mut first_err: Option<E> = None;
+  if items.is_empty() {
+    return Ok(Vec::new());
+  }
+  let width = concurrency.max(1).min(items.len());
+  let mut slots: Vec<Option<(usize, Pin<Box<Fut>>)>> = Vec::with_capacity(width);
+  let mut results: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
+  let mut next_idx = 0_usize;
+  while next_idx < width {
+    slots.push(Some((next_idx, Box::pin(op(&items[next_idx])))));
+    next_idx += 1;
+  }
 
-    poll_fn(|cx| {
-      for (idx, slot) in futs.iter_mut().enumerate() {
-        let Some(fut) = slot.as_mut() else {
-          continue;
+  let mut active = slots.len();
+  let mut first_err: Option<E> = None;
+
+  poll_fn(|cx| {
+    for slot in &mut slots {
+      loop {
+        let Some((item_idx, fut)) = slot.as_mut() else {
+          break;
         };
-        if let Poll::Ready(res) = fut.as_mut().poll(cx) {
-          *slot = None;
-          remaining = remaining.saturating_sub(1);
-          match res {
-            Ok(val) => results[idx] = Some(val),
-            Err(err) => {
-              if first_err.is_none() {
-                first_err = Some(err);
-              }
+        match fut.as_mut().poll(cx) {
+          Poll::Pending => break,
+          Poll::Ready(Ok(val)) => {
+            results[*item_idx] = Some(val);
+            if next_idx < items.len() {
+              let idx = next_idx;
+              next_idx += 1;
+              *slot = Some((idx, Box::pin(op(&items[idx]))));
+            } else {
+              *slot = None;
+              active = active.saturating_sub(1);
+              break;
             }
+          }
+          Poll::Ready(Err(err)) => {
+            first_err = Some(err);
+            return Poll::Ready(());
           }
         }
       }
-      if remaining == 0 {
-        Poll::Ready(())
-      } else {
-        Poll::Pending
-      }
-    })
-    .await;
+    }
+    if active == 0 {
+      Poll::Ready(())
+    } else {
+      Poll::Pending
+    }
+  })
+  .await;
 
-    if let Some(err) = first_err {
-      return Err(err);
-    }
-    for res in results.into_iter().flatten() {
-      out.push(res);
-    }
+  if let Some(err) = first_err {
+    return Err(err);
   }
-  Ok(out)
+  Ok(results.into_iter().flatten().collect())
 }

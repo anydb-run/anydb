@@ -16,7 +16,10 @@ workspace = true
 
 [features]
 default = ["std"]
-std = []
+std = ["anydb_alg_base/std"]
+
+[dependencies]
+anydb_alg_base = { version = "0.1.0", path = "../../base", default-features = false }
 
 [[bench]]
 name = "main"

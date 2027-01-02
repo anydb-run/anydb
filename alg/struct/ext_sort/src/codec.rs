@@ -1,7 +1,9 @@
 //! CRC32C-framed record codec and incremental frame decoder.
 
-use byte_varint::{Error as VarintError, decode_var_u64 as decode_var_u64_raw, push_var_u64};
-use crc32c_simd::crc32c;
+use anydb_alg_base::{
+  crc32c::crc32c,
+  varint::{Error as VarintError, decode_var_u64 as decode_var_u64_raw, push_var_u64},
+};
 
 use crate::{SortEntry, SortError};
 

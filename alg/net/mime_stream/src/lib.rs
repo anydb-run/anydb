@@ -8,6 +8,8 @@ mod multipart_form;
 mod parser;
 mod rfc2047;
 
+pub(crate) const MAX_BOUNDARY_LWS_BYTE: usize = 128;
+
 pub use builder::MailBuilder;
 pub use dot::{DotStep, DotStuffer, DotUnstuffer};
 pub use error::{Error, Result};

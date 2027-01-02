@@ -125,3 +125,30 @@ fn length_escape_before_total_limit() {
     Err(Error::Packing)
   );
 }
+
+#[test]
+fn gv7_57_dict8_to_dict16_promotion_with_over_64_distinct_entries_does_not_hang() {
+  for distinct_short in [63_usize, 64, 100, 200] {
+    // Path 1: 64 identical <=8B strings enter `Const`, then `const_to_dict` skips `idx.len() == 63`.
+    let mut rows = vec![String::from("const"); 64];
+    for i in 0..distinct_short {
+      rows.push(format!("s{i:04}"));
+    }
+    rows.push(String::from("promote-to-16b!"));
+    let encoded = encode(&rows);
+    let decoded = decode::<Vec<String>>(&encoded).unwrap();
+    assert_eq!(
+      decoded, rows,
+      "const_count=64 distinct_short={distinct_short}"
+    );
+  }
+
+  // Path 2: Duplicate inside the first 64 rows pushes `idx.len()` past 63 without tripping the guard.
+  let mut rows_dup = vec![String::from("dup"), String::from("dup")];
+  for i in 0..80_usize {
+    rows_dup.push(format!("k{i:04}"));
+  }
+  rows_dup.push(String::from("0123456789abcd"));
+  let encoded_dup = encode(&rows_dup);
+  assert_eq!(decode::<Vec<String>>(&encoded_dup).unwrap(), rows_dup);
+}

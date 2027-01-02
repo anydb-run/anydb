@@ -2,6 +2,7 @@
 
 use alloc::vec::Vec;
 
+use anydb_alg_base::byte_cursor::read_u64_le as read_u64_le_opt;
 use eliasfano::EliasFanoRef;
 
 use crate::error::Error;
@@ -45,9 +46,7 @@ pub(crate) fn encode_header(
 
 #[inline]
 fn read_u64_le(buf: &[u8], off: usize) -> Result<u64, Error> {
-  let slice = buf.get(off..off + 8).ok_or(Error::Truncated)?;
-  let bytes: [u8; 8] = slice.try_into().map_err(|_| Error::Truncated)?;
-  Ok(u64::from_le_bytes(bytes))
+  read_u64_le_opt(buf, off).ok_or(Error::Truncated)
 }
 
 /// Strictly validates header fields, byte boundaries, and embedded Elias-Fano remap data.

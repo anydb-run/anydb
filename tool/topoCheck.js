@@ -14,6 +14,7 @@ const EXTERNAL = 'worker/workerd'
 
 // R01 repo/layer order (lower rank = lower layer; higher layers may depend on lower layers)
 const LAYER_SPEC_LI = [
+  ['alg/base', 0, 'alg-base'],
   ['alg/hash', 0, 'alg-hash'],
   ['alg/struct', 1, 'alg-struct'],
   ['alg/cache', 1, 'alg-cache'],

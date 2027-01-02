@@ -350,7 +350,7 @@ impl SpfEval {
     v4_prefix: u8,
     v6_prefix: u8,
   ) {
-    let mut host_li = match answer {
+    let host_li = match answer {
       SpfDnsAnswer::MxList(list) => list,
       SpfDnsAnswer::NotFound => {
         if self.record_void_lookup() {
@@ -376,7 +376,8 @@ impl SpfEval {
     }
 
     if host_li.len() > SPF_MAX_MX_HOST {
-      host_li.truncate(SPF_MAX_MX_HOST);
+      self.state = EvalState::Done(SpfOutcome::PermError);
+      return;
     }
     let first = host_li[0].clone();
     self.state = EvalState::NeedDns {
@@ -459,13 +460,16 @@ impl SpfEval {
         }
         // Pop current frame before following redirect (tail call per RFC 7208 §6.1).
         let inherited = self.stack.pop().and_then(|f| f.include_qual);
-        let target = expand_macro(
+        let Ok(target) = expand_macro(
           &target_tpl,
           &current_domain,
           self.ip,
           &self.helo,
           &self.sender,
-        );
+        ) else {
+          self.state = EvalState::Done(SpfOutcome::PermError);
+          return;
+        };
         let pending = match inherited {
           Some(qual) => Pending::IncludeTxt {
             qual,
@@ -520,10 +524,16 @@ impl SpfEval {
         if !self.consume_dns_lookup() {
           return;
         }
-        let target = domain.as_deref().map_or_else(
-          || current_domain.clone(),
-          |d| expand_macro(d, &current_domain, self.ip, &self.helo, &self.sender),
-        );
+        let target = match domain.as_deref() {
+          Some(d) => match expand_macro(d, &current_domain, self.ip, &self.helo, &self.sender) {
+            Ok(target) => target,
+            Err(_) => {
+              self.state = EvalState::Done(SpfOutcome::PermError);
+              return;
+            }
+          },
+          None => current_domain.clone(),
+        };
         self.state = EvalState::NeedDns {
           qtype: self.addr_query_kind(),
           name: target,
@@ -542,10 +552,16 @@ impl SpfEval {
         if !self.consume_dns_lookup() {
           return;
         }
-        let target = domain.as_deref().map_or_else(
-          || current_domain.clone(),
-          |d| expand_macro(d, &current_domain, self.ip, &self.helo, &self.sender),
-        );
+        let target = match domain.as_deref() {
+          Some(d) => match expand_macro(d, &current_domain, self.ip, &self.helo, &self.sender) {
+            Ok(target) => target,
+            Err(_) => {
+              self.state = EvalState::Done(SpfOutcome::PermError);
+              return;
+            }
+          },
+          None => current_domain.clone(),
+        };
         self.state = EvalState::NeedDns {
           qtype: SpfQueryKind::Mx,
           name: target,
@@ -560,7 +576,11 @@ impl SpfEval {
         if !self.consume_dns_lookup() {
           return;
         }
-        let target = expand_macro(&raw_dom, &current_domain, self.ip, &self.helo, &self.sender);
+        let Ok(target) = expand_macro(&raw_dom, &current_domain, self.ip, &self.helo, &self.sender)
+        else {
+          self.state = EvalState::Done(SpfOutcome::PermError);
+          return;
+        };
         self.state = EvalState::NeedDns {
           qtype: SpfQueryKind::Txt,
           name: target.clone(),
@@ -574,7 +594,11 @@ impl SpfEval {
         if !self.consume_dns_lookup() {
           return;
         }
-        let target = expand_macro(&raw_dom, &current_domain, self.ip, &self.helo, &self.sender);
+        let Ok(target) = expand_macro(&raw_dom, &current_domain, self.ip, &self.helo, &self.sender)
+        else {
+          self.state = EvalState::Done(SpfOutcome::PermError);
+          return;
+        };
         // RFC 7208 §5.7: `exists` always queries A record.
         self.state = EvalState::NeedDns {
           qtype: SpfQueryKind::A,

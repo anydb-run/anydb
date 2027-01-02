@@ -16,10 +16,10 @@ workspace = true
 
 [features]
 default = ["std"]
-std = ["common_prefix/std"]
+std = ["anydb_alg_base/std"]
 
 [dependencies]
-common_prefix = { path = "../common_prefix", version = "0.1.0", default-features = false }
+anydb_alg_base = { path = "../../base", version = "0.1.0", default-features = false }
 
 [package.metadata.docs.rs]
 all-features = true

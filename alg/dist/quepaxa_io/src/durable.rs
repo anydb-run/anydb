@@ -1,6 +1,6 @@
 //! Durable persistence records, write-ahead tokens, and CRC32C-verified snapshots.
 
-use crc32c_simd::{Crc32cHasher, crc32c};
+use anydb_alg_base::crc32c::{Crc32cHasher, crc32c};
 use memento_hash::NodeId;
 
 use crate::{

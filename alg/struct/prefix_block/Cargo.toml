@@ -17,15 +17,14 @@ workspace = true
 
 [features]
 default = ["std"]
-std = ["common_prefix/std"]
+std = ["anydb_alg_base/std"]
 
 [[bench]]
 name = "main"
 harness = false
 
 [dependencies]
-byte_varint = { version = "0.1.0", path = "../../codec/byte_varint" }
-common_prefix.workspace = true
+anydb_alg_base = { path = "../../base", version = "0.1.0", default-features = false, features = ["alloc"] }
 eliasfano = { version = "0.1.1", path = "../eliasfano", default-features = false }
 
 [package.metadata.docs.rs]

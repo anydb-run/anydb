@@ -363,7 +363,10 @@ pub(crate) fn fold_before_b(prefix_without_b: &str, max_line_len: usize) -> Stri
       let mut first = true;
       while !rem.is_empty() {
         let budget = max_line_len.saturating_sub(1).max(16);
-        let take = rem.len().min(budget);
+        let mut take = rem.floor_char_boundary(budget);
+        if take == 0 {
+          take = rem.chars().next().map_or(0, char::len_utf8);
+        }
         if !first {
           out.push_str("\r\n\t");
         }

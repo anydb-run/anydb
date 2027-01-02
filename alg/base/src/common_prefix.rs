@@ -1,6 +1,6 @@
 //! Portable `#![no_std]` SIMD common-prefix-length scanning powered by `fearless_simd`.
 
-#![no_std]
+#![forbid(unsafe_code)]
 
 use fearless_simd::{Level, Simd, SimdBase, SimdMask, dispatch, u8x16, u8x32};
 

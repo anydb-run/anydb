@@ -2,6 +2,8 @@
 
 use alloc::vec::Vec;
 
+use anydb_alg_base::byte_cursor::read_u64_le;
+
 use crate::error::Error;
 
 pub(crate) const MAGIC: [u8; 4] = *b"ELFN";
@@ -191,13 +193,6 @@ pub(crate) fn encode_header(
   out.extend_from_slice(&(select_len as u64).to_le_bytes());
 }
 
-#[inline(always)]
-fn read_u64_le(bytes: &[u8], off: usize) -> u64 {
-  let mut arr = [0u8; 8];
-  arr.copy_from_slice(&bytes[off..off + 8]);
-  u64::from_le_bytes(arr)
-}
-
 /// Parses and strictly validates an Elias-Fano wire buffer without allocating.
 pub(crate) fn validate_and_parse(buf: &[u8]) -> Result<Parsed<'_>, Error> {
   if buf.len() < HEADER_LEN {
@@ -210,9 +205,9 @@ pub(crate) fn validate_and_parse(buf: &[u8]) -> Result<Parsed<'_>, Error> {
   if low_bit > 64 {
     return Err(Error::InvalidLayout);
   }
-  let len_u64 = read_u64_le(buf, 8);
-  let upper_words_u64 = read_u64_le(buf, 16);
-  let select_len_u64 = read_u64_le(buf, 24);
+  let len_u64 = read_u64_le(buf, 8).ok_or(Error::Truncated)?;
+  let upper_words_u64 = read_u64_le(buf, 16).ok_or(Error::Truncated)?;
+  let select_len_u64 = read_u64_le(buf, 24).ok_or(Error::Truncated)?;
 
   if len_u64 == 0 {
     if low_bit != 0 || upper_words_u64 != 0 || select_len_u64 != 0 {

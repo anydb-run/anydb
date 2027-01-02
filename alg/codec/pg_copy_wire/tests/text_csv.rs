@@ -19,7 +19,7 @@ fn text_escapes_octal_hex_and_borrowed_fast_path() -> TestResult {
   let payload = concat!(
     "plain\t\\N\tline\\nbreak\r\n",
     "tab\\tcr\\rbs\\bff\\fvt\\vslash\\\\\n",
-    "\\0\\7\\12\\377\\400\t\\x\\x5c\\x0a\\xz\n",
+    "\\0\\7\\12\\377\t\\x5c\\x0a\n",
     "a\\\nb\tNUL\rL\n",
     "\\.\n",
     "ignored\tafter\teof\n",
@@ -42,11 +42,8 @@ fn text_escapes_octal_hex_and_borrowed_fast_path() -> TestResult {
   );
 
   assert!(decoder.next_record_into(payload, &mut fields)?);
-  assert_eq!(
-    fields[0].as_deref(),
-    Some(b"\x00\x07\x0a\xff\x00".as_slice())
-  );
-  assert_eq!(fields[1].as_deref(), Some(b"x\\\nxz".as_slice()));
+  assert_eq!(fields[0].as_deref(), Some(b"\x00\x07\x0a\xff".as_slice()));
+  assert_eq!(fields[1].as_deref(), Some(b"\\\n".as_slice()));
 
   assert!(decoder.next_record_into(payload, &mut fields)?);
   assert_eq!(fields[0].as_deref(), Some(b"a\nb".as_slice()));
@@ -56,6 +53,23 @@ fn text_escapes_octal_hex_and_borrowed_fast_path() -> TestResult {
   assert!(!decoder.next_record_into(payload, &mut fields)?);
   assert!(decoder.ended());
   assert!(!decoder.next_record_final_into(payload, &mut fields)?);
+
+  // Reject octal > 0o377 and malformed/single-digit `\x` escapes (`GV7_47`).
+  for bad in [
+    b"\\400\n".as_slice(),
+    b"\\777\n".as_slice(),
+    b"\\x\n".as_slice(),
+    b"\\xz\n".as_slice(),
+    b"\\x4g\n".as_slice(),
+    b"\\x4\t1\n".as_slice(),
+  ] {
+    let mut bad_dec = TextCopyDecoder::new(TextCopyOpt::text());
+    assert_eq!(
+      bad_dec.next_record_into(bad, &mut fields),
+      Err(Error::InvalidEscape),
+      "{bad:?}"
+    );
+  }
 
   Ok(())
 }
@@ -126,8 +140,8 @@ fn csv_quotes_escapes_embedded_newlines_and_force_flags() -> TestResult {
   };
   let raw = concat!(
     "\"h1\nline2\",h2,h3\r\n",
-    "\r\"a\nb\",\"x\"\"y\",NULL\r\n",
-    "plain,\"NULL\",ab\"c\n",
+    "\"a\nb\",\"x\"\"y\",NULL\r\n",
+    "plain,\"NULL\",mid\rcr\n",
     "1,,\"\"\n",
   )
   .as_bytes();
@@ -148,7 +162,8 @@ fn csv_quotes_escapes_embedded_newlines_and_force_flags() -> TestResult {
   assert_eq!(fields[0].as_deref(), Some(b"plain".as_slice()));
   // Column 1 has FORCE_NULL, so quoted "NULL" becomes NULL.
   assert_eq!(fields[1], None);
-  assert_eq!(fields[2].as_deref(), Some(b"ab\"c".as_slice()));
+  // Interior CR in an unquoted field must be preserved verbatim (`GV7_94`).
+  assert_eq!(fields[2].as_deref(), Some(b"mid\rcr".as_slice()));
 
   assert!(decoder.next_record_into(raw, &mut fields)?);
   assert_eq!(fields[0].as_deref(), Some(b"1".as_slice()));
@@ -172,7 +187,7 @@ fn csv_quotes_escapes_embedded_newlines_and_force_flags() -> TestResult {
     vec![Some(b"a#b!c".to_vec()), None, Some(b"d".to_vec())]
   );
 
-  // Error cases: unterminated quote and data after closing quote.
+  // Error cases: unterminated quote, data/multi-CR after closing quote, and unescaped quote.
   let mut err_dec = TextCopyDecoder::new(TextCopyOpt::csv());
   assert_eq!(
     err_dec.next_record_final_into(b"\"open", &mut fields),
@@ -183,6 +198,19 @@ fn csv_quotes_escapes_embedded_newlines_and_force_flags() -> TestResult {
     err_dec2.next_record_final_into(b"\"ok\"extra\n", &mut fields),
     Err(Error::DataAfterClosingQuote)
   );
+  let mut err_dec3 = TextCopyDecoder::new(TextCopyOpt::csv());
+  assert_eq!(
+    err_dec3.next_record_into(b"\"a\"\r\r,b\n", &mut fields),
+    Err(Error::DataAfterClosingQuote)
+  );
+  for bad_quote in [b"\r\"abc\"\n".as_slice(), b"a\"b\"c\n".as_slice()] {
+    let mut err_dec4 = TextCopyDecoder::new(TextCopyOpt::csv());
+    assert_eq!(
+      err_dec4.next_record_into(bad_quote, &mut fields),
+      Err(Error::UnescapedQuote),
+      "{bad_quote:?}"
+    );
+  }
 
   // Sparse FORCE_NULL / FORCE_NOT_NULL indices (including u32::MAX, duplicates, unsorted).
   let sparse_opt = TextCopyOpt {
@@ -279,7 +307,7 @@ fn borrowed_and_row_buf_decode_identically() -> TestResult {
       },
       &[1],
       &[2],
-      b"\"h\n1\",h2,h3\r\n\r\"a\nb\",\"NULL\",NULL\r\nplain,\"x\"\"y\",a\rb\n",
+      b"\"h\n1\",h2,h3\r\n\"a\nb\",\"NULL\",NULL\r\nplain,\"x\"\"y\",a\rb\n",
     ),
     (
       TextCopyOpt {

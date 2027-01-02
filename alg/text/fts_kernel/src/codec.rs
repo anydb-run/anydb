@@ -2,7 +2,7 @@
 
 use core::str::from_utf8;
 
-use byte_varint::{MAX_VARINT_LEN, decode_var_u64, push_var_u64};
+use anydb_alg_base::varint::{MAX_VARINT_LEN, decode_var_u64, push_var_u64};
 use hipstr::LocalHipStr;
 use smallvec::SmallVec;
 

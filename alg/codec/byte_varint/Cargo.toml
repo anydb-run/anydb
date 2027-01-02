@@ -14,4 +14,7 @@ workspace = true
 
 [features]
 default = ["alloc"]
-alloc = []
+alloc = ["anydb_alg_base/alloc"]
+
+[dependencies]
+anydb_alg_base = { version = "0.1.0", path = "../../base", default-features = false }

@@ -17,13 +17,14 @@ workspace = true
 
 [features]
 default = ["std"]
-std = ["fearless_simd/std"]
+std = ["anydb_alg_base/std", "fearless_simd/std"]
 
 [[bench]]
 name = "main"
 harness = false
 
 [dependencies]
+anydb_alg_base = { version = "0.1.0", path = "../../base", default-features = false }
 fearless_simd = { version = "1.4.0", default-features = false }
 
 [package.metadata.docs.rs]

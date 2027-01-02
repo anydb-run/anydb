@@ -262,8 +262,12 @@ impl StrEnc {
     }
     let cur_len = self.dict.span_li.len();
     if n <= 16 {
+      let cap = (cur_len * 3).next_power_of_two().clamp(SLOT_INIT, SLOT_MAX);
       self.dict.hash_mul = MIX;
-      let collided = self.dict.rehash16_cap(SLOT_INIT);
+      let Some(collided) = self.dict.rehash16_cap(cap) else {
+        self.dict_to_raw(b);
+        return;
+      };
       if collided && cur_len <= 16 {
         self.dict.tune_mul16();
       }
@@ -273,14 +277,20 @@ impl StrEnc {
       let cap = (cur_len * 3)
         .next_power_of_two()
         .clamp(SLOT48_INIT, SLOT48_MAX);
-      self.dict.rehash48_cap(cap);
+      if self.dict.rehash48_cap(cap).is_none() {
+        self.dict_to_raw(b);
+        return;
+      }
       self.state = EncState::Dict48;
       self.dict48_push(b);
     } else {
       let cap = (cur_len * 3)
         .next_power_of_two()
         .clamp(SLOT_INIT, SLOT_LONG_MAX);
-      self.dict.rehash_long(cap);
+      if self.dict.rehash_long(cap).is_none() {
+        self.dict_to_raw(b);
+        return;
+      }
       self.state = EncState::DictLong;
       self.dict_long_push(b);
     }

@@ -18,14 +18,14 @@ workspace = true
 [features]
 default = ["std", "alloc"]
 alloc = []
-std = ["alloc", "common_prefix/std", "fearless_simd/std"]
+std = ["alloc", "anydb_alg_base/std", "fearless_simd/std"]
 
 [[bench]]
 name = "main"
 harness = false
 
 [dependencies]
-common_prefix.workspace = true
+anydb_alg_base.workspace = true
 fearless_simd = { version = "1.4.0", default-features = false }
 
 [package.metadata.docs.rs]

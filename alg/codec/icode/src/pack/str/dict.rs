@@ -85,26 +85,34 @@ fn rehash_slot<T: DictSlot>(
   cap: usize,
   mask: &mut usize,
   mut init_slot: impl FnMut(u8, u32, usize) -> (usize, T),
-) -> bool {
+) -> Option<bool> {
+  if span_li.len() >= cap || !cap.is_power_of_two() {
+    return None;
+  }
   grow_slot(slot_li, cap, mask);
   let m = *mask;
   let mut collided = false;
   for (id, &(off, len)) in span_li.iter().enumerate() {
     let (p0, entry) = init_slot(id as u8, off, len as usize);
     let mut p = p0;
-    loop {
+    let mut inserted = false;
+    for _ in 0..cap {
       // SAFETY: `p <= m < slot_li.len()`.
       let e = unsafe { slot_li.get_unchecked_mut(p) };
       if e.is_empty() {
         collided |= p != p0;
         *e = entry;
         used_li.push(p as u16);
+        inserted = true;
         break;
       }
       p = (p + 1) & m;
     }
+    if !inserted {
+      return None;
+    }
   }
-  collided
+  Some(collided)
 }
 
 #[cold]
@@ -201,7 +209,7 @@ impl SmallDict {
   }
 
   #[cold]
-  pub fn rehash8_cap(&mut self, cap: usize) -> bool {
+  pub fn rehash8_cap(&mut self, cap: usize) -> Option<bool> {
     self.clear_used();
     self.used_state = EncState::Dict8;
     let mul = self.hash_mul;
@@ -242,7 +250,7 @@ impl SmallDict {
   }
 
   #[cold]
-  pub fn rehash16_cap(&mut self, cap: usize) -> bool {
+  pub fn rehash16_cap(&mut self, cap: usize) -> Option<bool> {
     self.clear_used();
     self.used_state = EncState::Dict16;
     let mul = self.hash_mul;
@@ -283,11 +291,11 @@ impl SmallDict {
   }
 
   #[cold]
-  pub fn rehash48_cap(&mut self, cap: usize) {
+  pub fn rehash48_cap(&mut self, cap: usize) -> Option<()> {
     self.clear_used();
     self.used_state = EncState::Dict48;
     let arena = self.arena.as_ptr();
-    let _ = rehash_slot(
+    rehash_slot(
       &mut self.slot8,
       &mut self.used_li,
       &self.span_li,
@@ -298,15 +306,16 @@ impl SmallDict {
         let h = unsafe { hash48_any(arena.add(off as usize), n) };
         (idx48_mask(h, cap - 1), pack_slot48(h, off, n, id))
       },
-    );
+    )
+    .map(|_| ())
   }
 
   #[cold]
-  pub fn rehash_long(&mut self, new_cap: usize) {
+  pub fn rehash_long(&mut self, new_cap: usize) -> Option<()> {
     self.clear_used();
     self.used_state = EncState::DictLong;
     let arena = &self.arena;
-    let _ = rehash_slot(
+    rehash_slot(
       &mut self.slot_long,
       &mut self.used_li,
       &self.span_li,
@@ -319,6 +328,7 @@ impl SmallDict {
           SlotLong::new(h, off, n, id),
         )
       },
-    );
+    )
+    .map(|_| ())
   }
 }

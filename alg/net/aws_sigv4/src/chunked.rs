@@ -4,7 +4,8 @@ use core::{
   str::from_utf8,
 };
 
-use crc32c_simd::Crc32IeeeHasher as Crc32Hasher;
+pub use anydb_alg_base::checksum::ChecksumAlg;
+use anydb_alg_base::crc32c::Crc32IeeeHasher as Crc32Hasher;
 use sha1::Sha1;
 use sha2::{Digest as _, Sha256};
 
@@ -29,54 +30,6 @@ pub enum StreamingKind {
   SignedTrailer,
   /// `STREAMING-UNSIGNED-PAYLOAD-TRAILER`: unsigned chunks with verified checksum trailers.
   UnsignedTrailer,
-}
-
-/// Supported S3 trailing checksum algorithms in `x-amz-trailer`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChecksumAlg {
-  /// IEEE CRC32 (`x-amz-checksum-crc32`).
-  Crc32,
-  /// Castagnoli CRC32C (`x-amz-checksum-crc32c`).
-  Crc32c,
-  /// SHA-1 (`x-amz-checksum-sha1`).
-  Sha1,
-  /// SHA-256 (`x-amz-checksum-sha256`).
-  Sha256,
-}
-
-impl ChecksumAlg {
-  /// Parses a lowercase `x-amz-checksum-*` header name into [`ChecksumAlg`].
-  #[must_use]
-  pub fn from_header_name(lower_name: &str) -> Option<Self> {
-    match lower_name {
-      "x-amz-checksum-crc32" => Some(Self::Crc32),
-      "x-amz-checksum-crc32c" => Some(Self::Crc32c),
-      "x-amz-checksum-sha1" => Some(Self::Sha1),
-      "x-amz-checksum-sha256" => Some(Self::Sha256),
-      _ => None,
-    }
-  }
-
-  /// Canonical lowercase header name for this checksum algorithm.
-  #[must_use]
-  pub const fn header_name(self) -> &'static str {
-    match self {
-      Self::Crc32 => "x-amz-checksum-crc32",
-      Self::Crc32c => "x-amz-checksum-crc32c",
-      Self::Sha1 => "x-amz-checksum-sha1",
-      Self::Sha256 => "x-amz-checksum-sha256",
-    }
-  }
-
-  /// Expected raw digest byte length.
-  #[must_use]
-  pub const fn digest_len(self) -> usize {
-    match self {
-      Self::Crc32 | Self::Crc32c => 4,
-      Self::Sha1 => 20,
-      Self::Sha256 => 32,
-    }
-  }
 }
 
 enum TrailerHasher {

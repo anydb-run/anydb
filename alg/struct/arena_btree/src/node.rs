@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 use core::mem::size_of;
 
-use common_prefix::common_prefix_len;
+use anydb_alg_base::common_prefix::common_prefix_len;
 
 use crate::{KeyCmp, error::ArenaErr};
 

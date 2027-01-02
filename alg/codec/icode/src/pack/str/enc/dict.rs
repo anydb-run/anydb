@@ -51,8 +51,7 @@ impl StrEnc {
     self.dict.used_li.push(p as u16);
     if (id + 1) * 3 >= self.dict.cap() && self.dict.cap() < SLOT_MAX {
       let next_cap = (self.dict.cap() * 2).min(SLOT_MAX);
-      let collided = self.dict.rehash8_cap(next_cap);
-      if collided && self.dict.span_li.len() <= 16 {
+      if self.dict.rehash8_cap(next_cap) == Some(true) && self.dict.span_li.len() <= 16 {
         self.dict.tune_mul8();
       }
     } else if p != p0 && self.dict.span_li.len() <= 16 {
@@ -76,8 +75,7 @@ impl StrEnc {
     self.dict.used_li.push(p as u16);
     if (id + 1) * 3 >= self.dict.cap() && self.dict.cap() < SLOT_MAX {
       let next_cap = (self.dict.cap() * 2).min(SLOT_MAX);
-      let collided = self.dict.rehash16_cap(next_cap);
-      if collided && self.dict.span_li.len() <= 16 {
+      if self.dict.rehash16_cap(next_cap) == Some(true) && self.dict.span_li.len() <= 16 {
         self.dict.tune_mul16();
       }
     } else if p != p0 && self.dict.span_li.len() <= 16 {
@@ -95,7 +93,7 @@ impl StrEnc {
     self.dict.used_li.push(p as u16);
     if (id + 1) * 8 >= self.dict.cap() && self.dict.cap() < SLOT48_MAX {
       let next_cap = (self.dict.cap() * 2).min(SLOT48_MAX);
-      self.dict.rehash48_cap(next_cap);
+      let _ = self.dict.rehash48_cap(next_cap);
     }
     true
   }
@@ -113,7 +111,7 @@ impl StrEnc {
     self.dict.used_li.push(p as u16);
     if (id + 1) * 3 >= self.dict.cap() && self.dict.cap() < SLOT_LONG_MAX {
       let next_cap = (self.dict.cap() * 2).min(SLOT_LONG_MAX);
-      self.dict.rehash_long(next_cap);
+      let _ = self.dict.rehash_long(next_cap);
     }
     true
   }

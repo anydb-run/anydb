@@ -2,8 +2,9 @@
 //! [`civil_date`].
 
 use crate::{
-  MICRO_PER_DAY, PG_DATE_NEG_INFINITY, PG_DATE_POS_INFINITY, PG_EPOCH_UNIX_DAY,
-  PG_EPOCH_UNIX_MICRO, PG_TIMESTAMP_NEG_INFINITY, PG_TIMESTAMP_POS_INFINITY,
+  MICRO_PER_DAY, PG_DATE_END_PG_DAY, PG_DATE_MIN_PG_DAY, PG_DATE_NEG_INFINITY,
+  PG_DATE_POS_INFINITY, PG_EPOCH_UNIX_DAY, PG_EPOCH_UNIX_MICRO, PG_TIMESTAMP_END_MICRO,
+  PG_TIMESTAMP_MIN_MICRO, PG_TIMESTAMP_NEG_INFINITY, PG_TIMESTAMP_POS_INFINITY,
   error::{Error, Result},
 };
 
@@ -106,6 +107,20 @@ impl PgDate {
     }
   }
 
+  /// Returns `true` if this date lies within PostgreSQL's `IS_VALID_DATE` Julian bounds
+  /// (`4714-11-24 BC`..=`5874897-12-31`) or is an infinity sentinel.
+  #[inline]
+  #[must_use]
+  pub const fn is_pg_valid(self) -> bool {
+    match self {
+      Self::NegInfinity | Self::PosInfinity => true,
+      Self::Finite(unix_day) => match unix_day.checked_sub(PG_EPOCH_UNIX_DAY) {
+        Some(pg_day) => pg_day >= PG_DATE_MIN_PG_DAY && pg_day < PG_DATE_END_PG_DAY,
+        None => false,
+      },
+    }
+  }
+
   /// Validates a finite Unix-epoch day count against both Unix and
   /// PostgreSQL infinity sentinels and returns the corresponding PG-epoch day.
   #[inline]
@@ -182,9 +197,9 @@ impl PgTimestamp {
     !matches!(self, Self::Finite(_))
   }
 
-  /// Validates a finite Unix-epoch microsecond count against both Unix and
-  /// PostgreSQL infinity sentinels and returns the corresponding PG-epoch
-  /// microsecond count.
+  /// Validates a finite Unix-epoch microsecond count against PostgreSQL's
+  /// `IS_VALID_TIMESTAMP` bounds (`MIN_TIMESTAMP..END_TIMESTAMP`) and infinity
+  /// sentinels, returning the corresponding PG-epoch microsecond count.
   #[inline]
   pub(crate) const fn validate_unix_micro(unix_micro: i64) -> Result<i64> {
     if unix_micro == i64::MIN || unix_micro == i64::MAX {
@@ -192,7 +207,10 @@ impl PgTimestamp {
     }
     match unix_micro.checked_sub(PG_EPOCH_UNIX_MICRO) {
       Some(pg_micro)
-        if pg_micro != PG_TIMESTAMP_NEG_INFINITY && pg_micro != PG_TIMESTAMP_POS_INFINITY =>
+        if pg_micro != PG_TIMESTAMP_NEG_INFINITY
+          && pg_micro != PG_TIMESTAMP_POS_INFINITY
+          && pg_micro >= PG_TIMESTAMP_MIN_MICRO
+          && pg_micro < PG_TIMESTAMP_END_MICRO =>
       {
         Ok(pg_micro)
       }

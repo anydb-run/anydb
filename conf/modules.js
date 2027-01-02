@@ -1,5 +1,6 @@
 // Local module directories in this Git repository.
 export default [
+  'alg/base',
   'alg/cache',
   'alg/codec',
   'alg/dist',

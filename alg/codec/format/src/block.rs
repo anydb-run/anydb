@@ -106,22 +106,10 @@ impl BlockBuilder {
   /// Maximum `Put` value length for a 1-byte key that still fits one SST data block.
   pub const MAX_SINGLE_ENTRY_VAL_LEN: usize = DEFAULT_MAX_BLOCK_RAW_LEN - 80;
 
-  /// Recovers the accumulated entry-data byte length from `prefix_block` estimates.
-  fn prefix_data_len(&self) -> usize {
-    let est = self.inner.estimated_size();
-    let restart_cnt = self.inner.len().div_ceil(DEFAULT_RESTART_INTERVAL as usize);
-    let u16_candidate = est.saturating_sub(PREFIX_BLOCK_FOOTER_LEN + restart_cnt * 2);
-    if u16_candidate <= u16::MAX as usize {
-      u16_candidate
-    } else {
-      est.saturating_sub(PREFIX_BLOCK_FOOTER_LEN + restart_cnt * 4)
-    }
-  }
-
   /// Exact serialized `prefix_block` raw byte length including restarts and footer.
   pub fn raw_len(&self) -> usize {
-    let data_len = self.prefix_data_len();
-    let restart_cnt = self.inner.len().div_ceil(DEFAULT_RESTART_INTERVAL as usize);
+    let data_len = self.inner.data_len();
+    let restart_cnt = self.inner.restart_count();
     let restart_bytes = if data_len <= u16::MAX as usize {
       restart_cnt * 2
     } else {
@@ -195,17 +183,18 @@ impl BlockBuilder {
     val_len: usize,
   ) -> Option<usize> {
     let added = Self::worst_case_entry_data_len(key_len, kind, val_len)?;
-    let data_len = self.prefix_data_len();
-    let new_data_len = data_len.checked_add(added)?;
+    let data_len = self.inner.data_len();
     let entry_n = self.inner.len();
-    let new_restart_cnt = entry_n
-      .checked_add(1)?
-      .div_ceil(DEFAULT_RESTART_INTERVAL as usize);
+    let is_restart = entry_n.is_multiple_of(DEFAULT_RESTART_INTERVAL as usize);
+    let new_data_len = data_len.checked_add(added)?;
+    let new_restart_cnt = self
+      .inner
+      .restart_count()
+      .checked_add(usize::from(is_restart))?;
     let u16_restarts = new_restart_cnt.checked_mul(2)?;
     let restart_bytes = if new_data_len <= u16::MAX as usize {
       u16_restarts
     } else {
-      let is_restart = entry_n.is_multiple_of(DEFAULT_RESTART_INTERVAL as usize);
       let max_off = if is_restart {
         data_len
       } else {
@@ -291,7 +280,7 @@ impl BlockBuilder {
     F: FnMut(&[u8], &[u8]) -> Ordering,
   {
     let entry_n = self.inner.len();
-    let cur_data_len = self.prefix_data_len();
+    let cur_data_len = self.inner.data_len();
     match self.projected_raw_len(key.len(), kind, val.len()) {
       Some(len) if len <= DEFAULT_MAX_BLOCK_RAW_LEN => {}
       Some(len) => {

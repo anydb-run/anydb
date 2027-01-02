@@ -1,5 +1,6 @@
 //! Witness voter configuration, intersecting quorum state, and log-persisted reconfig commands.
 
+use anydb_alg_base::byte_cursor::ByteCursor;
 use memento_hash::NodeId;
 
 use crate::{
@@ -259,54 +260,27 @@ impl NodeSlice<'_> {
   }
 }
 
-struct CtrlReader<'a> {
-  buf: &'a [u8],
-}
-
-impl<'a> CtrlReader<'a> {
-  #[inline]
-  fn read_u16(&mut self) -> Option<u16> {
-    let (chunk, rest) = self.buf.split_first_chunk::<2>()?;
-    self.buf = rest;
-    Some(u16::from_le_bytes(*chunk))
+fn read_sorted_node_li<'a>(cur: &mut ByteCursor<'a>) -> Option<NodeSlice<'a>> {
+  let cnt = usize::from(cur.read_u16_le()?);
+  if cnt == 0 || cnt > MAX_WITNESS_MEMBER {
+    return None;
   }
-
-  #[inline]
-  fn read_u64(&mut self) -> Option<u64> {
-    let (chunk, rest) = self.buf.split_first_chunk::<8>()?;
-    self.buf = rest;
-    Some(u64::from_le_bytes(*chunk))
+  let raw_li = cur.read_bytes(cnt * 8)?;
+  let (chunks, rem) = raw_li.as_chunks::<8>();
+  if !rem.is_empty() {
+    return None;
   }
-
-  fn read_sorted_node_li(&mut self) -> Option<NodeSlice<'a>> {
-    let cnt = usize::from(self.read_u16()?);
-    if cnt == 0 || cnt > MAX_WITNESS_MEMBER {
+  let mut prev: Option<NodeId> = None;
+  for chunk in chunks {
+    let id = NodeId(u64::from_le_bytes(*chunk));
+    if let Some(prev_id) = prev
+      && prev_id >= id
+    {
       return None;
     }
-    let byte_len = cnt * 8;
-    let (raw_li, rest) = self.buf.split_at_checked(byte_len)?;
-    self.buf = rest;
-    let (chunks, rem) = raw_li.as_chunks::<8>();
-    if !rem.is_empty() {
-      return None;
-    }
-    let mut prev: Option<NodeId> = None;
-    for chunk in chunks {
-      let id = NodeId(u64::from_le_bytes(*chunk));
-      if let Some(prev_id) = prev
-        && prev_id >= id
-      {
-        return None;
-      }
-      prev = Some(id);
-    }
-    Some(NodeSlice(chunks))
+    prev = Some(id);
   }
-
-  #[inline]
-  const fn is_empty(&self) -> bool {
-    self.buf.is_empty()
-  }
+  Some(NodeSlice(chunks))
 }
 
 enum ParsedConfigCmd<'a> {
@@ -322,12 +296,12 @@ enum ParsedConfigCmd<'a> {
 }
 
 fn parse_ctrl_body(kind: u8, body: &[u8]) -> Option<ParsedConfigCmd<'_>> {
-  let mut r = CtrlReader { buf: body };
-  let cfg_epoch = r.read_u64()?;
+  let mut r = ByteCursor::new(body);
+  let cfg_epoch = r.read_u64_le()?;
   match kind {
     KIND_JOINT => {
-      let old_li = r.read_sorted_node_li()?;
-      let new_li = r.read_sorted_node_li()?;
+      let old_li = read_sorted_node_li(&mut r)?;
+      let new_li = read_sorted_node_li(&mut r)?;
       r.is_empty().then_some(ParsedConfigCmd::Joint {
         cfg_epoch,
         old_li,
@@ -335,7 +309,7 @@ fn parse_ctrl_body(kind: u8, body: &[u8]) -> Option<ParsedConfigCmd<'_>> {
       })
     }
     KIND_FINALIZE => {
-      let new_li = r.read_sorted_node_li()?;
+      let new_li = read_sorted_node_li(&mut r)?;
       r.is_empty()
         .then_some(ParsedConfigCmd::Finalize { cfg_epoch, new_li })
     }

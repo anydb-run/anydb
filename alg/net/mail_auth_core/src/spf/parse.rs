@@ -279,6 +279,16 @@ pub(crate) fn ip_match_addr(client: IpAddr, target: IpAddr, v4_prefix: u8, v6_pr
   }
 }
 
+const MAX_SPF_DNS_NAME_LEN: usize = 255;
+
+fn push_macro_str(out: &mut String, piece: &str) -> Result<()> {
+  if out.len().saturating_add(piece.len()) > MAX_SPF_DNS_NAME_LEN {
+    return Err(Error::SpfSyntax);
+  }
+  out.push_str(piece);
+  Ok(())
+}
+
 /// Zero-regex RFC 7208 §7.1 macro expander supporting truncation digits (`%{i2}`),
 /// reverse (`%{ir}` / `%{d2r}`), IPv6 nibble format, and custom delimiters.
 pub(crate) fn expand_macro(
@@ -287,41 +297,47 @@ pub(crate) fn expand_macro(
   ip: IpAddr,
   helo: &str,
   sender: &str,
-) -> String {
+) -> Result<String> {
   if !tpl.contains('%') {
-    return tpl.to_owned();
+    if tpl.len() > MAX_SPF_DNS_NAME_LEN {
+      return Err(Error::SpfSyntax);
+    }
+    return Ok(tpl.to_owned());
   }
-  let mut out = String::with_capacity(tpl.len());
+  let mut out = String::with_capacity(tpl.len().min(MAX_SPF_DNS_NAME_LEN));
   let mut chars = tpl.chars();
   while let Some(c) = chars.next() {
     if c != '%' {
+      if out.len().saturating_add(c.len_utf8()) > MAX_SPF_DNS_NAME_LEN {
+        return Err(Error::SpfSyntax);
+      }
       out.push(c);
       continue;
     }
     match chars.next() {
-      Some('%') => out.push('%'),
-      Some('_') => out.push(' '),
-      Some('-') => out.push_str("%20"),
+      Some('%') => push_macro_str(&mut out, "%")?,
+      Some('_') => push_macro_str(&mut out, " ")?,
+      Some('-') => push_macro_str(&mut out, "%20")?,
       Some('{') => {
         let mut spec = String::new();
+        let mut closed = false;
         for m in chars.by_ref() {
           if m == '}' {
+            closed = true;
             break;
           }
           spec.push(m);
         }
-        if let Some(expanded) = expand_macro_spec(&spec, domain, ip, helo, sender) {
-          out.push_str(&expanded);
+        if !closed {
+          return Err(Error::SpfSyntax);
         }
+        let expanded = expand_macro_spec(&spec, domain, ip, helo, sender)?;
+        push_macro_str(&mut out, &expanded)?;
       }
-      Some(other) => {
-        out.push('%');
-        out.push(other);
-      }
-      None => out.push('%'),
+      Some(_) | None => return Err(Error::SpfSyntax),
     }
   }
-  out
+  Ok(out)
 }
 
 fn expand_macro_spec(
@@ -330,9 +346,9 @@ fn expand_macro_spec(
   ip: IpAddr,
   helo: &str,
   sender: &str,
-) -> Option<String> {
+) -> Result<String> {
   let mut iter = spec.chars();
-  let letter = iter.next()?;
+  let letter = iter.next().ok_or(Error::SpfSyntax)?;
   let rest: String = iter.collect();
 
   // Parse optional integer truncation count followed by optional 'r' and delimiters.
@@ -342,7 +358,11 @@ fn expand_macro_spec(
     idx += 1;
   }
   let keep_n: Option<usize> = if idx > 0 {
-    rest[..idx].parse::<usize>().ok()
+    let n = rest[..idx].parse::<usize>().map_err(|_| Error::SpfSyntax)?;
+    if n == 0 {
+      return Err(Error::SpfSyntax);
+    }
+    Some(n)
   } else {
     None
   };
@@ -368,11 +388,11 @@ fn expand_macro_spec(
     'c' => ip.to_string(),
     'r' => helo.to_owned(),
     't' => "0".to_owned(),
-    _ => return None,
+    _ => return Err(Error::SpfSyntax),
   };
 
   if !reverse && keep_n.is_none() && delims == "." {
-    return Some(raw_val);
+    return Ok(raw_val);
   }
 
   let mut parts: Vec<&str> = raw_val
@@ -383,13 +403,12 @@ fn expand_macro_spec(
     parts.reverse();
   }
   if let Some(n) = keep_n
-    && n > 0
     && n < parts.len()
   {
     let start = parts.len() - n;
     parts.drain(..start);
   }
-  Some(parts.join("."))
+  Ok(parts.join("."))
 }
 
 fn format_macro_ip(ip: IpAddr) -> String {

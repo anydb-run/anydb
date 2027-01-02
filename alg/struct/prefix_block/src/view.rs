@@ -3,7 +3,10 @@
 use alloc::{boxed::Box, vec::Vec};
 use core::{cmp::Ordering, fmt};
 
-use byte_varint::decode_var_u32;
+use anydb_alg_base::{
+  byte_cursor::{read_u16_le, read_u32_le},
+  varint::decode_var_u32,
+};
 use eliasfano::{EliasFano, EliasFanoRef};
 
 use crate::{
@@ -23,21 +26,6 @@ pub(crate) struct EntryBounds {
   pub(crate) group_end: usize,
   pub(crate) max_shared: Option<usize>,
   pub(crate) must_exhaust_group: bool,
-}
-
-#[inline]
-fn read_u16_le(buf: &[u8], offset: usize) -> u16 {
-  u16::from_le_bytes([buf[offset], buf[offset + 1]])
-}
-
-#[inline]
-fn read_u32_le(buf: &[u8], offset: usize) -> u32 {
-  u32::from_le_bytes([
-    buf[offset],
-    buf[offset + 1],
-    buf[offset + 2],
-    buf[offset + 3],
-  ])
 }
 
 #[inline]
@@ -289,14 +277,14 @@ impl<'a> BlockRef<'a> {
     let footer = &buf[body_end..];
 
     let (version, restart_interval, entry_n) = (
-      read_u16_le(footer, 4),
-      read_u16_le(footer, 6),
-      read_u32_le(footer, 8),
+      read_u16_le(footer, 4).ok_or(Error::Truncated)?,
+      read_u16_le(footer, 6).ok_or(Error::Truncated)?,
+      read_u32_le(footer, 8).ok_or(Error::Truncated)?,
     );
     let (data_len, r_len, flags) = (
-      read_u32_le(footer, 12) as usize,
-      read_u32_le(footer, 16) as usize,
-      read_u32_le(footer, 20),
+      read_u32_le(footer, 12).ok_or(Error::Truncated)? as usize,
+      read_u32_le(footer, 16).ok_or(Error::Truncated)? as usize,
+      read_u32_le(footer, 20).ok_or(Error::Truncated)?,
     );
     if footer[0..4] != MAGIC || version != VERSION || (flags != 0 && flags != FLAG_U16_RESTARTS) {
       return Err(Error::InvalidFormat);

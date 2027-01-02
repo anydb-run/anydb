@@ -495,3 +495,36 @@ fn ex2_06_references_mixed_wsp_folding_and_size_limits() -> Void {
   );
   OK
 }
+
+#[test]
+fn gv6_15_boundary_lws_capped_at_128_bytes_prevents_unbounded_buffering() -> Void {
+  // 128 trailing spaces/tabs must still match the multipart boundary.
+  let lws_128 = " \t".repeat(64);
+  let valid = format!(
+    "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b{lws_128}\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b--{lws_128}\r\n"
+  );
+  let ok_mail = parse_chunked(valid.as_bytes(), ParserCfg::default(), 17)?;
+  assert_eq!(ok_mail.text_snippet.as_deref(), Some("hi"));
+
+  // 129+ spaces (up to 1 MiB) after `--b` must NOT buffer the entire line as a candidate boundary;
+  // it falls back to `InLine` body emission and never confuses the real closing `--b--`.
+  let mut payload = Vec::from(
+    b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\n--b"
+      .as_slice(),
+  );
+  payload.resize(payload.len() + 1024 * 1024, b' ');
+  payload.extend_from_slice(b"\r\n--b--\r\n");
+
+  for step in [4096_usize, payload.len()] {
+    let cfg = ParserCfg {
+      max_snippet_byte: 512,
+      ..ParserCfg::default()
+    };
+    let parsed = parse_chunked(&payload, cfg, step)?;
+    let snip = parsed.text_snippet.as_deref().unwrap_or("");
+    assert!(snip.starts_with("--b"), "step={step} snip={snip:?}");
+    assert!(snip.len() <= 512);
+    assert!(parsed.attachments.is_empty());
+  }
+  OK
+}

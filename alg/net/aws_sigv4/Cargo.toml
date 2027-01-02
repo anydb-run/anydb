@@ -20,10 +20,10 @@ rustdoc-args = ["--cfg", "docsrs"]
 rustc-args = ["-C", "target-feature=+aes"]
 
 [dependencies]
+anydb_alg_base = { version = "0.1.0", path = "../../base" }
 byte_b64 = { version = "0.1.0", path = "../../codec/byte_b64" }
 byte_hex = { version = "0.1.0", path = "../../hash/byte_hex" }
 civil_date = { version = "0.1.0", path = "../../codec/civil_date", default-features = false }
-crc32c_simd = { version = "0.1.0", path = "../../codec/crc32c_simd" }
 crypto_base = { version = "0.1.0", path = "../../hash/crypto_base", features = ["hash"] }
 sha1 = "0.11.0"
 sha2 = "0.11.3"

@@ -517,7 +517,8 @@ impl MimeParser {
         let rest = rest
           .strip_prefix(b"--")
           .unwrap_or_else(|| if rest == b"-" { b"" } else { rest });
-        rest.iter().all(|&b| matches!(b, b' ' | b'\t'))
+        rest.len() <= crate::MAX_BOUNDARY_LWS_BYTE
+          && rest.iter().all(|&b| matches!(b, b' ' | b'\t'))
       } else {
         false
       }
@@ -531,10 +532,14 @@ impl MimeParser {
         continue;
       };
       if let Some(tail) = after.strip_prefix(b"--") {
-        if tail.iter().all(|&b| matches!(b, b' ' | b'\t')) {
+        if tail.len() <= crate::MAX_BOUNDARY_LWS_BYTE
+          && tail.iter().all(|&b| matches!(b, b' ' | b'\t'))
+        {
           return Some((stack_idx, true));
         }
-      } else if after.iter().all(|&b| matches!(b, b' ' | b'\t')) {
+      } else if after.len() <= crate::MAX_BOUNDARY_LWS_BYTE
+        && after.iter().all(|&b| matches!(b, b' ' | b'\t'))
+      {
         return Some((stack_idx, false));
       }
     }

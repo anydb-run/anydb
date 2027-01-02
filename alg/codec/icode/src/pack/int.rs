@@ -28,6 +28,9 @@ const RAW: u8 = 0;
 const CONST: u8 = 1;
 const PLANAR: u8 = 2;
 /// Compact mode tags used only for short wide-integer runs (`U::SIZE >= 4`, `2 <= n < SMALL`).
+///
+/// Note: `SHORT_ZERO`, `CONST`, `SHORT_U8`, and `RAW` intentionally permit multiple valid
+/// wire images for the same logical integer sequence; `icode` output is non-canonical.
 const SHORT_ZERO: u8 = 2;
 const SHORT_U8: u8 = 3;
 

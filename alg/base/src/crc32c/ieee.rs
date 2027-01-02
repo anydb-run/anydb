@@ -1,8 +1,4 @@
 //! Compile-time IEEE 802.3 CRC32 (`0xEDB8_8320`) table and streaming primitives.
-//!
-//! The incremental path uses slicing-by-8 so secondary IEEE checksums stay close
-//! to the hardware Castagnoli path on large payloads, while the single 256-entry
-//! table is exposed for callers that must publish the raw lookup table.
 
 /// Reflected IEEE 802.3 polynomial.
 pub const IEEE_POLY: u32 = 0xEDB8_8320;
@@ -35,7 +31,6 @@ pub const fn crc32_ieee_table() -> [u32; 256] {
 /// Compile-time IEEE 802.3 CRC32 lookup table for raw-table exports such as `pg_crc32_table`.
 pub const CRC32_IEEE_TABLE: [u32; 256] = crc32_ieee_table();
 
-/// Slicing-by-8 tables of the reflected IEEE polynomial.
 const fn build_tables() -> [[u32; 256]; STEP_BYTES] {
   let mut tables = [[0_u32; 256]; STEP_BYTES];
   tables[0] = crc32_ieee_table();
@@ -52,13 +47,11 @@ const fn build_tables() -> [[u32; 256]; STEP_BYTES] {
   tables
 }
 
-/// Tables computed once at compile time.
 static TABLES: [[u32; 256]; STEP_BYTES] = build_tables();
 
 /// Zero-allocation incremental IEEE 802.3 CRC32 hasher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Crc32IeeeHasher {
-  /// Running register, all ones before the first byte and inverted on finalize.
   state: u32,
 }
 

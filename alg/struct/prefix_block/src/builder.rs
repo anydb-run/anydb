@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use byte_varint::{push_var_u32, varint_len_u32};
+use anydb_alg_base::varint::{push_var_u32, varint_len_u32};
 use eliasfano::EliasFano;
 
 use crate::{
@@ -57,6 +57,18 @@ impl BlockBuilder {
   #[inline]
   pub fn is_empty(&self) -> bool {
     self.entry_n == 0
+  }
+
+  /// Returns the accumulated encoded entry-data byte length (`data.len()`).
+  #[inline]
+  pub fn data_len(&self) -> usize {
+    self.data.len()
+  }
+
+  /// Returns the number of restart offsets recorded so far.
+  #[inline]
+  pub fn restart_count(&self) -> usize {
+    self.restart_li.len()
   }
 
   /// Returns an accurate estimate of the serialized block byte size.

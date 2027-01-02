@@ -1,6 +1,6 @@
 use core::str::from_utf8;
 
-use byte_varint::decode_var_u32;
+use anydb_alg_base::varint::{decode_var_u32, push_var_u32};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
@@ -538,7 +538,7 @@ fn register_state(
       node_buf.push(label);
       let delta = state_off - child_off;
       debug_assert!(delta >= 1);
-      write_uleb128(delta as usize, node_buf);
+      push_var_u32(node_buf, delta);
     }
   } else {
     let mut quad_word = [0u64; 4];
@@ -591,18 +591,4 @@ const fn delta_width(max_delta: u32) -> u8 {
 fn write_delta(delta: u32, width: u8, out: &mut Vec<u8>) {
   let byte_li = delta.to_le_bytes();
   out.extend_from_slice(&byte_li[..usize::from(width)]);
-}
-
-fn write_uleb128(mut val: usize, out: &mut Vec<u8>) {
-  loop {
-    let mut byte = (val & 0x7F) as u8;
-    val >>= 7;
-    if val != 0 {
-      byte |= 0x80;
-    }
-    out.push(byte);
-    if val == 0 {
-      break;
-    }
-  }
 }

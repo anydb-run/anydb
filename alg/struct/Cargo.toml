@@ -6,7 +6,6 @@ members = [
   "arena_btree",
   "bounded_dedup",
   "byte_ancestor",
-  "common_prefix",
   "eliasfano",
   "ext_sort",
   "flat_ht",
@@ -43,8 +42,8 @@ transmute_ptr_to_ptr = "deny"
 useless_transmute = "deny"
 transmutes_expressible_as_ptr_casts = "deny"
 
-[workspace.dependencies.common_prefix]
-path = "common_prefix"
+[workspace.dependencies.anydb_alg_base]
+path = "../base"
 version = "0.1.0"
 default-features = false
 

@@ -14,6 +14,14 @@ use core::{error, fmt, str};
 #[cfg(feature = "std")]
 use std::io;
 
+mod ord;
+
+#[cfg(feature = "alloc")]
+pub use ord::{decode_ord, decode_ord_into, encode_ord, write_ord};
+pub use ord::{
+  decode_ord_slice, decode_ord_u64, encode_ord_slice, encode_ord_u64, pull_ord_u64, push_ord_u64,
+};
+
 const INVALID: u8 = 0xff;
 const STD_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const URL_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -36,7 +44,7 @@ const _: () = {
   }
 };
 
-const fn build_decode_table(alphabet: &[u8; 64]) -> [u8; 256] {
+pub(crate) const fn build_decode_table(alphabet: &[u8; 64]) -> [u8; 256] {
   let mut table = [INVALID; 256];
   let mut idx = 0;
   while idx < 64 {
@@ -106,7 +114,7 @@ pub const fn decoded_len_upper(b64_len: usize) -> usize {
   (b64_len / 4).saturating_mul(3).saturating_add(extra)
 }
 
-fn encode_len_checked(raw_len: usize, padded: bool) -> Option<usize> {
+pub(crate) fn encode_len_checked(raw_len: usize, padded: bool) -> Option<usize> {
   if padded {
     return raw_len.div_ceil(3).checked_mul(4);
   }
@@ -118,7 +126,12 @@ fn encode_len_checked(raw_len: usize, padded: bool) -> Option<usize> {
   (raw_len / 3).checked_mul(4)?.checked_add(extra)
 }
 
-fn encode_slice_with(raw: &[u8], out: &mut [u8], table: &[u8; 64], padded: bool) -> Option<usize> {
+pub(crate) fn encode_slice_with(
+  raw: &[u8],
+  out: &mut [u8],
+  table: &[u8; 64],
+  padded: bool,
+) -> Option<usize> {
   let need = encode_len_checked(raw.len(), padded)?;
   let dst = out.get_mut(..need)?;
   let (chunks, rem) = raw.as_chunks::<3>();
@@ -208,7 +221,7 @@ pub fn write_url_fmt(raw: &[u8], out: &mut impl fmt::Write) -> fmt::Result {
 }
 
 #[cfg(feature = "alloc")]
-fn write_vec_with(raw: &[u8], out: &mut Vec<u8>, table: &[u8; 64], padded: bool) {
+pub(crate) fn write_vec_with(raw: &[u8], out: &mut Vec<u8>, table: &[u8; 64], padded: bool) {
   let Some(need) = encode_len_checked(raw.len(), padded) else {
     return;
   };
@@ -221,7 +234,7 @@ fn write_vec_with(raw: &[u8], out: &mut Vec<u8>, table: &[u8; 64], padded: bool)
 }
 
 #[cfg(feature = "alloc")]
-fn append_str_with(raw: &[u8], out: &mut String, table: &[u8; 64], padded: bool) {
+pub(crate) fn append_str_with(raw: &[u8], out: &mut String, table: &[u8; 64], padded: bool) {
   if let Some(need) = encode_len_checked(raw.len(), padded) {
     out.reserve(need);
   }
@@ -449,7 +462,11 @@ fn decode_padded_slice(raw: &[u8], out: &mut [u8], table: &[u8; 256]) -> Result<
   Ok(out_len)
 }
 
-fn decode_unpadded_slice(raw: &[u8], out: &mut [u8], table: &[u8; 256]) -> Result<usize, Error> {
+pub(crate) fn decode_unpadded_slice(
+  raw: &[u8],
+  out: &mut [u8],
+  table: &[u8; 256],
+) -> Result<usize, Error> {
   if raw.is_empty() {
     return Ok(0);
   }

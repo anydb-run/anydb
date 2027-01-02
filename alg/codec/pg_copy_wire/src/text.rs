@@ -423,13 +423,13 @@ impl TextCopyDecoder {
       if self.csv {
         self.decode_csv_with(body, sink)?;
       } else {
-        self.decode_text_with(body, sink);
+        self.decode_text_with(body, sink)?;
       }
       return Ok(true);
     }
   }
 
-  fn decode_text_with<'a, S: FieldSink<'a>>(&self, line: &'a [u8], sink: &mut S) {
+  fn decode_text_with<'a, S: FieldSink<'a>>(&self, line: &'a [u8], sink: &mut S) -> Result<()> {
     let mut pos = 0_usize;
     let delimiter = self.delimiter;
     let can_fast_null = !self.null_bytes.is_empty() && !self.null_bytes.contains(&delimiter);
@@ -479,7 +479,13 @@ impl TextCopyDecoder {
           let esc_pos = pos;
           pos = pos.saturating_add(1);
           let buf = sink.materialize_buf(mark, line, esc_pos);
-          pos = decode_text_escape(line, pos, buf);
+          pos = match decode_text_escape(line, pos, buf) {
+            Ok(next_pos) => next_pos,
+            Err(err) => {
+              sink.clear_row();
+              return Err(err);
+            }
+          };
           continue;
         }
         sink.push_byte(byte);
@@ -495,14 +501,15 @@ impl TextCopyDecoder {
         break;
       }
     }
+    Ok(())
   }
 }
 
 /// Decodes one backslash escape starting right after `b'\\'` and returns the new cursor.
-fn decode_text_escape(line: &[u8], mut pos: usize, out: &mut Vec<u8>) -> usize {
+fn decode_text_escape(line: &[u8], mut pos: usize, out: &mut Vec<u8>) -> Result<usize> {
   let Some(&next) = line.get(pos) else {
     out.push(b'\\');
-    return pos;
+    return Ok(pos);
   };
   pos = pos.saturating_add(1);
   match next {
@@ -515,22 +522,20 @@ fn decode_text_escape(line: &[u8], mut pos: usize, out: &mut Vec<u8>) -> usize {
     b'\\' => out.push(b'\\'),
     b'x' => {
       let mut value = 0_u8;
-      let mut digit_cnt = 0_usize;
-      while digit_cnt < 2 {
+      for _ in 0..2 {
         let Some(&raw) = line.get(pos) else {
-          break;
+          return Err(Error::InvalidEscape);
         };
         let Some(digit) = pg_bytea::hex_digit(raw) else {
-          break;
+          return Err(Error::InvalidEscape);
         };
         value = (value << 4) | digit;
         pos = pos.saturating_add(1);
-        digit_cnt += 1;
       }
-      out.push(if digit_cnt == 0 { b'x' } else { value });
+      out.push(value);
     }
     first @ b'0'..=b'7' => {
-      let mut value = first - b'0';
+      let mut value = u16::from(first - b'0');
       let mut digit_cnt = 1_usize;
       while digit_cnt < 3 {
         let Some(&raw) = line.get(pos) else {
@@ -539,15 +544,18 @@ fn decode_text_escape(line: &[u8], mut pos: usize, out: &mut Vec<u8>) -> usize {
         if !(b'0'..=b'7').contains(&raw) {
           break;
         }
-        value = value.wrapping_mul(8).wrapping_add(raw - b'0');
+        value = value * 8 + u16::from(raw - b'0');
+        if value > 0xFF {
+          return Err(Error::InvalidEscape);
+        }
         pos = pos.saturating_add(1);
         digit_cnt += 1;
       }
-      out.push(value);
+      out.push(value as u8);
     }
     other => out.push(other),
   }
-  pos
+  Ok(pos)
 }
 
 /// Compares a raw text field to `null_bytes`, ignoring unescaped `\r` bytes.

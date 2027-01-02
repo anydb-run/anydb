@@ -63,24 +63,30 @@ impl TextCopyDecoder {
             hit_delim = true;
             break;
           }
-          if byte == b'\r' {
+          // Allow only a single trailing `\r` from a `\r\n` line terminator.
+          if byte == b'\r' && pos == line.len() {
             continue;
           }
           sink.clear_row();
           return Err(Error::DataAfterClosingQuote);
         }
-        if byte == quote && is_empty && !was_quoted {
-          quoted = true;
-          was_quoted = true;
-          sink.skip_leading(&mut mark, pos);
-          continue;
+        if byte == quote {
+          if is_empty && !was_quoted {
+            quoted = true;
+            was_quoted = true;
+            sink.skip_leading(&mut mark, pos);
+            continue;
+          }
+          sink.clear_row();
+          return Err(Error::UnescapedQuote);
         }
         if byte == delimiter {
           quote_inner_end = pos - 1;
           hit_delim = true;
           break;
         }
-        if byte == b'\r' {
+        // Only strip a single trailing `\r` belonging to `\r\n` at the very end of the line.
+        if byte == b'\r' && pos == line.len() {
           if is_empty {
             sink.skip_leading(&mut mark, pos);
           } else {

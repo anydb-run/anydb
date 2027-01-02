@@ -1,8 +1,10 @@
 //! Hardware-accelerated x86_64 SSE4.2 CRC32C with 3-way parallel stream folding.
 
 use core::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u16, _mm_crc32_u32, _mm_crc32_u64};
+#[cfg(all(not(target_feature = "sse4.2"), feature = "std"))]
+use std::arch;
 
-use crate::scalar::{LANE_BYTES, fold_3way_1024};
+use super::scalar::{LANE_BYTES, fold_3way_1024};
 
 #[inline(always)]
 pub(crate) fn has_hw_crc() -> bool {
@@ -12,7 +14,7 @@ pub(crate) fn has_hw_crc() -> bool {
   }
   #[cfg(all(not(target_feature = "sse4.2"), feature = "std"))]
   {
-    std::arch::is_x86_feature_detected!("sse4.2")
+    arch::is_x86_feature_detected!("sse4.2")
   }
   #[cfg(all(not(target_feature = "sse4.2"), not(feature = "std")))]
   {

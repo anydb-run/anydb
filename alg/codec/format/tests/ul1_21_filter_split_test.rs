@@ -60,12 +60,12 @@ fn ul1_21_split_and_supplied_hash_must_match_reader() -> TestResult {
 }
 
 #[test]
-fn ul1_21_canonical_custom_split_round_trips_short_and_long_keys() -> TestResult {
+fn ul1_21_canonical_custom_split_round_trips_valid_mvcc_keys() -> TestResult {
   let mut builder = SstStreamBuilder::new(4096)
     .with_level(2)?
     .with_filter_chunk_keys(1)
     .with_key_split(mvcc_user_key_split);
-  let key_li = [b"short".to_vec(), key(b""), key(b"a"), key(b"ab")];
+  let key_li = [key(b""), key(b"a"), key(b"ab"), key(b"short_user_key")];
   for k in &key_li {
     builder.push(k, EntryKind::Put, b"v")?;
   }
@@ -77,6 +77,22 @@ fn ul1_21_canonical_custom_split_round_trips_short_and_long_keys() -> TestResult
     assert!(owned.may_contain(k));
     assert!(view.may_contain(k));
   }
+
+  // `GV7_56`: AFLT `UserKeyPrefix` frames with chunk bounds shorter than 13 bytes must fail closed.
+  let mut short_builder = SstStreamBuilder::new(4096)
+    .with_level(2)?
+    .with_filter_chunk_keys(1)
+    .with_key_domain(FilterKeyDomain::UserKeyPrefix);
+  short_builder.push(b"short", EntryKind::Put, b"v")?;
+  let bad_bytes = short_builder.finish()?.filter_bytes;
+  assert!(matches!(
+    SstFilterRef::decode(&bad_bytes),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+  assert!(matches!(
+    SstFilter::decode(&bad_bytes),
+    Err(FormatErr::InvalidBlock(_))
+  ));
   Ok(())
 }
 

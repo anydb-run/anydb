@@ -49,4 +49,10 @@ pub enum Error {
   /// Unexpected bytes follow a closing CSV quote before delimiter or newline.
   #[error("CSV field has data after the closing quote")]
   DataAfterClosingQuote,
+  /// Quote character appeared inside an unquoted CSV field.
+  #[error("unexpected quote character in unquoted CSV field")]
+  UnescapedQuote,
+  /// Invalid or out-of-range backslash escape in text COPY stream.
+  #[error("invalid text COPY escape sequence")]
+  InvalidEscape,
 }

@@ -440,10 +440,6 @@ impl DmarcEval {
   }
 
   fn finalize_walk(&mut self) {
-    self.finalize_inner(None);
-  }
-
-  fn finalize_inner(&mut self, org_domain_fn: Option<&dyn Fn(&str) -> &str>) {
     // Choose the policy closest to header_from (smallest candidate index).
     let Some((pol_idx, policy)) = self.found_li.first().cloned() else {
       self.done = Some(DmarcEvalOutcome::NoPolicy);
@@ -453,8 +449,7 @@ impl DmarcEval {
 
     // Determine organizational domain:
     // 1) If a parent record explicitly asserts `psd=y`, org_domain is 1 label below that PSD.
-    // 2) Else if an explicit org_domain callback (PSL) is provided, use it.
-    // 3) Else the policy domain discovered via tree walk is the organizational boundary
+    // 2) Else the policy domain discovered via tree walk is the organizational boundary
     //    unless it has `psd=y` itself.
     let org_domain = if let Some((psd_idx, _)) = self
       .found_li
@@ -462,10 +457,6 @@ impl DmarcEval {
       .find(|(idx, pol)| *idx > 0 && pol.psd == DmarcPsd::Yes)
     {
       self.candidate_li[psd_idx - 1].clone()
-    } else if let Some(psl) = org_domain_fn {
-      psl(&self.header_from)
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
     } else {
       policy_domain.clone()
     };
@@ -482,16 +473,12 @@ impl DmarcEval {
         bucket: self.pct_bucket,
       },
       |dom| {
-        if let Some(psl) = org_domain_fn {
-          psl(dom)
-        } else {
-          // Without an external PSL, match strict subtree under the discovered org_domain:
-          // any candidate that equals or is a subdomain of `org_domain` shares `org_domain`;
-          // outside domains (such as `evil.co.uk` when org_domain is `victim.co.uk`) return
-          // themselves so they never align!
-          let clean = dom.trim().trim_end_matches('.');
-          match_domain_suffix_ascii_ci(clean, &org_domain).unwrap_or(clean)
-        }
+        // Without an external PSL, match strict subtree under the discovered org_domain:
+        // any candidate that equals or is a subdomain of `org_domain` shares `org_domain`;
+        // outside domains (such as `evil.co.uk` when org_domain is `victim.co.uk`) return
+        // themselves so they never align!
+        let clean = dom.trim().trim_end_matches('.');
+        match_domain_suffix_ascii_ci(clean, &org_domain).unwrap_or(clean)
       },
     );
 

@@ -1,10 +1,10 @@
 //! Shard-level backup span derivation and WAL continuity checks for [`Manifest`] (`ST1_15`).
 
-use ihash::{HashSet, HashSetExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
   error::{FormatErr, FormatResult},
-  manifest::Manifest,
+  manifest::{Manifest, SstMeta},
   paths::shard_sst_key,
 };
 
@@ -66,9 +66,11 @@ impl Manifest {
         "shard backup wal log gap between retained min seq and replay start",
       )));
     }
-    let mut seen_all: HashSet<String> = HashSet::new();
+    let mut sst_by_id: HashMap<u64, &SstMeta> = HashMap::with_capacity(self.sst_li.len());
+    let mut seen_all: HashSet<String> = HashSet::with_capacity(self.sst_li.len());
     let mut sst_obj_li = Vec::with_capacity(self.sst_li.len());
     for meta in &self.sst_li {
+      let _ = sst_by_id.insert(meta.sst_id, meta);
       let key = meta.sst_obj_key(self.shard_id);
       if seen_all.insert(key.clone()) {
         sst_obj_li.push(key);
@@ -77,14 +79,10 @@ impl Manifest {
     let mut seen_ckpt: HashSet<String> = HashSet::new();
     let mut checkpoint_sst_obj_li = Vec::new();
     for sst_id in self.active_checkpoint_sst_ids(now_wall_ms) {
-      let key = self
-        .sst_li
-        .iter()
-        .find(|meta| meta.sst_id == sst_id)
-        .map_or_else(
-          || shard_sst_key(self.shard_id, sst_id),
-          |meta| meta.sst_obj_key(self.shard_id),
-        );
+      let key = sst_by_id.get(&sst_id).map_or_else(
+        || shard_sst_key(self.shard_id, sst_id),
+        |meta| meta.sst_obj_key(self.shard_id),
+      );
       if seen_ckpt.insert(key.clone()) {
         checkpoint_sst_obj_li.push(key.clone());
       }

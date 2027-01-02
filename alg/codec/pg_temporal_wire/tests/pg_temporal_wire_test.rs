@@ -130,8 +130,14 @@ fn time_end_of_day_fraction_truncation_and_leading_plus() -> Result<()> {
   assert_eq!(parse_time("24:00")?, MICRO_PER_DAY);
   assert_eq!(parse_time("24:00:00.00000000")?, MICRO_PER_DAY);
 
-  // Beyond six fractional digits must truncate without rounding.
-  assert_eq!(parse_time("12:34:56.123456999")?, 45_296_123_456);
+  // Beyond six fractional digits must round half-up to microseconds.
+  assert_eq!(parse_time("12:34:56.123456999")?, 45_296_123_457);
+  assert_eq!(parse_time("12:34:56.123456499")?, 45_296_123_456);
+  assert_eq!(parse_time("23:59:59.9999999")?, MICRO_PER_DAY);
+  assert_eq!(parse_time("24:00:00.0000001")?, MICRO_PER_DAY);
+  assert_eq!(parse_time("23:59:60")?, MICRO_PER_DAY);
+  assert_eq!(parse_time("23:59:60.000000")?, MICRO_PER_DAY);
+  assert_eq!(parse_time("24:00:00.0000009"), Err(Error::InvalidTime));
   assert_eq!(parse_time("01:02:03.5")?, 3_723_500_000);
   assert_eq!(parse_time("12:30:00.5")?, 45_000_500_000);
 
@@ -216,11 +222,15 @@ fn timestamp_and_timestamptz_bc_infinity_offset_and_fraction() -> Result<()> {
   // `timestamp` ignores a valid offset; `timestamptz` normalizes to UTC.
   assert_eq!(
     parse_timestamp("2023-11-14 22:13:20.123456789+05:30")?,
-    PgTimestamp::Finite(1_700_000_000_123_456)
+    PgTimestamp::Finite(1_700_000_000_123_457)
   );
   assert_eq!(
     parse_timestamp_tz("2023-11-14 22:13:20.123456789+05:30")?,
-    PgTimestamp::Finite(1_700_000_000_123_456 - 19_800_000_000)
+    PgTimestamp::Finite(1_700_000_000_123_457 - 19_800_000_000)
+  );
+  assert_eq!(
+    parse_timestamp("2024-01-01 23:59:60")?,
+    parse_timestamp("2024-01-02 00:00:00")?
   );
   assert_eq!(
     parse_timestamp_tz("2024-01-01T00:00:00Z")?,
@@ -267,23 +277,35 @@ fn timestamp_and_timestamptz_bc_infinity_offset_and_fraction() -> Result<()> {
     assert!(parse_timestamp_tz(bad).is_err(), "{bad}");
   }
 
-  // PG-epoch `i64::MIN` sentinel boundary and its +1 microsecond successor.
+  // PostgreSQL `IS_VALID_TIMESTAMP` bounds: `4714-11-24 00:00:00 BC`..`294277-01-01`.
   assert_eq!(
-    parse_timestamp("290279-12-22 19:59:05.224192 BC"),
+    parse_timestamp("4714-11-23 23:59:59.999999 BC"),
     Err(Error::OutOfRange)
   );
   assert_eq!(
-    parse_timestamp_tz("290279-12-22 19:59:05.224192 BC+00:00"),
+    parse_timestamp_tz("4714-11-23 23:59:59.999999 BC+00:00"),
     Err(Error::OutOfRange)
   );
-  let min_pg_ts = parse_timestamp("290279-12-22 19:59:05.224193 BC")?;
   assert_eq!(
-    parse_timestamp_tz("290279-12-22 19:59:05.224193 BC+00:00")?,
+    parse_timestamp("294277-01-01 00:00:00"),
+    Err(Error::OutOfRange)
+  );
+  let min_pg_ts = parse_timestamp("4714-11-24 00:00:00 BC")?;
+  assert_eq!(
+    parse_timestamp_tz("4714-11-24 00:00:00 BC+00:00")?,
     min_pg_ts
   );
+  let max_pg_ts = parse_timestamp("294276-12-31 23:59:59.999999")?;
   let mut wire = Vec::new();
   encode_timestamp(min_pg_ts, &mut wire)?;
   assert_eq!(decode_timestamp(&wire)?, min_pg_ts);
+  wire.clear();
+  encode_timestamp(max_pg_ts, &mut wire)?;
+  assert_eq!(decode_timestamp(&wire)?, max_pg_ts);
+  assert!(parse_date("4714-11-24 BC")?.is_pg_valid());
+  assert!(!parse_date("4714-11-23 BC")?.is_pg_valid());
+  assert!(parse_date("5874897-12-31")?.is_pg_valid());
+  assert!(!parse_date("5874898-01-01")?.is_pg_valid());
   Ok(())
 }
 
@@ -295,7 +317,55 @@ fn interval_units_ms_us_signed_display_and_checked_overflow() -> Result<()> {
     PgInterval {
       month: 1,
       day: 2,
-      micro: 3_723_123_456,
+      micro: 3_723_123_457,
+    }
+  );
+  assert_eq!(
+    parse_interval("1.5 hours")?,
+    PgInterval {
+      month: 0,
+      day: 0,
+      micro: 5_400_000_000,
+    }
+  );
+  assert_eq!(
+    parse_interval("2 weeks 1.5 days ago")?,
+    PgInterval {
+      month: 0,
+      day: -15,
+      micro: -43_200_000_000,
+    }
+  );
+  assert_eq!(
+    parse_interval("1 decade 1 century 1 millennium")?,
+    PgInterval {
+      month: (10 + 100 + 1000) * 12,
+      day: 0,
+      micro: 0,
+    }
+  );
+  assert_eq!(
+    parse_interval("P1Y2M3DT4H5M6.5S")?,
+    PgInterval {
+      month: 14,
+      day: 3,
+      micro: 4 * 3_600_000_000 + 5 * 60_000_000 + 6_500_000,
+    }
+  );
+  assert_eq!(
+    parse_interval("P2W")?,
+    PgInterval {
+      month: 0,
+      day: 14,
+      micro: 0,
+    }
+  );
+  assert_eq!(
+    parse_interval("PT0.5H")?,
+    PgInterval {
+      month: 0,
+      day: 0,
+      micro: 1_800_000_000,
     }
   );
   assert_eq!(
@@ -352,12 +422,16 @@ fn interval_units_ms_us_signed_display_and_checked_overflow() -> Result<()> {
     "   ",
     "1",
     "days",
+    "ago",
+    "1 day ago 2 hours",
     "1 2 days",
     "1 01:02:03",
     "02:03.5",
     "1 day 12:+00:00",
     "1 day 12:00:+00",
     "1 fortnight",
+    "P",
+    "PT",
   ] {
     assert_eq!(
       parse_interval(invalid),

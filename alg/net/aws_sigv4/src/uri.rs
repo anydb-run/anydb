@@ -1,53 +1,22 @@
-use byte_hex::{hex_digit, hex_pair_upper};
+use anydb_alg_base::percent_codec::{PercentError, PercentMode, decode_str, encode_uri};
 
 use crate::{Error, Result};
 
 /// Decodes `%XX` sequences into UTF-8 text, leaving `+` literal as required by AWS SigV4 URIs.
 pub fn percent_decode(raw: &str) -> Result<String> {
-  if !raw.as_bytes().contains(&b'%') {
-    return Ok(raw.to_owned());
-  }
-  let bytes = raw.as_bytes();
-  let mut out = Vec::with_capacity(bytes.len());
-  let mut idx = 0_usize;
-  while idx < bytes.len() {
-    if bytes[idx] == b'%' {
-      let Some(&hi) = bytes.get(idx + 1) else {
-        return Err(Error::InvalidUri("truncated percent escape"));
-      };
-      let Some(&lo) = bytes.get(idx + 2) else {
-        return Err(Error::InvalidUri("truncated percent escape"));
-      };
-      let hi_val = hex_digit(hi).ok_or(Error::InvalidUri("invalid hex in percent escape"))?;
-      let lo_val = hex_digit(lo).ok_or(Error::InvalidUri("invalid hex in percent escape"))?;
-      out.push((hi_val << 4) | lo_val);
-      idx += 3;
-    } else {
-      out.push(bytes[idx]);
-      idx += 1;
+  decode_str(raw, PercentMode::Strict).map_err(|err| match err {
+    PercentError::TruncatedEscape => Error::InvalidUri("truncated percent escape"),
+    PercentError::InvalidHex => Error::InvalidUri("invalid hex in percent escape"),
+    PercentError::InvalidUtf8 | PercentError::OutputTooSmall => {
+      Error::InvalidUri("non-UTF-8 percent-decoded path")
     }
-  }
-  String::from_utf8(out).map_err(|_| Error::InvalidUri("non-UTF-8 percent-decoded path"))
+  })
 }
 
 /// Encodes `raw` following AWS SigV4 URI rules (`A-Z a-z 0-9 - _ . ~`).
 #[must_use]
 pub fn uri_encode(raw: &str, encode_slash: bool) -> String {
-  let mut out = String::with_capacity(raw.len());
-  for &b in raw.as_bytes() {
-    let keep = b.is_ascii_alphanumeric()
-      || matches!(b, b'-' | b'_' | b'.' | b'~')
-      || (!encode_slash && b == b'/');
-    if keep {
-      out.push(b as char);
-    } else {
-      let [hi, lo] = hex_pair_upper(b);
-      out.push('%');
-      out.push(char::from(hi));
-      out.push(char::from(lo));
-    }
-  }
-  out
+  encode_uri(raw, encode_slash)
 }
 
 /// Appends `raw` with trimmed edges and collapsed runs of ASCII space/tab into `out`.
