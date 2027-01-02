@@ -18,7 +18,7 @@ use hio_mac::MacDriver as PlatDriver;
 use hio_net::NetCore;
 use hio_quic_core::{
   frame::Frame,
-  packet::{EncodeCfg, PacketKind, encode_with},
+  packet::{EncodeCfg, PacketKind, SAMPLE_LEN, encode_with, header_len},
 };
 use hio_quic_dcid::DcidRoute;
 use hio_quic_plain::{PlainCfg, PlainEndpoint, PlainMode, PlainProtect};
@@ -84,7 +84,7 @@ fn assert_illegal_1rtt_frame_closes_conn(illegal_frame: Frame) {
     let mut payload = Vec::new();
     illegal_frame.encode(&mut payload);
     let dcid = srv_conn.local_dcid();
-    let cfg = EncodeCfg {
+    let mut cfg = EncodeCfg {
       kind: PacketKind::Short,
       dcid: &dcid,
       scid: &[],
@@ -93,7 +93,8 @@ fn assert_illegal_1rtt_frame_closes_conn(illegal_frame: Frame) {
       pn_len: 1,
       pad_to: 0,
     };
-    let mut pkt = Vec::new();
+    cfg.pad_to = header_len(&cfg) + 4 + SAMPLE_LEN;
+    let mut pkt = Vec::with_capacity(cfg.pad_to + payload.len());
     encode_with(&protect, &protect, false, &cfg, &payload, &mut pkt).expect("encode 1-RTT");
     let _ = sock.send_to(pkt, srv_addr).await;
 

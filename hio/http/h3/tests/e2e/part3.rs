@@ -308,14 +308,15 @@ fn head_budget_bounds_a_lazy_response_head_read() {
       .next_chunk(4096)
       .await
       .expect_err("the lazy head read must honor the head budget");
-    assert_eq!(err.code(), Some(code::H3_INTERNAL_ERROR));
+    assert_eq!(err.code(), Some(code::H3_REQUEST_INCOMPLETE));
+    assert!(!err.is_connection());
     assert!(
       start.elapsed() < Duration::from_secs(1),
       "the budget must fire before the drip completes: {:?}",
       start.elapsed()
     );
     drip.await.expect("drip task");
-    assert!(client.conn().close_reason().is_some());
+    assert!(client.conn().close_reason().is_none());
 
     rig.client_flag.set();
     rig.server_flag.set();

@@ -217,7 +217,7 @@ fn rl2_02_max_conn_bounds_initial_flood_and_accept_queue() {
     for idx in 0..8_u8 {
       let dcid = [0x10_u8.wrapping_add(idx); DCID_LEN];
       let scid = [0x20_u8.wrapping_add(idx); DCID_LEN];
-      let hello = [0x50_u8, 1, 0, 0];
+      let hello = [0x50_u8, 2, 0, 0];
       let mut cfg = EncodeCfg {
         kind: PacketKind::Initial,
         dcid: &dcid,

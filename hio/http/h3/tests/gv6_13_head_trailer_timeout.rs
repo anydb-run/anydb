@@ -41,7 +41,7 @@ fn server_head_timeout_is_stream_scoped_and_keeps_connection_alive() {
     let (server_conn, client_conn) = rig.connect().await;
     let raw_client = client_conn.clone();
     let server_cfg = H3ConnCfg {
-      read_timeout: Some(Duration::from_millis(60)),
+      read_timeout: Some(Duration::from_secs(2)),
       head_timeout: Duration::from_millis(120),
       ..H3ConnCfg::default()
     };

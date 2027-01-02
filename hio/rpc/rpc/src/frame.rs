@@ -389,7 +389,13 @@ const fn opt_head_len(flags: u8) -> usize {
   cnt * 8
 }
 
-fn parse_opt_head(flags: u8, extra: &[u8]) -> (Option<u64>, Option<u64>, Option<u64>) {
+struct OptHead {
+  timeout_ms: Option<u64>,
+  hlc_ms: Option<u64>,
+  idem_key: Option<u64>,
+}
+
+fn parse_opt_head(flags: u8, extra: &[u8]) -> OptHead {
   let mut pos = 0_usize;
   let mut timeout_ms = None;
   let mut hlc_ms = None;
@@ -432,20 +438,24 @@ fn parse_opt_head(flags: u8, extra: &[u8]) -> (Option<u64>, Option<u64>, Option<
       extra[pos + 7],
     ]));
   }
-  (timeout_ms, hlc_ms, idem_key)
+  OptHead {
+    timeout_ms,
+    hlc_ms,
+    idem_key,
+  }
 }
 
 impl ParsedFixedHead {
   fn into_head(self, opt: &[u8]) -> RpcFrameHead {
-    let (timeout_ms, hlc_ms, idem_key) = parse_opt_head(self.flags, opt);
+    let opt_head = parse_opt_head(self.flags, opt);
     RpcFrameHead {
       kind: self.kind,
       service_id: self.service_id,
       method_id: self.method_id,
       err_code: self.err_code,
-      timeout_ms,
-      hlc_ms,
-      idem_key,
+      timeout_ms: opt_head.timeout_ms,
+      hlc_ms: opt_head.hlc_ms,
+      idem_key: opt_head.idem_key,
       payload_len: self.payload_len,
     }
   }

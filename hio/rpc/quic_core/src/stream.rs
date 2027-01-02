@@ -445,6 +445,13 @@ impl Assembler {
     self.buf.len() + self.chunk_bytes
   }
 
+  /// Total bytes currently held in disjoint out-of-order chunks.
+  #[must_use]
+  #[inline]
+  pub const fn chunk_bytes(&self) -> usize {
+    self.chunk_bytes
+  }
+
   /// Current number of disjoint out-of-order chunks retained.
   #[must_use]
   #[inline]

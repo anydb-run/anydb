@@ -426,7 +426,7 @@ fn stream_frame_after_reset_does_not_rebuffer_and_enforces_final_size() {
     .and_then(|stream| stream.recv.as_ref())
     .expect("recv half remains until application reads reset");
   assert_eq!(recv.asm.readable(), 0);
-  assert_eq!(recv.asm.chunk_bytes, 0);
+  assert_eq!(recv.asm.chunk_bytes(), 0);
 
   // Exceeding final_size must still raise FinalSize.
   assert!(matches!(
