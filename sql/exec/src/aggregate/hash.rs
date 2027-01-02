@@ -120,16 +120,12 @@ pub(crate) fn fold_group_col_li<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend
     0
   } else {
     encode_group_key_into_small(col_li, cfg.set, &mut cfg.key_buf, &mut cfg.raw_buf)?;
-    match table.map.get(cfg.key_buf.as_slice()) {
-      Some(&index) => index,
-      None => {
-        let index = table.group_li.len();
-        table.map.insert(cfg.key_buf.clone(), index);
-        let value = group_value_of_col_li(col_li, cfg.set)?;
-        table.push_group(value, new_group_state(cfg.agg_li));
-        index
-      }
+    let (index, inserted) = table.probe_or_insert(cfg.key_buf.as_slice())?;
+    if inserted {
+      let value = group_value_of_col_li(col_li, cfg.set)?;
+      table.push_group(value, new_group_state(cfg.agg_li));
     }
+    index
   };
   if let Some((_, state)) = table.group_li.get_mut(index) {
     let before = state.byte();
@@ -492,9 +488,7 @@ impl<B: KvStore> AggregateExec<B> {
     }
     if let Some(out) = group_spill.as_mut() {
       if !table.group_li.is_empty() {
-        let groups = take(&mut table.group_li);
-        table.map.clear();
-        table.byte = 0;
+        let groups = table.take_groups_and_clear();
         out.append(groups, ctx).await?;
       }
       return Ok((Vec::new(), None, manager, group_spill));

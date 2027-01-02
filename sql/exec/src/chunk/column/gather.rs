@@ -15,120 +15,69 @@ use super::{
 use crate::error::{Error, Result};
 
 /// Gathers non-null or nullable fixed-width rows from a single lane.
+fn gather_fixed_rows_with<T: Clone>(
+  dst: &mut FixedBuf<T>,
+  src: &FixedBuf<T>,
+  row_li: &[u32],
+  null_fill: T,
+) -> Result<()> {
+  dst.value_li.reserve(row_li.len());
+  let nullable = src.null_word_li().is_some();
+  for &phys in row_li {
+    let idx = phys as usize;
+    let value = src.value_li.get(idx).ok_or(Error::RowWidth)?;
+    if nullable && src.is_null(idx) {
+      push_fixed_null(dst, null_fill.clone());
+    } else {
+      dst.value_li.push(value.clone());
+    }
+  }
+  Ok(())
+}
+
+/// Gathers non-null or nullable fixed-width `Copy` rows from a single lane.
 fn gather_fixed_rows<T: Copy + Default>(
   dst: &mut FixedBuf<T>,
   src: &FixedBuf<T>,
   row_li: &[u32],
 ) -> Result<()> {
-  dst.value_li.reserve(row_li.len());
-  if src.null_word_li().is_none() {
-    for &phys in row_li {
-      let value = src
-        .value_li
-        .get(phys as usize)
-        .copied()
-        .ok_or(Error::RowWidth)?;
-      dst.value_li.push(value);
-    }
-  } else {
-    for &phys in row_li {
-      let idx = phys as usize;
-      let value = src.value_li.get(idx).copied().ok_or(Error::RowWidth)?;
-      if src.is_null(idx) {
-        push_fixed_null(dst, T::default());
-      } else {
-        dst.value_li.push(value);
-      }
-    }
-  }
-  Ok(())
-}
-
-/// Gathers optional fixed-width rows from a single lane, mapping `None` to NULL.
-fn gather_fixed_opt_rows<T: Copy + Default>(
-  dst: &mut FixedBuf<T>,
-  src: &FixedBuf<T>,
-  hit_li: &[Option<(u32, u32)>],
-) -> Result<()> {
-  if src.null_word_li().is_none() {
-    for &hit in hit_li {
-      match hit {
-        None => push_fixed_null(dst, T::default()),
-        Some((0, phys)) => {
-          let value = src
-            .value_li
-            .get(phys as usize)
-            .copied()
-            .ok_or(Error::RowWidth)?;
-          dst.value_li.push(value);
-        }
-        Some(_) => return Err(Error::RowWidth),
-      }
-    }
-  } else {
-    for &hit in hit_li {
-      match hit {
-        None => push_fixed_null(dst, T::default()),
-        Some((0, phys)) => {
-          let idx = phys as usize;
-          let value = src.value_li.get(idx).copied().ok_or(Error::RowWidth)?;
-          if src.is_null(idx) {
-            push_fixed_null(dst, T::default());
-          } else {
-            dst.value_li.push(value);
-          }
-        }
-        Some(_) => return Err(Error::RowWidth),
-      }
-    }
-  }
-  Ok(())
+  gather_fixed_rows_with(dst, src, row_li, T::default())
 }
 
 /// Gathers optional fixed-width rows across one or more lanes of the same variant.
+fn gather_fixed_chunks_with<T: Clone>(
+  dst: &mut FixedBuf<T>,
+  src_li: &[&FixedBuf<T>],
+  hit_li: &[Option<(u32, u32)>],
+  null_fill: T,
+) -> Result<()> {
+  dst.value_li.reserve(hit_li.len());
+  let no_null = src_li.iter().all(|src| src.null_word_li().is_none());
+  for &hit in hit_li {
+    match hit {
+      None => push_fixed_null(dst, null_fill.clone()),
+      Some((chunk_idx, phys_row)) => {
+        let src = src_li.get(chunk_idx as usize).ok_or(Error::RowWidth)?;
+        let idx = phys_row as usize;
+        let value = src.value_li.get(idx).ok_or(Error::RowWidth)?;
+        if !no_null && src.is_null(idx) {
+          push_fixed_null(dst, null_fill.clone());
+        } else {
+          dst.value_li.push(value.clone());
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+/// Gathers optional fixed-width `Copy` rows across one or more lanes of the same variant.
 fn gather_fixed_chunks<T: Copy + Default>(
   dst: &mut FixedBuf<T>,
   src_li: &[&FixedBuf<T>],
   hit_li: &[Option<(u32, u32)>],
 ) -> Result<()> {
-  dst.value_li.reserve(hit_li.len());
-  if let [src] = src_li {
-    return gather_fixed_opt_rows(dst, src, hit_li);
-  }
-  let no_null = src_li.iter().all(|src| src.null_word_li().is_none());
-  if no_null {
-    for &hit in hit_li {
-      match hit {
-        None => push_fixed_null(dst, T::default()),
-        Some((chunk_idx, phys_row)) => {
-          let src = src_li.get(chunk_idx as usize).ok_or(Error::RowWidth)?;
-          let value = src
-            .value_li
-            .get(phys_row as usize)
-            .copied()
-            .ok_or(Error::RowWidth)?;
-          dst.value_li.push(value);
-        }
-      }
-    }
-  } else {
-    for &hit in hit_li {
-      match hit {
-        None => push_fixed_null(dst, T::default()),
-        Some((chunk_idx, phys_row)) => {
-          let src = src_li.get(chunk_idx as usize).ok_or(Error::RowWidth)?;
-          let idx = phys_row as usize;
-          let value = src.value_li.get(idx).copied().ok_or(Error::RowWidth)?;
-          if src.is_null(idx) {
-            push_fixed_null(dst, T::default());
-          } else {
-            dst.value_li.push(value);
-          }
-        }
-      }
-    }
-  }
-  Ok(())
+  gather_fixed_chunks_with(dst, src_li, hit_li, T::default())
 }
 
 /// Gathers `bool` rows from a single lane.
@@ -325,69 +274,7 @@ fn gather_decimal_rows(
   src: &FixedBuf<SqlDecimal>,
   row_li: &[u32],
 ) -> Result<()> {
-  dst.value_li.reserve(row_li.len());
-  if src.null_word_li().is_none() {
-    for &phys in row_li {
-      let value = src
-        .value_li
-        .get(phys as usize)
-        .cloned()
-        .ok_or(Error::RowWidth)?;
-      dst.value_li.push(value);
-    }
-  } else {
-    for &phys in row_li {
-      let idx = phys as usize;
-      let value = src.value_li.get(idx).ok_or(Error::RowWidth)?;
-      if src.is_null(idx) {
-        push_fixed_null(dst, SqlDecimal::from(0_i64));
-      } else {
-        dst.value_li.push(value.clone());
-      }
-    }
-  }
-  Ok(())
-}
-
-/// Gathers optional `SqlDecimal` rows from a single lane, mapping `None` to NULL.
-fn gather_decimal_opt_rows(
-  dst: &mut FixedBuf<SqlDecimal>,
-  src: &FixedBuf<SqlDecimal>,
-  hit_li: &[Option<(u32, u32)>],
-) -> Result<()> {
-  if src.null_word_li().is_none() {
-    for &hit in hit_li {
-      match hit {
-        None => push_fixed_null(dst, SqlDecimal::from(0_i64)),
-        Some((0, phys)) => {
-          let value = src
-            .value_li
-            .get(phys as usize)
-            .cloned()
-            .ok_or(Error::RowWidth)?;
-          dst.value_li.push(value);
-        }
-        Some(_) => return Err(Error::RowWidth),
-      }
-    }
-  } else {
-    for &hit in hit_li {
-      match hit {
-        None => push_fixed_null(dst, SqlDecimal::from(0_i64)),
-        Some((0, phys)) => {
-          let idx = phys as usize;
-          let value = src.value_li.get(idx).ok_or(Error::RowWidth)?;
-          if src.is_null(idx) {
-            push_fixed_null(dst, SqlDecimal::from(0_i64));
-          } else {
-            dst.value_li.push(value.clone());
-          }
-        }
-        Some(_) => return Err(Error::RowWidth),
-      }
-    }
-  }
-  Ok(())
+  gather_fixed_rows_with(dst, src, row_li, SqlDecimal::from(0_i64))
 }
 
 /// Gathers optional `SqlDecimal` rows across one or more native decimal lanes.
@@ -396,44 +283,36 @@ fn gather_decimal_chunks(
   src_li: &[&FixedBuf<SqlDecimal>],
   hit_li: &[Option<(u32, u32)>],
 ) -> Result<()> {
-  dst.value_li.reserve(hit_li.len());
-  if let [src] = src_li {
-    return gather_decimal_opt_rows(dst, src, hit_li);
-  }
-  let no_null = src_li.iter().all(|src| src.null_word_li().is_none());
-  if no_null {
-    for &hit in hit_li {
-      match hit {
-        None => push_fixed_null(dst, SqlDecimal::from(0_i64)),
-        Some((chunk_idx, phys_row)) => {
-          let src = src_li.get(chunk_idx as usize).ok_or(Error::RowWidth)?;
-          let value = src
-            .value_li
-            .get(phys_row as usize)
-            .cloned()
-            .ok_or(Error::RowWidth)?;
-          dst.value_li.push(value);
-        }
-      }
-    }
-  } else {
-    for &hit in hit_li {
-      match hit {
-        None => push_fixed_null(dst, SqlDecimal::from(0_i64)),
-        Some((chunk_idx, phys_row)) => {
-          let src = src_li.get(chunk_idx as usize).ok_or(Error::RowWidth)?;
-          let idx = phys_row as usize;
-          let value = src.value_li.get(idx).ok_or(Error::RowWidth)?;
-          if src.is_null(idx) {
-            push_fixed_null(dst, SqlDecimal::from(0_i64));
-          } else {
-            dst.value_li.push(value.clone());
-          }
-        }
-      }
+  gather_fixed_chunks_with(dst, src_li, hit_li, SqlDecimal::from(0_i64))
+}
+
+/// Gathers optional fixed-scale decimal chunks when every source lane shares the scale.
+fn gather_scaled_decimal_chunks<'a, T: Copy + Default>(
+  dst: &mut FixedBuf<T>,
+  scale: &mut i16,
+  src_li: &[&'a ColumnVec],
+  hit_li: &[Option<(u32, u32)>],
+  extract: impl Fn(&'a ColumnVec) -> Option<(&'a FixedBuf<T>, i16)>,
+) -> Result<bool> {
+  let mut typed = Vec::with_capacity(src_li.len());
+  for &src in src_li {
+    match extract(src) {
+      Some((buf, other)) if dst.len() == 0 || other == *scale => typed.push((buf, other)),
+      _ => return Ok(false),
     }
   }
-  Ok(())
+  let Some(&(_, source_scale)) = typed.first() else {
+    return Ok(false);
+  };
+  if typed.iter().any(|(_, other)| *other != source_scale) {
+    return Ok(false);
+  }
+  if dst.len() == 0 {
+    *scale = source_scale;
+  }
+  let typed: Vec<&FixedBuf<T>> = typed.into_iter().map(|(buf, _)| buf).collect();
+  gather_fixed_chunks(dst, &typed, hit_li)?;
+  Ok(true)
 }
 
 /// Gathers optional `Decimal64` rows when every source shares the scale.
@@ -443,27 +322,10 @@ fn gather_decimal64_chunks(
   src_li: &[&ColumnVec],
   hit_li: &[Option<(u32, u32)>],
 ) -> Result<bool> {
-  let mut typed = Vec::with_capacity(src_li.len());
-  for &src in src_li {
-    match src {
-      ColumnVec::Decimal64 {
-        buf, scale: other, ..
-      } if dst.len() == 0 || *other == *scale => typed.push((buf, *other)),
-      _ => return Ok(false),
-    }
-  }
-  let Some(&(_, source_scale)) = typed.first() else {
-    return Ok(false);
-  };
-  if typed.iter().any(|(_, other)| *other != source_scale) {
-    return Ok(false);
-  }
-  if dst.len() == 0 {
-    *scale = source_scale;
-  }
-  let typed: Vec<&FixedBuf<i64>> = typed.into_iter().map(|(buf, _)| buf).collect();
-  gather_fixed_chunks(dst, &typed, hit_li)?;
-  Ok(true)
+  gather_scaled_decimal_chunks(dst, scale, src_li, hit_li, |src| match src {
+    ColumnVec::Decimal64 { buf, scale, .. } => Some((buf, *scale)),
+    _ => None,
+  })
 }
 
 /// Gathers optional `Decimal128` rows when every source shares the scale.
@@ -473,27 +335,10 @@ fn gather_decimal128_chunks(
   src_li: &[&ColumnVec],
   hit_li: &[Option<(u32, u32)>],
 ) -> Result<bool> {
-  let mut typed = Vec::with_capacity(src_li.len());
-  for &src in src_li {
-    match src {
-      ColumnVec::Decimal128 {
-        buf, scale: other, ..
-      } if dst.len() == 0 || *other == *scale => typed.push((buf, *other)),
-      _ => return Ok(false),
-    }
-  }
-  let Some(&(_, source_scale)) = typed.first() else {
-    return Ok(false);
-  };
-  if typed.iter().any(|(_, other)| *other != source_scale) {
-    return Ok(false);
-  }
-  if dst.len() == 0 {
-    *scale = source_scale;
-  }
-  let typed: Vec<&FixedBuf<i128>> = typed.into_iter().map(|(buf, _)| buf).collect();
-  gather_fixed_chunks(dst, &typed, hit_li)?;
-  Ok(true)
+  gather_scaled_decimal_chunks(dst, scale, src_li, hit_li, |src| match src {
+    ColumnVec::Decimal128 { buf, scale, .. } => Some((buf, *scale)),
+    _ => None,
+  })
 }
 
 /// Lazily materializes borrowed legacy decimals for a fixed decimal lane.

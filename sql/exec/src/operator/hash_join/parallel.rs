@@ -161,6 +161,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
       collation_is_binary: true,
       work_mem: 64 * 1024 * 1024,
       build_chunk_li: Vec::new(),
+      build_hash_li: Vec::new(),
       build_byte: 0,
       build_handle_li: Vec::new(),
       bucket: FlatMultiMap::new(0),
@@ -256,6 +257,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
   /// Releases worker join state without dropping the dummy input executors.
   pub(crate) fn remote_release(&mut self) {
     self.build_chunk_li.clear();
+    self.build_hash_li.clear();
     self.build_handle_li.clear();
     self.bucket.release();
     self.flat_build_keys.clear();
@@ -307,6 +309,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
       };
       manager = manager.with_collation_is_binary(self.collation_is_binary);
       let accumulated_li = take(&mut self.build_chunk_li);
+      let mut accumulated_hashes = take(&mut self.build_hash_li);
       self.bucket.release();
       self.flat_build_keys.clear();
       self.build_byte = 0;
@@ -318,7 +321,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
       }
       let mut base = 0_u32;
       let mut buf_li = take(&mut self.parallel.remote_build_buf_li);
-      for accumulated in accumulated_li {
+      for (idx, accumulated) in accumulated_li.into_iter().enumerate() {
         let row_cnt = accumulated.row_len();
         let chunk_base = base;
         if record {
@@ -328,6 +331,9 @@ impl<B: ExecBackend> HashJoinExec<B> {
             .checked_add(u32::try_from(row_cnt).map_err(|_| Error::WorkMemExceeded)?)
             .ok_or(Error::WorkMemExceeded)?;
         }
+        let cached_hash = accumulated_hashes
+          .get_mut(idx)
+          .and_then(|v| (!v.is_empty()).then(|| take(v)));
         self
           .partition_build_recorded(
             &mut manager,
@@ -335,7 +341,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
             BuildRecordInput {
               chunk: &accumulated,
               base: chunk_base,
-              pre_hash_li: None,
+              pre_hash_li: cached_hash,
             },
             ctx,
           )

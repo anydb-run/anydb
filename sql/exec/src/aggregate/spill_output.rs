@@ -80,8 +80,15 @@ impl<B: KvStore> AggregateExec<B> {
       // computes, or an equal row would form a duplicate group.
       let datum_li: Vec<Datum<'_>> = value.iter().map(OwnedDatum::as_datum).collect();
       encode_group_key_into_small(&datum_li, &dense, &mut key_buf, &mut raw_buf)?;
-      table.map.insert(key_buf.clone(), table.group_li.len());
-      table.push_group(value, state);
+      let (index, inserted) = table.probe_or_insert(key_buf.as_slice())?;
+      if inserted {
+        table.push_group(value, state);
+      } else if let Some((_, existing)) = table.group_li.get_mut(index) {
+        let before = existing.byte();
+        existing.merge_from(state)?;
+        let after = existing.byte();
+        table.byte = table.byte.saturating_sub(before).saturating_add(after);
+      }
     }
     let mut reader_li = out
       .manager

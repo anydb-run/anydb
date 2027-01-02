@@ -381,7 +381,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     self.txn.explicit = false;
     self.txn.start = None;
     if clear_cursors {
-      self.plan.cursor.clear();
+      self.plan.cursor.borrow_mut().clear();
     }
     self.txn.state = TransactionStatus::Idle;
     self.engine.release_active_txn(pid);
@@ -470,7 +470,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     self.txn.read_only = false;
     self.txn.explicit = false;
     if clear_cursors {
-      self.plan.cursor.clear();
+      self.plan.cursor.borrow_mut().clear();
     }
     self.txn.start = None;
     self.txn.state = TransactionStatus::Idle;
@@ -562,7 +562,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     self.txn.read_only = false;
     self.txn.explicit = false;
     if clear_cursors {
-      self.plan.cursor.clear();
+      self.plan.cursor.borrow_mut().clear();
     }
     self.txn.start = None;
     self.txn.state = TransactionStatus::Idle;
@@ -577,7 +577,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     self.txn.start = None;
     let pid = u32::try_from(self.advisory_session()).unwrap_or(0);
     // Non-holdable cursors and portals close when their transaction ends.
-    self.plan.cursor.clear();
+    self.plan.cursor.borrow_mut().clear();
     self.retain_active_portal();
     if self.txn.state == TransactionStatus::FailedTransaction {
       if let Err(err) = pinned(|| self.reset_txn_after_abort(budget, false)).await {
@@ -660,7 +660,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
 
   pub(in crate::sql) async fn exec_rollback(&mut self) -> PgResult<()> {
     // Non-holdable cursors and portals close when their transaction ends.
-    self.plan.cursor.clear();
+    self.plan.cursor.borrow_mut().clear();
     self.retain_active_portal();
     self.output.out_tag = String::from("ROLLBACK");
     pinned(|| self.reset_txn_after_abort(TimeoutBudget::empty(), false)).await

@@ -377,6 +377,19 @@ impl DataChunk {
     Ok(out)
   }
 
+  /// Compacts a sparse selection into a dense chunk when `sel_row_li` is present.
+  pub(crate) fn compact_sel(self) -> Result<Self> {
+    let Some(sel) = self.sel_row_li.as_deref() else {
+      return Ok(self);
+    };
+    let mut out = Self::with_lane_capacity_buf(self.col_ty.clone(), sel.len());
+    for (target, lane) in out.col_li.iter_mut().zip(&self.col_li) {
+      target.gather_rows(lane, sel)?;
+    }
+    out.row_cnt = sel.len();
+    Ok(out)
+  }
+
   /// Narrows the active selection to the logical rows marked in `mask`.
   ///
   /// Column buffers are never touched: the sparse index list moves the filter

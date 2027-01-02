@@ -116,6 +116,7 @@ mod copy;
 mod extended;
 pub(crate) mod finish;
 mod frame;
+mod prep_guard;
 mod repl;
 pub(crate) mod seed;
 mod simple;

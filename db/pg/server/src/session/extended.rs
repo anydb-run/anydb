@@ -2,7 +2,11 @@
 
 use anydb_base::{SQLSTATE_NO_ACTIVE_SQL_TRANSACTION, SQLSTATE_PROGRAM_LIMIT_EXCEEDED};
 
-use super::{text::PREP_BYTE_CAP, wire_mode::WireMode, *};
+use super::{
+  prep_guard::{ParsedStmt, check_prep_for_parse, commit_prep_after_parse},
+  wire_mode::WireMode,
+  *,
+};
 
 /// Result of lazily re-parsing one restored prepared statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,51 +17,6 @@ enum ParseOutcome {
   ErrorSkip,
   /// A fatal shutdown or timeout ends the connection.
   Close,
-}
-
-/// Evicts the coldest prepared statements from `prep` before `session.parse`
-/// whenever adding or growing `stmt` would exceed `PREP_CAP` or `PREP_BYTE_CAP`.
-pub(super) async fn evict_prep_for_parse<S: SqlSessionSpi>(
-  session: &mut S,
-  prep: &mut PrepTable,
-  pending_parse: &mut HashSet<LocalHipStr<'static>>,
-  portals: &mut PortalTable,
-  stmt: &str,
-  incoming_bytes: usize,
-) -> PgResult<()> {
-  if incoming_bytes > PREP_BYTE_CAP {
-    return Err(Box::new(PgDiag::new(
-      SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
-      "too many prepared statements in this session",
-    )));
-  }
-  if prep.contains_key(stmt) {
-    prep.touch(stmt);
-    let old_bytes = prep.slot_bytes(stmt).unwrap_or(0);
-    if incoming_bytes > old_bytes {
-      let delta = incoming_bytes - old_bytes;
-      while prep.len() > 1 && prep.total_bytes().saturating_add(delta) > PREP_BYTE_CAP {
-        let Some((evicted, _)) = prep.pop_lru() else {
-          break;
-        };
-        pending_parse.remove(evicted.as_str());
-        portals.remove_stmt(evicted.as_str());
-        session.close_stmt(evicted.as_str()).await?;
-      }
-    }
-    return Ok(());
-  }
-  while !prep.is_empty()
-    && (prep.len() >= PREP_CAP || prep.total_bytes().saturating_add(incoming_bytes) > PREP_BYTE_CAP)
-  {
-    let Some((evicted, _)) = prep.pop_lru() else {
-      break;
-    };
-    pending_parse.remove(evicted.as_str());
-    portals.remove_stmt(evicted.as_str());
-    session.close_stmt(evicted.as_str()).await?;
-  }
-  Ok(())
 }
 
 /// Streams remaining rows after a mid-batch flush threshold crossing.
@@ -170,6 +129,11 @@ impl PortalTable {
       )));
     }
     Ok(())
+  }
+
+  #[inline]
+  pub(super) fn has_stmt(&self, stmt: &str) -> bool {
+    self.unnamed.as_deref() == Some(stmt) || self.named.values().any(|bound| bound.as_str() == stmt)
   }
 
   #[inline]
@@ -338,16 +302,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       return Ok(Control::Continue);
     }
     let incoming_bytes = PrepTable::estimate_bytes(stmt.len(), sql.len(), param_oid_li.len());
-    if let Err(diag) = evict_prep_for_parse(
-      &mut self.session,
-      &mut self.prep,
-      &mut self.pending_parse,
-      &mut self.portals,
-      stmt,
-      incoming_bytes,
-    )
-    .await
-    {
+    if let Err(diag) = check_prep_for_parse(&self.prep, &self.portals, stmt, incoming_bytes) {
       return pinned(|| self.finish_execute_err(diag)).await;
     }
     let budget = self.timeout.statement_budget_now();
@@ -360,8 +315,21 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     .await;
     match raced {
       timeout::Race::Done(Ok(())) => {
-        prep_upsert(&mut self.prep, stmt, sql, param_oid_li);
-        self.pending_parse.remove(stmt);
+        if let Err(diag) = commit_prep_after_parse(
+          &mut self.session,
+          &mut self.prep,
+          &mut self.pending_parse,
+          &self.portals,
+          ParsedStmt {
+            stmt,
+            sql,
+            param_oid_li,
+          },
+        )
+        .await
+        {
+          return pinned(|| self.finish_execute_err(diag)).await;
+        }
         encode::send_be(&mut self.conn, &BeMessage::ParseComplete)?;
         Ok(Control::Continue)
       }

@@ -207,6 +207,7 @@ struct Prepared {
 /// One bound portal.
 struct Portal<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> {
   active: bool,
+  skip_finish_locks: bool,
   stmt: String,
   param_format_li: Vec<FormatCode>,
   param_buf: Vec<u8>,
@@ -223,6 +224,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> Portal<B, P> {
   /// Clears the portal binding while retaining buffer capacities for reuse.
   fn clear_keep_cap(&mut self) -> Option<PortalCache> {
     self.active = false;
+    self.skip_finish_locks = false;
     self.stmt.clear();
     self.param_format_li.clear();
     shrink_flat_buf(&mut self.param_buf);
@@ -238,6 +240,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> Default for Port
   fn default() -> Self {
     Self {
       active: false,
+      skip_finish_locks: false,
       stmt: String::new(),
       param_format_li: Vec::new(),
       param_buf: Vec::new(),

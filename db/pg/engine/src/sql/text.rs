@@ -24,7 +24,11 @@ fn has_unterminated_block_comment(sql: &str) -> bool {
       Ok(_) => {}
       Err(err) => {
         if err.kind == ErrorKind::Limit
-          || (err.kind == ErrorKind::Unterminated && err.message.contains("/*"))
+          || (err.kind == ErrorKind::Unterminated
+            && sql
+              .as_bytes()
+              .get(err.pos as usize..)
+              .is_some_and(|rest| rest.starts_with(b"/*")))
         {
           return true;
         }

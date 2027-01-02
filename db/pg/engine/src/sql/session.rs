@@ -208,7 +208,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         portal: HashMap::new(),
         active_portal: RefCell::new(None),
         param_scratch: Vec::new(),
-        cursor: HashMap::new(),
+        cursor: Rc::new(RefCell::new(HashMap::new())),
       },
       output: OutputPlane {
         col_name_li: None,

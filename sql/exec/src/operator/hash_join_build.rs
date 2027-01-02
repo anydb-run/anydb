@@ -20,9 +20,9 @@ async fn stage_grace_part<D: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
   flush_byte: usize,
   ctx: &mut ExecContext<D, P, B>,
 ) -> Result<()> {
-  let Some(slot) = part_buf_li.get_mut(usize::from(part)) else {
-    return Ok(());
-  };
+  let slot = part_buf_li
+    .get_mut(usize::from(part))
+    .ok_or(Error::RowWidth)?;
   let flush = match slot.as_mut() {
     Some(existing) => {
       existing.append(&part_chunk)?;
@@ -247,6 +247,7 @@ impl<B: KvStore> HashJoinExec<B> {
         };
         manager = manager.with_collation_is_binary(self.collation_is_binary);
         let accumulated_li = take(&mut self.build_chunk_li);
+        let mut accumulated_hashes = take(&mut self.build_hash_li);
         // Release the resident bucket, handles and match metadata before
         // partitioning so Grace buffers do not overlap the old build state.
         self.bucket.release();
@@ -257,19 +258,28 @@ impl<B: KvStore> HashJoinExec<B> {
         self.matched = Vec::new();
         for (index, accumulated) in accumulated_li.into_iter().enumerate() {
           ctx.tick(index)?;
+          let cached_hash = accumulated_hashes
+            .get_mut(index)
+            .and_then(|v| (!v.is_empty()).then(|| take(v)));
           self
-            .partition_build(&mut manager, &mut build_part_buf_li, &accumulated, ctx)
+            .partition_build_with_hash(
+              &mut manager,
+              &mut build_part_buf_li,
+              &accumulated,
+              cached_hash,
+              ctx,
+            )
             .await?;
         }
         self
-          .partition_build(&mut manager, &mut build_part_buf_li, &chunk, ctx)
+          .partition_build_with_hash(&mut manager, &mut build_part_buf_li, &chunk, None, ctx)
           .await?;
         grace_build = Some(manager);
         continue;
       }
       let manager = grace_build.as_mut().ok_or(Error::WorkMemExceeded)?;
       self
-        .partition_build(manager, &mut build_part_buf_li, &chunk, ctx)
+        .partition_build_with_hash(manager, &mut build_part_buf_li, &chunk, None, ctx)
         .await?;
     }
     if let Some(mut build_spill) = grace_build {
@@ -282,6 +292,8 @@ impl<B: KvStore> HashJoinExec<B> {
       self.initialized = true;
       return Ok(());
     }
+    // In-memory build finished without spilling; drop cached per-row hashes.
+    self.build_hash_li = Vec::new();
     self.prepare_flat_keys();
     self.filter = self.build_runtime_filter(work_mem, ctx).await?;
     self.push_probe_runtime_filter();
@@ -341,19 +353,24 @@ impl<B: ExecBackend> HashJoinExec<B> {
     }
     self.build_byte = self.build_byte.saturating_add(chunk_retained_byte(&chunk));
     self.build_chunk_li.push(chunk);
+    self.build_hash_li.push(hash_li);
     Ok(())
   }
 
-  /// Writes one build batch into its Grace partition buffers.
-  async fn partition_build<D: SqlDialect, P: SysViewHostSpi>(
+  /// Writes one build batch into its Grace partition buffers, reusing cached hashes when present.
+  async fn partition_build_with_hash<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     manager: &mut SpillManager<HioSpillDevice>,
     part_buf_li: &mut [Option<DataChunk>],
     chunk: &DataChunk,
+    pre_hash_li: Option<Vec<Option<u64>>>,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let flush_byte = (self.work_mem / usize::from(GRACE_PART_CNT)).max(1);
-    let hash_li = self.hash_batch(chunk, &self.build_key_li, ctx).await?;
+    let hash_li = match pre_hash_li {
+      Some(hash_li) => hash_li,
+      None => self.hash_batch(chunk, &self.build_key_li, ctx).await?,
+    };
     let mut part_li = take(&mut self.grace_state.grace_row_scratch);
     let result: Result<()> = async {
       grace_rows_into(&hash_li, &mut part_li, ctx)?;
@@ -435,6 +452,30 @@ impl<B: KvStore> HashJoinExec<B> {
 }
 
 impl<B: ExecBackend> HashJoinExec<B> {
+  #[inline]
+  fn hash_single_key_datum(&self, value: Datum<'_>, key_ty: SqlType) -> Option<u64> {
+    if self.exact_int_hash {
+      direct_int_hash_datum(value)
+    } else {
+      canonical_hash_datum(value, key_ty)
+    }
+  }
+
+  #[inline]
+  fn encode_join_key_datum(
+    &self,
+    value: Datum<'_>,
+    key_ty: SqlType,
+    raw: &mut SmallVec<[u8; 64]>,
+  ) -> Option<()> {
+    raw.clear();
+    if self.exact_int_hash {
+      canonical_encode_datum_into_exact(value, key_ty, raw)
+    } else {
+      canonical_encode_datum_into(value, key_ty, raw)
+    }
+  }
+
   /// Hashes a whole batch, reusing one row buffer for expression keys.
   async fn hash_batch<D: SqlDialect, P: SysViewHostSpi>(
     &self,
@@ -459,20 +500,12 @@ impl<B: ExecBackend> HashJoinExec<B> {
         let hash = match key {
           ScalarExpr::Col(col) => {
             let value = chunk.datum(row, *col).ok_or(Error::RowWidth)?;
-            if self.exact_int_hash {
-              direct_int_hash_datum(value)
-            } else {
-              canonical_hash_datum(value, key_ty)
-            }
+            self.hash_single_key_datum(value, key_ty)
           }
           _ => {
             chunk.fill_row(row, &mut row_buf);
             let value = eval_row_async(ctx, |ctx| key.eval_in(&row_buf, ctx)).await?;
-            if self.exact_int_hash {
-              direct_int_hash_datum(value.as_datum())
-            } else {
-              canonical_hash_datum(value.as_datum(), key_ty)
-            }
+            self.hash_single_key_datum(value.as_datum(), key_ty)
           }
         };
         hash_li.push(hash);
@@ -489,15 +522,10 @@ impl<B: ExecBackend> HashJoinExec<B> {
       let mut row_ready = false;
       for (idx, key) in key_li.iter().enumerate() {
         let key_ty = self.key_ty_li.get(idx).copied().unwrap_or(SqlType::Unknown);
-        raw.clear();
         let encoded = match key {
           ScalarExpr::Col(col) => {
             let value = chunk.datum(row, *col).ok_or(Error::RowWidth)?;
-            if self.exact_int_hash {
-              canonical_encode_datum_into_exact(value, key_ty, &mut raw)
-            } else {
-              canonical_encode_datum_into(value, key_ty, &mut raw)
-            }
+            self.encode_join_key_datum(value, key_ty, &mut raw)
           }
           _ => {
             if !row_ready {
@@ -505,20 +533,14 @@ impl<B: ExecBackend> HashJoinExec<B> {
               row_ready = true;
             }
             let value = eval_row_async(ctx, |ctx| key.eval_in(&row_buf, ctx)).await?;
-            if self.exact_int_hash {
-              canonical_encode_into_exact(&value, key_ty, &mut raw)
-            } else {
-              canonical_encode_into(&value, key_ty, &mut raw)
-            }
+            self.encode_join_key_datum(value.as_datum(), key_ty, &mut raw)
           }
         };
         if encoded.is_none() {
           is_null = true;
           break;
         }
-        if key_li.len() > 1 {
-          out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-        }
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
         out.extend_from_slice(&raw);
       }
       hash_li.push(if is_null {
@@ -526,6 +548,41 @@ impl<B: ExecBackend> HashJoinExec<B> {
       } else {
         Some(hash_key_bytes(&out))
       });
+    }
+    Ok(hash_li)
+  }
+
+  fn hash_col_batch_multi(
+    &self,
+    chunk: &DataChunk,
+    key_li: &[ScalarExpr],
+    skip_row: impl Fn(usize) -> bool,
+  ) -> Result<Vec<Option<u64>>> {
+    let row_len = chunk.row_len();
+    let mut hash_li = Vec::with_capacity(row_len);
+    let mut raw: SmallVec<[u8; 64]> = SmallVec::new();
+    for row in 0..row_len {
+      if skip_row(row) {
+        hash_li.push(None);
+        continue;
+      }
+      let mut hasher = IHasher::new();
+      let mut is_null = false;
+      for (idx, key) in key_li.iter().enumerate() {
+        let ScalarExpr::Col(col) = key else {
+          return Err(Error::RowWidth);
+        };
+        let key_ty = self.key_ty_li.get(idx).copied().unwrap_or(SqlType::Unknown);
+        raw.clear();
+        let value = chunk.datum(row, *col).ok_or(Error::RowWidth)?;
+        if canonical_encode_datum_into(value, key_ty, &mut raw).is_none() {
+          is_null = true;
+          break;
+        }
+        hasher.write(&(raw.len() as u32).to_le_bytes());
+        hasher.write(&raw);
+      }
+      hash_li.push((!is_null).then_some(hasher.finish()));
     }
     Ok(hash_li)
   }
@@ -576,32 +633,12 @@ impl<B: ExecBackend> HashJoinExec<B> {
         true,
       ));
     }
-    let mut hash_li = Vec::with_capacity(row_len);
-    let mut raw: SmallVec<[u8; 64]> = SmallVec::new();
-    for row in 0..row_len {
-      if !rf_pass[row] || key0_hashes[row].is_none() {
-        hash_li.push(None);
-        continue;
-      }
-      let mut hasher = IHasher::new();
-      let mut is_null = false;
-      for (idx, key) in key_li.iter().enumerate() {
-        let ScalarExpr::Col(col) = key else {
-          return Err(Error::RowWidth);
-        };
-        let key_ty = self.key_ty_li.get(idx).copied().unwrap_or(SqlType::Unknown);
-        raw.clear();
-        let value = chunk.datum(row, *col).ok_or(Error::RowWidth)?;
-        if canonical_encode_datum_into(value, key_ty, &mut raw).is_none() {
-          is_null = true;
-          break;
-        }
-        hasher.write(&(raw.len() as u32).to_le_bytes());
-        hasher.write(&raw);
-      }
-      hash_li.push((!is_null).then_some(hasher.finish()));
-    }
-    Ok((hash_li, true))
+    Ok((
+      self.hash_col_batch_multi(chunk, key_li, |row| {
+        !rf_pass[row] || key0_hashes[row].is_none()
+      })?,
+      true,
+    ))
   }
 
   /// Hashes a whole column-keyed batch directly from typed lanes when possible.
@@ -627,28 +664,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
       }
       return hash_exact_int_multi_batch(chunk, &col_li);
     }
-    let mut hash_li = Vec::with_capacity(chunk.row_len());
-    let mut raw: SmallVec<[u8; 64]> = SmallVec::new();
-    for row in 0..chunk.row_len() {
-      let mut hasher = IHasher::new();
-      let mut is_null = false;
-      for (idx, key) in key_li.iter().enumerate() {
-        let ScalarExpr::Col(col) = key else {
-          return Err(Error::RowWidth);
-        };
-        let key_ty = self.key_ty_li.get(idx).copied().unwrap_or(SqlType::Unknown);
-        raw.clear();
-        let value = chunk.datum(row, *col).ok_or(Error::RowWidth)?;
-        if canonical_encode_datum_into(value, key_ty, &mut raw).is_none() {
-          is_null = true;
-          break;
-        }
-        hasher.write(&(raw.len() as u32).to_le_bytes());
-        hasher.write(&raw);
-      }
-      hash_li.push((!is_null).then_some(hasher.finish()));
-    }
-    Ok(hash_li)
+    self.hash_col_batch_multi(chunk, key_li, |_| false)
   }
 
   /// Hashes one materialized row whose join keys are all plain columns.
@@ -659,11 +675,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
     if let [ScalarExpr::Col(col)] = key_li {
       let key_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
       let value = row.get(*col).ok_or(Error::RowWidth)?.as_datum();
-      return Ok(if self.exact_int_hash {
-        direct_int_hash_datum(value)
-      } else {
-        canonical_hash_datum(value, key_ty)
-      });
+      return Ok(self.hash_single_key_datum(value, key_ty));
     }
     if self.exact_int_hash {
       let mut acc = 0_u64;
@@ -713,11 +725,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
         return Ok(None);
       }
       let key_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
-      return Ok(if self.exact_int_hash {
-        direct_int_hash_datum(value.as_datum())
-      } else {
-        canonical_hash_datum(value.as_datum(), key_ty)
-      });
+      return Ok(self.hash_single_key_datum(value.as_datum(), key_ty));
     }
     let mut out: SmallVec<[u8; 64]> = SmallVec::new();
     let mut raw: SmallVec<[u8; 64]> = SmallVec::new();
@@ -727,18 +735,13 @@ impl<B: ExecBackend> HashJoinExec<B> {
         return Ok(None);
       }
       let key_ty = self.key_ty_li.get(idx).copied().unwrap_or(SqlType::Unknown);
-      raw.clear();
-      let encoded = if self.exact_int_hash {
-        canonical_encode_into_exact(&value, key_ty, &mut raw)
-      } else {
-        canonical_encode_into(&value, key_ty, &mut raw)
-      };
-      if encoded.is_none() {
+      if self
+        .encode_join_key_datum(value.as_datum(), key_ty, &mut raw)
+        .is_none()
+      {
         return Ok(None);
       }
-      if key_li.len() > 1 {
-        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-      }
+      out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
       out.extend_from_slice(&raw);
     }
     Ok(Some(hash_key_bytes(&out)))

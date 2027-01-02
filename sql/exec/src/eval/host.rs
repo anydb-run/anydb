@@ -644,6 +644,23 @@ pub(crate) fn plugin_diag_to_exec_err(err: PluginErr) -> Error {
   }
 }
 
+/// Evaluates a pre-resolved extension set-returning function through `host`.
+pub fn eval_resolved_plugin_srf<P: SysViewHostSpi>(
+  host: &SysEvalHost<P>,
+  name: &str,
+  func_def: &PluginFuncDef,
+  scope: PluginScope,
+  arg_li: &[OwnedDatum],
+) -> Result<Vec<Vec<OwnedDatum>>> {
+  func_def
+    .check_arity(arg_li.len())
+    .map_err(plugin_diag_to_exec_err)?;
+  if func_def.strict && arg_li.iter().any(OwnedDatum::is_null) {
+    return Ok(Vec::new());
+  }
+  host.provider.eval_plugin_set(name, arg_li, func_def, scope)
+}
+
 /// Evaluates an installed extension set-returning function through `host`.
 pub fn eval_plugin_srf<P: SysViewHostSpi>(
   host: &SysEvalHost<P>,
@@ -655,16 +672,7 @@ pub fn eval_plugin_srf<P: SysViewHostSpi>(
     .ok_or(Error::Invalid(
       "extension set-returning function is not registered",
     ))?;
-  func_def
-    .check_arity(arg_li.len())
-    .map_err(plugin_diag_to_exec_err)?;
-  if func_def.strict && arg_li.iter().any(OwnedDatum::is_null) {
-    let owned_def = Rc::try_unwrap(func_def).unwrap_or_else(|shared| (*shared).clone());
-    return Ok((owned_def, Vec::new()));
-  }
-  let row_li = host
-    .provider
-    .eval_plugin_set(name, arg_li, &func_def, scope)?;
+  let row_li = eval_resolved_plugin_srf(host, name, &func_def, scope, arg_li)?;
   let owned_def = Rc::try_unwrap(func_def).unwrap_or_else(|shared| (*shared).clone());
   Ok((owned_def, row_li))
 }

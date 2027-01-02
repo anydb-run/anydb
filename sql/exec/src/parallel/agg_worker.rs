@@ -257,9 +257,7 @@ async fn maybe_spill_table(
     ));
   }
   let limit_byte = (budget / 4).max(1);
-  let group_li = take(&mut job.table.group_li);
-  job.table.map.clear();
-  job.table.byte = 0;
+  let group_li = job.table.take_groups_and_clear();
   let Some(manager) = job.spill.as_mut() else {
     return Err(Error::CorruptSpill("parallel spill manager is unavailable"));
   };
@@ -359,9 +357,7 @@ async fn send_job_groups(
 ) -> Result<()> {
   let has_spill = job.spill.is_some();
   let limit_byte = (job.budget.max(1) / 4).max(1);
-  job.table.map.clear();
-  job.table.byte = 0;
-  let group_li = take(&mut job.table.group_li);
+  let group_li = job.table.take_groups_and_clear();
   let mut part_li: Vec<GroupValueLi> = if part_cnt > 1 {
     vec![Vec::new(); part_cnt]
   } else {

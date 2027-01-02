@@ -264,3 +264,35 @@ fn spill_bounds_open_fd_cache_across_many_runs() -> TestResult {
   }))?;
   Ok(())
 }
+
+#[test]
+fn gv5_37_shared_core_io_sched_and_out_of_runtime_discard_remove_file() -> TestResult {
+  let root = temp_root("gv5-37")?;
+  let d1 = HioSpillDevice::new(root.clone());
+  let d2 = HioSpillDevice::new(root.clone());
+  assert!(
+    Rc::ptr_eq(d1.io_sched(), d2.io_sched()),
+    "HioSpillDevice instances on the same core must share one IoSched"
+  );
+
+  let rt = Runtime::new()?;
+  let mut dev = HioSpillDevice::new(root.clone()).with_max_open_fd(1);
+  rt.block_on(Box::pin(async {
+    dev.write_owned(1, vec![0xab_u8; 4096]).await?;
+    dev.write_owned(2, vec![0xcd_u8; 4096]).await?;
+    assert_eq!(dev.open_file_cnt(), 1);
+    let got = dev.read_range(1, 512, 1024).await?;
+    assert_eq!(got.len(), 1024);
+    assert!(got.iter().all(|&b| b == 0xab));
+    assert!(dev.close_cnt() >= 2);
+    dev.close_all().await?;
+    Ok::<_, Box<dyn error::Error>>(())
+  }))?;
+
+  // Dropping outside a runtime must still remove spilled files on disk.
+  assert_eq!(fs::read_dir(&root)?.count(), 2);
+  drop(dev);
+  assert_eq!(fs::read_dir(&root)?.count(), 0);
+  fs::remove_dir_all(&root).ok();
+  Ok(())
+}

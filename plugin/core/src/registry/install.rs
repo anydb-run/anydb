@@ -5,17 +5,12 @@ use std::rc::Rc;
 use anydb_spi_plugin::{PluginHost, PluginResult, PluginScope};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use super::{
-  InstallExtOpt, InstalledExtension, PluginRegistry, PluginTarget, merge_index_am_into,
-  register_guc_into, register_shared_func_into, register_shared_op_into, register_type_into,
-};
+use super::{InstallExtOpt, InstalledExtension, PluginRegistry, PluginTarget};
 use crate::{
   datum::plugin_err,
   def::normalize_ext_name,
-  name::NameFold,
-  scope::{
-    BuiltinContribution, BuiltinEntry, DbPluginState, InstalledSnapshot, PluginDelta, PluginUndoOp,
-  },
+  name::ExtName,
+  scope::{BuiltinEntry, DbPluginState, InstalledSnapshot, PluginDelta, PluginUndoOp},
   sqlstate::{
     SQLSTATE_DATA_EXCEPTION, SQLSTATE_DEPENDENT_OBJECTS_EXIST, SQLSTATE_DUPLICATE_OBJECT,
     SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_OBJECT,
@@ -227,13 +222,13 @@ impl PluginRegistry {
           format!("extension \"{key}\" is not available"),
         )
       })?;
-      register_contribution_into(state, entry);
+      register_contribution_into(state, key, entry);
       Rc::clone(&entry.contribution)
     };
     if let Some(sql_host) = ctx.host.as_deref_mut()
       && let Err(err) = plugin.borrow_mut().on_install(sql_host)
     {
-      undo_contribution_in(self.target_state_mut(target), &contribution);
+      self.target_state_mut(target).detach_builtin(key);
       return Err(err);
     }
     self.target_state_mut(target).insert(InstalledExtension {
@@ -540,40 +535,6 @@ impl PluginRegistry {
   }
 }
 
-fn register_contribution_into(state: &mut DbPluginState, entry: &BuiltinEntry) {
-  for func in &entry.func_li {
-    register_shared_func_into(state, Rc::clone(func));
-  }
-  for op in &entry.op_li {
-    register_shared_op_into(state, Rc::clone(op));
-  }
-  for ty in &entry.type_li {
-    register_type_into(state, ty.clone());
-  }
-  for guc in &entry.guc_li {
-    register_guc_into(state, guc.clone());
-  }
-  for am in &entry.index_am_li {
-    merge_index_am_into(state, am);
-  }
-}
-
-fn undo_contribution_in(state: &mut DbPluginState, contribution: &BuiltinContribution) {
-  for sig in contribution.func_sig_li.iter() {
-    state.remove_func_sig(&sig.name, &sig.arg_ty_li, sig.variadic);
-  }
-  for op in contribution.op_def_li.iter() {
-    state.remove_op(op.as_ref());
-  }
-  for name in contribution.type_name_li.iter() {
-    state.type_map.remove(NameFold::plain(name).as_str());
-  }
-  for name in contribution.guc_name_li.iter() {
-    let key = NameFold::plain(name);
-    state.guc_map.remove(key.as_str());
-    state.guc_def_map.remove(key.as_str());
-  }
-  for am in contribution.index_am_li.iter() {
-    state.remove_index_am(am);
-  }
+fn register_contribution_into(state: &mut DbPluginState, key: &str, entry: &BuiltinEntry) {
+  state.attach_builtin(ExtName::new(key), Rc::clone(&entry.shared_state));
 }

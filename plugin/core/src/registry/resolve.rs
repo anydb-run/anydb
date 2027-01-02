@@ -76,24 +76,44 @@ impl PluginRegistry {
     scope: PluginScope,
     key: &str,
   ) -> impl Iterator<Item = &'a PluginFuncDef> + 'a {
-    let explicit = self
-      .state_in(scope)
-      .and_then(|state| state.func_map.get(key));
-    let preinstalled = self.preinstalled.func_map.get(key);
-    explicit
+    let explicit = self.state_in(scope);
+    let explicit_map = explicit.and_then(|state| state.func_map.get(key));
+    let scope_builtins = explicit.into_iter().flat_map(move |state| {
+      state
+        .builtin_li
+        .iter()
+        .filter_map(move |(_, b)| b.func_map.get(key))
+        .flat_map(|cand_li| cand_li.iter().map(|func| func.as_ref()))
+    });
+    let preinstalled_map = self.preinstalled.func_map.get(key);
+    let preinstalled_builtins = self
+      .preinstalled
+      .builtin_li
+      .iter()
+      .filter_map(move |(_, b)| b.func_map.get(key))
+      .flat_map(|cand_li| cand_li.iter().map(|func| func.as_ref()));
+    explicit_map
       .into_iter()
       .flat_map(|cand_li| cand_li.iter().map(|func| func.as_ref()))
-      .chain(preinstalled.into_iter().flat_map(move |cand_li| {
+      .chain(scope_builtins)
+      .chain(preinstalled_map.into_iter().flat_map(move |cand_li| {
         cand_li
           .iter()
           .map(|func| func.as_ref())
           .filter(move |func| {
-            explicit.is_none_or(|existing_li| {
+            explicit_map.is_none_or(|existing_li| {
               !existing_li
                 .iter()
                 .any(|existing| same_overload(existing, func))
             })
           })
+      }))
+      .chain(preinstalled_builtins.filter(move |func| {
+        explicit_map.is_none_or(|existing_li| {
+          !existing_li
+            .iter()
+            .any(|existing| same_overload(existing, func))
+        })
       }))
   }
 
@@ -102,20 +122,40 @@ impl PluginRegistry {
     scope: PluginScope,
     symbol: &str,
   ) -> impl Iterator<Item = &'a PluginOpDef> + 'a {
-    let explicit = self
-      .state_in(scope)
-      .and_then(|state| state.op_map.get(symbol));
-    let preinstalled = self.preinstalled.op_map.get(symbol);
-    explicit
+    let explicit = self.state_in(scope);
+    let explicit_map = explicit.and_then(|state| state.op_map.get(symbol));
+    let scope_builtins = explicit.into_iter().flat_map(move |state| {
+      state
+        .builtin_li
+        .iter()
+        .filter_map(move |(_, b)| b.op_map.get(symbol))
+        .flat_map(|cand_li| cand_li.iter().map(|op| op.as_ref()))
+    });
+    let preinstalled_map = self.preinstalled.op_map.get(symbol);
+    let preinstalled_builtins = self
+      .preinstalled
+      .builtin_li
+      .iter()
+      .filter_map(move |(_, b)| b.op_map.get(symbol))
+      .flat_map(|cand_li| cand_li.iter().map(|op| op.as_ref()));
+    explicit_map
       .into_iter()
       .flat_map(|cand_li| cand_li.iter().map(|op| op.as_ref()))
-      .chain(preinstalled.into_iter().flat_map(move |cand_li| {
+      .chain(scope_builtins)
+      .chain(preinstalled_map.into_iter().flat_map(move |cand_li| {
         cand_li.iter().map(|op| op.as_ref()).filter(move |op| {
-          explicit.is_none_or(|existing_li| {
+          explicit_map.is_none_or(|existing_li| {
             !existing_li
               .iter()
               .any(|existing| existing.left_ty == op.left_ty && existing.right_ty == op.right_ty)
           })
+        })
+      }))
+      .chain(preinstalled_builtins.filter(move |op| {
+        explicit_map.is_none_or(|existing_li| {
+          !existing_li
+            .iter()
+            .any(|existing| existing.left_ty == op.left_ty && existing.right_ty == op.right_ty)
         })
       }))
   }
@@ -128,44 +168,62 @@ impl PluginRegistry {
   /// Looks up a registered custom index access method in `scope` or preinstalled view.
   pub fn index_am_in(&self, scope: PluginScope, name: &str) -> Option<PluginIndexAmDef> {
     let key = NameFold::plain(name);
-    let explicit = self
-      .state_in(scope)
-      .and_then(|state| state.index_am_map.get(key.as_str()));
-    let preinstalled = self.preinstalled.index_am_map.get(key.as_str());
-    match (explicit, preinstalled) {
-      (None, None) => None,
-      (Some(am), None) | (None, Some(am)) => Some(am.clone()),
-      (Some(am), Some(pre)) => {
-        let mut opclass_li = am.opclass_li.clone();
-        for opclass in pre.opclass_li.iter() {
-          if !opclass_li.contains(opclass) {
-            opclass_li.to_mut().push(opclass.clone());
+    let mut merged: Option<PluginIndexAmDef> = None;
+    let mut merge_am = |am: &PluginIndexAmDef| match &mut merged {
+      None => merged = Some(am.clone()),
+      Some(dst) => {
+        for opclass in am.opclass_li.iter() {
+          if !dst.opclass_li.contains(opclass) {
+            dst.opclass_li.to_mut().push(opclass.clone());
           }
         }
-        Some(PluginIndexAmDef {
-          name: am.name.clone(),
-          opclass_li,
-        })
+      }
+    };
+    for state in self.scope_view_li(scope).into_iter().flatten() {
+      if let Some(am) = state.index_am_map.get(key.as_str()) {
+        merge_am(am);
+      }
+      for (_, builtin) in &state.builtin_li {
+        if let Some(am) = builtin.index_am_map.get(key.as_str()) {
+          merge_am(am);
+        }
       }
     }
+    merged
   }
 
   /// Returns whether a custom index access method is currently registered.
   pub fn has_index_am(&self, name: &str) -> bool {
     let key = NameFold::plain(name);
     self
-      .state()
-      .is_some_and(|state| state.index_am_map.contains_key(key.as_str()))
-      || self.preinstalled.index_am_map.contains_key(key.as_str())
+      .scope_view_li(self.active_scope())
+      .into_iter()
+      .flatten()
+      .any(|state| {
+        state.index_am_map.contains_key(key.as_str())
+          || state
+            .builtin_li
+            .iter()
+            .any(|(_, b)| b.index_am_map.contains_key(key.as_str()))
+      })
   }
 
   /// Looks up a custom GUC definition inside `scope` or the preinstalled view.
   pub fn guc_def_in(&self, scope: PluginScope, name: &str) -> Option<&PluginGucDef> {
     let key = NameFold::plain(name);
     self
-      .state_in(scope)
-      .and_then(|state| state.guc_def_map.get(key.as_str()))
-      .or_else(|| self.preinstalled.guc_def_map.get(key.as_str()))
+      .scope_view_li(scope)
+      .into_iter()
+      .flatten()
+      .find_map(|state| {
+        state.guc_def_map.get(key.as_str()).or_else(|| {
+          state
+            .builtin_li
+            .iter()
+            .rev()
+            .find_map(|(_, b)| b.guc_def_map.get(key.as_str()))
+        })
+      })
   }
 
   /// Looks up a single installed extension record visible in the active database.
@@ -272,9 +330,18 @@ impl PluginRegistry {
   pub fn resolve_type_in(&self, scope: PluginScope, name: &str) -> Option<&PluginTypeDef> {
     let key = NameFold::plain(name);
     self
-      .state_in(scope)
-      .and_then(|state| state.type_map.get(key.as_str()))
-      .or_else(|| self.preinstalled.type_map.get(key.as_str()))
+      .scope_view_li(scope)
+      .into_iter()
+      .flatten()
+      .find_map(|state| {
+        state.type_map.get(key.as_str()).or_else(|| {
+          state
+            .builtin_li
+            .iter()
+            .rev()
+            .find_map(|(_, b)| b.type_map.get(key.as_str()))
+        })
+      })
   }
 
   /// Borrows every installed extension record visible in the active database.
@@ -364,8 +431,20 @@ impl PluginRegistry {
       for cand_li in state.func_map.values() {
         out.extend(cand_li.iter().map(|func| func.as_ref().clone()));
       }
+      for (_, builtin) in &state.builtin_li {
+        for cand_li in builtin.func_map.values() {
+          out.extend(cand_li.iter().map(|func| func.as_ref().clone()));
+        }
+      }
     }
-    for (key, cand_li) in &self.preinstalled.func_map {
+    let preinstalled_iter = self.preinstalled.func_map.iter().chain(
+      self
+        .preinstalled
+        .builtin_li
+        .iter()
+        .flat_map(|(_, b)| b.func_map.iter()),
+    );
+    for (key, cand_li) in preinstalled_iter {
       let existing_li = explicit.and_then(|state| state.func_map.get(key));
       for func in cand_li {
         if existing_li.is_none_or(|existing_li| {
@@ -388,6 +467,12 @@ impl PluginRegistry {
       state
         .func_map
         .values()
+        .chain(
+          state
+            .builtin_li
+            .iter()
+            .flat_map(|(_, b)| b.func_map.values()),
+        )
         .flat_map(|cand_li| cand_li.iter().map(|func| func.as_ref().clone()))
         .collect()
     })
@@ -400,6 +485,7 @@ impl PluginRegistry {
       state
         .op_map
         .values()
+        .chain(state.builtin_li.iter().flat_map(|(_, b)| b.op_map.values()))
         .flat_map(|cand_li| cand_li.iter().map(|op| op.as_ref().clone()))
         .collect()
     })
@@ -409,7 +495,17 @@ impl PluginRegistry {
   #[must_use]
   pub fn explicit_guc_def_li_in(&self, scope: PluginScope) -> Vec<PluginGucDef> {
     self.state_in(scope).map_or_else(Vec::new, |state| {
-      state.guc_def_map.values().cloned().collect()
+      state
+        .guc_def_map
+        .values()
+        .chain(
+          state
+            .builtin_li
+            .iter()
+            .flat_map(|(_, b)| b.guc_def_map.values()),
+        )
+        .cloned()
+        .collect()
     })
   }
 
@@ -422,7 +518,12 @@ impl PluginRegistry {
       .into_iter()
       .chain(iter::once(self.preinstalled.as_ref()))
     {
-      for key in state.guc_def_map.keys() {
+      for key in state.guc_def_map.keys().chain(
+        state
+          .builtin_li
+          .iter()
+          .flat_map(|(_, b)| b.guc_def_map.keys()),
+      ) {
         if !out.iter().any(|name| name.as_ref() == key.as_str()) {
           out.push(Box::from(key.as_str()));
         }
@@ -435,7 +536,17 @@ impl PluginRegistry {
   #[must_use]
   pub fn explicit_index_am_li_in(&self, scope: PluginScope) -> Vec<PluginIndexAmDef> {
     self.state_in(scope).map_or_else(Vec::new, |state| {
-      state.index_am_map.values().cloned().collect()
+      state
+        .index_am_map
+        .values()
+        .chain(
+          state
+            .builtin_li
+            .iter()
+            .flat_map(|(_, b)| b.index_am_map.values()),
+        )
+        .cloned()
+        .collect()
     })
   }
 

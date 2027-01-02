@@ -12,55 +12,6 @@ const ANALYZE_PAGE_SHARE: usize = 4;
 /// Bytes one reservoir slot header costs beyond its value bytes.
 const SAMPLE_SLOT_BYTE: usize = size_of::<Vec<u8>>();
 
-/// Deterministic SplitMix64 PRNG for unbiased Algorithm R reservoir sampling.
-struct SampleRng(u64);
-
-impl SampleRng {
-  fn new(table_id: i64, index_id: Option<i64>) -> Self {
-    let mut seed =
-      (table_id as u64) ^ (index_id.unwrap_or(-1) as u64).rotate_left(17) ^ SPLITMIX_GAMMA;
-    if seed == 0 {
-      seed = 0x517c_c1b7_2722_0a95;
-    }
-    Self(seed)
-  }
-
-  fn next_u64(&mut self) -> u64 {
-    let state = self.0;
-    self.0 = state.wrapping_add(SPLITMIX_GAMMA);
-    splitmix64(state)
-  }
-
-  fn next_below(&mut self, bound: u64) -> usize {
-    if bound <= 1 {
-      return 0;
-    }
-    let limit = u64::MAX - (u64::MAX % bound);
-    loop {
-      let raw = self.next_u64();
-      if raw < limit {
-        return (raw % bound) as usize;
-      }
-    }
-  }
-}
-
-/// Picks the reservoir slot of one scanned row (Algorithm R).
-///
-/// The draw depends only on the number of rows already seen, never on the row
-/// width, so widening a column outside the sample cannot change which rows are
-/// chosen. Callers decode a row only after it is selected.
-fn reservoir_slot(len: usize, cap: usize, seen: &mut u64, rng: &mut SampleRng) -> Option<usize> {
-  let slot = if len < cap {
-    Some(len)
-  } else {
-    let slot = rng.next_below(seen.saturating_add(1));
-    (slot < cap).then_some(slot)
-  };
-  *seen = seen.saturating_add(1);
-  slot
-}
-
 /// Byte split of the operator budget between one storage page and the sample.
 struct SampleBudget {
   /// Bytes one decoded storage page may retain.
@@ -274,18 +225,66 @@ impl<B: KvStore> AnalyzeExec<B> {
       .collect()
   }
 
+  async fn peek_last_key<D, P>(
+    &self,
+    ctx: &mut ExecContext<D, P, B>,
+    begin: &[u8],
+    end: &[u8],
+  ) -> Result<Option<Vec<u8>>>
+  where
+    D: SqlDialect,
+    P: SysViewHostSpi,
+  {
+    let pair_li = {
+      let mut lease = self.txn.lease().map_err(Error::from)?;
+      ctx
+        .race(lease.scan_scoped(self.store.meta().phys_table_id, (begin, end), 1, true))
+        .await?
+        .map_err(Error::from)?
+    };
+    Ok(pair_li.into_iter().next().map(|(k, _)| k))
+  }
+
+  async fn scan_jump_page<D, P>(
+    &self,
+    ctx: &mut ExecContext<D, P, B>,
+    win_start: Vec<u8>,
+    win_end: Vec<u8>,
+    row_cap: u32,
+    page_byte: usize,
+  ) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool)>
+  where
+    D: SqlDialect,
+    P: SysViewHostSpi,
+  {
+    let range = [(win_start, win_end)];
+    let page_li = {
+      let mut lease = self.txn.lease().map_err(Error::from)?;
+      ctx
+        .race(lease.scan_scoped_multi_page(
+          self.store.meta().phys_table_id,
+          &range,
+          row_cap,
+          page_byte,
+        ))
+        .await?
+        .map_err(Error::from)?
+    };
+    Ok(page_li.into_iter().next().unwrap_or((Vec::new(), false)))
+  }
+
   async fn sample_columns<D: SqlDialect, P: SysViewHostSpi>(
     &self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<AnalyzeResp> {
     let kind_li = self.column_kinds()?;
-    let sample_cap = self.plan.sample_size.get() as usize;
+    let mut sample_cap = self.plan.sample_size.get() as usize;
     let budget = SampleBudget::new(effective_work_mem(ctx.work_mem, ctx));
     let (begin, end) = self.store.row_span(None, None);
     let mut scan = SampleScan::new(
       self.store.meta().phys_table_id,
       begin,
-      end,
+      end.clone(),
       budget.page_byte,
     );
     // Only the analyzed projection of a sampled row is retained, so a wide
@@ -296,15 +295,27 @@ impl<B: KvStore> AnalyzeExec<B> {
     // its peak and every exit path releases what it charged.
     let mut sample_reserved = ctx.reserve_mem(0)?;
     let mut seen = 0_u64;
+    let mut first_key: Option<Vec<u8>> = None;
+    let full_scan_cap = (u64::try_from(sample_cap)
+      .unwrap_or(u64::MAX)
+      .saturating_mul(16))
+    .max(ANALYZE_FULL_SCAN_MIN);
     let mut rng = SampleRng::new(self.plan.table_id, None);
     while let Some(pair_li) = scan.next_page(ctx, &self.txn).await? {
       ctx.checkpoint().await?;
       let page_reserved = ctx.reserve_mem(raw_page_byte(&pair_li))?;
+      if first_key.is_none()
+        && let Some((k, _)) = pair_li.first()
+      {
+        first_key = Some(k.clone());
+      }
       for (key, raw) in pair_li {
         ctx.tick(seen as usize)?;
         // The slot is drawn before decoding so an unselected row is never
         // materialized.
-        let Some(slot) = reservoir_slot(reservoir.len(), sample_cap, &mut seen, &mut rng) else {
+        let Some(slot) =
+          reservoir_slot_weighted(reservoir.len(), sample_cap, 1, &mut seen, &mut rng)
+        else {
           continue;
         };
         let Some(keyspace_id) = scan.keyspace_id else {
@@ -315,32 +326,135 @@ impl<B: KvStore> AnalyzeExec<B> {
           .store
           .decode_projected(&raw, &self.plan.column_id_li, aad)
           .map_err(Error::from)?;
-        let released = reservoir
-          .get(slot)
-          .map(|prev| row_work_mem_byte(prev))
-          .unwrap_or(0);
-        let used_byte = sample_byte
-          .saturating_sub(released)
-          .saturating_add(row_work_mem_byte(&row));
-        if used_byte > budget.sample_byte {
-          return Err(Error::WorkMemExceeded);
-        }
-        sample_reserved
-          .resize(used_byte)
-          .map_err(|_| Error::WorkMemExceeded)?;
-        sample_byte = used_byte;
+        let row_byte = row_work_mem_byte(&row);
         if slot == reservoir.len() {
+          sample_byte = sample_byte.saturating_add(row_byte);
           reservoir.push(row);
         } else {
+          let released = row_work_mem_byte(&reservoir[slot]);
+          sample_byte = sample_byte
+            .saturating_sub(released)
+            .saturating_add(row_byte);
           reservoir[slot] = row;
         }
+        shrink_reservoir(
+          &mut reservoir,
+          &mut sample_byte,
+          &mut sample_cap,
+          budget.sample_byte,
+          row_work_mem_byte,
+        )?;
+        sample_reserved
+          .resize(sample_byte)
+          .map_err(|_| Error::WorkMemExceeded)?;
       }
       drop(page_reserved);
+      if !scan.done && seen >= full_scan_cap {
+        break;
+      }
+    }
+    let mut table_row_cnt = seen;
+    if !scan.done
+      && let Some(last_key) = self.peek_last_key(ctx, &scan.cur_begin, &end).await?
+      && last_key >= scan.cur_begin
+    {
+      let prefix = common_prefix_len(first_key.as_deref().unwrap_or(&scan.cur_begin), &last_key);
+      let windows = build_jump_windows(&scan.cur_begin, &last_key, &end, ANALYZE_JUMP_WINDOW_CNT);
+      let win_row_cap = u32::try_from((sample_cap / ANALYZE_JUMP_WINDOW_CNT).max(8))
+        .unwrap_or(8)
+        .clamp(1, ANALYZE_SCAN_PAGE_ROW);
+      let prefix_span = first_key
+        .as_deref()
+        .map_or(0.0, |fk| key_span_f64(prefix, fk, &scan.cur_begin));
+      let rem_span = key_span_f64(prefix, &scan.cur_begin, &last_key).max(1.0);
+      let mut rem_fetched = 0_u64;
+      let mut covered_span = 0.0_f64;
+      let mut tail_seen = seen;
+      for (win_start, win_end) in windows {
+        ctx.checkpoint().await?;
+        let (pair_li, has_more) = self
+          .scan_jump_page(
+            ctx,
+            win_start.clone(),
+            win_end.clone(),
+            win_row_cap,
+            budget.page_byte,
+          )
+          .await?;
+        if pair_li.is_empty() {
+          covered_span += key_span_f64(prefix, &win_start, &win_end);
+          continue;
+        }
+        let page_reserved = ctx.reserve_mem(raw_page_byte(&pair_li))?;
+        let win_total = key_span_f64(prefix, &win_start, &win_end);
+        let weight = if has_more {
+          let win_last = pair_li
+            .last()
+            .map_or(win_start.as_slice(), |(k, _)| k.as_slice());
+          let cov = key_span_f64(prefix, &win_start, win_last).max(1.0);
+          covered_span += cov;
+          ((win_total.max(cov) / cov).round() as u64).max(1)
+        } else {
+          covered_span += win_total;
+          1
+        };
+        rem_fetched = rem_fetched.saturating_add(pair_li.len() as u64);
+        for (key, raw) in pair_li {
+          ctx.tick(tail_seen as usize)?;
+          let Some(slot) = reservoir_slot_weighted(
+            reservoir.len(),
+            sample_cap,
+            weight,
+            &mut tail_seen,
+            &mut rng,
+          ) else {
+            continue;
+          };
+          let Some(keyspace_id) = scan.keyspace_id else {
+            return Err(Error::Analyze("missing keyspace id for analyze sample"));
+          };
+          let aad = RowKeyAad::new(keyspace_id, &key);
+          let row = self
+            .store
+            .decode_projected(&raw, &self.plan.column_id_li, aad)
+            .map_err(Error::from)?;
+          let row_byte = row_work_mem_byte(&row);
+          if slot == reservoir.len() {
+            sample_byte = sample_byte.saturating_add(row_byte);
+            reservoir.push(row);
+          } else {
+            let released = row_work_mem_byte(&reservoir[slot]);
+            sample_byte = sample_byte
+              .saturating_sub(released)
+              .saturating_add(row_byte);
+            reservoir[slot] = row;
+          }
+          shrink_reservoir(
+            &mut reservoir,
+            &mut sample_byte,
+            &mut sample_cap,
+            budget.sample_byte,
+            row_work_mem_byte,
+          )?;
+          sample_reserved
+            .resize(sample_byte)
+            .map_err(|_| Error::WorkMemExceeded)?;
+        }
+        drop(page_reserved);
+      }
+      let est_rem = if covered_span > 0.0 && rem_fetched > 0 {
+        ((rem_fetched as f64) * (rem_span / covered_span)).round() as u64
+      } else if prefix_span > 0.0 {
+        ((seen as f64) * (rem_span / prefix_span)).round() as u64
+      } else {
+        rem_fetched
+      };
+      table_row_cnt = seen.saturating_add(est_rem.max(rem_fetched));
     }
     let mut acc_li: Vec<_> = (0..self.plan.column_id_li.len())
       .map(|_| ColStatAcc::new())
       .collect();
-    let row_cnt = reservoir.len() as u64;
+    let sample_row_cnt = reservoir.len() as u64;
     let mut scratch = Vec::new();
     for row in &reservoir {
       for ((acc, datum), &kind) in acc_li.iter_mut().zip(row).zip(&kind_li) {
@@ -368,7 +482,13 @@ impl<B: KvStore> AnalyzeExec<B> {
         }
       }
     }
-    Ok(self.finish(row_cnt, kind_li, acc_li, SampleKey::into_vec))
+    Ok(self.finish(
+      table_row_cnt,
+      sample_row_cnt,
+      kind_li,
+      acc_li,
+      SampleKey::into_vec,
+    ))
   }
 
   async fn sample_index<D: SqlDialect, P: SysViewHostSpi>(
@@ -378,12 +498,12 @@ impl<B: KvStore> AnalyzeExec<B> {
   ) -> Result<AnalyzeResp> {
     let (begin, end) = self.analyze_prefix(index_id)?;
     let kind_li = self.column_kinds()?;
-    let sample_cap = self.plan.sample_size.get() as usize;
+    let mut sample_cap = self.plan.sample_size.get() as usize;
     let budget = SampleBudget::new(effective_work_mem(ctx.work_mem, ctx));
     let mut scan = SampleScan::new(
       self.store.meta().phys_table_id,
       begin.clone(),
-      end,
+      end.clone(),
       budget.page_byte,
     );
     let mut reservoir: Vec<Vec<u8>> = Vec::new();
@@ -392,35 +512,144 @@ impl<B: KvStore> AnalyzeExec<B> {
     // its peak and every exit path releases what it charged.
     let mut sample_reserved = ctx.reserve_mem(0)?;
     let mut seen = 0_u64;
+    let mut first_key: Option<Vec<u8>> = None;
+    let full_scan_cap = (u64::try_from(sample_cap)
+      .unwrap_or(u64::MAX)
+      .saturating_mul(16))
+    .max(ANALYZE_FULL_SCAN_MIN);
     let mut rng = SampleRng::new(self.plan.table_id, Some(index_id));
+    let item_bytes = |k: &Vec<u8>| SAMPLE_SLOT_BYTE.saturating_add(k.len());
     while let Some(pair_li) = scan.next_page(ctx, &self.txn).await? {
       ctx.checkpoint().await?;
       let page_reserved = ctx.reserve_mem(raw_page_byte(&pair_li))?;
+      if first_key.is_none()
+        && let Some((k, _)) = pair_li.first()
+      {
+        first_key = Some(k.clone());
+      }
       for (key, _) in pair_li {
         ctx.tick(seen as usize)?;
-        let Some(slot) = reservoir_slot(reservoir.len(), sample_cap, &mut seen, &mut rng) else {
+        let Some(slot) =
+          reservoir_slot_weighted(reservoir.len(), sample_cap, 1, &mut seen, &mut rng)
+        else {
           continue;
         };
-        let released = reservoir
-          .get(slot)
-          .map_or(0, |prev| SAMPLE_SLOT_BYTE.saturating_add(prev.len()));
-        let used_byte = sample_byte
-          .saturating_sub(released)
-          .saturating_add(SAMPLE_SLOT_BYTE.saturating_add(key.len()));
-        if used_byte > budget.sample_byte {
-          return Err(Error::WorkMemExceeded);
-        }
-        sample_reserved
-          .resize(used_byte)
-          .map_err(|_| Error::WorkMemExceeded)?;
-        sample_byte = used_byte;
+        let key_byte = item_bytes(&key);
         if slot == reservoir.len() {
+          sample_byte = sample_byte.saturating_add(key_byte);
           reservoir.push(key);
         } else {
+          let released = item_bytes(&reservoir[slot]);
+          sample_byte = sample_byte
+            .saturating_sub(released)
+            .saturating_add(key_byte);
           reservoir[slot] = key;
         }
+        shrink_reservoir(
+          &mut reservoir,
+          &mut sample_byte,
+          &mut sample_cap,
+          budget.sample_byte,
+          item_bytes,
+        )?;
+        sample_reserved
+          .resize(sample_byte)
+          .map_err(|_| Error::WorkMemExceeded)?;
       }
       drop(page_reserved);
+      if !scan.done && seen >= full_scan_cap {
+        break;
+      }
+    }
+    let mut table_row_cnt = seen;
+    if !scan.done
+      && let Some(last_key) = self.peek_last_key(ctx, &scan.cur_begin, &end).await?
+      && last_key >= scan.cur_begin
+    {
+      let prefix = common_prefix_len(first_key.as_deref().unwrap_or(&scan.cur_begin), &last_key);
+      let windows = build_jump_windows(&scan.cur_begin, &last_key, &end, ANALYZE_JUMP_WINDOW_CNT);
+      let win_row_cap = u32::try_from((sample_cap / ANALYZE_JUMP_WINDOW_CNT).max(8))
+        .unwrap_or(8)
+        .clamp(1, ANALYZE_SCAN_PAGE_ROW);
+      let prefix_span = first_key
+        .as_deref()
+        .map_or(0.0, |fk| key_span_f64(prefix, fk, &scan.cur_begin));
+      let rem_span = key_span_f64(prefix, &scan.cur_begin, &last_key).max(1.0);
+      let mut rem_fetched = 0_u64;
+      let mut covered_span = 0.0_f64;
+      let mut tail_seen = seen;
+      for (win_start, win_end) in windows {
+        ctx.checkpoint().await?;
+        let (pair_li, has_more) = self
+          .scan_jump_page(
+            ctx,
+            win_start.clone(),
+            win_end.clone(),
+            win_row_cap,
+            budget.page_byte,
+          )
+          .await?;
+        if pair_li.is_empty() {
+          covered_span += key_span_f64(prefix, &win_start, &win_end);
+          continue;
+        }
+        let page_reserved = ctx.reserve_mem(raw_page_byte(&pair_li))?;
+        let win_total = key_span_f64(prefix, &win_start, &win_end);
+        let weight = if has_more {
+          let win_last = pair_li
+            .last()
+            .map_or(win_start.as_slice(), |(k, _)| k.as_slice());
+          let cov = key_span_f64(prefix, &win_start, win_last).max(1.0);
+          covered_span += cov;
+          ((win_total.max(cov) / cov).round() as u64).max(1)
+        } else {
+          covered_span += win_total;
+          1
+        };
+        rem_fetched = rem_fetched.saturating_add(pair_li.len() as u64);
+        for (key, _) in pair_li {
+          ctx.tick(tail_seen as usize)?;
+          let Some(slot) = reservoir_slot_weighted(
+            reservoir.len(),
+            sample_cap,
+            weight,
+            &mut tail_seen,
+            &mut rng,
+          ) else {
+            continue;
+          };
+          let key_byte = item_bytes(&key);
+          if slot == reservoir.len() {
+            sample_byte = sample_byte.saturating_add(key_byte);
+            reservoir.push(key);
+          } else {
+            let released = item_bytes(&reservoir[slot]);
+            sample_byte = sample_byte
+              .saturating_sub(released)
+              .saturating_add(key_byte);
+            reservoir[slot] = key;
+          }
+          shrink_reservoir(
+            &mut reservoir,
+            &mut sample_byte,
+            &mut sample_cap,
+            budget.sample_byte,
+            item_bytes,
+          )?;
+          sample_reserved
+            .resize(sample_byte)
+            .map_err(|_| Error::WorkMemExceeded)?;
+        }
+        drop(page_reserved);
+      }
+      let est_rem = if covered_span > 0.0 && rem_fetched > 0 {
+        ((rem_fetched as f64) * (rem_span / covered_span)).round() as u64
+      } else if prefix_span > 0.0 {
+        ((seen as f64) * (rem_span / prefix_span)).round() as u64
+      } else {
+        rem_fetched
+      };
+      table_row_cnt = seen.saturating_add(est_rem.max(rem_fetched));
     }
     let mut acc_li: Vec<_> = self
       .plan
@@ -428,7 +657,7 @@ impl<B: KvStore> AnalyzeExec<B> {
       .iter()
       .map(|_| ColStatAcc::new())
       .collect();
-    let row_cnt = reservoir.len() as u64;
+    let sample_row_cnt = reservoir.len() as u64;
     for key in &reservoir {
       let mut body = key
         .strip_prefix(begin.as_slice())
@@ -459,12 +688,19 @@ impl<B: KvStore> AnalyzeExec<B> {
         acc.push(key, key_datum_f64(datum));
       }
     }
-    Ok(self.finish(row_cnt, kind_li, acc_li, Cow::into_owned))
+    Ok(self.finish(
+      table_row_cnt,
+      sample_row_cnt,
+      kind_li,
+      acc_li,
+      Cow::into_owned,
+    ))
   }
 
   fn finish<K: AsRef<[u8]> + Hash + Ord>(
     &self,
-    row_cnt: u64,
+    table_row_cnt: u64,
+    sample_row_cnt: u64,
     kind_li: Vec<SqlType>,
     acc_li: Vec<ColStatAcc<K>>,
     into_key: impl Fn(K) -> Vec<u8>,
@@ -479,7 +715,7 @@ impl<B: KvStore> AnalyzeExec<B> {
         acc.finish(
           i64::from(col.get()),
           kind,
-          row_cnt,
+          sample_row_cnt,
           self.plan.bucket_cnt,
           &into_key,
         )
@@ -487,7 +723,7 @@ impl<B: KvStore> AnalyzeExec<B> {
       .collect();
     AnalyzeResp {
       table_id: self.plan.table_id,
-      row_cnt,
+      row_cnt: table_row_cnt,
       column_li,
     }
   }
@@ -547,64 +783,4 @@ impl<B: KvStore> AnalyzeExec<B> {
     }
     Ok(())
   }
-}
-
-fn stats_meta_delta(key: &[u8], old: Option<&[u8]>, value: &[u8]) -> MetaUsageDelta {
-  let byte_delta = match old {
-    Some(raw) => value.len() as i64 - raw.len() as i64,
-    None => (key.len() + value.len()) as i64,
-  };
-  MetaUsageDelta::new(byte_delta, 0, 0, 0)
-}
-
-impl<B: KvStore> ExecutorMeta for AnalyzeExec<B> {
-  fn name(&self) -> &'static str {
-    "Analyze"
-  }
-  fn out_ty(&self) -> &[SqlType] {
-    &[]
-  }
-}
-
-/// Builds the `SYS_STATS` key of one table or column.
-///
-/// The layout mirrors every other catalog row: `b't' || table_id || b"_r"`
-/// followed by big-endian org, database, table and column
-/// identifiers. [`TABLE_STAT_COL`] encodes the table-level summary as
-/// `u64::MAX` because column identifiers never reach that value.
-pub fn stats_table_prefix(org_id: OrgId, db_id: DatabaseId, table_id: i64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_STATS, 4 * size_of::<u64>());
-  out.extend_from_slice(&org_id.get().to_be_bytes());
-  out.extend_from_slice(&db_id.get().to_be_bytes());
-  out.extend_from_slice(&table_id.to_be_bytes());
-  out
-}
-
-pub fn stats_key(org_id: OrgId, db_id: DatabaseId, table_id: i64, column_id: i64) -> Vec<u8> {
-  let mut out = stats_table_prefix(org_id, db_id, table_id);
-  out.extend_from_slice(&column_id.to_be_bytes());
-  out
-}
-
-/// Deletes every `SYS_STATS` row whose key starts with one physical table's prefix.
-pub async fn delete_stats_table<B: KvStore>(
-  catalog: &anydb_catalog::Catalog<B>,
-  org_id: OrgId,
-  db_id: DatabaseId,
-  table_id: i64,
-  budget: TimeoutBudget,
-) -> Result<()> {
-  let now = now_instant();
-  budget.check(now).map_err(Error::from)?;
-  let begin = stats_table_prefix(org_id, db_id, table_id);
-  let Some(end) = prefix_end(&begin) else {
-    return Err(Error::Analyze("SYS_STATS table prefix has no successor"));
-  };
-  let fence = catalog.backend().shard_fence(&begin)?;
-  let deadline = budget.effective_deadline_ms(now)?;
-  catalog
-    .backend()
-    .delete_range(&[fence], &begin, &end, deadline)
-    .await?;
-  Ok(())
 }

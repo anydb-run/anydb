@@ -403,9 +403,7 @@ impl ParallelAggRun {
       self.cancel_jobs();
       return Err(Error::CorruptSpill("parallel group spill is unavailable"));
     };
-    let groups = take(&mut table.group_li);
-    table.map.clear();
-    table.byte = 0;
+    let groups = table.take_groups_and_clear();
     out.append(groups, ctx).await
   }
 

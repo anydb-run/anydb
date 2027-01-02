@@ -331,12 +331,10 @@ fn rejected_storage_write_does_not_maintain_custom_index() -> TestResult {
     let mut host = read_only_route_host(host_store.meta().clone(), Rc::clone(&log), target);
     let mut ctx =
       ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
-    assert!(
-      exec
-        .next_chunk_with_host(&mut ctx, &mut host)
-        .await
-        .is_err()
-    );
+    assert!(matches!(
+      exec.next_chunk_with_host(&mut ctx, &mut host).await,
+      Err(ExecError::ReadOnlyTier)
+    ));
     assert!(
       !log.borrow().contains(&"index"),
       "a rejected storage write must not touch the custom index"
@@ -434,12 +432,10 @@ fn failed_delete_does_not_maintain_custom_index() -> TestResult {
     let mut host = read_only_route_host(host_store.meta().clone(), Rc::clone(&log), target);
     let mut ctx =
       ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
-    assert!(
-      exec
-        .next_chunk_with_host(&mut ctx, &mut host)
-        .await
-        .is_err()
-    );
+    assert!(matches!(
+      exec.next_chunk_with_host(&mut ctx, &mut host).await,
+      Err(ExecError::ReadOnlyTier)
+    ));
     assert!(
       !log.borrow().contains(&"index"),
       "a failed delete must not touch the custom index"

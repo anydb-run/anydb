@@ -76,7 +76,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       && self.txn.plugin_txn.is_none()
       && self.engine.cluster.advisory.held_cnt() == 0
       && self.guc.undo_li.is_empty()
-      && self.plan.cursor.is_empty()
+      && self.plan.cursor.borrow().is_empty()
       && !self.has_table_lock_work()
   }
 
@@ -148,7 +148,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
       && self.output.copy_out_stream.is_none()
       && !self.plan.portal.values().any(|p| p.active)
       && !self.engine.tier2.is_listening(self.env.tier2_id)
-      && self.plan.cursor.is_empty()
+      && self.plan.cursor.borrow().is_empty()
       && !self.plan.has_temp_table
       && !self
         .plan
@@ -374,7 +374,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
     self.restore_local_guc();
     self.txn.read_only = false;
     self.txn.explicit = false;
-    self.plan.cursor.clear();
+    self.plan.cursor.borrow_mut().clear();
     self.txn.start = None;
     self.txn.state = TransactionStatus::Idle;
     pinned(|| self.release_table_locks_durable(self.txn.simple_batch_budget)).await?;

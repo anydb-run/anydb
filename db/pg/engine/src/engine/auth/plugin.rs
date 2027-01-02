@@ -6,7 +6,7 @@ use anydb_spi_plugin::{
   PgPlugin, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginManifest, PluginResult,
   PluginSetBuf, PluginVolatility,
 };
-use anydb_spi_tenant::{TenantPlaneSpi, ValkeyOp};
+use anydb_spi_tenant::{TenantPlaneSpi, VALKEY_ALL, ValkeyOp};
 use anydb_spi_type::{
   CredentialId, Datum, EngineId, OwnedDatum, PrincipalId, ResourceId, SqlType, TenantId,
 };
@@ -36,6 +36,10 @@ const fn volatile_json(name: &'static str, arg_ty_li: &'static [SqlType]) -> Spi
 const DEFAULT_TOKEN_CAP_MASK: u64 = 0;
 /// Default engine scope granted when the caller omits `engine_mask`.
 const DEFAULT_TOKEN_ENGINE_MASK: u64 = 1_u64 << EngineId::PG.get();
+/// Maximum Valkey logical database index (`0..MAX_VALKEY_DB`).
+const MAX_VALKEY_DB: u64 = 16;
+/// Maximum byte length of a Valkey ACL key prefix.
+const MAX_VALKEY_PREFIX_LEN: usize = 1024;
 
 /// All `anydb.*` token control-plane SQL function overloads.
 pub(crate) const AUTH_FUNC_LI: &[SpiPluginFuncDef] = &[
@@ -408,7 +412,11 @@ fn parse_valkey(name: &str, args: &[Datum<'_>]) -> PluginResult<ValkeyOp> {
       let db = req_u64_bits(*db, "db_id")?;
       let mask = req_u64_bits(*mask, "cap_mask")?;
       let prefix = req_text(*prefix, "key_prefix")?.into_bytes();
-      if db >= 16 || mask == 0 || mask & !anydb_spi_tenant::VALKEY_ALL != 0 || prefix.len() > 1024 {
+      if db >= MAX_VALKEY_DB
+        || mask == 0
+        || mask & !VALKEY_ALL != 0
+        || prefix.len() > MAX_VALKEY_PREFIX_LEN
+      {
         return Err(invalid_param("invalid Valkey ACL"));
       }
       Ok(ValkeyOp::AclSet {

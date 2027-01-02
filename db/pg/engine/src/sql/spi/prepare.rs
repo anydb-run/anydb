@@ -1,6 +1,7 @@
 //! Prepared statement parsing and plan cache binding.
 
 use anydb_base::{DatabaseId, SQLSTATE_PROGRAM_LIMIT_EXCEEDED};
+use anydb_pg_err::SQLSTATE_DUPLICATE_PSTATEMENT as SQLSTATE_DUPLICATE_PREPARED;
 use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_sql_dialect::SQL_MODE_VAR;
 use pg_sql_lex::{ErrorKind, Lexer, TokenKind};
@@ -138,13 +139,11 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       && self.plan.cached_org_epoch == self.engine.sys_org_epoch()
       && self.plan.cached_org_dbs_epoch == self.engine.catalog.dir.borrow().org_dbs_epoch(org_id)
       && self.plan.prepared.get(name).is_some_and(|slot| {
-        slot.trimmed_sql.as_ref() == text
+        !slot.from_sql
+          && slot.trimmed_sql.as_ref() == text
           && prepared_params_match(slot, param_oid_li)
           && self.cached_plan_entry(slot).is_some()
       });
-    if hit && let Some(slot) = self.plan.prepared.get_mut(name) {
-      slot.from_sql = false;
-    }
     hit
   }
 
@@ -260,7 +259,19 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     if abort.is_aborted() {
       return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"));
     }
-    if !self.plan.prepared.contains_key(name) && self.plan.prepared.len() >= PREPARED_CAP {
+    if !name.is_empty()
+      && self
+        .plan
+        .prepared
+        .get(name)
+        .is_some_and(|slot| slot.from_sql)
+    {
+      return Err(pg_error(
+        SQLSTATE_DUPLICATE_PREPARED,
+        format!("prepared statement \"{name}\" already exists"),
+      ));
+    }
+    if !self.plan.prepared.contains_key(name) && self.plan.prepared.len() > PREPARED_CAP {
       return Err(pg_error(
         SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
         "too many prepared statements in this session",

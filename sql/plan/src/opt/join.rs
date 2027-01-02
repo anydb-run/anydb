@@ -410,7 +410,6 @@ impl DpCtx<'_> {
     if self.plan_li[mask].is_some_and(|idx| cost >= self.arena[idx].cost) {
       return;
     }
-    let hint_edge = edge_stat.hint_edge();
     let node = DpNode {
       kind,
       rel: None,
@@ -420,7 +419,7 @@ impl DpCtx<'_> {
       row_cnt,
       algorithm: ReorderAlgorithm::DynamicProgramming,
       runtime_filter: (!use_index_join)
-        .then(|| hash_join_hint(kind, Some(&hint_edge), build_rows))
+        .then(|| edge_stat.hash_join_hint(kind, build_rows))
         .flatten(),
       use_index_join,
     };
@@ -467,15 +466,8 @@ impl DpCtx<'_> {
         (b, a)
       };
       let (left, right) = (&self.arena[l_idx], &self.arena[r_idx]);
-      let row_cnt = (left.row_cnt * right.row_cnt).max(1.0);
-      let cost = left.cost
-        + right.cost
-        + join_cost(
-          JoinKindPlan::NestedLoopJoin,
-          left.row_cnt,
-          right.row_cnt,
-          row_cnt,
-        );
+      let (row_cnt, join_extra) = cross_join_metrics(left.row_cnt, right.row_cnt);
+      let cost = left.cost + right.cost + join_extra;
       comp_li.push(self.arena.len());
       self.arena.push(DpNode {
         kind: JoinKindPlan::NestedLoopJoin,
@@ -623,21 +615,19 @@ impl EdgeStat {
     }
   }
 
-  /// Synthetic edge carrying the aggregate for one hint.
-  fn hint_edge(&self) -> JoinEdge {
-    JoinEdge {
-      left: 0,
-      right: 0,
-      selectivity: self.selectivity,
-      equi: self.has_equi,
-      key_type: self.key_type,
-      key_col_cnt: self.key_col_cnt,
-      key_nullable: self.key_nullable,
-      collation_is_binary: self.collation_is_binary,
-      pk_lookup_left: false,
-      pk_lookup_right: false,
-      eq_mask: self.eq_mask,
+  /// Runtime filter hint derived directly from this combined edge summary.
+  fn hash_join_hint(&self, kind: JoinKindPlan, build_row_cnt: f64) -> Option<RuntimeFilterHint> {
+    if kind != JoinKindPlan::HashJoin {
+      return None;
     }
+    Some(RuntimeFilterHint {
+      kind: RuntimeFilterKind::HashJoinBuild,
+      sql_type: self.key_type,
+      has_null: self.key_nullable,
+      collation_is_binary: self.collation_is_binary,
+      build_row_cnt: build_row_cnt.max(0.0) as u64,
+      filter: None,
+    })
   }
 }
 
@@ -753,6 +743,18 @@ pub(crate) fn hash_join_work(build_row_cnt: f64, probe_row_cnt: f64, out_row_cnt
   2.0_f64.mul_add(build, probe_factor.mul_add(probe, 0.25 * out))
 }
 
+/// Cross-product output cardinality and nested-loop join cost.
+fn cross_join_metrics(left_row_cnt: f64, right_row_cnt: f64) -> (f64, f64) {
+  let row_cnt = (left_row_cnt * right_row_cnt).max(1.0);
+  let cost = join_cost(
+    JoinKindPlan::NestedLoopJoin,
+    left_row_cnt,
+    right_row_cnt,
+    row_cnt,
+  );
+  (row_cnt, cost)
+}
+
 /// Cost of one join algorithm over the given build, probe and output cardinalities.
 fn join_cost(kind: JoinKindPlan, build_row_cnt: f64, probe_row_cnt: f64, out_row_cnt: f64) -> f64 {
   match kind {
@@ -760,24 +762,4 @@ fn join_cost(kind: JoinKindPlan, build_row_cnt: f64, probe_row_cnt: f64, out_row
     JoinKindPlan::MergeJoin => probe_row_cnt.max(1.0) + out_row_cnt.max(1.0),
     JoinKindPlan::NestedLoopJoin => build_row_cnt.max(1.0) * probe_row_cnt.max(1.0),
   }
-}
-
-/// Runtime filter hint of one chosen hash join.
-fn hash_join_hint(
-  kind: JoinKindPlan,
-  edge: Option<&JoinEdge>,
-  build_row_cnt: f64,
-) -> Option<RuntimeFilterHint> {
-  if kind != JoinKindPlan::HashJoin {
-    return None;
-  }
-  let edge = edge?;
-  Some(RuntimeFilterHint {
-    kind: RuntimeFilterKind::HashJoinBuild,
-    sql_type: edge.key_type,
-    has_null: edge.key_nullable,
-    collation_is_binary: edge.collation_is_binary,
-    build_row_cnt: build_row_cnt.max(0.0) as u64,
-    filter: None,
-  })
 }

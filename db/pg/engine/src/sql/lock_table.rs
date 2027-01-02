@@ -20,6 +20,7 @@ use crate::pl_host::EmbedRoutineHost;
 
 mod collect;
 mod exec;
+mod savepoint;
 mod state;
 
 pub(crate) use self::state::flush_engine_table_locks;

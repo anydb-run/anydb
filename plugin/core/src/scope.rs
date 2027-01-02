@@ -1,153 +1,18 @@
 //! Per-database plugin state, shared built-in catalog, and savepoint undo deltas.
 
-use core::mem::take;
-use std::{borrow::Cow, cell::RefCell, rc::Rc};
+mod builtin;
 
-use anydb_spi_plugin::{
-  PgPlugin, PluginFuncDef as SpiPluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef,
-  PluginManifest, PluginOpDef, PluginResult, PluginScalarDispatch, PluginScope, PluginSetBuf,
-  PluginTypeDef,
+use core::mem::take;
+use std::rc::Rc;
+
+use anydb_spi_plugin::{PluginGucDef, PluginIndexAmDef, PluginOpDef, PluginScope, PluginTypeDef};
+use anydb_spi_type::SqlType;
+pub use builtin::{
+  BuiltinCatalog, BuiltinContribution, BuiltinEntry, BuiltinExtState, ErasedPlugin,
 };
-use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 use ihash::{HashMap, HashMapExt};
 
-use crate::{
-  def::{PluginFuncDef, normalize_ext_name},
-  name::{ExtName, NameFold},
-  registry::{FuncSig, InstalledExtension},
-};
-
-/// Object-safe erasure adapter over generic [`PgPlugin`] providers stored in [`BuiltinCatalog`].
-pub trait ErasedPlugin {
-  /// Extension manifest metadata.
-  fn manifest(&self) -> &PluginManifest;
-  /// SQL functions exported on install.
-  fn func_li(&self) -> &[SpiPluginFuncDef];
-  /// SQL operators exported on install.
-  fn op_li(&self) -> &[PluginOpDef];
-  /// Custom SQL types exported on install.
-  fn type_li(&self) -> &[PluginTypeDef];
-  /// Custom GUCs exported on install.
-  fn guc_li(&self) -> &[PluginGucDef];
-  /// Custom index access methods exported on install.
-  fn index_am_li(&self) -> &[PluginIndexAmDef];
-  /// Lifecycle hook executed during `CREATE EXTENSION`.
-  fn on_install(&mut self, host: &mut dyn PluginHost) -> PluginResult<()>;
-  /// Lifecycle hook executed during `DROP EXTENSION`.
-  fn on_drop(&mut self, host: &mut dyn PluginHost) -> PluginResult<()>;
-  /// Optional static scalar dispatch target for `func_li()[func_idx]`.
-  fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch>;
-  /// Invokes one exported scalar function by canonical name.
-  fn invoke_scalar(
-    &self,
-    name: &str,
-    arg_li: &[Datum<'_>],
-    host: &mut dyn PluginHost,
-  ) -> PluginResult<OwnedDatum>;
-  /// Invokes one exported set-returning function into `out`.
-  fn invoke_set(
-    &self,
-    name: &str,
-    arg_li: &[Datum<'_>],
-    host: &mut dyn PluginHost,
-    out: &mut PluginSetBuf,
-  ) -> PluginResult<()>;
-}
-
-impl<P: PgPlugin + ?Sized> ErasedPlugin for P {
-  fn manifest(&self) -> &PluginManifest {
-    PgPlugin::manifest(self)
-  }
-
-  fn func_li(&self) -> &[SpiPluginFuncDef] {
-    PgPlugin::func_li(self)
-  }
-
-  fn op_li(&self) -> &[PluginOpDef] {
-    PgPlugin::op_li(self)
-  }
-
-  fn type_li(&self) -> &[PluginTypeDef] {
-    PgPlugin::type_li(self)
-  }
-
-  fn guc_li(&self) -> &[PluginGucDef] {
-    PgPlugin::guc_li(self)
-  }
-
-  fn index_am_li(&self) -> &[PluginIndexAmDef] {
-    PgPlugin::index_am_li(self)
-  }
-
-  fn on_install(&mut self, host: &mut dyn PluginHost) -> PluginResult<()> {
-    PgPlugin::on_install(self, host)
-  }
-
-  fn on_drop(&mut self, host: &mut dyn PluginHost) -> PluginResult<()> {
-    PgPlugin::on_drop(self, host)
-  }
-
-  fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch> {
-    PgPlugin::scalar_dispatch(self, func_idx)
-  }
-
-  fn invoke_scalar(
-    &self,
-    name: &str,
-    arg_li: &[Datum<'_>],
-    host: &mut dyn PluginHost,
-  ) -> PluginResult<OwnedDatum> {
-    PgPlugin::invoke_scalar(self, name, arg_li, host)
-  }
-
-  fn invoke_set(
-    &self,
-    name: &str,
-    arg_li: &[Datum<'_>],
-    host: &mut dyn PluginHost,
-    out: &mut PluginSetBuf,
-  ) -> PluginResult<()> {
-    PgPlugin::invoke_set(self, name, arg_li, host, out)
-  }
-}
-
-/// Single compiled-in extension entry backed by a shared [`PgPlugin`] instance.
-#[derive(Clone)]
-pub struct BuiltinEntry {
-  /// Extension manifest metadata.
-  pub manifest: PluginManifest,
-  /// Shared functions contributed by the extension.
-  pub func_li: Vec<Rc<PluginFuncDef>>,
-  /// Shared operators contributed by the extension.
-  pub op_li: Vec<Rc<PluginOpDef>>,
-  /// Custom types contributed by the extension.
-  pub type_li: Vec<PluginTypeDef>,
-  /// Custom GUC parameters contributed by the extension.
-  pub guc_li: Vec<PluginGucDef>,
-  /// Index access methods and operator classes contributed by the extension.
-  pub index_am_li: Vec<PluginIndexAmDef>,
-  /// Canonical SPI plugin instance supplying lifecycle hooks and handlers.
-  pub plugin: Rc<RefCell<dyn ErasedPlugin>>,
-  /// Shared read-only descriptor sets recorded by installed extensions.
-  pub contribution: Rc<BuiltinContribution>,
-}
-
-/// Shared read-only descriptor sets contributed by one compiled-in extension.
-#[derive(Debug, PartialEq, Eq)]
-pub struct BuiltinContribution {
-  /// Lower-case function names registered by the extension.
-  pub func_name_li: Rc<[String]>,
-  /// Exact function signatures owned by the extension.
-  pub func_sig_li: Rc<[FuncSig]>,
-  /// Lower-case type names registered by the extension.
-  pub type_name_li: Rc<[String]>,
-  /// Shared operator descriptors owned by the extension.
-  pub op_def_li: Rc<[Rc<PluginOpDef>]>,
-  /// Lower-case GUC names registered by the extension.
-  pub guc_name_li: Rc<[String]>,
-  /// Index access methods and opclasses contributed by the extension.
-  pub index_am_li: Rc<[PluginIndexAmDef]>,
-}
+use crate::{def::PluginFuncDef, name::ExtName, registry::InstalledExtension};
 
 /// Complete snapshot of one installed extension and all objects it contributed.
 #[derive(Clone, Debug)]
@@ -273,6 +138,7 @@ impl<T> PluginDelta<T> {
 pub struct DbPluginState {
   pub(crate) scope: PluginScope,
   pub(crate) installed_map: HashMap<ExtName, InstalledExtension>,
+  pub(crate) builtin_li: Vec<(ExtName, Rc<BuiltinExtState>)>,
   pub(crate) func_map: HashMap<ExtName, Vec<Rc<PluginFuncDef>>>,
   pub(crate) op_map: HashMap<ExtName, Vec<Rc<PluginOpDef>>>,
   pub(crate) type_map: HashMap<ExtName, PluginTypeDef>,
@@ -288,6 +154,7 @@ impl DbPluginState {
     Self {
       scope,
       installed_map: HashMap::new(),
+      builtin_li: Vec::new(),
       func_map: HashMap::new(),
       op_map: HashMap::new(),
       type_map: HashMap::new(),
@@ -357,12 +224,108 @@ impl DbPluginState {
   #[must_use]
   pub fn is_empty_view(&self) -> bool {
     self.installed_map.is_empty()
+      && self.builtin_li.is_empty()
       && self.func_map.is_empty()
       && self.op_map.is_empty()
       && self.type_map.is_empty()
       && self.guc_map.is_empty()
       && self.guc_def_map.is_empty()
       && self.index_am_map.is_empty()
+  }
+
+  /// Attaches a shared read-only built-in extension state in `O(1)`.
+  pub(crate) fn attach_builtin(&mut self, key: ExtName, shared: Rc<BuiltinExtState>) {
+    if let Some((_, slot)) = self
+      .builtin_li
+      .iter_mut()
+      .find(|(existing, _)| existing == &key)
+    {
+      *slot = shared;
+    } else {
+      self.builtin_li.push((key, shared));
+    }
+  }
+
+  /// Detaches a shared read-only built-in extension state by normalized name.
+  pub(crate) fn detach_builtin(&mut self, key: &str) -> bool {
+    let before = self.builtin_li.len();
+    self
+      .builtin_li
+      .retain(|(existing, _)| existing.as_str() != key);
+    self.builtin_li.len() != before
+  }
+
+  /// Seeds default GUC values from attached read-only built-in states into `guc_map`.
+  pub(crate) fn seed_builtin_gucs(&mut self) {
+    for (_, builtin) in &self.builtin_li {
+      for (k, v) in &builtin.guc_map {
+        self.guc_map.entry(k.clone()).or_insert_with(|| v.clone());
+      }
+    }
+  }
+
+  /// Unpacks attached shared built-in states into mutable per-scope maps before fine-grained edits.
+  pub(crate) fn materialize_builtins(&mut self) {
+    if self.builtin_li.is_empty() {
+      return;
+    }
+    let attached = take(&mut self.builtin_li);
+    for (_, shared) in attached {
+      for (key, cand_li) in &shared.func_map {
+        let entry = self.func_map.entry(key.clone()).or_default();
+        for func in cand_li {
+          if !entry
+            .iter()
+            .any(|prev| prev.arg_ty_li == func.arg_ty_li && prev.variadic == func.variadic)
+          {
+            entry.push(Rc::clone(func));
+          }
+        }
+      }
+      for (key, cand_li) in &shared.op_map {
+        let entry = self.op_map.entry(key.clone()).or_default();
+        for op in cand_li {
+          if !entry
+            .iter()
+            .any(|prev| prev.left_ty == op.left_ty && prev.right_ty == op.right_ty)
+          {
+            entry.push(Rc::clone(op));
+          }
+        }
+      }
+      for (key, ty) in &shared.type_map {
+        self
+          .type_map
+          .entry(key.clone())
+          .or_insert_with(|| ty.clone());
+      }
+      for (key, val) in &shared.guc_map {
+        self
+          .guc_map
+          .entry(key.clone())
+          .or_insert_with(|| val.clone());
+      }
+      for (key, guc) in &shared.guc_def_map {
+        self
+          .guc_def_map
+          .entry(key.clone())
+          .or_insert_with(|| guc.clone());
+      }
+      for (key, am) in &shared.index_am_map {
+        let entry = self
+          .index_am_map
+          .entry(key.clone())
+          .or_insert_with(|| PluginIndexAmDef {
+            name: am.name.clone(),
+            opclass_li: Cow::Owned(Vec::new()),
+          });
+        for opclass in am.opclass_li.iter() {
+          if !entry.opclass_li.contains(opclass) {
+            entry.opclass_li.to_mut().push(opclass.clone());
+          }
+        }
+      }
+    }
   }
 
   /// Removes one function overload matching exact signature.
@@ -409,6 +372,13 @@ impl DbPluginState {
 
   /// Removes all runtime objects owned by `ext`.
   pub(crate) fn remove_owned(&mut self, ext: &InstalledExtension) {
+    if self.detach_builtin(&ext.name) {
+      for guc in ext.guc_name_li.iter() {
+        let key = NameFold::plain(guc);
+        self.guc_map.remove(key.as_str());
+      }
+      return;
+    }
     if ext.func_sig_li.is_empty() {
       for name in ext.func_name_li.iter() {
         self.func_map.remove(NameFold::plain(name).as_str());
@@ -438,32 +408,53 @@ impl DbPluginState {
   #[must_use]
   pub(crate) fn snapshot_of(&self, ext: &InstalledExtension) -> InstalledSnapshot {
     let mut func_li = Vec::new();
+    let mut func_li_lookup = |name: &str| {
+      self
+        .func_map
+        .get(NameFold::plain(name).as_str())
+        .map(Vec::as_slice)
+        .into_iter()
+        .chain(
+          self
+            .builtin_li
+            .iter()
+            .filter_map(|(_, b)| b.func_map.get(NameFold::plain(name).as_str()))
+            .map(Vec::as_slice),
+        )
+        .flatten()
+        .collect::<Vec<_>>()
+    };
     if ext.func_sig_li.is_empty() {
       for name in ext.func_name_li.iter() {
-        if let Some(cand_li) = self.func_map.get(NameFold::plain(name).as_str()) {
-          func_li.extend(cand_li.iter().map(|func| func.as_ref().clone()));
+        for func in func_li_lookup(name) {
+          func_li.push(func.as_ref().clone());
         }
       }
     } else {
       for sig in ext.func_sig_li.iter() {
-        if let Some(cand_li) = self.func_map.get(NameFold::plain(&sig.name).as_str())
-          && let Some(func) = cand_li.iter().find(|func| {
-            func.arg_ty_li.as_ref() == sig.arg_ty_li.as_slice() && func.variadic == sig.variadic
-          })
-        {
+        if let Some(func) = func_li_lookup(&sig.name).into_iter().find(|func| {
+          func.arg_ty_li.as_ref() == sig.arg_ty_li.as_slice() && func.variadic == sig.variadic
+        }) {
           func_li.push(func.as_ref().clone());
         }
       }
     }
     let mut op_li = Vec::new();
     for op in ext.op_def_li.iter() {
-      if let Some(cand_li) = self
+      let key = NameFold::plain(op.symbol.as_ref());
+      let found = self
         .op_map
-        .get(NameFold::plain(op.symbol.as_ref()).as_str())
-        && let Some(found) = cand_li
-          .iter()
-          .find(|item| item.left_ty == op.left_ty && item.right_ty == op.right_ty)
-      {
+        .get(key.as_str())
+        .into_iter()
+        .chain(
+          self
+            .builtin_li
+            .iter()
+            .filter_map(|(_, b)| b.op_map.get(key.as_str())),
+        )
+        .flatten()
+        .find(|item| item.left_ty == op.left_ty && item.right_ty == op.right_ty);
+      if let Some(found) = found {
         op_li.push(found.as_ref().clone());
       } else {
         op_li.push(op.as_ref().clone());
@@ -471,13 +462,27 @@ impl DbPluginState {
     }
     let mut type_li = Vec::new();
     for name in ext.type_name_li.iter() {
-      if let Some(ty) = self.type_map.get(NameFold::plain(name).as_str()) {
+      let key = NameFold::plain(name);
+      if let Some(ty) = self.type_map.get(key.as_str()).or_else(|| {
+        self
+          .builtin_li
+          .iter()
+          .rev()
+          .find_map(|(_, b)| b.type_map.get(key.as_str()))
+      }) {
         type_li.push(ty.clone());
       }
     }
     let mut guc_li = Vec::new();
     for name in ext.guc_name_li.iter() {
-      if let Some(guc) = self.guc_def_map.get(NameFold::plain(name).as_str()) {
+      let key = NameFold::plain(name);
+      if let Some(guc) = self.guc_def_map.get(key.as_str()).or_else(|| {
+        self
+          .builtin_li
+          .iter()
+          .rev()
+          .find_map(|(_, b)| b.guc_def_map.get(key.as_str()))
+      }) {
         guc_li.push(guc.clone());
       }
     }
@@ -489,144 +494,5 @@ impl DbPluginState {
       guc_li,
       index_am_li: ext.index_am_li.to_vec(),
     }
-  }
-}
-
-/// Shared catalog of compiled-in extensions, cloned cheaply across query views.
-#[derive(Clone, Default)]
-pub struct BuiltinCatalog {
-  entry_map: Rc<HashMap<ExtName, BuiltinEntry>>,
-}
-
-impl BuiltinCatalog {
-  /// Empty catalog.
-  #[must_use]
-  pub fn new() -> Self {
-    Self {
-      entry_map: Rc::new(HashMap::new()),
-    }
-  }
-
-  /// Registers or replaces a compiled-in [`PgPlugin`] instance in the catalog.
-  pub fn register(&mut self, plugin: Rc<RefCell<dyn ErasedPlugin>>) {
-    let borrowed = plugin.borrow();
-    let mut manifest = borrowed.manifest().clone();
-    let key = normalize_ext_name(manifest.name.as_ref());
-    manifest.name = Cow::Owned(key.clone());
-    let func_li = borrowed
-      .func_li()
-      .iter()
-      .enumerate()
-      .map(|(idx, spi_fn)| {
-        let dispatch = if spi_fn.returns_set {
-          None
-        } else {
-          borrowed.scalar_dispatch(idx)
-        };
-        Rc::new(PluginFuncDef::from_spi_plugin(spi_fn, dispatch, &plugin))
-      })
-      .collect::<Vec<_>>();
-    let op_li = borrowed
-      .op_li()
-      .iter()
-      .cloned()
-      .map(Rc::new)
-      .collect::<Vec<_>>();
-    let type_li = borrowed
-      .type_li()
-      .iter()
-      .map(|ty| {
-        let mut owned = ty.clone();
-        owned.name = Cow::Owned(ty.name.to_ascii_lowercase());
-        owned
-      })
-      .collect::<Vec<_>>();
-    let guc_li = borrowed
-      .guc_li()
-      .iter()
-      .map(|guc| {
-        let mut owned = guc.clone();
-        owned.name = Cow::Owned(guc.name.to_ascii_lowercase());
-        owned
-      })
-      .collect::<Vec<_>>();
-    let index_am_li = borrowed.index_am_li().to_vec();
-    drop(borrowed);
-    let mut func_name_li = Vec::new();
-    let mut func_sig_li = Vec::with_capacity(func_li.len());
-    for func in &func_li {
-      if !func_name_li
-        .iter()
-        .any(|name: &String| name == func.name.as_ref())
-      {
-        func_name_li.push(func.name.to_string());
-      }
-      func_sig_li.push(FuncSig {
-        name: func.name.to_string(),
-        arg_ty_li: func.arg_ty_li.to_vec(),
-        variadic: func.variadic,
-      });
-    }
-    let contribution = Rc::new(BuiltinContribution {
-      func_name_li: Rc::from(func_name_li),
-      func_sig_li: Rc::from(func_sig_li),
-      type_name_li: Rc::from(
-        type_li
-          .iter()
-          .map(|ty| ty.name.to_string())
-          .collect::<Vec<_>>(),
-      ),
-      op_def_li: Rc::from(op_li.as_slice()),
-      guc_name_li: Rc::from(
-        guc_li
-          .iter()
-          .map(|guc| guc.name.to_string())
-          .collect::<Vec<_>>(),
-      ),
-      index_am_li: Rc::from(index_am_li.as_slice()),
-    });
-    let entry = BuiltinEntry {
-      manifest,
-      func_li,
-      op_li,
-      type_li,
-      guc_li,
-      index_am_li,
-      plugin,
-      contribution,
-    };
-    Rc::make_mut(&mut self.entry_map).insert(ExtName::new(&key), entry);
-  }
-
-  /// Looks up a built-in extension entry by normalized name.
-  #[must_use]
-  pub fn get(&self, key: &str) -> Option<&BuiltinEntry> {
-    let folded = NameFold::canonical(key);
-    self.entry_map.get(folded.as_str())
-  }
-
-  /// Whether `key` exists in the catalog.
-  #[must_use]
-  pub fn contains(&self, key: &str) -> bool {
-    self.get(key).is_some()
-  }
-
-  /// Number of compiled-in extension entries.
-  #[inline]
-  #[must_use]
-  pub fn len(&self) -> usize {
-    self.entry_map.len()
-  }
-
-  /// Whether no built-in extensions are registered.
-  #[inline]
-  #[must_use]
-  pub fn is_empty(&self) -> bool {
-    self.entry_map.is_empty()
-  }
-
-  /// Iterates every `(ExtName, &BuiltinEntry)` pair.
-  pub fn iter(&self) -> impl Iterator<Item = (&ExtName, &BuiltinEntry)> {
-    self.entry_map.iter()
   }
 }

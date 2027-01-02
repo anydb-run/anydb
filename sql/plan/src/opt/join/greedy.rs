@@ -2,7 +2,7 @@
 
 use super::{
   EdgeStat, JoinEdge, JoinKindPlan, JoinPlan, RelStat, ReorderAlgorithm, RuntimeFilterHint,
-  choose_join_kind, hash_join_hint, join_cost,
+  choose_join_kind, cross_join_metrics, join_cost,
 };
 
 /// Greedy candidate: relation, algorithm, rows, incremental cost and the
@@ -62,14 +62,8 @@ pub(super) fn greedy(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> JoinPlan {
     let Some((next, kind, row_cnt, extra_cost, edge_stat)) = best else {
       if let Some(index) = used.iter().position(|flag| !flag) {
         let leaf = JoinPlan::leaf(index, rel_li[index], ReorderAlgorithm::Greedy);
-        let row_cnt = (plan.row_cnt * leaf.row_cnt).max(1.0);
-        let cost = plan.cost
-          + join_cost(
-            JoinKindPlan::NestedLoopJoin,
-            plan.row_cnt,
-            leaf.row_cnt,
-            row_cnt,
-          );
+        let (row_cnt, join_extra) = cross_join_metrics(plan.row_cnt, leaf.row_cnt);
+        let cost = plan.cost + join_extra;
         plan = pair_greedy_plan(
           plan,
           leaf,
@@ -84,8 +78,7 @@ pub(super) fn greedy(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> JoinPlan {
       continue;
     };
     let leaf = JoinPlan::leaf(next, rel_li[next], ReorderAlgorithm::Greedy);
-    let hint_edge = edge_stat.hint_edge();
-    let hint = hash_join_hint(kind, Some(&hint_edge), plan.row_cnt.min(leaf.row_cnt));
+    let hint = edge_stat.hash_join_hint(kind, plan.row_cnt.min(leaf.row_cnt));
     let cost = plan.cost + extra_cost;
     plan = pair_greedy_plan(plan, leaf, kind, cost, row_cnt, hint);
     used[next] = true;

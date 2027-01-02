@@ -248,7 +248,6 @@ pub(super) fn s2k(
     }
   }
   let mut out = Vec::with_capacity(out_len);
-  budget::record_s2k_derivation();
   if let Err(err) = s2k_fill(spec, key, out_len, host, &mut out) {
     wipe_bytes(&mut out);
     return Err(err);

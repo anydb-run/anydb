@@ -5,7 +5,10 @@ mod scratch;
 use anydb_pg_proto::{SimpleStreamChunk, SimpleStreamStart};
 
 use self::scratch::{BindScratchGuard, ParseScratchGuard};
-use super::*;
+use super::{
+  prep_guard::{ParsedStmt, check_prep_for_parse, commit_prep_after_parse},
+  *,
+};
 
 #[cold]
 fn unexpected_fe_diag() -> PgDiag {
@@ -303,16 +306,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     }
     let incoming =
       PrepTable::estimate_bytes(g.0.statement.len(), g.0.query.len(), g.0.param_oid_li.len());
-    if let Err(diag) = super::extended::evict_prep_for_parse(
-      session,
-      prep,
-      pending_parse,
-      portals,
-      g.0.statement,
-      incoming,
-    )
-    .await
-    {
+    if let Err(diag) = check_prep_for_parse(prep, portals, g.0.statement, incoming) {
       return Ok(ParseAction::ExecErr(diag));
     }
     let budget = timeout.statement_budget_now();
@@ -320,8 +314,21 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     let fut = session.parse(g.0.statement, g.0.query, &g.0.param_oid_li, budget, &abort);
     match timeout::race(fut, budget, &abort).await {
       timeout::Race::Done(Ok(())) => {
-        prep_upsert(prep, g.0.statement, g.0.query, &g.0.param_oid_li);
-        pending_parse.remove(g.0.statement);
+        if let Err(diag) = commit_prep_after_parse(
+          session,
+          prep,
+          pending_parse,
+          portals,
+          ParsedStmt {
+            stmt: g.0.statement,
+            sql: g.0.query,
+            param_oid_li: &g.0.param_oid_li,
+          },
+        )
+        .await
+        {
+          return Ok(ParseAction::ExecErr(diag));
+        }
         Ok(ParseAction::Complete)
       }
       timeout::Race::Done(Err(diag)) => Ok(ParseAction::ExecErr(diag)),

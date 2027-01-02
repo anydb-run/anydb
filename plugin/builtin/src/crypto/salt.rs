@@ -271,7 +271,6 @@ pub(crate) fn fn_crypt(
   let [password, salt] = args::<2>(arg_li)?;
   let salt = text(salt)?;
   check_salt_cost(salt, Budget::from_host(host))?;
-  super::budget::record_crypt_derivation();
   let hashed = unix::crypt(text(password)?, salt).map_err(|_| {
     plugin_err(
       SQLSTATE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION,

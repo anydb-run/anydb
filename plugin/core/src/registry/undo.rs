@@ -22,18 +22,21 @@ impl PluginRegistry {
       match op {
         PluginUndoOp::RemoveFunc(func) => {
           if let Some(state) = self.target_state_exists_mut(target) {
+            state.materialize_builtins();
             state.remove_func_sig(&func.name, &func.arg_ty_li, func.variadic);
           }
         }
         PluginUndoOp::RestoreFunc(func) => register_func_into(self.target_state_mut(target), func),
         PluginUndoOp::RemoveOp(op) => {
           if let Some(state) = self.target_state_exists_mut(target) {
+            state.materialize_builtins();
             state.remove_op(&op);
           }
         }
         PluginUndoOp::RestoreOp(op) => register_op_into(self.target_state_mut(target), op),
         PluginUndoOp::RemoveType(name) => {
           if let Some(state) = self.target_state_exists_mut(target) {
+            state.materialize_builtins();
             state.type_map.remove(NameFold::plain(&name).as_str());
           }
         }
@@ -41,6 +44,7 @@ impl PluginRegistry {
         PluginUndoOp::RemoveGuc(name) => {
           let key = NameFold::plain(&name);
           if let Some(state) = self.target_state_exists_mut(target) {
+            state.materialize_builtins();
             state.guc_map.remove(key.as_str());
             state.guc_def_map.remove(key.as_str());
           }
@@ -48,6 +52,7 @@ impl PluginRegistry {
         PluginUndoOp::RestoreGuc(guc) => register_guc_into(self.target_state_mut(target), guc),
         PluginUndoOp::RemoveIndexAm(am) => {
           if let Some(state) = self.target_state_exists_mut(target) {
+            state.materialize_builtins();
             state.remove_index_am(&am);
           }
         }

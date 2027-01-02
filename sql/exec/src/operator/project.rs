@@ -1,11 +1,5 @@
 use anydb_expr::{BatchCol, BatchScratch, Error as ExprError};
 use anydb_plan::PlanRef;
-use anydb_spi_plugin::PluginFuncDef;
-
-use crate::eval::{
-  EvalEnv, EvalInput, SysEvalHost, eval_expr_offset_env, eval_expr_with_col_li_env,
-  eval_expr_with_offset_env, eval_plugin_srf,
-};
 
 /// One materialized projection column.
 enum ProjectColumn {
@@ -13,210 +7,6 @@ enum ProjectColumn {
   Scalar(OwnedDatum),
   /// Elements of a set-returning expression.
   Spread(Vec<OwnedDatum>),
-}
-
-/// Evaluates one projection `Unnest` target, dispatching registered plugin SRFs
-/// through `eval_plugin_srf` while leaving builtin/array targets on scalar eval.
-fn eval_unnest_target<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
-  target: &ScalarExpr,
-  needs_row: bool,
-  value_li: &[OwnedDatum],
-  datum_li: &[Datum<'_>],
-  ctx: &ExecContext<D, P, B>,
-) -> Result<OwnedDatum> {
-  if let ScalarExpr::Bound(bound) = target
-    && let Some(array_datum) = eval_bound_plugin_srf(bound, (value_li, datum_li, needs_row), ctx)?
-  {
-    return Ok(array_datum);
-  }
-  if needs_row {
-    target.eval_in(value_li, ctx)
-  } else {
-    target.eval_with_col_li_in(&[], datum_li, ctx)
-  }
-}
-
-/// Evaluates a top-level projection `BoundScalar` when it invokes a registered
-/// set-returning plugin function, returning `Ok(None)` for every other node.
-fn eval_bound_plugin_srf<'a, D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
-  bound: &'a BoundScalar,
-  row_input: (&'a [OwnedDatum], &'a [Datum<'a>], bool),
-  ctx: &'a ExecContext<D, P, B>,
-) -> Result<Option<OwnedDatum>> {
-  let plan_ref = PlanIr::as_ref(&bound.plan);
-  let Some(ExprNode::FuncCall { id, arg_li }) = plan_ref.expr.node(bound.expr) else {
-    return Ok(None);
-  };
-  if !id.is_sys_func() {
-    return Ok(None);
-  }
-  let Some(host) = ctx.sys_host.as_deref() else {
-    return Ok(None);
-  };
-  let fname = plan_ref.func_name(bound.expr).unwrap_or("");
-  let arg_id_li = plan_ref
-    .expr
-    .arg_slice(arg_li.clone())
-    .ok_or(Error::Invalid("function argument range out of bounds"))?;
-  let is_plugin_srf = host
-    .plugin_reg
-    .as_ref()
-    .is_some_and(|reg| reg.borrow().func_returns_set(fname, arg_id_li.len()));
-  if !is_plugin_srf {
-    return Ok(None);
-  }
-  let env = EvalEnv {
-    host: Some(host),
-    policy: ctx.policy(),
-    now_micro: Some(ctx.now_micro),
-    effect: ctx.effect().or_else(|| host.effect()),
-  };
-  let mut eval_arg_li = Vec::with_capacity(arg_id_li.len());
-  for &child in arg_id_li {
-    eval_arg_li.push(eval_bound_srf_arg(
-      &plan_ref,
-      child,
-      row_input,
-      &bound.slot,
-      env,
-    )?);
-  }
-  let (func_def, row_li) = eval_plugin_srf(host, fname, &eval_arg_li)?;
-  encode_plugin_srf_array(host, &func_def, row_li).map(Some)
-}
-
-/// Evaluates one child argument of a projection plugin SRF in scalar context.
-fn eval_bound_srf_arg<'a, P: SysViewHostSpi>(
-  plan: &'a PlanRef<'a>,
-  expr: ExprId,
-  row_input: (&'a [OwnedDatum], &'a [Datum<'a>], bool),
-  slot: &'a SlotValue,
-  env: EvalEnv<'a, P>,
-) -> Result<OwnedDatum> {
-  let (row, col_li, needs_row) = row_input;
-  if !needs_row && let Some(scratch) = &slot.scratch {
-    let mut scratch = scratch.borrow_mut();
-    return eval_expr_with_col_li_env(
-      plan,
-      expr,
-      row,
-      col_li,
-      &mut scratch,
-      EvalInput::new(slot, env),
-    );
-  }
-  match &slot.scratch {
-    Some(scratch) => {
-      let mut scratch = scratch.borrow_mut();
-      eval_expr_with_offset_env(plan, expr, row, 0, &mut scratch, EvalInput::new(slot, env))
-    }
-    None => eval_expr_offset_env(plan, expr, row, 0, slot, env),
-  }
-}
-
-/// Packs raw extension set-returning rows into a scalar or `record` array.
-fn encode_plugin_srf_array<P: SysViewHostSpi>(
-  host: &SysEvalHost<P>,
-  func_def: &PluginFuncDef,
-  row_li: Vec<Vec<OwnedDatum>>,
-) -> Result<OwnedDatum> {
-  let ret_ty = SqlType::from_type_id(func_def.ret_ty.type_id()).unwrap_or(SqlType::Unknown);
-  let is_record = func_def.out_col_li.len() > 1
-    || ret_ty == SqlType::Record
-    || row_li.iter().any(|row| row.len() > 1);
-  if is_record {
-    let mut record_li = Vec::with_capacity(row_li.len());
-    for row in row_li {
-      record_li.push(encode_srf_record_row(host, func_def, row)?);
-    }
-    return Ok(OwnedDatum::Array(SqlArray::from_owned_slice(
-      SqlType::Bytea,
-      &record_li,
-    )?));
-  }
-  let declared_ty = func_def.out_col_li.first().map_or(ret_ty, |col| {
-    SqlType::from_type_id(col.ty.type_id()).unwrap_or(SqlType::Unknown)
-  });
-  let elem_li: Vec<OwnedDatum> = row_li
-    .into_iter()
-    .map(|mut row| {
-      if row.is_empty() {
-        OwnedDatum::Null
-      } else {
-        row.swap_remove(0)
-      }
-    })
-    .collect();
-  let elem_ty = srf_scalar_array_elem_ty(declared_ty, &elem_li);
-  Ok(OwnedDatum::Array(SqlArray::from_owned_slice(
-    elem_ty, &elem_li,
-  )?))
-}
-
-/// Encodes one multi-column or `record` SRF row using `host.encode_record`.
-fn encode_srf_record_row<P: SysViewHostSpi>(
-  host: &SysEvalHost<P>,
-  func_def: &PluginFuncDef,
-  row: Vec<OwnedDatum>,
-) -> Result<OwnedDatum> {
-  if !func_def.out_col_li.is_empty() {
-    let field_li: Vec<(SqlType, OwnedDatum)> = func_def
-      .out_col_li
-      .iter()
-      .enumerate()
-      .map(|(idx, col)| {
-        let ty = SqlType::from_type_id(col.ty.type_id()).unwrap_or(SqlType::Unknown);
-        (ty, row.get(idx).cloned().unwrap_or(OwnedDatum::Null))
-      })
-      .collect();
-    return host.encode_record(&field_li);
-  }
-  if row.len() == 1 && matches!(row.first(), Some(OwnedDatum::Bytea(_) | OwnedDatum::Null)) {
-    return Ok(row.into_iter().next().unwrap_or(OwnedDatum::Null));
-  }
-  let field_li: Vec<(SqlType, OwnedDatum)> = row
-    .into_iter()
-    .map(|val| (val.sql_type().unwrap_or(SqlType::Text), val))
-    .collect();
-  host.encode_record(&field_li)
-}
-
-/// Chooses the packed `SqlArray` element type for a single-column plugin SRF.
-fn srf_scalar_array_elem_ty(declared: SqlType, item_li: &[OwnedDatum]) -> SqlType {
-  if !matches!(
-    declared,
-    SqlType::Any
-      | SqlType::AnyArray
-      | SqlType::AnyElement
-      | SqlType::AnyNonArray
-      | SqlType::Unknown
-      | SqlType::Void
-      | SqlType::Trigger
-  ) && !declared.is_array()
-  {
-    return declared;
-  }
-  item_li
-    .iter()
-    .find_map(OwnedDatum::sql_type)
-    .filter(|ty| !ty.is_array() && *ty != SqlType::Record)
-    .unwrap_or(SqlType::Text)
-}
-
-/// Decomposes one unnested array datum into its elements.
-///
-/// SQL `NULL` and non-array values produce no rows, matching PostgreSQL's
-/// `unnest` on a null array.
-pub fn unnest_item_li(value: OwnedDatum) -> Vec<OwnedDatum> {
-  match value {
-    OwnedDatum::Array(arr) => {
-      let view = arr.as_ref();
-      (0..view.len())
-        .map(|idx| view.get_owned(idx).unwrap_or(OwnedDatum::Null))
-        .collect()
-    }
-    _ => Vec::new(),
-  }
 }
 
 /// Whether the vector arithmetic path reproduces the declared output type.
@@ -244,17 +34,14 @@ fn vector_result_matches(
   chunk.lane(col).is_some_and(|lane| lane.ty() == ty)
 }
 
-/// Whether one projection item is a pure bound expression.
-fn pure_bound_item(item: &ScalarExpr) -> bool {
-  let ScalarExpr::Bound(bound) = item else {
-    return false;
-  };
-  let BoundScalar { plan, expr, slot } = &**bound;
+/// Whether one projection item is a pure bound expression over its pre-resolved plan.
+fn pure_bound_item(bound: &BoundScalar, plan_ref: &PlanRef<'_>) -> bool {
+  let BoundScalar { expr, slot, .. } = bound;
   slot.outer_li.is_empty()
     && slot.subquery_li.is_empty()
     && slot.subquery_shared.is_none()
     && slot.outer_shared.is_none()
-    && anydb_expr::is_pure_vectorizable(&PlanIr::as_ref(plan).expr, *expr)
+    && anydb_expr::is_pure_vectorizable(&plan_ref.expr, *expr)
 }
 
 /// Column sink that appends projected values straight into an output lane.
@@ -334,6 +121,7 @@ pub struct ProjectExec<B: KvStore> {
   input: Box<PhysExec<B>>,
   item_li: Vec<ScalarExpr>,
   has_unnest: bool,
+  srf_meta_li: Option<Vec<Option<CachedUnnestSrf>>>,
   scratch: BatchScratch,
   sparse_scratch: Option<Box<ProjectSparseScratch>>,
 }
@@ -347,6 +135,7 @@ impl<B: KvStore> ProjectExec<B> {
       input,
       item_li,
       has_unnest,
+      srf_meta_li: None,
       scratch: BatchScratch::new(),
       sparse_scratch: None,
     }
@@ -362,6 +151,9 @@ impl<B: KvStore> ProjectExec<B> {
     };
     if self.item_li.len() != self.out_ty.len() {
       return Err(Error::RowWidth);
+    }
+    if !self.has_unnest && self.is_exact_passthrough(&chunk) {
+      return Ok(Some(chunk));
     }
     if !self.has_unnest && self.all_identity_lane(&chunk) {
       let sparse = self.sparse_scratch.get_or_insert_with(Default::default);
@@ -389,6 +181,16 @@ impl<B: KvStore> ProjectExec<B> {
     chunk: DataChunk,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<DataChunk> {
+    // Compact very sparse selections once upfront so columnar lanes avoid scatter
+    // copies and fallback evaluation skips filtered-out physical rows.
+    let chunk = if chunk
+      .sel_row_li()
+      .is_some_and(|sel| sel.len().saturating_mul(2) <= chunk.physical_row_len())
+    {
+      chunk.compact_sel()?
+    } else {
+      chunk
+    };
     let physical_row_cnt = chunk.physical_row_len();
     let sel_row_li = chunk.sel_row_li();
     let sparse = self.sparse_scratch.get_or_insert_with(Default::default);
@@ -404,11 +206,11 @@ impl<B: KvStore> ProjectExec<B> {
       }
       if let ScalarExpr::Bound(bound) = item
         && bound.slot.col_map.is_none()
-        && pure_bound_item(item)
       {
         let BoundScalar { plan, expr, slot } = &**bound;
         let plan_ref = PlanIr::as_ref(plan);
-        if plan_ref.expr_ty(*expr).sql_type == ty
+        if pure_bound_item(bound, &plan_ref)
+          && plan_ref.expr_ty(*expr).sql_type == ty
           && let Some(param_li) = slot_aligned_param_li(slot, &plan_ref, &mut sparse.expanded_li)
         {
           if sel_row_li.is_none() && vector_result_matches(&plan_ref, *expr, &chunk, ty) {
@@ -547,17 +349,26 @@ impl<B: KvStore> ProjectExec<B> {
 
   /// Expands set-returning items row by row into a dense output batch.
   async fn project_unnest<D: SqlDialect, P: SysViewHostSpi>(
-    &self,
+    &mut self,
     chunk: DataChunk,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<DataChunk> {
+    if self.srf_meta_li.is_none() {
+      self.srf_meta_li = Some(resolve_unnest_srf_li(
+        &self.item_li,
+        ctx.sys_host.as_deref(),
+      )?);
+    }
+    let srf_meta_li = self.srf_meta_li.as_deref().unwrap_or(&[]);
     let row_cnt = chunk.row_len();
     let needs_row = self.item_li.iter().any(ScalarExpr::needs_row);
     let mut datum_li = Vec::with_capacity(chunk.col_len());
     let mut value_li = vec![OwnedDatum::Null; chunk.col_len()];
+    let mut eval_arg_li = Vec::new();
     let mut out_row = vec![OwnedDatum::Null; self.out_ty.len()];
     let mut out = DataChunk::with_lane_capacity(self.out_ty.clone(), row_cnt);
     let mut emitted = 0usize;
+    let item_li = &self.item_li;
     eval_batch_async(ctx, row_cnt, |ctx, row| {
       chunk.datum_li_into(row, &mut datum_li)?;
       if needs_row {
@@ -568,14 +379,28 @@ impl<B: KvStore> ProjectExec<B> {
           }
         }
       }
-      let mut column_li = Vec::with_capacity(self.item_li.len());
+      let mut column_li = Vec::with_capacity(item_li.len());
       let mut spread_cnt = 0usize;
-      for item in &self.item_li {
+      for (idx, item) in item_li.iter().enumerate() {
         if let Some(target) = item.unnest_arg() {
-          let value = eval_unnest_target(target, needs_row, &value_li, &datum_li, ctx)?;
-          let item_li = unnest_item_li(value);
-          spread_cnt = spread_cnt.max(item_li.len());
-          column_li.push(ProjectColumn::Spread(item_li));
+          let value = if let Some(Some(cached)) = srf_meta_li.get(idx)
+            && let ScalarExpr::Bound(bound) = target
+          {
+            eval_cached_plugin_srf(
+              cached,
+              bound,
+              (&value_li, &datum_li, needs_row),
+              &mut eval_arg_li,
+              ctx,
+            )?
+          } else if needs_row {
+            target.eval_in(&value_li, ctx)?
+          } else {
+            target.eval_with_col_li_in(&[], &datum_li, ctx)?
+          };
+          let spread = unnest_item_li(value);
+          spread_cnt = spread_cnt.max(spread.len());
+          column_li.push(ProjectColumn::Spread(spread));
         } else {
           let value = if needs_row {
             item.eval_in(&value_li, ctx)?
@@ -591,9 +416,7 @@ impl<B: KvStore> ProjectExec<B> {
         for (slot, column) in out_row.iter_mut().zip(&column_li) {
           *slot = match column {
             ProjectColumn::Scalar(value) => value.clone(),
-            ProjectColumn::Spread(item_li) => {
-              item_li.get(index).cloned().unwrap_or(OwnedDatum::Null)
-            }
+            ProjectColumn::Spread(spread) => spread.get(index).cloned().unwrap_or(OwnedDatum::Null),
           };
         }
         out.push_owned_li(&out_row)?;
@@ -609,6 +432,20 @@ impl<B: KvStore> ProjectExec<B> {
       return DataChunk::with_row_cnt(Vec::new(), emitted);
     }
     Ok(out)
+  }
+
+  /// Whether every projection item matches the corresponding input column in place.
+  fn is_exact_passthrough(&self, chunk: &DataChunk) -> bool {
+    chunk.col_len() == self.out_ty.len()
+      && self
+        .item_li
+        .iter()
+        .zip(&self.out_ty)
+        .enumerate()
+        .all(|(idx, (item, ty))| {
+          matches!(item, ScalarExpr::Col(col) if *col == idx)
+            && chunk.lane(idx).is_some_and(|lane| lane.ty() == *ty)
+        })
   }
 
   /// Whether every projection item is a column reference whose lane already
@@ -702,7 +539,11 @@ fn prepare_fallback_cols(item_li: &[ScalarExpr], sparse: &mut ProjectSparseScrat
     let needs_row = item.needs_row();
     sparse.any_needs_row |= needs_row;
     sparse.all_needs_row &= needs_row;
-    sparse.all_pure &= pure_bound_item(item);
+    let is_pure = match item {
+      ScalarExpr::Bound(bound) => pure_bound_item(bound, &PlanIr::as_ref(&bound.plan)),
+      _ => false,
+    };
+    sparse.all_pure &= is_pure;
     if !sparse.full_row && (needs_row || !collect_item_used_cols(item, &mut sparse.used_col_li)) {
       sparse.full_row = true;
     }
@@ -731,9 +572,9 @@ fn fill_physical_datum_li<'a>(
     return Ok(());
   }
   for &col in used_col_li {
-    if let (Some(slot), Some(lane)) = (datum_li.get_mut(col), chunk.lane(col)) {
-      *slot = lane.datum(physical).unwrap_or(Datum::Null);
-    }
+    let slot = datum_li.get_mut(col).ok_or(Error::RowWidth)?;
+    let lane = chunk.lane(col).ok_or(Error::RowWidth)?;
+    *slot = lane.datum(physical).ok_or(Error::RowWidth)?;
   }
   Ok(())
 }

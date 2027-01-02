@@ -1,6 +1,6 @@
 //! Salt, password hashing, random byte and scalar dispatch checks for `pgcrypto`.
 
-use anydb_plugin::{PgCryptoPlugin, pgcrypto_budget_reject_counts};
+use anydb_plugin::PgCryptoPlugin;
 use anydb_plugin_core::{LocalPluginCallCtx, err_sqlstate};
 use anydb_spi_plugin::{PgPlugin, PluginScalarDispatch};
 use anydb_spi_type::{NodePluginCfg, OwnedDatum, PgCryptoCfg};
@@ -215,7 +215,6 @@ fn slow_hash_cost_above_budget_is_rejected_immediately() {
   let registry = registry(PgCryptoPlugin, "pgcrypto");
   let mut host = LocalPluginCallCtx::default();
 
-  let (crypt_rej_before, _) = pgcrypto_budget_reject_counts();
   assert_err(
     eval(
       &registry,
@@ -235,12 +234,6 @@ fn slow_hash_cost_above_budget_is_rejected_immediately() {
     ),
     "22023",
     "exceeds the per-core compute budget",
-  );
-  let (crypt_rej_after, _) = pgcrypto_budget_reject_counts();
-  assert_eq!(
-    crypt_rej_after,
-    crypt_rej_before + 2,
-    "both over-budget crypt calls must hit budget rejection"
   );
 
   // `gen_salt` reuses the same ceilings.

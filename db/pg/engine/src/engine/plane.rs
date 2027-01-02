@@ -7,7 +7,7 @@
 //! and the plugin registry.
 
 use core::{cell::Cell, result::Result as CoreResult, time::Duration};
-use std::rc::Rc;
+use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::{DatabaseId, MetaUsageCtx, MetaUsageDelta, OrgId, RawUsageDelta, UserId, now_ms};
 use anydb_plan::plan_cache::SharedPlanCache;
@@ -508,6 +508,8 @@ pub(crate) struct SessionTableLock {
 pub(crate) struct EngineTableLocks {
   /// Session-scoped table-lock state keyed by advisory session id.
   pub(crate) sessions: HashMap<u64, SessionTableLock>,
+  /// Detached sessions queued for best-effort durable lock cleanup.
+  pub(crate) orphan_sessions: VecDeque<u64>,
   /// Active disconnect cleanup tasks owned by this engine core.
   pub(crate) disconnect_tasks: Vec<JoinHandle<()>>,
 }

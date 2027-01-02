@@ -92,17 +92,16 @@ pub(crate) fn merge_group_li(table: &mut GroupTable, incoming: GroupValueLi) -> 
       let col_li: Vec<Datum<'_>> = value.iter().map(OwnedDatum::as_datum).collect();
       encode_eq_key_col_li(&col_li, &dense, &mut key_buf)?;
     }
-    if let Some(&index) = table.map.get(key_buf.as_slice())
-      && let Some((_, existing)) = table.group_li.get_mut(index)
-    {
-      let before = existing.byte();
-      existing.merge_from(state)?;
-      let after = existing.byte();
-      table.byte = table.byte.saturating_sub(before).saturating_add(after);
+    let (index, inserted) = table.probe_or_insert(key_buf.as_slice())?;
+    if !inserted {
+      if let Some((_, existing)) = table.group_li.get_mut(index) {
+        let before = existing.byte();
+        existing.merge_from(state)?;
+        let after = existing.byte();
+        table.byte = table.byte.saturating_sub(before).saturating_add(after);
+      }
       continue;
     }
-    let index = table.group_li.len();
-    table.map.insert(key_buf.clone(), index);
     table.push_group(value, state);
   }
   Ok(())

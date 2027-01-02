@@ -21,8 +21,9 @@ use anydb_spi_type::SqlType;
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::{NullOrder, SortDir};
 use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive, num_bigint::BigInt};
+use flat_ht::FlatGroupTable;
 use hipstr::LocalHipStr;
-use ihash::{HashMap, HashSet};
+use ihash::{HashMap, HashSet, hash64};
 use smallvec::SmallVec;
 use zmij::Buffer as ZmijBuffer;
 

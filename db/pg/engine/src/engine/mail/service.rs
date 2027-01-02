@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use anydb_base::now_ms;
 use anydb_exec::Error as ExecError;
-use anydb_rel_sys::{GlobalNameRow, GlobalNameRowKey, collect_tenant_subtree_in_txn};
+use anydb_rel_sys::{GlobalNameRow, GlobalNameRowKey};
 use anydb_spi_kv::{KvErr, KvStore};
 use anydb_spi_rel::{
   Handle, PutMode, RelCatalog, RelErr, RelKey, RelRow, RelTable, RelTxn, RowBuilder, RowBytes,
@@ -24,11 +24,9 @@ use smtp_codec::normalize_domain as smtp_normalize_domain;
 
 use super::{
   BindModeArg, MailResult, MailSqlErr, MatchKindArg, QuotaGroupArg, RouteActionArg,
-  require_mail_tenant_admin,
+  auth::load_authorized_tenant_for_mail, require_mail_tenant_admin,
 };
 use crate::static_rel::{
-  decode_projected_row_at,
-  mail_scan::SqlTenantChildReader,
   mail_schema::{
     MailDomainRow, MailQuotaGroupRow, QuotaMemberRowSpec, alloc_handle, decode_cname_base_domain,
     decode_row_ref_at, encode_quota_member, get_by_handle, quota_member_handle, schema_required,
@@ -363,8 +361,9 @@ impl<B: KvStore + Clone + 'static> SqlTxnMailService<B> {
       if let Some(val) = get_by_handle(&table, guard, &shard, &handle)
         .await
         .map_err(map_rel)?
-        && let Ok((_, domain)) = decode_cname_base_domain(schema, &shard, &handle, &val)
       {
+        let (_, domain) =
+          decode_cname_base_domain(schema, &shard, &handle, &val).map_err(map_rel)?;
         return Ok(domain);
       }
     }
@@ -687,50 +686,16 @@ impl<B: KvStore + Clone + 'static> SqlTxnMailService<B> {
     let Some(tid) = TenantId::new(tid_u64) else {
       return Err(MailSqlErr::new("22023", "invalid tenant_id"));
     };
-    if tid != self.auth.tenant_id && !(self.auth.is_superuser && self.auth.tenant_id.is_root()) {
-      let mut reader = SqlTenantChildReader::new(&self.rel_catalog, &mut guard)
-        .map_err(|err| MailSqlErr::new("XX000", err.to_string()))?;
-      let in_subtree = collect_tenant_subtree_in_txn(&mut reader, self.auth.tenant_id)
-        .await
-        .map_err(|err| MailSqlErr::new("XX000", err.to_string()))?
-        .contains(&tid);
-      if !in_subtree {
-        return Err(MailSqlErr::new(
-          "42501",
-          "permission denied: target tenant is outside caller subtree",
-        ));
-      }
-    }
-
     let mut t_tbl = self
       .rel_catalog
       .table_handle(TenantRow::TABLE)
       .map_err(map_rel)?;
+    let mut tenant = load_authorized_tenant_for_mail(&t_tbl, &mut guard, &self.auth, tid).await?;
     let key = TenantRowKey {
       tenant_id: tid.get(),
     };
     let shard = key.shard_key();
     let handle = key.to_handle();
-    let Some(val) = get_by_handle(&t_tbl, &mut guard, &shard, &handle)
-      .await
-      .map_err(map_rel)?
-    else {
-      return Err(MailSqlErr::new(
-        "22023",
-        format!("tenant {tid_u64} not found"),
-      ));
-    };
-    let mut scratch = RowScratch::new();
-    let decoded = decode_projected_row_at(
-      &TenantRow::SCHEMA,
-      shard.as_slice(),
-      handle.as_slice(),
-      &val,
-      &[],
-      &mut scratch,
-    )
-    .map_err(|err| MailSqlErr::new("XX000", err))?;
-    let mut tenant = TenantRow::decode(&decoded).map_err(map_rel)?;
     let mut mask = EngineMask::from_raw(tenant.engine_mask);
     let _ = mask.insert(EngineId::MAIL);
     tenant.engine_mask = mask.raw();

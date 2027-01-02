@@ -401,7 +401,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
             self.plan.has_temp_table = false;
             self.plan.prepared.clear();
             self.retain_active_portal();
-            self.plan.cursor.clear();
+            self.plan.cursor.borrow_mut().clear();
             self.sequence.borrow_mut().clear_all();
             pinned(|| self.discard_temp_tables(budget)).await?;
             self.reset_all_guc();

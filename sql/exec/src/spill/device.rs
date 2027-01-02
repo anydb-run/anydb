@@ -1,4 +1,5 @@
 use core::ptr;
+use std::{fs::remove_file, io::ErrorKind as StdIoErrorKind};
 
 use hio_exec::try_spawn_local;
 use hio_fs::{ActiveDriver, ActiveFile, ActiveOpenOpt, IoClass, IoOpKind, IoSched};
@@ -23,6 +24,12 @@ thread_local! {
   /// managers running on different cores never share one file name inside a
   /// common spill root without consulting thread debug identities.
   static SPILL_DEVICE_TAG: Cell<u64> = const { Cell::new(0) };
+  /// Shared per-core spill I/O scheduler when the caller does not supply one.
+  static CORE_IO_SCHED: Rc<IoSched> = Rc::new(IoSched::with_default());
+}
+
+fn core_io_sched() -> Rc<IoSched> {
+  CORE_IO_SCHED.with(Rc::clone)
 }
 
 /// Hashes one thread-local slot address into a non-zero integer seed.
@@ -249,7 +256,7 @@ impl HioSpillDevice {
       max_open_fd: DEFAULT_MAX_OPEN_SPILL_FD,
       byte_map: HashMap::default(),
       byte_cnt: 0,
-      io_sched: Rc::new(IoSched::with_default()),
+      io_sched: core_io_sched(),
       io_class: IoClass::BACKGROUND,
       open_cnt: Cell::new(0),
       close_cnt: Cell::new(0),
@@ -372,10 +379,26 @@ impl HioSpillDevice {
         }
         let mut order = self.open_order.borrow_mut();
         let mut found = None;
-        while let Some(id) = order.pop_front() {
-          if let Some(file) = map.remove(&id) {
-            found = Some(file);
+        let len = order.len();
+        for _ in 0..len {
+          let Some(id) = order.pop_front() else {
             break;
+          };
+          match map.get(&id) {
+            Some(file) if Rc::strong_count(file) == 1 => {
+              found = map.remove(&id);
+              break;
+            }
+            Some(_) => order.push_back(id),
+            None => {}
+          }
+        }
+        if found.is_none() {
+          while let Some(id) = order.pop_front() {
+            if let Some(file) = map.remove(&id) {
+              found = Some(file);
+              break;
+            }
           }
         }
         if found.is_none()
@@ -421,6 +444,7 @@ impl HioSpillDevice {
 
   /// Asynchronously closes one run's persistent handle when unshared.
   pub async fn close_run(&mut self, id: u64) -> Result<()> {
+    self.open_order.borrow_mut().retain(|&entry| entry != id);
     let Some(file) = self.file_map.borrow_mut().remove(&id) else {
       return Ok(());
     };
@@ -482,19 +506,27 @@ impl SpillDevice for HioSpillDevice {
         )
         .await?;
       self.open_cnt.set(self.open_cnt.get().saturating_add(1));
+      let mut write_guard = WriteOpenFileGuard {
+        file: Some(Rc::clone(&file)),
+        tracker: self.discard_tracker.clone(),
+      };
       let (result, _) = file.write_all_at(raw, 0).await;
       if let Err(err) = result {
-        if let Err(close_err) = file.close().await {
-          warn!(
-            "spill file close failed after write error for {}: {close_err}",
-            path.display()
-          );
-        } else {
-          self.close_cnt.set(self.close_cnt.get().saturating_add(1));
+        drop(file);
+        if let Some(unclosed) = write_guard.file.take() {
+          if let Err(close_err) = unclosed.close().await {
+            warn!(
+              "spill file close failed after write error for {}: {close_err}",
+              path.display()
+            );
+          } else {
+            self.close_cnt.set(self.close_cnt.get().saturating_add(1));
+          }
         }
         return Err(Error::Io(Box::new(err)));
       }
-      self.file_map.borrow_mut().insert(id, Rc::clone(&file));
+      write_guard.file = None;
+      self.file_map.borrow_mut().insert(id, file);
       self.open_order.borrow_mut().push_back(id);
       if let Some(previous) = self.byte_map.insert(id, len) {
         self.byte_cnt = self.byte_cnt.saturating_sub(previous);
@@ -508,11 +540,21 @@ impl SpillDevice for HioSpillDevice {
     let size_hint = self.byte_map.get(&id).copied().unwrap_or(0);
     async move {
       let file = self.get_or_open_file(id).await?;
+      let guard = BorrowedFileGuard {
+        device: self,
+        id,
+        file: Some(Rc::clone(&file)),
+      };
       let _permit = self
         .io_sched
         .acquire(self.io_class, IoOpKind::Read, size_hint)
         .await;
-      Ok(file.read_to_end(0, MAX_SPILL_READ_PREALLOC).await?)
+      let res = file.read_to_end(0, MAX_SPILL_READ_PREALLOC).await;
+      drop(file);
+      let finish_res = guard.finish().await;
+      let data = res?;
+      finish_res?;
+      Ok(data)
     }
   }
 
@@ -523,25 +565,36 @@ impl SpillDevice for HioSpillDevice {
       return Ok(Vec::new());
     }
     let file = self.get_or_open_file(id).await?;
+    let guard = BorrowedFileGuard {
+      device: self,
+      id,
+      file: Some(Rc::clone(&file)),
+    };
     let _permit = self
       .io_sched
       .acquire(self.io_class, IoOpKind::Read, len)
       .await;
-    let buf = vec![0u8; len];
+    let mut buf = Vec::with_capacity(len);
+    if buf.capacity() != len {
+      buf.resize(len, 0);
+    }
     let (result, buf) = file.read_exact_at(buf, offset_u64).await;
+    drop(file);
+    let finish_res = guard.finish().await;
     result?;
+    finish_res?;
     Ok(buf)
   }
 
   fn discard(&mut self, id: u64) {
+    self.open_order.borrow_mut().retain(|&entry| entry != id);
     let file = self.file_map.borrow_mut().remove(&id);
     if let Some(path) = self.path_li.remove(&id) {
       let len = self.byte_map.remove(&id).unwrap_or_default();
       self.byte_cnt = self.byte_cnt.saturating_sub(len);
       // Close and unlink asynchronously on the reactor so hot-path operator
-      // teardowns never block the event loop on synchronous filesystem calls.
-      // Out-of-runtime teardown happens while the runtime is already gone, so
-      // the temporary spill root is reclaimed with the process instead.
+      // teardowns never block the event loop on synchronous filesystem calls,
+      // falling back to `std::fs::remove_file` if teardown outlives the runtime.
       let guard = self.discard_tracker.enter();
       let tracker = self.discard_tracker.clone();
       let path_for_spawn = path.clone();
@@ -564,19 +617,24 @@ impl SpillDevice for HioSpillDevice {
             }
           }
           None => {
-            tracker.record_err();
-            warn!(
-              "spill file remove failed for {}: no active driver",
-              path.display()
-            );
+            if let Err(err) = remove_file(&path)
+              && err.kind() != StdIoErrorKind::NotFound
+            {
+              tracker.record_err();
+              warn!("spill file remove failed for {}: {err}", path.display());
+            }
           }
         }
       }) {
-        self.discard_tracker.record_err();
-        warn!(
-          "spill discard task spawn failed for run {id} ({}): {spawn_err}",
-          path_for_spawn.display()
-        );
+        if let Err(err) = remove_file(&path_for_spawn)
+          && err.kind() != StdIoErrorKind::NotFound
+        {
+          self.discard_tracker.record_err();
+          warn!(
+            "spill discard fallback remove failed for run {id} ({}): {err} (spawn: {spawn_err})",
+            path_for_spawn.display()
+          );
+        }
       }
     } else if let Some(file) = file {
       let guard = self.discard_tracker.enter();
@@ -598,6 +656,84 @@ impl SpillDevice for HioSpillDevice {
 
   fn byte_cnt(&self) -> usize {
     self.byte_cnt
+  }
+}
+
+struct BorrowedFileGuard<'a> {
+  device: &'a HioSpillDevice,
+  id: u64,
+  file: Option<Rc<dyn ActiveFile>>,
+}
+
+impl BorrowedFileGuard<'_> {
+  async fn finish(mut self) -> Result<()> {
+    if let Some(file) = self.file.take() {
+      let is_cached = self
+        .device
+        .file_map
+        .borrow()
+        .get(&self.id)
+        .is_some_and(|cached| Rc::ptr_eq(cached, &file));
+      if !is_cached && Rc::strong_count(&file) == 1 {
+        file.close().await?;
+        self
+          .device
+          .close_cnt
+          .set(self.device.close_cnt.get().saturating_add(1));
+      }
+    }
+    Ok(())
+  }
+}
+
+impl Drop for BorrowedFileGuard<'_> {
+  fn drop(&mut self) {
+    if let Some(file) = self.file.take() {
+      let is_cached = self
+        .device
+        .file_map
+        .borrow()
+        .get(&self.id)
+        .is_some_and(|cached| Rc::ptr_eq(cached, &file));
+      if !is_cached && Rc::strong_count(&file) == 1 {
+        let tracker = self.device.discard_tracker.clone();
+        let guard = tracker.enter();
+        if let Err(err) = try_spawn_local(async move {
+          let _guard = guard;
+          if let Err(close_err) = file.close().await {
+            tracker.record_err();
+            warn!("spill file close failed after cancelled read: {close_err}");
+          }
+        }) {
+          warn!("spill cancelled read close spawn failed: {err}");
+        }
+      }
+    }
+  }
+}
+
+struct WriteOpenFileGuard {
+  file: Option<Rc<dyn ActiveFile>>,
+  tracker: SpillDiscardTracker,
+}
+
+impl Drop for WriteOpenFileGuard {
+  fn drop(&mut self) {
+    if let Some(file) = self.file.take()
+      && Rc::strong_count(&file) == 1
+    {
+      let tracker = self.tracker.clone();
+      let guard = tracker.enter();
+      if let Err(err) = try_spawn_local(async move {
+        let _guard = guard;
+        if let Err(close_err) = file.close().await {
+          tracker.record_err();
+          warn!("spill file close failed after cancelled write: {close_err}");
+        }
+      }) {
+        warn!("spill cancelled write close spawn failed: {err}");
+      }
+    }
   }
 }
 

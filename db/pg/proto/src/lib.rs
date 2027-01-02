@@ -47,7 +47,7 @@ pub use error::{ProtoError, Result};
 pub use fe::{
   AuthKind, BindBody, BindMessage, BindValueList, CloseMessage, DescribeMessage, ExecuteMessage,
   FeMessage, ParseBody, ParseMessage, PasswordMessage, SaslInitialResponse, SaslResponse,
-  StatementOrPortal, decode_bind_into, decode_parse_into,
+  StatementOrPortal, decode_bind_into, decode_parse_into, recycle_bind_value_list,
 };
 pub use ident::quote_ident;
 pub use limit::{

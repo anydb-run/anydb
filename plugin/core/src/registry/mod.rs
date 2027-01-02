@@ -80,14 +80,14 @@ impl ScopeCache {
     let _ = self.cache.remove_where(pred);
   }
 
-  fn evict(&mut self) -> Option<PluginScope> {
-    self.cache.evict_one().map(|(scope, ..)| scope)
-  }
-
-  fn oldest_except(&self, keep: PluginScope) -> Option<PluginScope> {
+  fn oldest_except(
+    &self,
+    keep: PluginScope,
+    extra_keep: Option<PluginScope>,
+  ) -> Option<PluginScope> {
     let mut victim_opt = None;
     for (scope, ..) in self.cache.iter() {
-      if *scope != keep {
+      if *scope != keep && Some(*scope) != extra_keep {
         victim_opt = Some(*scope);
       }
     }
@@ -189,9 +189,8 @@ impl PluginRegistry {
     self.max_scope_cnt = cap.max(1);
     if self.db_map.len() > self.max_scope_cnt {
       let _ = self.prune_empty_scope_li();
-      let keep = self.active_scope;
       while self.db_map.len() > self.max_scope_cnt {
-        if !self.evict_oldest_scope(keep) {
+        if !self.evict_scope(self.active_scope, None) {
           break;
         }
       }
@@ -255,24 +254,17 @@ impl PluginRegistry {
     self.scope_cache = cache;
   }
 
-  fn evict_oldest_scope(&mut self, keep: PluginScope) -> bool {
-    let Some(victim) = self.scope_cache.oldest_except(keep) else {
-      return false;
-    };
-    self.scope_cache.remove(victim);
-    if self.db_map.remove(&victim).is_some() {
-      self.scope_evict_cnt = self.scope_evict_cnt.saturating_add(1);
-      true
-    } else {
-      false
-    }
-  }
-
-  fn evict_capacity_scope(&mut self) -> bool {
-    let victim_opt = match self.scope_cache.evict() {
-      Some(scope) => Some(scope),
-      None => self.db_map.keys().copied().next(),
-    };
+  fn evict_scope(&mut self, keep: PluginScope, extra_keep: Option<PluginScope>) -> bool {
+    let victim_opt = self
+      .scope_cache
+      .oldest_except(keep, extra_keep)
+      .or_else(|| {
+        self
+          .db_map
+          .keys()
+          .copied()
+          .find(|&scope| scope != keep && Some(scope) != extra_keep)
+      });
     let Some(victim) = victim_opt else {
       return false;
     };
@@ -330,7 +322,7 @@ impl PluginRegistry {
     if self.db_map.len() >= self.max_scope_cnt {
       let _ = self.prune_empty_scope_li();
       while self.db_map.len() >= self.max_scope_cnt {
-        if !self.evict_capacity_scope() {
+        if !self.evict_scope(self.active_scope, Some(scope)) {
           break;
         }
       }
@@ -452,7 +444,9 @@ impl PluginRegistry {
     variadic: bool,
   ) {
     if let Some(state) = self.db_map.get_mut(&scope) {
-      Rc::make_mut(state).remove_func_sig(name, arg_ty_li, variadic);
+      let state = Rc::make_mut(state);
+      state.materialize_builtins();
+      state.remove_func_sig(name, arg_ty_li, variadic);
       self.prune_if_empty(scope);
     }
   }
@@ -482,10 +476,26 @@ impl PluginRegistry {
   #[must_use]
   pub fn get_guc_in(&self, scope: PluginScope, name: &str) -> Option<&str> {
     let key = NameFold::plain(name);
-    self
-      .state_in(scope)
-      .and_then(|state| state.guc_map.get(key.as_str()))
-      .or_else(|| self.preinstalled.guc_map.get(key.as_str()))
+    let explicit = self.state_in(scope).and_then(|state| {
+      state.guc_map.get(key.as_str()).or_else(|| {
+        state
+          .builtin_li
+          .iter()
+          .rev()
+          .find_map(|(_, b)| b.guc_map.get(key.as_str()))
+      })
+    });
+    explicit
+      .or_else(|| {
+        self.preinstalled.guc_map.get(key.as_str()).or_else(|| {
+          self
+            .preinstalled
+            .builtin_li
+            .iter()
+            .rev()
+            .find_map(|(_, b)| b.guc_map.get(key.as_str()))
+        })
+      })
       .map(String::as_str)
   }
 
@@ -504,7 +514,9 @@ impl PluginRegistry {
 
   /// Exposes the active scope's mutable GUC map for [`crate::LocalPluginCallCtx`].
   pub fn guc_map_mut(&mut self) -> &mut HashMap<ExtName, String> {
-    &mut self.state_mut().guc_map
+    let state = self.state_mut();
+    state.seed_builtin_gucs();
+    &mut state.guc_map
   }
 
   /// Captures a snapshot of an explicitly installed extension inside `scope`.

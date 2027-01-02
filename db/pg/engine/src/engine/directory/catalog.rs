@@ -1,3 +1,5 @@
+use core::cell::RefCell;
+
 use super::*;
 
 impl OrgCatalog {
@@ -277,6 +279,60 @@ impl OrgCatalog {
     Some(name)
   }
 
+  /// Starts tracking touched `(table_id, pre_version)` pairs for one DDL.
+  pub(crate) fn begin_ddl_touch(
+    &mut self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+  ) -> Option<(OrgId, DatabaseId, Vec<(TableId, u64)>)> {
+    self.ddl_touch_log.replace((org_id, db_id, Vec::new()))
+  }
+
+  /// Restores a previous touch log on early return or cancellation.
+  pub(crate) fn restore_ddl_touch(
+    &mut self,
+    prev: Option<(OrgId, DatabaseId, Vec<(TableId, u64)>)>,
+  ) {
+    self.ddl_touch_log = prev;
+  }
+
+  /// Finishes the current DDL touch log and merges into any nested outer log.
+  pub(crate) fn finish_ddl_touch(
+    &mut self,
+    prev: Option<(OrgId, DatabaseId, Vec<(TableId, u64)>)>,
+  ) -> Vec<(TableId, u64)> {
+    let cur = self
+      .ddl_touch_log
+      .take()
+      .map_or_else(Vec::new, |(_, _, li)| li);
+    if let Some((prev_org, prev_db, mut prev_li)) = prev {
+      for &(tid, ver) in &cur {
+        if !prev_li.iter().any(|(id, _)| *id == tid) {
+          prev_li.push((tid, ver));
+        }
+      }
+      self.ddl_touch_log = Some((prev_org, prev_db, prev_li));
+    }
+    cur
+  }
+
+  #[inline]
+  fn record_ddl_touch(
+    &mut self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    table_id: TableId,
+    version: u64,
+  ) {
+    if let Some((log_org, log_db, li)) = &mut self.ddl_touch_log
+      && *log_org == org_id
+      && *log_db == db_id
+      && !li.iter().any(|(id, _)| *id == table_id)
+    {
+      li.push((table_id, version));
+    }
+  }
+
   /// Records one table under its org, database and declared schema.
   pub fn insert_table(
     &mut self,
@@ -287,16 +343,16 @@ impl OrgCatalog {
   ) {
     let table_id = table.meta.table_id;
     let key = (table.meta.schema_id, LocalHipStr::from(name.as_str()));
-    let replaced_id = self
+    let replaced = self
       .db_map
       .get(&(org_id, db_id))
       .and_then(|domain| domain.table_by_name.get(&key))
-      .map(|t| t.meta.table_id);
-    if let Some(replaced_id) = replaced_id
-      && replaced_id != table_id
-      && self.table_org_db.get(&replaced_id) == Some(&(org_id, db_id))
-    {
-      self.table_org_db.remove(&replaced_id);
+      .map(|t| (t.meta.table_id, t.meta.table_version));
+    if let Some((replaced_id, replaced_ver)) = replaced {
+      self.record_ddl_touch(org_id, db_id, replaced_id, replaced_ver);
+      if replaced_id != table_id && self.table_org_db.get(&replaced_id) == Some(&(org_id, db_id)) {
+        self.table_org_db.remove(&replaced_id);
+      }
     }
     let domain = self.domain_mut(org_id, db_id);
     domain.insert_table_inner(name.as_str(), table);
@@ -383,11 +439,21 @@ impl OrgCatalog {
     schema_id: SchemaId,
     name: &str,
   ) -> Option<&mut EmbedTable> {
+    let key = (schema_id, LocalHipStr::from(name));
+    let hit = self
+      .db_map
+      .get(&(org_id, db_id))?
+      .table_by_name
+      .get(&key)
+      .map(|t| (t.meta.table_id, t.meta.table_version));
+    if let Some((tid, ver)) = hit {
+      self.record_ddl_touch(org_id, db_id, tid, ver);
+    }
     self
       .db_map
       .get_mut(&(org_id, db_id))?
       .table_by_name
-      .get_mut(&(schema_id, LocalHipStr::from(name)))
+      .get_mut(&key)
   }
 
   /// Mutable reference to one registered table by unqualified name.
@@ -398,9 +464,18 @@ impl OrgCatalog {
     db_id: DatabaseId,
     name: &str,
   ) -> Option<&mut EmbedTable> {
-    let domain = self.db_map.get_mut(&(org_id, db_id))?;
-    let key = domain.table_by_name.resolve_key(name)?;
-    domain.table_by_name.get_mut(&key)
+    let (key, tid, ver) = {
+      let domain = self.db_map.get(&(org_id, db_id))?;
+      let key = domain.table_by_name.resolve_key(name)?;
+      let t = domain.table_by_name.get(&key)?;
+      (key, t.meta.table_id, t.meta.table_version)
+    };
+    self.record_ddl_touch(org_id, db_id, tid, ver);
+    self
+      .db_map
+      .get_mut(&(org_id, db_id))?
+      .table_by_name
+      .get_mut(&key)
   }
 
   /// Drops one table entry selected by schema and name.
@@ -415,6 +490,12 @@ impl OrgCatalog {
       .db_map
       .get_mut(&(org_id, db_id))?
       .remove_table_by_key(&(schema_id, LocalHipStr::from(name)))?;
+    self.record_ddl_touch(
+      org_id,
+      db_id,
+      removed.meta.table_id,
+      removed.meta.table_version,
+    );
     if self.table_org_db.get(&removed.meta.table_id) == Some(&(org_id, db_id)) {
       self.table_org_db.remove(&removed.meta.table_id);
     }
@@ -432,6 +513,12 @@ impl OrgCatalog {
       .db_map
       .get_mut(&(org_id, db_id))?
       .remove_table_by_id(table_id)?;
+    self.record_ddl_touch(
+      org_id,
+      db_id,
+      removed.meta.table_id,
+      removed.meta.table_version,
+    );
     if self.table_org_db.get(&removed.meta.table_id) == Some(&(org_id, db_id)) {
       self.table_org_db.remove(&removed.meta.table_id);
     }
@@ -443,6 +530,12 @@ impl OrgCatalog {
     let domain = self.db_map.get_mut(&(org_id, db_id))?;
     let key = domain.table_key_of(name)?;
     let removed = domain.remove_table_by_key(&key)?;
+    self.record_ddl_touch(
+      org_id,
+      db_id,
+      removed.meta.table_id,
+      removed.meta.table_version,
+    );
     if self.table_org_db.get(&removed.meta.table_id) == Some(&(org_id, db_id)) {
       self.table_org_db.remove(&removed.meta.table_id);
     }
@@ -458,18 +551,27 @@ impl OrgCatalog {
     name: &str,
     dst_schema: SchemaId,
   ) -> Option<EmbedTable> {
-    let domain = self.db_map.get_mut(&(org_id, db_id))?;
-    let mut table = domain.remove_table_by_key(&(src_schema, LocalHipStr::from(name)))?;
-    if let Some(replaced_id) = domain
-      .table_by_name
-      .get(&(dst_schema, LocalHipStr::from(name)))
-      .map(|t| t.meta.table_id)
-      && self.table_org_db.get(&replaced_id) == Some(&(org_id, db_id))
-    {
-      self.table_org_db.remove(&replaced_id);
+    let (mut table, replaced) = {
+      let domain = self.db_map.get_mut(&(org_id, db_id))?;
+      let table = domain.remove_table_by_key(&(src_schema, LocalHipStr::from(name)))?;
+      let replaced = domain
+        .table_by_name
+        .get(&(dst_schema, LocalHipStr::from(name)))
+        .map(|t| (t.meta.table_id, t.meta.table_version));
+      (table, replaced)
+    };
+    if let Some((replaced_id, replaced_ver)) = replaced {
+      self.record_ddl_touch(org_id, db_id, replaced_id, replaced_ver);
+      if self.table_org_db.get(&replaced_id) == Some(&(org_id, db_id)) {
+        self.table_org_db.remove(&replaced_id);
+      }
     }
+    self.record_ddl_touch(org_id, db_id, table.meta.table_id, table.meta.table_version);
     table.meta.schema_id = dst_schema;
-    domain.insert_table_inner(name, table.clone());
+    self
+      .db_map
+      .get_mut(&(org_id, db_id))?
+      .insert_table_inner(name, table.clone());
     self
       .table_org_db
       .insert(table.meta.table_id, (org_id, db_id));
@@ -488,21 +590,73 @@ impl OrgCatalog {
     name: &str,
     new_name: &str,
   ) -> Option<EmbedTable> {
-    let domain = self.db_map.get_mut(&(org_id, db_id))?;
-    let mut table = domain.remove_table_by_key(&(schema_id, LocalHipStr::from(name)))?;
-    if let Some(replaced_id) = domain
-      .table_by_name
-      .get(&(schema_id, LocalHipStr::from(new_name)))
-      .map(|t| t.meta.table_id)
-      && self.table_org_db.get(&replaced_id) == Some(&(org_id, db_id))
-    {
-      self.table_org_db.remove(&replaced_id);
+    let (mut table, replaced) = {
+      let domain = self.db_map.get_mut(&(org_id, db_id))?;
+      let table = domain.remove_table_by_key(&(schema_id, LocalHipStr::from(name)))?;
+      let replaced = domain
+        .table_by_name
+        .get(&(schema_id, LocalHipStr::from(new_name)))
+        .map(|t| (t.meta.table_id, t.meta.table_version));
+      (table, replaced)
+    };
+    if let Some((replaced_id, replaced_ver)) = replaced {
+      self.record_ddl_touch(org_id, db_id, replaced_id, replaced_ver);
+      if self.table_org_db.get(&replaced_id) == Some(&(org_id, db_id)) {
+        self.table_org_db.remove(&replaced_id);
+      }
     }
+    self.record_ddl_touch(org_id, db_id, table.meta.table_id, table.meta.table_version);
     table.meta.name = LocalHipStr::from(new_name);
-    domain.insert_table_inner(new_name, table.clone());
+    self
+      .db_map
+      .get_mut(&(org_id, db_id))?
+      .insert_table_inner(new_name, table.clone());
     self
       .table_org_db
       .insert(table.meta.table_id, (org_id, db_id));
     Some(table)
+  }
+}
+
+/// RAII guard recording tables touched inside one DDL invocation.
+pub(crate) struct DdlTouchGuard<'a> {
+  dir: &'a RefCell<OrgCatalog>,
+  prev: Option<(OrgId, DatabaseId, Vec<(TableId, u64)>)>,
+  active: bool,
+}
+
+impl<'a> DdlTouchGuard<'a> {
+  pub(crate) fn begin(
+    dir: &'a RefCell<OrgCatalog>,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    enabled: bool,
+  ) -> Self {
+    let prev = if enabled {
+      dir.borrow_mut().begin_ddl_touch(org_id, db_id)
+    } else {
+      None
+    };
+    Self {
+      dir,
+      prev,
+      active: enabled,
+    }
+  }
+
+  pub(crate) fn finish(mut self) -> Vec<(TableId, u64)> {
+    if !self.active {
+      return Vec::new();
+    }
+    self.active = false;
+    self.dir.borrow_mut().finish_ddl_touch(self.prev.take())
+  }
+}
+
+impl Drop for DdlTouchGuard<'_> {
+  fn drop(&mut self) {
+    if self.active {
+      self.dir.borrow_mut().restore_ddl_touch(self.prev.take());
+    }
   }
 }

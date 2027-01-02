@@ -35,6 +35,7 @@ impl<B: KvStore> HashJoinExec<B> {
       probe.reset()?;
     }
     self.build_chunk_li.clear();
+    self.build_hash_li.clear();
     self.build_byte = 0;
     self.build_handle_li.clear();
     self.bucket.clear();

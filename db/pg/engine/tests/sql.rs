@@ -22,6 +22,8 @@ mod exec_bridge_review;
 mod gin_mvcc_elision;
 #[path = "sql/gv1_38_compat.rs"]
 mod gv1_38_compat;
+#[path = "sql/gv5_pg_regress.rs"]
+mod gv5_pg_regress;
 #[path = "support/handle.rs"]
 mod handle;
 #[path = "sql/inet_order.rs"]

@@ -43,6 +43,9 @@ pub use scope::{
   InstalledSnapshot, PluginDelta, PluginUndoOp,
 };
 pub use set::PluginSet;
+
+/// Maximum number of elements permitted in a pgvector `vector` value or type modifier.
+pub const VECTOR_MAX_DIM: usize = 16_000;
 pub use sqlstate::{
   SQLSTATE_ARRAY_SUBSCRIPT_ERROR, SQLSTATE_CHARACTER_NOT_IN_REPERTOIRE, SQLSTATE_DATA_EXCEPTION,
   SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DEPENDENT_OBJECTS_EXIST, SQLSTATE_DIVISION_BY_ZERO,

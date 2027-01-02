@@ -12,10 +12,10 @@ use std::{
 use anydb_base::{Oid, PgDiag, TimeoutBudget, TimeoutCfg};
 use anydb_pg_net::{NetCfg, StreamCfg};
 use anydb_pg_proto::{
-  BeMessage, BindMessage, BindReq, CopyOutStep, ErrorResponse, ExecOutput, ExecuteMessage,
-  FeMessage, FieldDescription, GucDelta, NotificationItem, PROTOCOL_VERSION_3, ParseMessage,
-  PgResult, ReplFrame, ReplHandlerSpi, ReplOutcome, ReplStreamSpi, SqlSessionSpi, StmtDescription,
-  TransactionStatus,
+  BeMessage, BindMessage, BindReq, BindValueList, CopyOutStep, ErrorResponse, ExecOutput,
+  ExecuteMessage, FeMessage, FieldDescription, GucDelta, NotificationItem, PROTOCOL_VERSION_3,
+  ParseMessage, PgResult, ReplFrame, ReplHandlerSpi, ReplOutcome, ReplStreamSpi, SqlSessionSpi,
+  StmtDescription, TransactionStatus, recycle_bind_value_list,
 };
 use anydb_pg_server::{ActiveSession, Incoming, Listener, PrepEntry, PrepTable, prep_upsert};
 use anydb_spi_tenant::SessionIdentity;
@@ -114,11 +114,14 @@ impl SqlSessionSpi for MockPrepSession {
   async fn parse(
     &mut self,
     name: &str,
-    _: &str,
+    sql: &str,
     _: &[Oid],
     _: TimeoutBudget,
     _: &AbortToken,
   ) -> PgResult<()> {
+    if sql == "BAD SQL" {
+      return Err(Box::new(PgDiag::new("42601", "syntax error at BAD SQL")));
+    }
     self.trace.borrow_mut().parsed.insert(name.to_owned());
     Ok(())
   }
@@ -519,4 +522,209 @@ async fn oversized_single_parse_returns_54000_on_buffered_parse_without_clearing
   assert!(srv.await.expect("join").is_ok());
   assert!(trace.borrow().closed.is_empty());
   Ok(())
+}
+
+#[hio::test]
+async fn gv5_08_failing_parse_at_capacity_preserves_existing_statements() -> io::Result<()> {
+  let (mut client, session, trace) = open_gate_pair().await?;
+  let srv = spawn_local(async move { session.run().await });
+
+  let mut fill = Vec::new();
+  for i in 0..PrepTable::CAP {
+    let stmt = format!("s{i}");
+    fill.extend_from_slice(&encode_fe(&FeMessage::Parse(
+      ParseMessage {
+        statement: &stmt,
+        query: "SELECT 1",
+        param_oid_li: Vec::new().into(),
+      }
+      .into(),
+    )));
+  }
+  fill.extend_from_slice(&encode_fe(&FeMessage::Sync));
+  client.send_all(fill).await?;
+  for _ in 0..PrepTable::CAP {
+    assert_eq!(client.raw_frame().await?[0], b'1');
+  }
+  assert_eq!(client.raw_frame().await?[0], b'Z');
+
+  let mut bad = encode_fe(&FeMessage::Parse(
+    ParseMessage {
+      statement: "bad",
+      query: "BAD SQL",
+      param_oid_li: Vec::new().into(),
+    }
+    .into(),
+  ));
+  bad.extend_from_slice(&encode_fe(&FeMessage::Sync));
+  client.send_all(bad).await?;
+  let err_frame = client.raw_frame().await?;
+  assert_error_sqlstate(&err_frame, "42601");
+  assert_eq!(client.raw_frame().await?[0], b'Z');
+  assert!(trace.borrow().closed.is_empty());
+
+  let mut check_s0 = encode_fe(&FeMessage::Bind(
+    BindMessage {
+      portal: "p0",
+      statement: "s0",
+      param_format_li: Vec::new().into(),
+      param_li: Vec::new().into(),
+      result_format_li: Vec::new().into(),
+    }
+    .into(),
+  ));
+  check_s0.extend_from_slice(&encode_fe(&FeMessage::Execute(ExecuteMessage {
+    portal: "p0",
+    max_row: 0,
+  })));
+  check_s0.extend_from_slice(&encode_fe(&FeMessage::Sync));
+  client.send_all(check_s0).await?;
+  assert_eq!(client.raw_frame().await?[0], b'2');
+  assert_eq!(client.raw_frame().await?[0], b'C');
+  assert_eq!(client.raw_frame().await?[0], b'Z');
+
+  client.send_all(encode_fe(&FeMessage::Terminate)).await?;
+  assert!(srv.await.expect("join").is_ok());
+  Ok(())
+}
+
+#[hio::test]
+async fn gv5_08_eviction_protects_statement_bound_to_active_portal() -> io::Result<()> {
+  let (mut client, session, trace) = open_gate_pair().await?;
+  let srv = spawn_local(async move { session.run().await });
+
+  let mut init = encode_fe(&FeMessage::Parse(
+    ParseMessage {
+      statement: "pinned",
+      query: "SELECT 1",
+      param_oid_li: Vec::new().into(),
+    }
+    .into(),
+  ));
+  init.extend_from_slice(&encode_fe(&FeMessage::Bind(
+    BindMessage {
+      portal: "p_pin",
+      statement: "pinned",
+      param_format_li: Vec::new().into(),
+      param_li: Vec::new().into(),
+      result_format_li: Vec::new().into(),
+    }
+    .into(),
+  )));
+  init.extend_from_slice(&encode_fe(&FeMessage::Sync));
+  client.send_all(init).await?;
+  assert_eq!(client.raw_frame().await?[0], b'1');
+  assert_eq!(client.raw_frame().await?[0], b'2');
+  assert_eq!(client.raw_frame().await?[0], b'Z');
+
+  let mut flood = Vec::new();
+  for i in 0..PrepTable::CAP {
+    let stmt = format!("f{i}");
+    flood.extend_from_slice(&encode_fe(&FeMessage::Parse(
+      ParseMessage {
+        statement: &stmt,
+        query: "SELECT 1",
+        param_oid_li: Vec::new().into(),
+      }
+      .into(),
+    )));
+  }
+  flood.extend_from_slice(&encode_fe(&FeMessage::Sync));
+  client.send_all(flood).await?;
+  for _ in 0..PrepTable::CAP {
+    assert_eq!(client.raw_frame().await?[0], b'1');
+  }
+  assert_eq!(client.raw_frame().await?[0], b'Z');
+
+  assert!(!trace.borrow().closed.iter().any(|s| s == "pinned"));
+  assert_eq!(trace.borrow().closed.as_slice(), &["f0"]);
+
+  let mut exec_pin = encode_fe(&FeMessage::Execute(ExecuteMessage {
+    portal: "p_pin",
+    max_row: 0,
+  }));
+  exec_pin.extend_from_slice(&encode_fe(&FeMessage::Sync));
+  client.send_all(exec_pin).await?;
+  assert_eq!(client.raw_frame().await?[0], b'C');
+  assert_eq!(client.raw_frame().await?[0], b'Z');
+
+  client.send_all(encode_fe(&FeMessage::Terminate)).await?;
+  assert!(srv.await.expect("join").is_ok());
+  Ok(())
+}
+
+#[hio::test]
+async fn gv5_08_pinned_byte_cap_rejects_parse_with_54000_before_session_parse() -> io::Result<()> {
+  let (mut client, session, trace) = open_gate_pair().await?;
+  let srv = spawn_local(async move { session.run().await });
+
+  let big_sql = "SELECT '".to_owned() + &"x".repeat(PrepTable::BYTE_CAP - 1024) + "'";
+  let mut init = encode_fe(&FeMessage::Parse(
+    ParseMessage {
+      statement: "pinned_big",
+      query: &big_sql,
+      param_oid_li: Vec::new().into(),
+    }
+    .into(),
+  ));
+  init.extend_from_slice(&encode_fe(&FeMessage::Bind(
+    BindMessage {
+      portal: "p_big",
+      statement: "pinned_big",
+      param_format_li: Vec::new().into(),
+      param_li: Vec::new().into(),
+      result_format_li: Vec::new().into(),
+    }
+    .into(),
+  )));
+  init.extend_from_slice(&encode_fe(&FeMessage::Sync));
+  client.send_all(init).await?;
+  assert_eq!(client.raw_frame().await?[0], b'1');
+  assert_eq!(client.raw_frame().await?[0], b'2');
+  assert_eq!(client.raw_frame().await?[0], b'Z');
+
+  let second_sql = "SELECT '".to_owned() + &"y".repeat(2048) + "'";
+  let mut over = encode_fe(&FeMessage::Parse(
+    ParseMessage {
+      statement: "cannot_fit",
+      query: &second_sql,
+      param_oid_li: Vec::new().into(),
+    }
+    .into(),
+  ));
+  over.extend_from_slice(&encode_fe(&FeMessage::Sync));
+  client.send_all(over).await?;
+  let err_frame = client.raw_frame().await?;
+  assert_error_sqlstate(&err_frame, "54000");
+  assert_eq!(client.raw_frame().await?[0], b'Z');
+  assert!(!trace.borrow().parsed.contains("cannot_fit"));
+  assert!(trace.borrow().closed.is_empty());
+
+  client.send_all(encode_fe(&FeMessage::Terminate)).await?;
+  assert!(srv.await.expect("join").is_ok());
+  Ok(())
+}
+
+#[test]
+fn gv5_76_recycle_bind_value_list_preserves_spilled_capacity() {
+  let payload = [1_u8, 2, 3];
+  let mut src: BindValueList<'_> = BindValueList::default();
+  for _ in 0..16 {
+    src.push(Some(&payload[..]));
+  }
+  let cap_before = src.capacity();
+  let recycled: BindValueList<'static> = recycle_bind_value_list(&mut src, 512, 64);
+  assert!(recycled.is_empty());
+  assert!(recycled.spilled());
+  assert!(recycled.capacity() >= cap_before);
+
+  let mut oversized: BindValueList<'_> = BindValueList::default();
+  for _ in 0..600 {
+    oversized.push(Some(&payload[..]));
+  }
+  let trimmed: BindValueList<'static> = recycle_bind_value_list(&mut oversized, 512, 64);
+  assert!(trimmed.is_empty());
+  assert!(trimmed.spilled());
+  assert!(trimmed.capacity() >= 64);
+  assert!(trimmed.capacity() <= 128);
 }

@@ -123,11 +123,8 @@ fn key_li_byte(keys: &[OwnedDatum]) -> usize {
     .sum()
 }
 
-/// Bytes retained by one group table entry, including its key, state and map bucket.
+/// Bytes retained by one group table entry, including its value and aggregate state.
 pub(crate) fn group_byte(value: &[OwnedDatum], state: &GroupState) -> usize {
-  let map_overhead = size_of::<SmallVec<[u8; 32]>>()
-    .saturating_add(size_of::<usize>())
-    .saturating_add(64);
   let slot_overhead = size_of::<(Vec<OwnedDatum>, GroupState)>()
     .saturating_add(state.state_li.len().saturating_mul(size_of::<AggState>()))
     .saturating_add(state.distinct_li.as_deref().map_or(0, |li| {
@@ -135,17 +132,17 @@ pub(crate) fn group_byte(value: &[OwnedDatum], state: &GroupState) -> usize {
     }));
   key_li_byte(value)
     .saturating_add(state.byte())
-    .saturating_add(map_overhead)
     .saturating_add(slot_overhead)
 }
 
-/// Hash group table with an incrementally maintained retained-byte estimate.
+/// Flat hash group table with contiguous key arena and incremental byte accounting.
 ///
-/// `byte` is updated when a group is created and by the state delta when an
-/// existing group folds another row, so the work-memory check stays O(1) per
-/// input row instead of rescanning every group.
+/// `byte` is updated on map growth, key insertion, group push and state delta
+/// updates so the work-memory check stays O(1) per input row.
 pub(crate) struct GroupTable {
-  pub(crate) map: HashMap<SmallVec<[u8; 32]>, usize>,
+  pub(crate) map: FlatGroupTable,
+  key_arena: Vec<u8>,
+  key_span_li: Vec<(u32, u32)>,
   pub(crate) group_li: GroupValueLi,
   pub(crate) byte: usize,
 }
@@ -153,25 +150,79 @@ pub(crate) struct GroupTable {
 impl GroupTable {
   /// Creates an empty table.
   pub(crate) fn new() -> Self {
+    let map = FlatGroupTable::new(0);
+    let byte = map.heap_bytes();
     Self {
-      map: HashMap::default(),
+      map,
+      key_arena: Vec::new(),
+      key_span_li: Vec::new(),
       group_li: Vec::new(),
-      byte: 0,
+      byte,
     }
   }
 
   /// Creates an empty table sized for `capacity` groups.
   pub(crate) fn with_capacity(capacity: usize) -> Self {
+    let map = FlatGroupTable::new(capacity);
+    let byte = map.heap_bytes();
     Self {
-      map: HashMap::default(),
+      map,
+      key_arena: Vec::with_capacity(capacity.saturating_mul(16)),
+      key_span_li: Vec::with_capacity(capacity),
       group_li: Vec::with_capacity(capacity),
-      byte: 0,
+      byte,
     }
   }
 
   /// Accounted retained bytes of the table.
   pub(crate) const fn byte(&self) -> usize {
     self.byte
+  }
+
+  /// Probes `key` in the flat hash table, allocating and storing a new dense group id if absent.
+  pub(crate) fn probe_or_insert(&mut self, key: &[u8]) -> Result<(usize, bool)> {
+    let hash = hash64(key);
+    let key_arena = &self.key_arena;
+    let key_span_li = &self.key_span_li;
+    let before_map_bytes = self.map.heap_bytes();
+    let (group_id, inserted) = self
+      .map
+      .find_or_insert(hash, |group_id| {
+        let Some(&(off, len)) = key_span_li.get(group_id as usize) else {
+          return false;
+        };
+        let start = off as usize;
+        let end = start.saturating_add(len as usize);
+        key_arena.get(start..end) == Some(key)
+      })
+      .map_err(|_| Error::WorkMemExceeded)?;
+    let after_map_bytes = self.map.heap_bytes();
+    if after_map_bytes != before_map_bytes {
+      self.byte = self
+        .byte
+        .saturating_sub(before_map_bytes)
+        .saturating_add(after_map_bytes);
+    }
+    if inserted {
+      let off = u32::try_from(self.key_arena.len()).map_err(|_| Error::WorkMemExceeded)?;
+      let len = u32::try_from(key.len()).map_err(|_| Error::WorkMemExceeded)?;
+      self.key_arena.extend_from_slice(key);
+      self.key_span_li.push((off, len));
+      self.byte = self
+        .byte
+        .saturating_add(key.len())
+        .saturating_add(size_of::<(u32, u32)>());
+    }
+    Ok((group_id as usize, inserted))
+  }
+
+  /// Takes accumulated group entries and clears the hash index and key arena for reuse.
+  pub(crate) fn take_groups_and_clear(&mut self) -> GroupValueLi {
+    self.map.clear();
+    self.key_arena.clear();
+    self.key_span_li.clear();
+    self.byte = self.map.heap_bytes();
+    take(&mut self.group_li)
   }
 
   /// Appends one new group and accounts its retained bytes.

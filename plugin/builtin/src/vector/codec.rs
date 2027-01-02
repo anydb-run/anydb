@@ -7,7 +7,8 @@
 
 use anydb_plugin_core::{
   SQLSTATE_DATA_EXCEPTION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_TEXT_REPRESENTATION,
-  SQLSTATE_NUMERIC_OUT_OF_RANGE, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, args, plugin_err, text, type_err,
+  SQLSTATE_NUMERIC_OUT_OF_RANGE, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, VECTOR_MAX_DIM, args, plugin_err,
+  text, type_err,
 };
 use anydb_spi_plugin::{PluginErr, PluginResult};
 use anydb_spi_type::{Datum, OwnedDatum};
@@ -16,7 +17,7 @@ use anydb_tuple::{Error, VectorFloat32Ref};
 /// Minimum accepted element count; pgvector rejects empty vectors.
 const MIN_DIM: usize = 1;
 /// Maximum accepted element count, matching pgvector's `vector` limit.
-pub(super) const MAX_DIM: usize = 16_000;
+pub(super) const MAX_DIM: usize = VECTOR_MAX_DIM;
 
 fn invalid_text(raw: &str) -> PluginErr {
   plugin_err(

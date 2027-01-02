@@ -383,6 +383,9 @@ pub struct OrgCatalog {
   /// Monotonic generation per org bumped whenever its resident database
   /// names or `DatabaseMeta` descriptors change.
   org_dbs_epoch: HashMap<OrgId, u64>,
+  /// Pre-DDL `(table_id, table_version)` pairs touched while an active DDL
+  /// touch guard scopes schema-fence refreshes.
+  ddl_touch_log: Option<(OrgId, DatabaseId, Vec<(TableId, u64)>)>,
 }
 
 /// Catalog descriptor of one embedded `CREATE TABLE`.

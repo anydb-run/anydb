@@ -6,19 +6,15 @@
 //! remain unchanged. Larger result sets switch to streaming with bounded
 //! `O(chunk)` resident memory across `out_flat_buf` and `out_flat_span_li`.
 
-use anydb_exec::Error as ExecError;
+mod chunk;
+
 use anydb_pg_parser::AstArena;
-use anydb_pg_proto::{DataRowFieldList, SimpleStreamChunk, SimpleStreamStart};
+use anydb_pg_proto::SimpleStreamStart;
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
 
-use super::super::{
-  exec_bridge::{exec_diag, is_schema_fence_err, pull_portal_fut},
-  lock_table::select_has_into,
-  output::{OUTPUT_HIGH_WATER_BYTES, shrink_flat_buf, shrink_flat_span_li},
-  prelude::*,
-  *,
-};
+use self::chunk::build_flat_row_li;
+use super::super::{lock_table::select_has_into, output::OUTPUT_HIGH_WATER_BYTES, prelude::*, *};
 
 /// Internal portal key holding an active simple-query stream.
 ///
@@ -32,36 +28,6 @@ const SIMPLE_STREAM_INIT_BYTES: usize = OUTPUT_HIGH_WATER_BYTES;
 
 /// Target flat-encoded byte budget per streamed simple-query chunk.
 const SIMPLE_STREAM_CHUNK_BYTES: usize = OUTPUT_HIGH_WATER_BYTES;
-
-/// Builds borrowed wire rows directly from flat-encoded output buffers.
-fn build_flat_row_li<'a>(
-  buf: &'a [u8],
-  span_li: &[(u32, u32)],
-  row_cnt: usize,
-  col_cnt: usize,
-) -> Vec<DataRowFieldList<'a>> {
-  let mut out = Vec::with_capacity(row_cnt);
-  for row_idx in 0..row_cnt {
-    let base = row_idx.saturating_mul(col_cnt);
-    let end = base.saturating_add(col_cnt);
-    let Some(row_spans) = span_li.get(base..end) else {
-      break;
-    };
-    let field_li: Vec<Option<&'a [u8]>> = row_spans
-      .iter()
-      .map(|&(pos, len)| {
-        if pos == FLAT_NULL_START {
-          None
-        } else {
-          let start = pos as usize;
-          buf.get(start..start.saturating_add(len as usize))
-        }
-      })
-      .collect();
-    out.push(Cow::Owned(field_li));
-  }
-  out
-}
 
 type ReboundPlan = (
   Rc<EmbedCatalog>,
@@ -121,29 +87,6 @@ fn build_col_li<'a>(
 }
 
 impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<B, P> {
-  /// Releases any previously parked simple-query stream without leaking its txn.
-  pub(super) async fn reap_simple_stream(&mut self) -> PgResult<()> {
-    let Some(mut removed) = self.plan.portal.remove(SIMPLE_STREAM_PORTAL) else {
-      return Ok(());
-    };
-    let mut reset_res = Ok(());
-    if let Some(stream) = removed.stream.take() {
-      let explicit = stream.explicit;
-      let budget = stream.budget;
-      drop(stream);
-      if !explicit && !self.txn.explicit {
-        reset_res = self.discard_idle_txn(budget).await;
-      } else if explicit {
-        self.txn.state = TransactionStatus::FailedTransaction;
-      }
-      let engine = Rc::clone(&self.engine);
-      let session_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
-      Self::finish_execution(&engine, session_pid, budget).await;
-    }
-    self.reset_output();
-    reset_res
-  }
-
   /// Checks whether a cached single-statement plan may stream over the simple wire path.
   fn is_simple_stream_candidate(&self, entry: &CachedPlanEntry) -> bool {
     let plan = &entry.plan;
@@ -253,84 +196,6 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       outcome
     })
     .await
-  }
-
-  /// Pulls chunks until `byte_limit` or EOF, then flat-encodes them into `self.output`.
-  async fn fill_simple_flat_chunk(
-    &mut self,
-    stream: &mut PortalStream<B, P>,
-    byte_limit: usize,
-  ) -> PgResult<bool> {
-    shrink_flat_buf(&mut self.output.out_flat_buf);
-    shrink_flat_span_li(&mut self.output.out_flat_span_li);
-    self.output.out_flat_row_cnt = 0;
-    self.output.out_flat_col_cnt = stream.col_ty_li.len();
-    let cancel_tok = self.cancel_token();
-    let mut eof = false;
-    let mut chunk_li: Vec<DataChunk> = Vec::new();
-    let mut est_byte = 0usize;
-    let mut pull_err: Option<Box<PgDiag>> = None;
-    loop {
-      let chunk_res = match &cancel_tok {
-        Some(token) => {
-          match select(
-            pull_portal_fut(&mut stream.exec, &mut stream.exec_ctx),
-            token.aborted(),
-          )
-          .await
-          {
-            Either::Left(res) => res,
-            Either::Right(()) => {
-              pull_err = Some(self.remote_cancel_diag());
-              break;
-            }
-          }
-        }
-        None => pull_portal_fut(&mut stream.exec, &mut stream.exec_ctx).await,
-      };
-      match chunk_res {
-        Ok(Some(chunk)) => {
-          if let Err(err) = diag::check_deadline(stream.budget) {
-            pull_err = Some(err);
-            break;
-          }
-          let chunk_rows = chunk.row_len();
-          if chunk_rows == 0 {
-            continue;
-          }
-          est_byte = est_byte.saturating_add(chunk.byte_len());
-          stream.row_cnt = stream.row_cnt.saturating_add(chunk_rows);
-          chunk_li.push(chunk);
-          if est_byte >= byte_limit {
-            break;
-          }
-        }
-        Ok(None) => {
-          eof = true;
-          break;
-        }
-        Err(err) => {
-          if let ExecError::Store(ref store_err) = err
-            && is_schema_fence_err(store_err)
-          {
-            self.txn.stale_schema_hit = true;
-          }
-          pull_err = Some(exec_diag(err));
-          break;
-        }
-      }
-    }
-    if let Some(diag) = pull_err {
-      return Err(diag);
-    }
-    self.encode_flat_chunk_li(
-      &mut chunk_li,
-      Rc::clone(&stream.col_name_li),
-      Rc::clone(&stream.col_ty_li),
-      Rc::clone(&stream.col_tymod_li),
-      &[],
-    )?;
-    Ok(eof)
   }
 
   /// Executes a buffered simple query, reusing single-parse fast paths when possible.
@@ -470,7 +335,10 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
             Either::Left(outcome) => outcome.map(|()| false),
             Either::Right(()) => {
               let _ = pinned(|| self.abort_statement()).await;
-              Err(self.remote_cancel_diag())
+              self
+                .finish_statement_locks(TimeoutBudget::empty(), Err(self.remote_cancel_diag()))
+                .await
+                .map(|()| false)
             }
           },
           None => dispatch.await.map(|()| false),
@@ -555,7 +423,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           .await?;
         return Ok(false);
       }
-      let _ = self
+      let skip_finish_locks = self
         .acquire_prebound_table_locks(&parsed, stmt_id, &entry, budget, abort)
         .await?;
       let mut stream = match self
@@ -577,6 +445,12 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         Err(diag) => {
           if !retried_stale && self.take_stale_schema_retry() {
             retried_stale = true;
+            if let Err(lock_err) = self
+              .finish_stream_locks(TimeoutBudget::empty(), skip_finish_locks, Ok(()))
+              .await
+            {
+              return Err(self.finish_simple_stream_err(lock_err).await);
+            }
             (catalog, entry, literal_li) = self
               .rebind_simple_stream_stale(text, &parsed, stmt_id, budget)
               .await?;
@@ -604,6 +478,12 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           self.reset_output();
           if stale {
             retried_stale = true;
+            if let Err(lock_err) = self
+              .finish_stream_locks(TimeoutBudget::empty(), skip_finish_locks, Ok(()))
+              .await
+            {
+              return Err(self.finish_simple_stream_err(lock_err).await);
+            }
             (catalog, entry, literal_li) = self
               .rebind_simple_stream_stale(text, &parsed, stmt_id, budget)
               .await?;
@@ -618,9 +498,9 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           Ok(tag) => tag,
           Err(diag) => return Err(self.finish_simple_stream_err(diag).await),
         };
-        if self.txn.state == TransactionStatus::Idle && self.has_session_table_locks() {
-          let _ = self.finish_statement_locks(budget, Ok(())).await;
-        }
+        self
+          .finish_stream_locks(budget, skip_finish_locks, Ok(()))
+          .await?;
         self.output.out_tag = tag;
         return Ok(false);
       }
@@ -629,6 +509,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         SIMPLE_STREAM_PORTAL.to_owned(),
         Portal {
           active: true,
+          skip_finish_locks,
           stream: Some(stream),
           ..Default::default()
         },
@@ -705,83 +586,6 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           Err(diag)
         }
       }
-    })
-    .await
-  }
-
-  /// Pulls the next bounded chunk from an active simple-query stream.
-  pub(super) async fn next_simple_chunk_inner<'s>(
-    &'s mut self,
-    timeout: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> PgResult<SimpleStreamChunk<'s>> {
-    Box::pin(async move {
-      let Some(mut portal) = self.plan.portal.remove(SIMPLE_STREAM_PORTAL) else {
-        return Ok(SimpleStreamChunk::End {
-          row_li: Vec::new(),
-          cmd_tag: Cow::Borrowed(""),
-        });
-      };
-      let Some(mut stream) = portal.stream.take() else {
-        return Ok(SimpleStreamChunk::End {
-          row_li: Vec::new(),
-          cmd_tag: Cow::Borrowed(""),
-        });
-      };
-      let budget = self.statement_budget(timeout);
-      stream.budget = budget;
-      stream.abort = abort.clone();
-      stream.exec_ctx.budget = budget;
-      stream.exec_ctx.abort = Some(abort.clone());
-      let engine = Rc::clone(&self.engine);
-      let session_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
-      let eof = match self
-        .fill_simple_flat_chunk(&mut stream, SIMPLE_STREAM_CHUNK_BYTES)
-        .await
-      {
-        Ok(eof) => eof,
-        Err(diag) => {
-          let explicit = stream.explicit;
-          drop(stream);
-          let diag = if explicit {
-            self.txn.state = TransactionStatus::FailedTransaction;
-            diag
-          } else {
-            self.discard_idle_txn_with_primary(budget, diag).await
-          };
-          Self::finish_execution(&engine, session_pid, budget).await;
-          self.reset_output();
-          return Err(diag);
-        }
-      };
-      if eof {
-        let tag = match self.finish_portal_stream(stream).await {
-          Ok(tag) => tag,
-          Err(diag) => {
-            let _ = self
-              .finish_statement_locks(TimeoutBudget::empty(), Ok(()))
-              .await;
-            Self::finish_execution(&engine, session_pid, budget).await;
-            self.reset_output();
-            return Err(diag);
-          }
-        };
-        if self.txn.state == TransactionStatus::Idle && self.has_session_table_locks() {
-          let _ = self.finish_statement_locks(budget, Ok(())).await;
-        }
-        Self::finish_execution(&engine, session_pid, budget).await;
-        self.note_statement_done();
-        return Ok(SimpleStreamChunk::End {
-          row_li: self.current_flat_row_li(),
-          cmd_tag: Cow::Owned(tag),
-        });
-      }
-      portal.stream = Some(stream);
-      self
-        .plan
-        .portal
-        .insert(SIMPLE_STREAM_PORTAL.to_owned(), portal);
-      Ok(SimpleStreamChunk::Rows(self.current_flat_row_li()))
     })
     .await
   }

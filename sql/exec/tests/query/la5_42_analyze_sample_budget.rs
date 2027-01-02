@@ -176,7 +176,8 @@ fn unselected_width_keeps_sample_and_budget() -> TestResult {
     }
     let narrow_resp = narrow.resp?;
     let wide_resp = wide.resp?;
-    assert_eq!(narrow_resp.row_cnt, 100);
+    assert_eq!(narrow_resp.row_cnt, ROW_CNT as u64);
+    assert_eq!(narrow_resp.column_li[0].row_cnt, 100);
     assert_eq!(narrow_resp, wide_resp);
     Ok::<(), Box<dyn Error>>(())
   }))?;
@@ -210,14 +211,83 @@ fn byte_full_pages_keep_walking() -> TestResult {
 fn wide_analyzed_column_reports_work_mem() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let over = pass(&row_li(1024), 3, ROW_CNT as u32, WORK_MEM, false).await?;
+    // Dynamic sample-cap reduction fits wide analyzed values within `WORK_MEM`
+    // while keeping `AnalyzeResp.row_cnt` equal to the full table row count.
+    let adapted = pass(&row_li(1024), 3, ROW_CNT as u32, WORK_MEM, false).await?;
+    assert_eq!(adapted.stats_cnt, 2);
+    assert_eq!(adapted.used, 0);
+    assert!(adapted.peak <= WORK_MEM + ROW_SLACK);
+    let adapted_resp = adapted.resp?;
+    assert_eq!(adapted_resp.row_cnt, ROW_CNT as u64);
+    assert!(adapted_resp.column_li[0].row_cnt < ROW_CNT as u64);
+
+    // When even a single wide row cannot fit in the sample budget, fail explicitly.
+    let over = pass(&row_li(1024), 3, ROW_CNT as u32, 512, false).await?;
     assert!(
       matches!(&over.resp, Err(ExecError::WorkMemExceeded)),
-      "retaining wide analyzed values must fail the budget explicitly"
+      "retaining even one over-budget analyzed row must fail explicitly"
     );
     assert_eq!(over.stats_cnt, 0, "an over-budget pass publishes nothing");
     assert_eq!(over.used, 0, "an over-budget pass releases its charge");
-    assert!(over.peak <= WORK_MEM + ROW_SLACK);
+    Ok::<(), Box<dyn Error>>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn gv5_35_large_table_jump_samples_and_estimates_table_row_cnt() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    let mut txn = SqlTxn::begin(cluster.scoped_by_name("anydb")?, SqlTxnCfg::new()).await?;
+    txn.set_write_xid(FIRST_NORMAL_TXID)?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
+    let total_rows = 20_000_i64;
+    for id in 1..=total_rows {
+      store.insert(
+        &mut txn,
+        &Handle::Int(id),
+        &[
+          (ColId::new(1), OwnedDatum::Int8(id)),
+          (ColId::new(2), OwnedDatum::Int8(id)),
+          (ColId::new(3), OwnedDatum::Text("v".into())),
+        ],
+      )?;
+    }
+    let owner = SqlTxnOwner::new(txn);
+    let sample_size = 200_u32;
+    let plan = AnalyzePlan::column(
+      TABLE_ID,
+      vec![ColId::new(2)],
+      NonZeroU32::new(sample_size).ok_or("sample size must be non-zero")?,
+    );
+    let mut exec = PhysExec::Analyze(Box::new(AnalyzeExec::new(store, owner.handle(), plan)));
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+    assert!(exec.next_chunk(&mut ctx).await?.is_none());
+    let PhysExec::Analyze(analyze) = &exec else {
+      return Err("unexpected operator".into());
+    };
+    let resp = analyze.last_resp().ok_or("missing analyze response")?;
+    assert_eq!(resp.column_li[0].row_cnt, u64::from(sample_size));
+    assert!(
+      (16_500..=23_500).contains(&resp.row_cnt),
+      "expected extrapolated table row_cnt near {total_rows}, got {}",
+      resp.row_cnt
+    );
+    let hist = resp.column_li[0]
+      .histogram
+      .as_ref()
+      .ok_or("missing histogram")?;
+    let upper = hist
+      .bucket_li()
+      .last()
+      .map(|(b, _)| *b)
+      .ok_or("missing upper bound")?;
+    assert!(
+      upper > 17_000.0,
+      "jump sampling must cover tail rows, got upper {upper}"
+    );
     Ok::<(), Box<dyn Error>>(())
   }))?;
   Ok(())

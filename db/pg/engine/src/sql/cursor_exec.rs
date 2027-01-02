@@ -1,19 +1,20 @@
 //! `DECLARE` / `FETCH` / `MOVE` / `CLOSE` cursor statements.
 
+mod scroll;
+
 use anydb_base::SQLSTATE_OBJECT_NOT_IN_PREREQ as SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE;
 use anydb_pg_parser::{AstArena, CursorDirection, Node, NodeList, Stmt, parse};
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
-use anydb_trigger::{HostFailure, SpillHandle, TransitionSpill};
 
+pub(super) use self::scroll::CursorScrollState;
+use self::scroll::{
+  append_flat_row_slice, cursor_range_of, decode_scroll_segment, scroll_target_rows,
+};
 use super::*;
-use crate::tier2::HioSpill;
 
 /// Maximum rows pulled per bounded streaming step in `MOVE ALL` or `SCROLL` fill.
 const CURSOR_BATCH_ROWS: usize = 1024;
-
-/// Header size of one sealed flat scroll segment (`row_cnt`, `span_cnt`, `buf_len`).
-const SCROLL_SEG_HEADER_BYTES: usize = 12;
 
 /// Direction and row count of one `FETCH` or `MOVE`.
 #[derive(Debug, Clone, Copy)]
@@ -43,127 +44,17 @@ impl FetchDir {
   }
 }
 
-/// Contiguous flat segment store and `HioSpill` backing for `SCROLL` cursors.
-pub(super) struct CursorScrollState {
-  /// Disk-backed spill device activated once buffered segments exceed `work_mem`.
-  spill: HioSpill,
-  /// Resident tail byte budget before sealing a segment to `spill`.
-  work_mem: usize,
-  /// Sealed spill segments `(start_row, row_cnt, handle)`.
-  seg_li: Vec<(usize, usize, SpillHandle)>,
-  /// First row index held in `tail_buf` / `tail_span_li`.
-  tail_start_row: usize,
-  /// Number of rows currently held in the resident tail.
-  tail_row_cnt: usize,
-  /// Resident contiguous non-null cell bytes.
-  tail_buf: Vec<u8>,
-  /// Resident cell `(offset, len)` spans (`FLAT_NULL_START` for NULL).
-  tail_span_li: Vec<(u32, u32)>,
+/// Restores a cursor extracted across an async `FETCH`/`MOVE` even when cancelled.
+struct CursorRestoreGuard<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> {
+  map: Rc<RefCell<HashMap<String, SqlCursor<B, P>>>>,
+  slot: Option<(String, SqlCursor<B, P>)>,
 }
 
-impl CursorScrollState {
-  /// Allocates a new scroll buffer bounded by `work_mem` for `tenant_id`.
-  fn new(work_mem: usize, tenant_id: u64) -> Self {
-    Self {
-      spill: HioSpill::default().with_tenant_id(tenant_id),
-      work_mem: work_mem.max(1),
-      seg_li: Vec::new(),
-      tail_start_row: 0,
-      tail_row_cnt: 0,
-      tail_buf: Vec::new(),
-      tail_span_li: Vec::new(),
+impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> Drop for CursorRestoreGuard<B, P> {
+  fn drop(&mut self) {
+    if let Some((name, cursor)) = self.slot.take() {
+      self.map.borrow_mut().insert(name, cursor);
     }
-  }
-
-  /// Current resident byte footprint of the unspilled tail.
-  fn tail_bytes(&self) -> usize {
-    self.tail_buf.len().saturating_add(
-      self
-        .tail_span_li
-        .len()
-        .saturating_mul(size_of::<(u32, u32)>()),
-    )
-  }
-
-  /// Seals the resident tail into `HioSpill` when non-empty.
-  async fn seal_tail(&mut self) -> PgResult<()> {
-    if self.tail_row_cnt == 0 {
-      return Ok(());
-    }
-    let row_cnt = u32::try_from(self.tail_row_cnt)
-      .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "cursor segment row count overflow"))?;
-    let span_cnt = u32::try_from(self.tail_span_li.len()).map_err(|_| {
-      pg_error(
-        SQLSTATE_INTERNAL_ERROR,
-        "cursor segment span count overflow",
-      )
-    })?;
-    let buf_len = u32::try_from(self.tail_buf.len())
-      .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "cursor segment buffer overflow"))?;
-    let total_bytes = SCROLL_SEG_HEADER_BYTES
-      .saturating_add(self.tail_span_li.len().saturating_mul(8))
-      .saturating_add(self.tail_buf.len());
-    let mut raw = Vec::with_capacity(total_bytes);
-    raw.extend_from_slice(&row_cnt.to_le_bytes());
-    raw.extend_from_slice(&span_cnt.to_le_bytes());
-    raw.extend_from_slice(&buf_len.to_le_bytes());
-    for &(pos, len) in &self.tail_span_li {
-      raw.extend_from_slice(&pos.to_le_bytes());
-      raw.extend_from_slice(&len.to_le_bytes());
-    }
-    raw.extend_from_slice(&self.tail_buf);
-    let handle = self
-      .spill
-      .write(raw)
-      .await
-      .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-    let start_row = self.tail_start_row;
-    let sealed_rows = self.tail_row_cnt;
-    self.seg_li.push((start_row, sealed_rows, handle));
-    self.tail_start_row = start_row.saturating_add(sealed_rows);
-    self.tail_row_cnt = 0;
-    output::shrink_flat_buf(&mut self.tail_buf);
-    output::shrink_flat_span_li(&mut self.tail_span_li);
-    Ok(())
-  }
-
-  /// Appends one flat output batch from `output`, spilling sealed segments as needed.
-  async fn append_batch<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
-    &mut self,
-    output: &OutputPlane<B, P>,
-    pulled_rows: usize,
-  ) -> PgResult<()> {
-    if pulled_rows == 0 {
-      return Ok(());
-    }
-    let batch_bytes = output.out_flat_buf.len().saturating_add(
-      output
-        .out_flat_span_li
-        .len()
-        .saturating_mul(size_of::<(u32, u32)>()),
-    );
-    if self.tail_row_cnt > 0 && self.tail_bytes().saturating_add(batch_bytes) > self.work_mem {
-      self.seal_tail().await?;
-    }
-    let base = u32::try_from(self.tail_buf.len())
-      .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "cursor buffer offset overflow"))?;
-    self.tail_buf.extend_from_slice(&output.out_flat_buf);
-    self.tail_span_li.reserve(output.out_flat_span_li.len());
-    for &(pos, len) in &output.out_flat_span_li {
-      if pos == FLAT_NULL_START {
-        self.tail_span_li.push((FLAT_NULL_START, 0));
-      } else {
-        let rebased = base
-          .checked_add(pos)
-          .ok_or_else(|| pg_error(SQLSTATE_INTERNAL_ERROR, "cursor span offset overflow"))?;
-        self.tail_span_li.push((rebased, len));
-      }
-    }
-    self.tail_row_cnt = self.tail_row_cnt.saturating_add(pulled_rows);
-    if self.tail_bytes() >= self.work_mem {
-      self.seal_tail().await?;
-    }
-    Ok(())
   }
 }
 
@@ -214,7 +105,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         "DECLARE CURSOR can only be used in transaction blocks",
       ));
     }
-    if self.plan.cursor.contains_key(&name) {
+    if self.plan.cursor.borrow().contains_key(&name) {
       return Err(pg_error(
         SQLSTATE_DUPLICATE_CURSOR,
         format!("cursor \"{name}\" already exists"),
@@ -269,7 +160,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     };
     // The query result belongs to the cursor, not to the DECLARE response.
     self.reset_output();
-    self.plan.cursor.insert(name, cursor);
+    self.plan.cursor.borrow_mut().insert(name, cursor);
     self.output.out_tag = String::from("DECLARE CURSOR");
     Ok(())
   }
@@ -292,17 +183,22 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     let name = cursor_name(&parsed.arena, fetch.name)
       .ok_or_else(|| pg_error(SQLSTATE_SYNTAX_ERROR, "syntax error in FETCH"))?;
     let dir = fetch_dir_of(fetch.direction);
-    let Some(mut cursor) = self.plan.cursor.remove(&name) else {
+    let Some(cursor) = self.plan.cursor.borrow_mut().remove(&name) else {
       return Err(pg_error(
         SQLSTATE_INVALID_CURSOR_NAME,
         format!("cursor \"{name}\" does not exist"),
       ));
     };
-    let res = self
-      .exec_fetch_cursor(&mut cursor, dir, move_only, budget, abort)
-      .await;
-    self.plan.cursor.insert(name, cursor);
-    res
+    let mut guard = CursorRestoreGuard {
+      map: Rc::clone(&self.plan.cursor),
+      slot: Some((name, cursor)),
+    };
+    let Some((_, cursor)) = guard.slot.as_mut() else {
+      return Err(pg_error(SQLSTATE_INTERNAL_ERROR, "missing cursor slot"));
+    };
+    self
+      .exec_fetch_cursor(cursor, dir, move_only, budget, abort)
+      .await
   }
 
   /// Executes `FETCH` or `MOVE` against an extracted [`SqlCursor`].
@@ -518,7 +414,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         .read(handle)
         .await
         .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-      let (seg_span_li, seg_buf) = decode_scroll_segment(&raw)?;
+      let (seg_span_li, seg_buf) = decode_scroll_segment(&raw, seg_rows, col_cnt)?;
       append_flat_row_slice(
         &mut self.output,
         seg_buf,
@@ -554,11 +450,11 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       return Err(pg_error(SQLSTATE_SYNTAX_ERROR, "syntax error in CLOSE"));
     };
     match close.name {
-      None => self.plan.cursor.clear(),
+      None => self.plan.cursor.borrow_mut().clear(),
       Some(name_li) => {
         let name = cursor_name(&parsed.arena, name_li)
           .ok_or_else(|| pg_error(SQLSTATE_SYNTAX_ERROR, "syntax error in CLOSE"))?;
-        if self.plan.cursor.remove(&name).is_none() {
+        if self.plan.cursor.borrow_mut().remove(&name).is_none() {
           return Err(pg_error(
             SQLSTATE_INVALID_CURSOR_NAME,
             format!("cursor \"{name}\" does not exist"),
@@ -569,180 +465,6 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     self.output.out_tag = String::from("CLOSE CURSOR");
     Ok(())
   }
-}
-
-/// Reads one little-endian `u32` at `off` from a scroll segment buffer.
-fn read_u32_le(raw: &[u8], off: usize) -> PgResult<u32> {
-  let bytes: [u8; 4] = raw
-    .get(off..off + 4)
-    .and_then(|slice| slice.try_into().ok())
-    .ok_or_else(|| pg_error(SQLSTATE_INTERNAL_ERROR, "corrupt cursor scroll segment"))?;
-  Ok(u32::from_le_bytes(bytes))
-}
-
-type ScrollSegView<'a> = (Vec<(u32, u32)>, &'a [u8]);
-
-/// Decodes one spilled scroll segment into `(span_li, buf)`.
-fn decode_scroll_segment(raw: &[u8]) -> PgResult<ScrollSegView<'_>> {
-  if raw.len() < SCROLL_SEG_HEADER_BYTES {
-    return Err(pg_error(
-      SQLSTATE_INTERNAL_ERROR,
-      "corrupt cursor scroll segment header",
-    ));
-  }
-  let _row_cnt = read_u32_le(raw, 0)?;
-  let span_cnt = read_u32_le(raw, 4)? as usize;
-  let buf_len = read_u32_le(raw, 8)? as usize;
-  let span_bytes = span_cnt
-    .checked_mul(8)
-    .ok_or_else(|| pg_error(SQLSTATE_INTERNAL_ERROR, "cursor segment size overflow"))?;
-  let buf_start = SCROLL_SEG_HEADER_BYTES
-    .checked_add(span_bytes)
-    .ok_or_else(|| pg_error(SQLSTATE_INTERNAL_ERROR, "cursor segment offset overflow"))?;
-  let buf_end = buf_start
-    .checked_add(buf_len)
-    .ok_or_else(|| pg_error(SQLSTATE_INTERNAL_ERROR, "cursor segment offset overflow"))?;
-  if buf_end != raw.len() {
-    return Err(pg_error(
-      SQLSTATE_INTERNAL_ERROR,
-      "corrupt cursor scroll segment payload",
-    ));
-  }
-  let mut span_li = Vec::with_capacity(span_cnt);
-  for i in 0..span_cnt {
-    let off = SCROLL_SEG_HEADER_BYTES + i * 8;
-    span_li.push((read_u32_le(raw, off)?, read_u32_le(raw, off + 4)?));
-  }
-  Ok((span_li, &raw[buf_start..buf_end]))
-}
-
-/// Copies `[local_start, local_end)` flat rows directly into session `out_flat_buf`.
-fn append_flat_row_slice<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
-  output: &mut OutputPlane<B, P>,
-  src_buf: &[u8],
-  src_span_li: &[(u32, u32)],
-  col_cnt: usize,
-  local_start: usize,
-  local_end: usize,
-) -> PgResult<()> {
-  for row in local_start..local_end {
-    let base = row * col_cnt;
-    for &(pos, len) in &src_span_li[base..base + col_cnt] {
-      if pos == FLAT_NULL_START {
-        output.out_flat_span_li.push((FLAT_NULL_START, 0));
-      } else {
-        let dst_pos = u32::try_from(output.out_flat_buf.len())
-          .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "cursor output buffer overflow"))?;
-        let s = pos as usize;
-        let e = s.saturating_add(len as usize);
-        if e > src_buf.len() {
-          return Err(pg_error(
-            SQLSTATE_INTERNAL_ERROR,
-            "corrupt cursor flat span bounds",
-          ));
-        }
-        output.out_flat_buf.extend_from_slice(&src_buf[s..e]);
-        output.out_flat_span_li.push((dst_pos, len));
-      }
-    }
-    output.out_flat_row_cnt = output.out_flat_row_cnt.saturating_add(1);
-  }
-  Ok(())
-}
-
-/// Returns the minimum buffered row count needed before executing `dir` (`None` = EOF).
-fn scroll_target_rows(pos: usize, dir: FetchDir) -> Option<usize> {
-  match dir {
-    FetchDir::Next | FetchDir::Forward(None) => Some(pos.saturating_add(1)),
-    FetchDir::Forward(Some(count)) => Some(pos.saturating_add(count)),
-    FetchDir::First => Some(1),
-    FetchDir::Prior | FetchDir::Backward(_) => Some(0),
-    FetchDir::Absolute(count) => {
-      if count == 0 {
-        Some(0)
-      } else if count > 0 {
-        Some(usize::try_from(count).unwrap_or(usize::MAX))
-      } else {
-        None
-      }
-    }
-    FetchDir::Last | FetchDir::All => None,
-  }
-}
-
-/// Advances `pos` over `total` materialized rows and returns `[start, end)`.
-fn cursor_range_of(pos: &mut usize, total: usize, dir: FetchDir) -> (usize, usize) {
-  match dir {
-    FetchDir::Next | FetchDir::Forward(None) => {
-      let start = (*pos).min(total);
-      let end = (start + 1).min(total);
-      *pos = end;
-      (start, end)
-    }
-    FetchDir::Prior | FetchDir::Backward(None) => step_back(pos, 1),
-    FetchDir::First => {
-      if total == 0 {
-        *pos = 0;
-        (0, 0)
-      } else {
-        *pos = 1;
-        (0, 1)
-      }
-    }
-    FetchDir::Last => {
-      if total == 0 {
-        (0, 0)
-      } else {
-        *pos = total;
-        (total - 1, total)
-      }
-    }
-    FetchDir::All => {
-      let start = (*pos).min(total);
-      *pos = total;
-      (start, total)
-    }
-    FetchDir::Forward(Some(count)) => {
-      let start = (*pos).min(total);
-      let end = start.saturating_add(count).min(total);
-      *pos = end;
-      (start, end)
-    }
-    FetchDir::Backward(Some(count)) => step_back(pos, count),
-    FetchDir::Absolute(count) => {
-      if count == 0 || total == 0 {
-        *pos = if count > 0 { total } else { 0 };
-        (0, 0)
-      } else if count > 0 {
-        let idx = usize::try_from(count - 1).unwrap_or(usize::MAX);
-        if idx >= total {
-          *pos = total;
-          (0, 0)
-        } else {
-          *pos = idx + 1;
-          (idx, idx + 1)
-        }
-      } else {
-        let back = usize::try_from(count.unsigned_abs()).unwrap_or(usize::MAX);
-        if back > total {
-          *pos = 0;
-          (0, 0)
-        } else {
-          let idx = total - back;
-          *pos = idx + 1;
-          (idx, idx + 1)
-        }
-      }
-    }
-  }
-}
-
-/// Moves `pos` backward by up to `count` rows and returns the crossed slice.
-fn step_back(pos: &mut usize, count: usize) -> (usize, usize) {
-  let end = *pos;
-  let start = end.saturating_sub(count);
-  *pos = start;
-  (start, end)
 }
 
 /// Extracts the cursor identifier from an AST identifier list.

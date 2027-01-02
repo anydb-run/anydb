@@ -6,8 +6,6 @@
 //! therefore rejected before it can occupy the core, and a tenant session
 //! cannot change that budget.
 
-use core::sync::atomic::{AtomicU64, Ordering};
-
 use anydb_plugin_core::{SQLSTATE_INVALID_PARAMETER_VALUE, plugin_err};
 use anydb_spi_plugin::{PluginErr, PluginHost};
 use anydb_spi_type::{
@@ -49,49 +47,8 @@ impl Budget {
   }
 }
 
-/// Monotonic counters of derivations that entered execution or were rejected by budget checks.
-static CRYPT_DERIVATIONS: AtomicU64 = AtomicU64::new(0);
-static S2K_DERIVATIONS: AtomicU64 = AtomicU64::new(0);
-static CRYPT_REJECTS: AtomicU64 = AtomicU64::new(0);
-static S2K_REJECTS: AtomicU64 = AtomicU64::new(0);
-
-#[inline]
-pub(crate) fn record_crypt_derivation() {
-  CRYPT_DERIVATIONS.fetch_add(1, Ordering::Relaxed);
-}
-
-#[inline]
-pub(crate) fn record_s2k_derivation() {
-  S2K_DERIVATIONS.fetch_add(1, Ordering::Relaxed);
-}
-
-/// Returns cumulative `(crypt_derivations, s2k_derivations)` executed on this process.
-#[doc(hidden)]
-#[must_use]
-pub fn pgcrypto_derivation_counts() -> (u64, u64) {
-  (
-    CRYPT_DERIVATIONS.load(Ordering::Relaxed),
-    S2K_DERIVATIONS.load(Ordering::Relaxed),
-  )
-}
-
-/// Returns cumulative `(crypt_rejects, s2k_rejects)` rejected by per-core compute budgets.
-#[doc(hidden)]
-#[must_use]
-pub fn pgcrypto_budget_reject_counts() -> (u64, u64) {
-  (
-    CRYPT_REJECTS.load(Ordering::Relaxed),
-    S2K_REJECTS.load(Ordering::Relaxed),
-  )
-}
-
 /// Reports a cost parameter above the configured per-core compute budget.
 pub(crate) fn over_budget(feature: &str, cost: u32, max: u32) -> PluginErr {
-  if feature.starts_with("PGP") {
-    S2K_REJECTS.fetch_add(1, Ordering::Relaxed);
-  } else {
-    CRYPT_REJECTS.fetch_add(1, Ordering::Relaxed);
-  }
   plugin_err(
     SQLSTATE_INVALID_PARAMETER_VALUE,
     format!("{feature} cost {cost} exceeds the per-core compute budget {max}"),

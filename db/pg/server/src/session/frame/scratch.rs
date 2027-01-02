@@ -1,6 +1,6 @@
 //! Thread-local scratch guards for zero-allocation `Bind` and `Parse` decoding.
 
-use anydb_pg_proto::BindValueList;
+use anydb_pg_proto::recycle_bind_value_list;
 
 use super::super::*;
 
@@ -10,19 +10,6 @@ const SCRATCH_VEC_LOW_WATER: usize = 64;
 thread_local! {
   static BIND_SCRATCH: Cell<BindMessage<'static>> = Cell::new(BindMessage::default());
   static PARSE_SCRATCH: Cell<ParseMessage<'static>> = Cell::new(ParseMessage::default());
-}
-
-#[inline]
-fn recycle_param_li<'src, 'dst>(sv: &mut BindValueList<'src>) -> BindValueList<'dst> {
-  sv.clear();
-  if !sv.spilled() {
-    return BindValueList::default();
-  }
-  let mut vec = take(sv).into_vec();
-  if vec.capacity() > SCRATCH_VEC_HIGH_WATER {
-    vec.shrink_to(SCRATCH_VEC_LOW_WATER);
-  }
-  BindValueList::from_vec(vec.into_iter().map(|_| None).collect())
 }
 
 macro_rules! recycle_sv {
@@ -51,7 +38,11 @@ impl BindScratchGuard<'_> {
       portal: "",
       statement: "",
       param_format_li: take(&mut b.param_format_li),
-      param_li: recycle_param_li(&mut b.param_li),
+      param_li: recycle_bind_value_list(
+        &mut b.param_li,
+        SCRATCH_VEC_HIGH_WATER,
+        SCRATCH_VEC_LOW_WATER,
+      ),
       result_format_li: take(&mut b.result_format_li),
     })
   }
@@ -63,7 +54,11 @@ impl Drop for BindScratchGuard<'_> {
       portal: "",
       statement: "",
       param_format_li: recycle_sv!(self.0.param_format_li),
-      param_li: recycle_param_li(&mut self.0.param_li),
+      param_li: recycle_bind_value_list(
+        &mut self.0.param_li,
+        SCRATCH_VEC_HIGH_WATER,
+        SCRATCH_VEC_LOW_WATER,
+      ),
       result_format_li: recycle_sv!(self.0.result_format_li),
     };
     BIND_SCRATCH.with(|c| c.set(msg));

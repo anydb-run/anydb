@@ -2,6 +2,7 @@
 
 use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
+use pg_sql_lex::{Lexer, TokenKind};
 
 use super::{
   CatalogEffect,
@@ -40,30 +41,9 @@ use super::{
   view::{CreateViewReq, RefreshMatViewReq, exec_create_view, exec_refresh_matview},
 };
 use crate::{
-  engine::{ObjAclKind, ObjAclTarget, OrgId, RoleId, TableAclGrant, TableAclUpdate},
+  engine::{DdlTouchGuard, ObjAclKind, ObjAclTarget, OrgId, RoleId, TableAclGrant, TableAclUpdate},
   sql::plane::IndexOverlayHandle,
 };
-
-struct PlannedTableSnapshot {
-  table_id: TableId,
-  table_version: u64,
-}
-
-fn stmt_may_touch_table(stmt: &Stmt) -> bool {
-  matches!(
-    stmt,
-    Stmt::Create(c) if matches!(
-      c.object,
-      CreateObject::Table(_) | CreateObject::Index(_) | CreateObject::View(_) | CreateObject::Policy(_) | CreateObject::Trigger(_)
-    )
-  ) || matches!(
-    stmt,
-    Stmt::Alter(a) if matches!(
-      a.object,
-      AlterObject::Table(_) | AlterObject::Index(_) | AlterObject::View(_) | AlterObject::Policy(_) | AlterObject::Trigger(_) | AlterObject::Extension(_) | AlterObject::Type(_)
-    )
-  ) || matches!(stmt, Stmt::Drop(_) | Stmt::Truncate(_))
-}
 
 /// Target fence action collected after an in-transaction DDL commits.
 enum FenceReset {
@@ -165,25 +145,22 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static, P: TenantPlaneSpi
     } = plugin;
     let bypass_rls = bridge.map_or(auth.is_superuser, |bridged| bridged.bypass_rls);
     let engine_rc = bridge.map(|ctx| Rc::clone(&ctx.engine_rc));
-    let trimmed = sql.trim_start();
-    if !trimmed.starts_with("--") && !trimmed.starts_with("/*") {
-      let kw_end = trimmed
-        .as_bytes()
-        .iter()
-        .position(|b| !b.is_ascii_alphanumeric() && *b != b'_')
-        .unwrap_or(trimmed.len());
-      let kw = &trimmed[..kw_end];
-      if !kw.eq_ignore_ascii_case("create")
-        && !kw.eq_ignore_ascii_case("alter")
-        && !kw.eq_ignore_ascii_case("drop")
-        && !kw.eq_ignore_ascii_case("truncate")
-        && !kw.eq_ignore_ascii_case("refresh")
-        && !kw.eq_ignore_ascii_case("grant")
-        && !kw.eq_ignore_ascii_case("revoke")
-        && !kw.eq_ignore_ascii_case("reassign")
-      {
-        return Ok(None);
-      }
+    let Ok(first) = Lexer::new(sql).next_token() else {
+      return Ok(None);
+    };
+    let head = match &first.kind {
+      TokenKind::Keyword { text, .. } => *text,
+      TokenKind::Ident {
+        name,
+        quoted: false,
+      } => name.as_str(),
+      _ => return Ok(None),
+    };
+    if !matches!(
+      head,
+      "create" | "alter" | "drop" | "truncate" | "refresh" | "grant" | "revoke" | "reassign"
+    ) {
+      return Ok(None);
     }
     engine
       .ensure_db_loaded(
@@ -214,26 +191,13 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static, P: TenantPlaneSpi
     };
     // Keep a handle for the fence refresh even though the DDL arms move `txn`.
     let fence_txn = txn.clone();
-    // Only explicit transactions executing table-touching DDL need pre-DDL
-    // descriptor snapshots; auto-commit and non-table DDLs avoid cloning.
-    let version_snapshot_li: Vec<PlannedTableSnapshot> =
-      if fence_txn.is_some() && stmt_may_touch_table(parsed.stmt(stmt_id)) {
-        engine
-          .catalog
-          .dir
-          .borrow()
-          .table_li(
-            OrgId::new(auth.tenant_id.get()),
-            DatabaseId::new(auth.db_id.get()),
-          )
-          .map(|(_, embed)| PlannedTableSnapshot {
-            table_id: embed.meta.table_id,
-            table_version: embed.meta.table_version,
-          })
-          .collect()
-      } else {
-        Vec::new()
-      };
+    // Record only tables actually touched during this DDL instead of snapshotting every table.
+    let touch_guard = DdlTouchGuard::begin(
+      &engine.catalog.dir,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      fence_txn.is_some(),
+    );
     let previous = index_overlay.map_or(0, |overlay| overlay.borrow().len());
     let mut effect = CatalogEffect::Shared;
     let tag = match parsed.stmt(stmt_id) {
@@ -733,48 +697,51 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static, P: TenantPlaneSpi
     if tag.is_some()
       && let Some(txn_rc) = fence_txn.as_ref()
     {
-      // Collect first so no `RefCell` borrow is held across the lock await.
-      // Tables whose `table_version` was bumped only inside this open `SqlTxn`
-      // still have their pre-DDL version in committed storage until `COMMIT`,
-      // so their schema fence must stay on the committed version.
-      let in_txn_li: Vec<TableId> =
-        index_overlay.map_or_else(Vec::new, |overlay| overlay.borrow().staged_table_ids());
-      let in_txn_set: Option<ihash::HashSet<TableId>> =
-        (in_txn_li.len() > 8).then(|| in_txn_li.iter().copied().collect());
-      let fence_reset_li: Vec<FenceReset> = {
-        let dir = engine.catalog.dir.borrow();
-        version_snapshot_li
-          .into_iter()
-          .filter(|snap| {
-            !in_txn_set.as_ref().map_or_else(
-              || in_txn_li.contains(&snap.table_id),
-              |set| set.contains(&snap.table_id),
-            )
-          })
-          .filter_map(|snap| {
-            match dir.table_by_id(
-              OrgId::new(auth.tenant_id.get()),
-              DatabaseId::new(auth.db_id.get()),
-              snap.table_id,
-            ) {
-              Some(embed) if embed.meta.table_version != snap.table_version => {
-                Some(FenceReset::Refresh(Box::new(embed.meta.clone())))
+      let touched_li = touch_guard.finish();
+      if !touched_li.is_empty() {
+        // Collect first so no `RefCell` borrow is held across the lock await.
+        // Tables whose `table_version` was bumped only inside this open `SqlTxn`
+        // still have their pre-DDL version in committed storage until `COMMIT`,
+        // so their schema fence must stay on the committed version.
+        let in_txn_li: Vec<TableId> =
+          index_overlay.map_or_else(Vec::new, |overlay| overlay.borrow().staged_table_ids());
+        let in_txn_set: Option<ihash::HashSet<TableId>> =
+          (in_txn_li.len() > 8).then(|| in_txn_li.iter().copied().collect());
+        let fence_reset_li: Vec<FenceReset> = {
+          let dir = engine.catalog.dir.borrow();
+          touched_li
+            .into_iter()
+            .filter(|(table_id, _)| {
+              !in_txn_set.as_ref().map_or_else(
+                || in_txn_li.contains(table_id),
+                |set| set.contains(table_id),
+              )
+            })
+            .filter_map(|(table_id, pre_version)| {
+              match dir.table_by_id(
+                OrgId::new(auth.tenant_id.get()),
+                DatabaseId::new(auth.db_id.get()),
+                table_id,
+              ) {
+                Some(embed) if embed.meta.table_version != pre_version => {
+                  Some(FenceReset::Refresh(Box::new(embed.meta.clone())))
+                }
+                Some(_) => None,
+                None => Some(FenceReset::Drop(table_id)),
               }
-              Some(_) => None,
-              None => Some(FenceReset::Drop(snap.table_id)),
+            })
+            .collect()
+        };
+        let mut guard = txn_rc.lease().map_err(store_diag)?;
+        for action in fence_reset_li {
+          match action {
+            FenceReset::Refresh(meta) => {
+              guard.clear_schema_fence(meta.table_id);
+              guard.set_schema_fence(SchemaFence::from_meta(&meta));
             }
-          })
-          .collect()
-      };
-      let mut guard = txn_rc.lease().map_err(store_diag)?;
-      for action in fence_reset_li {
-        match action {
-          FenceReset::Refresh(meta) => {
-            guard.clear_schema_fence(meta.table_id);
-            guard.set_schema_fence(SchemaFence::from_meta(&meta));
-          }
-          FenceReset::Drop(table_id) => {
-            guard.clear_schema_fence(table_id);
+            FenceReset::Drop(table_id) => {
+              guard.clear_schema_fence(table_id);
+            }
           }
         }
       }

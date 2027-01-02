@@ -310,3 +310,36 @@ fn gv1_40_thousand_tenants_share_sixteen_hundred_function_descriptors() {
       .is_some()
   );
 }
+
+#[test]
+fn gv5_47_capacity_eviction_protects_active_scope() {
+  let mut reg = PluginRegistry::new();
+  reg.register_builtin(SamplePlugin);
+  reg.set_max_scope_cnt(3);
+
+  let active = PluginScope::with_gen(TenantId::new(1).expect("t1"), DatabaseId::new(1), 1);
+  reg.set_scope(active);
+  assert!(
+    reg
+      .install_builtin_in(active, "gv1_40_ext", InstallExtOpt::default(), None)
+      .expect("install active")
+  );
+
+  for idx in 2_u64..=8 {
+    let scope = PluginScope::with_gen(TenantId::new(idx).expect("tenant"), DatabaseId::new(1), idx);
+    assert!(
+      reg
+        .install_builtin_in(scope, "gv1_40_ext", InstallExtOpt::default(), None)
+        .expect("install other")
+    );
+    assert!(
+      reg.has_scope(active),
+      "active scope must never be evicted under capacity pressure at step {idx}"
+    );
+    assert!(
+      reg.is_installed("gv1_40_ext"),
+      "active scope extension must remain installed at step {idx}"
+    );
+  }
+  assert!(reg.scope_cnt() <= 3);
+}

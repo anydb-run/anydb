@@ -199,20 +199,16 @@ pub(super) fn fn_binary_quantize(arg_li: &[Datum<'_>]) -> PluginResult<OwnedDatu
 pub(super) fn fn_subvector(arg_li: &[Datum<'_>]) -> PluginResult<OwnedDatum> {
   let [value, start_datum, count_datum] = args::<3>(arg_li)?;
   let value = bounded_vec(value)?;
-  let start = i32(start_datum)?;
-  let count = i32(count_datum)?;
+  let start = i64::from(i32(start_datum)?);
+  let count = i64::from(i32(count_datum)?);
   if count < 1 {
     return Err(min_dim_err());
   }
-  // Overflow-safe pgvector clipping: only add when the sum stays in range.
-  let dim = value.len() as i32;
-  let end = if start > dim - count {
-    dim + 1
-  } else {
-    start + count
-  };
+  // Compute clipping in `i64` so extreme `i32` bounds never overflow `end - start`.
+  let dim = value.len() as i64;
+  let end = (start + count).min(dim + 1);
   let start = start.max(1);
-  let dim_out = if start > dim { 0 } else { end - start };
+  let dim_out = (end - start).max(0);
   if dim_out < 1 {
     return Err(min_dim_err());
   }

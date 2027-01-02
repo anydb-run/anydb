@@ -23,7 +23,7 @@ mod vector;
 
 use anydb_plugin_core::PluginSet;
 #[cfg(feature = "pgcrypto")]
-pub use crypto::{PgCryptoPlugin, pgcrypto_budget_reject_counts, pgcrypto_derivation_counts};
+pub use crypto::PgCryptoPlugin;
 #[cfg(feature = "uuid_ossp")]
 pub use crypto::{UuidOsspPlugin, clear_uuid_v1_db, clear_uuid_v1_scope};
 #[cfg(feature = "hstore")]

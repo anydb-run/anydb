@@ -126,6 +126,8 @@ mod chunk_columnar;
 mod correlated_in;
 #[path = "exec/dag_pushdown.rs"]
 mod dag_pushdown;
+#[path = "exec/gv5_sql_regress.rs"]
+mod gv5_sql_regress;
 #[path = "exec/index_lookup_dag.rs"]
 mod index_lookup_dag;
 #[path = "exec/r22p7_r22p8_hash_join.rs"]

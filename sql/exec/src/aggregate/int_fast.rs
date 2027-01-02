@@ -433,8 +433,6 @@ fn is_null_bit(null: Option<&[u64]>, phys: usize) -> bool {
   null.is_some_and(|words| bitmap_get(words, phys))
 }
 
-use flat_ht::FlatGroupTable;
-
 /// Flat single-scalar-key hash group table backed by SIMD `FlatGroupTable`,
 /// avoiding byte-key encoding and per-group `Vec` allocations.
 pub(crate) struct IntGroupTable {
@@ -663,10 +661,13 @@ impl IntGroupTable {
       if let [key_owned] = key_vec.as_slice() {
         let col_slice = [key_owned.as_datum()];
         encode_group_key_into_small(&col_slice, &[0], &mut key_buf, &mut raw_buf)?;
-        let index = table.group_li.len();
-        table.map.insert(key_buf.clone(), index);
+        let (_, inserted) = table.probe_or_insert(key_buf.as_slice())?;
+        if inserted {
+          table.push_group(key_vec, state);
+        }
+      } else {
+        table.push_group(key_vec, state);
       }
-      table.push_group(key_vec, state);
     }
     Ok(table)
   }

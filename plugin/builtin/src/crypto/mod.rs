@@ -25,8 +25,6 @@ mod salt;
 mod uuid_ossp;
 
 #[cfg(feature = "pgcrypto")]
-pub use budget::{pgcrypto_budget_reject_counts, pgcrypto_derivation_counts};
-#[cfg(feature = "pgcrypto")]
 pub use pgcrypto::PgCryptoPlugin;
 #[cfg(feature = "uuid_ossp")]
 pub use uuid_ossp::{UuidOsspPlugin, clear_uuid_v1_db, clear_uuid_v1_scope};

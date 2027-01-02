@@ -167,7 +167,7 @@ impl PrepEntry {
 }
 
 const NONE_IDX: u32 = u32::MAX;
-const PREP_SQL_SHRINK_CAP: usize = 4 * 1024;
+const PREP_SQL_SHRINK_CAP: usize = 1024;
 const PREP_SQL_SHRINK_FLOOR: usize = 64;
 const PREP_OID_SHRINK_CAP: usize = 64;
 const PREP_OID_SHRINK_FLOOR: usize = 8;
@@ -320,11 +320,7 @@ impl PrepTable {
 
   /// Inserts or replaces a prepared entry, moving it to MRU.
   pub fn insert(&mut self, name: LocalHipStr<'static>, entry: PrepEntry) -> Option<PrepEntry> {
-    let new_bytes = Self::estimate_bytes(
-      name.len(),
-      entry.sql.capacity(),
-      entry.param_oid_li.capacity(),
-    );
+    let new_bytes = Self::estimate_bytes(name.len(), entry.sql.len(), entry.param_oid_li.len());
     if let Some(&idx) = self.index.get(name.as_str()) {
       self.move_to_mru(idx);
       let payload = self.slots[idx as usize].payload.as_mut()?;
@@ -340,7 +336,7 @@ impl PrepTable {
       name: name.clone(),
       entry,
       bytes: new_bytes,
-    });
+    })?;
     self.index.insert(name, idx);
     self.push_mru(idx);
     self.len += 1;
@@ -381,8 +377,8 @@ impl PrepTable {
         payload.entry.is_set_local = set_local;
         let new_bytes = Self::estimate_bytes(
           payload.name.len(),
-          payload.entry.sql.capacity(),
-          payload.entry.param_oid_li.capacity(),
+          payload.entry.sql.len(),
+          payload.entry.param_oid_li.len(),
         );
         payload.bytes = new_bytes;
         self.total_bytes = self
@@ -411,13 +407,27 @@ impl PrepTable {
 
   /// Evicts and returns the least recently used prepared statement.
   pub fn pop_lru(&mut self) -> Option<(LocalHipStr<'static>, PrepEntry)> {
-    let idx = self.head;
-    if idx == NONE_IDX {
-      return None;
+    self.pop_lru_where(|_| true)
+  }
+
+  /// Evicts and returns the least recently used prepared statement matching `allow`.
+  pub fn pop_lru_where(
+    &mut self,
+    mut allow: impl FnMut(&str) -> bool,
+  ) -> Option<(LocalHipStr<'static>, PrepEntry)> {
+    let mut cur = self.head;
+    while cur != NONE_IDX {
+      let next = self.slots[cur as usize].next;
+      if let Some(payload) = self.slots[cur as usize].payload.as_ref()
+        && allow(payload.name.as_str())
+      {
+        let payload = self.free_slot(cur)?;
+        self.index.remove(payload.name.as_str());
+        return Some((payload.name, payload.entry));
+      }
+      cur = next;
     }
-    let payload = self.free_slot(idx)?;
-    self.index.remove(payload.name.as_str());
-    Some((payload.name, payload.entry))
+    None
   }
 
   /// Iterates over `(name, entry)` pairs from least to most recently used.
@@ -436,7 +446,7 @@ impl PrepTable {
     PrepKeys { inner: self.iter() }
   }
 
-  fn alloc_slot(&mut self, payload: PrepSlotPayload) -> u32 {
+  fn alloc_slot(&mut self, payload: PrepSlotPayload) -> Option<u32> {
     if self.free_head != NONE_IDX {
       let idx = self.free_head;
       let slot = &mut self.slots[idx as usize];
@@ -444,15 +454,17 @@ impl PrepTable {
       slot.payload = Some(payload);
       slot.prev = NONE_IDX;
       slot.next = NONE_IDX;
-      return idx;
+      return Some(idx);
     }
-    let idx = u32::try_from(self.slots.len()).unwrap_or(u32::MAX - 1);
+    let idx = u32::try_from(self.slots.len())
+      .ok()
+      .filter(|&i| i < NONE_IDX)?;
     self.slots.push(PrepSlot {
       payload: Some(payload),
       prev: NONE_IDX,
       next: NONE_IDX,
     });
-    idx
+    Some(idx)
   }
 
   fn free_slot(&mut self, idx: u32) -> Option<PrepSlotPayload> {

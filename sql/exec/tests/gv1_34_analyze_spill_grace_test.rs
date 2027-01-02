@@ -228,7 +228,8 @@ fn gv1_34_analyze_reservoir_covers_multi_page_monotonic_and_tail_skewed_rows() -
       return Err("unexpected operator".into());
     };
     let resp = analyze.last_resp().ok_or("missing analyze response")?;
-    assert_eq!(resp.row_cnt, u64::from(sample_size));
+    assert_eq!(resp.row_cnt, u64::try_from(total_rows)?);
+    assert_eq!(resp.column_li[0].row_cnt, u64::from(sample_size));
 
     let seq_hist = resp.column_li[0]
       .histogram

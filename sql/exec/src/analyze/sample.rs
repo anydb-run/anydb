@@ -333,6 +333,158 @@ impl<K: AsRef<[u8]> + Hash + Ord> ColStatAcc<K> {
   }
 }
 
+/// Minimum scanned rows before switching an unfinished table/index scan to jump sampling.
+const ANALYZE_FULL_SCAN_MIN: u64 = 16_384;
+
+/// Number of bounded intervals sampled across the remaining key space once full scan caps out.
+const ANALYZE_JUMP_WINDOW_CNT: usize = 64;
+
+/// Deterministic SplitMix64 PRNG for unbiased Algorithm R reservoir sampling.
+struct SampleRng(u64);
+
+impl SampleRng {
+  fn new(table_id: i64, index_id: Option<i64>) -> Self {
+    let mut seed =
+      (table_id as u64) ^ (index_id.unwrap_or(-1) as u64).rotate_left(17) ^ SPLITMIX_GAMMA;
+    if seed == 0 {
+      seed = 0x517c_c1b7_2722_0a95;
+    }
+    Self(seed)
+  }
+
+  fn next_u64(&mut self) -> u64 {
+    let state = self.0;
+    self.0 = state.wrapping_add(SPLITMIX_GAMMA);
+    splitmix64(state)
+  }
+
+  fn next_below(&mut self, bound: u64) -> usize {
+    if bound <= 1 {
+      return 0;
+    }
+    let limit = u64::MAX - (u64::MAX % bound);
+    loop {
+      let raw = self.next_u64();
+      if raw < limit {
+        return (raw % bound) as usize;
+      }
+    }
+  }
+}
+
+/// Picks the reservoir slot of one row representing `weight` population rows.
+fn reservoir_slot_weighted(
+  len: usize,
+  cap: usize,
+  weight: u64,
+  seen: &mut u64,
+  rng: &mut SampleRng,
+) -> Option<usize> {
+  let weight = weight.max(1);
+  if len < cap {
+    *seen = seen.saturating_add(weight);
+    return Some(len);
+  }
+  let next_seen = seen.saturating_add(weight);
+  let draw = rng.next_below(next_seen);
+  *seen = next_seen;
+  if weight == 1 {
+    return (draw < cap).then_some(draw);
+  }
+  let accept = u128::from(draw as u64) < (cap as u128).saturating_mul(u128::from(weight));
+  accept.then(|| rng.next_below(cap as u64))
+}
+
+/// Shrinks `reservoir` and `sample_cap` dynamically so wide values stay inside `budget_byte`.
+fn shrink_reservoir<T>(
+  reservoir: &mut Vec<T>,
+  sample_byte: &mut usize,
+  sample_cap: &mut usize,
+  budget_byte: usize,
+  item_bytes: impl Fn(&T) -> usize,
+) -> Result<()> {
+  while *sample_byte > budget_byte && reservoir.len() > 1 {
+    if let Some(evicted) = reservoir.pop() {
+      *sample_byte = sample_byte.saturating_sub(item_bytes(&evicted));
+    }
+    *sample_cap = (*sample_cap).min(reservoir.len());
+  }
+  if *sample_byte > budget_byte {
+    return Err(Error::WorkMemExceeded);
+  }
+  Ok(())
+}
+
+fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+  a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+fn key_prefix_u64(key: &[u8], prefix: usize) -> u64 {
+  let mut buf = [0_u8; 8];
+  let tail = key.get(prefix..).unwrap_or(&[]);
+  let copy_len = tail.len().min(8);
+  buf[..copy_len].copy_from_slice(&tail[..copy_len]);
+  u64::from_be_bytes(buf)
+}
+
+fn key_span_f64(prefix: usize, lo: &[u8], hi: &[u8]) -> f64 {
+  key_prefix_u64(hi, prefix).saturating_sub(key_prefix_u64(lo, prefix)) as f64
+}
+
+fn interpolate_key(lo: &[u8], hi: &[u8], num: usize, den: usize) -> Vec<u8> {
+  if num == 0 {
+    return lo.to_vec();
+  }
+  if num >= den {
+    return hi.to_vec();
+  }
+  let prefix = common_prefix_len(lo, hi);
+  let lo_u = u128::from(key_prefix_u64(lo, prefix));
+  let hi_u = u128::from(key_prefix_u64(hi, prefix));
+  if hi_u <= lo_u {
+    return lo.to_vec();
+  }
+  let val = (lo_u + ((hi_u - lo_u) * (num as u128)) / (den as u128)) as u64;
+  let mut out = Vec::with_capacity(prefix.saturating_add(8));
+  out.extend_from_slice(&lo[..prefix]);
+  out.extend_from_slice(&val.to_be_bytes());
+  out
+}
+
+fn build_jump_windows(
+  rem_begin: &[u8],
+  last_key: &[u8],
+  scan_end: &[u8],
+  cnt: usize,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+  if cnt == 0 || rem_begin > last_key {
+    return Vec::new();
+  }
+  let tail_end = next_key(last_key);
+  let bounded_end = if !scan_end.is_empty() && scan_end < tail_end.as_slice() {
+    scan_end.to_vec()
+  } else {
+    tail_end
+  };
+  let mut windows = Vec::with_capacity(cnt);
+  for w in 0..cnt {
+    let s = if w == 0 {
+      rem_begin.to_vec()
+    } else {
+      interpolate_key(rem_begin, last_key, w, cnt)
+    };
+    let e = if w + 1 == cnt {
+      bounded_end.clone()
+    } else {
+      interpolate_key(rem_begin, last_key, w + 1, cnt)
+    };
+    if s < e && s < bounded_end {
+      windows.push((s, e));
+    }
+  }
+  windows
+}
+
 /// Numeric projection of one decoded comparable key datum.
 fn key_datum_f64(value: KeyDatum<'_>) -> Option<f64> {
   Some(match value {
@@ -345,4 +497,64 @@ fn key_datum_f64(value: KeyDatum<'_>) -> Option<f64> {
       return None;
     }
   })
+}
+
+fn stats_meta_delta(key: &[u8], old: Option<&[u8]>, value: &[u8]) -> MetaUsageDelta {
+  let byte_delta = match old {
+    Some(raw) => value.len() as i64 - raw.len() as i64,
+    None => (key.len() + value.len()) as i64,
+  };
+  MetaUsageDelta::new(byte_delta, 0, 0, 0)
+}
+
+impl<B: KvStore> ExecutorMeta for AnalyzeExec<B> {
+  fn name(&self) -> &'static str {
+    "Analyze"
+  }
+  fn out_ty(&self) -> &[SqlType] {
+    &[]
+  }
+}
+
+/// Builds the `SYS_STATS` key of one table or column.
+///
+/// The layout mirrors every other catalog row: `b't' || table_id || b"_r"`
+/// followed by big-endian org, database, table and column
+/// identifiers. [`TABLE_STAT_COL`] encodes the table-level summary as
+/// `u64::MAX` because column identifiers never reach that value.
+pub fn stats_table_prefix(org_id: OrgId, db_id: DatabaseId, table_id: i64) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_STATS, 4 * size_of::<u64>());
+  out.extend_from_slice(&org_id.get().to_be_bytes());
+  out.extend_from_slice(&db_id.get().to_be_bytes());
+  out.extend_from_slice(&table_id.to_be_bytes());
+  out
+}
+
+pub fn stats_key(org_id: OrgId, db_id: DatabaseId, table_id: i64, column_id: i64) -> Vec<u8> {
+  let mut out = stats_table_prefix(org_id, db_id, table_id);
+  out.extend_from_slice(&column_id.to_be_bytes());
+  out
+}
+
+/// Deletes every `SYS_STATS` row whose key starts with one physical table's prefix.
+pub async fn delete_stats_table<B: KvStore>(
+  catalog: &anydb_catalog::Catalog<B>,
+  org_id: OrgId,
+  db_id: DatabaseId,
+  table_id: i64,
+  budget: TimeoutBudget,
+) -> Result<()> {
+  let now = now_instant();
+  budget.check(now).map_err(Error::from)?;
+  let begin = stats_table_prefix(org_id, db_id, table_id);
+  let Some(end) = prefix_end(&begin) else {
+    return Err(Error::Analyze("SYS_STATS table prefix has no successor"));
+  };
+  let fence = catalog.backend().shard_fence(&begin)?;
+  let deadline = budget.effective_deadline_ms(now)?;
+  catalog
+    .backend()
+    .delete_range(&[fence], &begin, &end, deadline)
+    .await?;
+  Ok(())
 }

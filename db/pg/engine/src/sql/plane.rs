@@ -392,7 +392,7 @@ pub(super) struct PlanPlane<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 's
   /// Reusable scratch vector for decoding portal parameters without per-Execute allocation.
   pub(super) param_scratch: Vec<OwnedDatum>,
   /// SQL cursors opened by `DECLARE`.
-  pub(super) cursor: HashMap<String, SqlCursor<B, P>>,
+  pub(super) cursor: Rc<RefCell<HashMap<String, SqlCursor<B, P>>>>,
 }
 
 /// Column metadata and rendered rows of the running statement.
