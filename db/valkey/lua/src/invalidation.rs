@@ -11,7 +11,7 @@ use core::{
 };
 use std::{rc::Rc, sync::OnceLock};
 
-use hio_chan::{AsyncRx, MRx, MTx, mpmc, mpsc};
+use hio_chan::{AsyncRx, MRx, MTx, TrySendErr, mpmc, mpsc};
 use ihash::{HashMap, HashMapExt};
 
 use crate::registry::{CORE_CACHE, FunctionRegistry, InvalidateKind, ResourceKey};
@@ -36,15 +36,55 @@ enum ApplyOutcome {
   Busy,
 }
 
-/// One invalidation carrying the exact resource and category to clear.
+enum NoticeKind {
+  Apply(ResourceKey, InvalidateKind),
+  FlushDirty,
+}
+
+/// One invalidation carrying either a direct notice or a dirty-queue wake signal.
 struct Notice {
-  resource: ResourceKey,
-  kind: InvalidateKind,
+  payload: NoticeKind,
   ack: Option<AckSender>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DirtyFlags {
+  scripts: bool,
+  function_reload: bool,
+  function_version: Option<u64>,
+}
+
+impl DirtyFlags {
+  fn record(&mut self, kind: InvalidateKind) {
+    match kind {
+      InvalidateKind::Scripts => self.scripts = true,
+      InvalidateKind::FunctionReload => self.function_reload = true,
+      InvalidateKind::Functions(version) => {
+        self.function_version = Some(
+          self
+            .function_version
+            .map_or(version, |current| current.max(version)),
+        );
+      }
+    }
+  }
+
+  fn push_into(&self, resource: ResourceKey, out: &mut Vec<(ResourceKey, InvalidateKind)>) {
+    if self.scripts {
+      out.push((resource, InvalidateKind::Scripts));
+    }
+    if self.function_reload {
+      out.push((resource, InvalidateKind::FunctionReload));
+    }
+    if let Some(version) = self.function_version {
+      out.push((resource, InvalidateKind::Functions(version)));
+    }
+  }
 }
 
 struct CoreEntry {
   tx: NoticeSender,
+  dirty: HashMap<ResourceKey, DirtyFlags>,
 }
 
 struct Registry {
@@ -60,6 +100,14 @@ impl Registry {
       cores: HashMap::new(),
       holders: HashMap::new(),
     }
+  }
+
+  fn remove_core(&mut self, id: u64) {
+    self.cores.remove(&id);
+    self.holders.retain(|_, ids| {
+      ids.retain(|core| *core != id);
+      !ids.is_empty()
+    });
   }
 }
 
@@ -231,19 +279,57 @@ fn allocate_core(tx: NoticeSender) -> u64 {
   with_registry(|registry| {
     let id = registry.next_id;
     registry.next_id += 1;
-    registry.cores.insert(id, CoreEntry { tx });
+    registry.cores.insert(
+      id,
+      CoreEntry {
+        tx,
+        dirty: HashMap::new(),
+      },
+    );
     id
   })
 }
 
 fn unregister_core(id: u64) {
   with_registry(|registry| {
-    registry.cores.remove(&id);
-    registry.holders.retain(|_, ids| {
-      ids.retain(|core| *core != id);
-      !ids.is_empty()
-    });
+    registry.remove_core(id);
   });
+}
+
+fn mark_dirty_target(core_id: u64, resource: ResourceKey, kind: InvalidateKind) {
+  with_registry(|registry| {
+    let Some(entry) = registry.cores.get_mut(&core_id) else {
+      return;
+    };
+    if entry.tx.is_closed() {
+      registry.remove_core(core_id);
+      return;
+    }
+    entry.dirty.entry(resource).or_default().record(kind);
+    let ping = Notice {
+      payload: NoticeKind::FlushDirty,
+      ack: None,
+    };
+    if matches!(entry.tx.try_send(ping), Err(TrySendErr::Closed(_))) {
+      registry.remove_core(core_id);
+    }
+  });
+}
+
+fn take_dirty(core_id: u64) -> Vec<(ResourceKey, InvalidateKind)> {
+  with_registry(|registry| {
+    let Some(entry) = registry.cores.get_mut(&core_id) else {
+      return Vec::new();
+    };
+    if entry.dirty.is_empty() {
+      return Vec::new();
+    }
+    let mut out = Vec::with_capacity(entry.dirty.len());
+    for (resource, flags) in entry.dirty.drain() {
+      flags.push_into(resource, &mut out);
+    }
+    out
+  })
 }
 
 fn live_core_id() -> Option<u64> {
@@ -396,41 +482,74 @@ fn retry_pending_resets() {
   }
 }
 
-async fn settle_async(notice: Notice) {
+async fn apply_until_settled(resource: ResourceKey, kind: InvalidateKind) {
   loop {
-    match apply_invalidation(notice.resource, notice.kind) {
+    match apply_invalidation(resource, kind) {
       ApplyOutcome::Applied | ApplyOutcome::Absent => break,
       ApplyOutcome::Busy => hio_exec::yield_now().await,
     }
   }
+}
+
+async fn flush_dirty_async(core_id: u64) {
+  loop {
+    let dirty = take_dirty(core_id);
+    if dirty.is_empty() {
+      return;
+    }
+    for (resource, kind) in dirty {
+      apply_until_settled(resource, kind).await;
+    }
+  }
+}
+
+async fn settle_async(core_id: u64, notice: Notice) {
+  match notice.payload {
+    NoticeKind::Apply(resource, kind) => apply_until_settled(resource, kind).await,
+    NoticeKind::FlushDirty => flush_dirty_async(core_id).await,
+  }
   if let Some(ack) = notice.ack {
+    flush_dirty_async(core_id).await;
     let _ = ack.try_send(());
   }
 }
 
-fn settle_now(notice: Notice, deferred: &mut Vec<Notice>) {
-  match apply_invalidation(notice.resource, notice.kind) {
+fn settle_now(
+  resource: ResourceKey,
+  kind: InvalidateKind,
+  ack: Option<AckSender>,
+  deferred: &mut Vec<Notice>,
+  pending_acks: &mut Vec<AckSender>,
+) {
+  match apply_invalidation(resource, kind) {
     ApplyOutcome::Applied | ApplyOutcome::Absent => {
-      if let Some(ack) = notice.ack {
-        let _ = ack.try_send(());
+      if let Some(ack) = ack {
+        pending_acks.push(ack);
       }
     }
-    ApplyOutcome::Busy => deferred.push(notice),
+    ApplyOutcome::Busy => deferred.push(Notice {
+      payload: NoticeKind::Apply(resource, kind),
+      ack,
+    }),
   }
 }
 
-fn spawn_receiver(receiver: Rc<RefCell<Option<NoticeReceiver>>>, alive: Rc<Cell<bool>>) {
+fn spawn_receiver(id: u64, receiver: Rc<RefCell<Option<NoticeReceiver>>>, alive: Rc<Cell<bool>>) {
   let guard = AliveGuard(Rc::clone(&alive));
-  let spawned = hio_exec::try_spawn_local(async move {
+  let active = hio_exec::try_spawn_local(async move {
     let _guard = guard;
     let taken = receiver.borrow_mut().take();
     if let Some(mut rx) = taken {
       while let Ok(notice) = rx.recv().await {
-        settle_async(notice).await;
+        settle_async(id, notice).await;
+        while let Ok(extra) = rx.try_recv() {
+          settle_async(id, extra).await;
+        }
+        flush_dirty_async(id).await;
       }
     }
-  });
-  let active = spawned.is_ok();
+  })
+  .is_ok();
   // A spawned receiver keeps the core alive until its task drops; a missing
   // executor leaves the core registered for passive draining on access.
   alive.set(true);
@@ -439,7 +558,6 @@ fn spawn_receiver(receiver: Rc<RefCell<Option<NoticeReceiver>>>, alive: Rc<Cell<
       meta.active = active;
     }
   });
-  drop(spawned);
 }
 
 /// Ensures this thread has a live core receiver and returns its id.
@@ -473,7 +591,7 @@ pub(crate) fn ensure_core() -> Option<u64> {
     unregister_core(id);
     return None;
   }
-  spawn_receiver(receiver, alive);
+  spawn_receiver(id, receiver, alive);
   if rebuilt {
     // The previous executor died with live entries still in its directory;
     // clear possibly missed invalidations and re-register those entries.
@@ -506,6 +624,9 @@ pub(crate) fn unregister_holder(resource: ResourceKey) {
     if empty {
       registry.holders.remove(&resource);
     }
+    if let Some(entry) = registry.cores.get_mut(&id) {
+      entry.dirty.remove(&resource);
+    }
   });
 }
 
@@ -517,6 +638,7 @@ pub(crate) fn drain_pending() {
   retry_pending_resets();
   let mut notices = DEFERRED.with(|slot| mem::take(&mut *slot.borrow_mut()));
   let mut received = Vec::new();
+  let mut passive_core = None;
   let _ = CORE.try_with(|cell| {
     let Ok(slot) = cell.try_borrow() else {
       return;
@@ -527,6 +649,7 @@ pub(crate) fn drain_pending() {
     if meta.active && meta.alive.get() {
       return;
     }
+    passive_core = Some(meta.id);
     let Ok(mut receiver) = meta.receiver.try_borrow_mut() else {
       return;
     };
@@ -539,8 +662,22 @@ pub(crate) fn drain_pending() {
   });
   notices.extend(received);
   let mut deferred = Vec::new();
+  let mut pending_acks = Vec::new();
   for notice in notices {
-    settle_now(notice, &mut deferred);
+    match notice.payload {
+      NoticeKind::Apply(resource, kind) => {
+        settle_now(resource, kind, notice.ack, &mut deferred, &mut pending_acks);
+      }
+      NoticeKind::FlushDirty => {}
+    }
+  }
+  if let Some(id) = passive_core {
+    for (resource, kind) in take_dirty(id) {
+      settle_now(resource, kind, None, &mut deferred, &mut pending_acks);
+    }
+  }
+  for ack in pending_acks {
+    let _ = ack.try_send(());
   }
   if !deferred.is_empty() {
     DEFERRED.with(|slot| slot.borrow_mut().extend(deferred));
@@ -574,12 +711,13 @@ pub(crate) fn publish_now(resource: ResourceKey, kind: InvalidateKind) {
   };
   for (core_id, tx) in collect_targets(resource, self_id) {
     let notice = Notice {
-      resource,
-      kind,
+      payload: NoticeKind::Apply(resource, kind),
       ack: None,
     };
-    if tx.send(notice).is_err() {
-      unregister_core(core_id);
+    match tx.try_send(notice) {
+      Ok(()) => {}
+      Err(TrySendErr::Full(_)) => mark_dirty_target(core_id, resource, kind),
+      Err(TrySendErr::Closed(_)) => unregister_core(core_id),
     }
   }
 }
@@ -594,24 +732,29 @@ pub(crate) async fn publish_confirmed(resource: ResourceKey, kind: InvalidateKin
     return;
   }
   let (ack_tx, mut ack_rx) = mpsc::bounded_block_async::<()>(targets.len());
-  let mut expected = targets.len();
+  let mut expected = 0usize;
   for (core_id, tx) in targets {
     let notice = Notice {
-      resource,
-      kind,
+      payload: NoticeKind::Apply(resource, kind),
       ack: Some(ack_tx.clone()),
     };
-    let async_tx = tx.into_async();
-    if async_tx.send(notice).await.is_err() {
-      unregister_core(core_id);
-      expected -= 1;
+    match tx.try_send(notice) {
+      Ok(()) => expected += 1,
+      Err(TrySendErr::Full(notice)) => {
+        let async_tx = tx.into_async();
+        if async_tx.send(notice).await.is_ok() {
+          expected += 1;
+        } else {
+          unregister_core(core_id);
+        }
+      }
+      Err(TrySendErr::Closed(_)) => unregister_core(core_id),
     }
   }
   drop(ack_tx);
   for _ in 0..expected {
-    match ack_rx.recv().await {
-      Ok(()) => {}
-      Err(_) => break,
+    if ack_rx.recv().await.is_err() {
+      break;
     }
   }
 }

@@ -4,11 +4,13 @@
 //! lease keyed by resource and owner, so steady read traffic never writes a
 //! lease record per command. The reclaim pass reads these records to prove that
 //! no session of any core or node still reads a retired generation.
+use core::pin::pin;
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use anydb_base::{OrgId, now_ms};
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond, WriteItem, WriteOp};
 use anydb_valkey_repl::{Error, Result};
+use hio_sync::Notify;
 
 use super::{control_key, storage};
 
@@ -222,6 +224,10 @@ struct BoardEntry {
   expire_ms: u64,
   live: bool,
   epoch: u64,
+  in_flight: bool,
+  dirty: bool,
+  write_seq: u64,
+  notify: Rc<Notify>,
 }
 
 impl Default for BoardEntry {
@@ -232,6 +238,10 @@ impl Default for BoardEntry {
       expire_ms: 0,
       live: true,
       epoch: 0,
+      in_flight: false,
+      dirty: false,
+      write_seq: 0,
+      notify: Rc::new(Notify::new()),
     }
   }
 }
@@ -239,6 +249,22 @@ impl Default for BoardEntry {
 impl BoardEntry {
   fn expired(&self, now_ms: u64) -> bool {
     self.expire_ms != 0 && self.expire_ms <= now_ms
+  }
+
+  fn stale(&self, now_ms: u64) -> bool {
+    self.expire_ms <= now_ms.saturating_add(READER_LEASE_TTL_MS / 2)
+  }
+
+  fn desired(&self) -> Vec<u64> {
+    self.pinned.keys().copied().collect()
+  }
+
+  fn is_removable(&self) -> bool {
+    self.pinned.is_empty()
+      && self.durable.is_empty()
+      && !self.in_flight
+      && !self.dirty
+      && Rc::strong_count(&self.notify) == 1
   }
 
   /// Drops every pin of the expired generation epoch so no old session can be
@@ -249,6 +275,9 @@ impl BoardEntry {
     self.durable.clear();
     self.expire_ms = 0;
     self.live = false;
+    if self.in_flight {
+      self.dirty = true;
+    }
   }
 }
 
@@ -282,6 +311,24 @@ impl ReaderBoard {
     self.owner
   }
 
+  async fn wait_idle(&self, id: (u64, u64)) {
+    loop {
+      let notify = {
+        let state = self.inner.borrow();
+        let Some(entry) = state.get(&id) else {
+          return;
+        };
+        if !entry.in_flight {
+          return;
+        }
+        Rc::clone(&entry.notify)
+      };
+      let mut notified = pin!(notify.notified());
+      notified.as_mut().enable();
+      notified.await;
+    }
+  }
+
   /// Registers one session reader of `generation` and returns its pin.
   pub async fn pin<K: KvStore>(
     &self,
@@ -294,37 +341,50 @@ impl ReaderBoard {
     validate_org(org)?;
     validate_generation(generation)?;
     let id = (org.get(), resource);
-    let (desired, need, epoch) = {
+    self.wait_idle(id).await;
+    let epoch = {
       let mut state = self.inner.borrow_mut();
       let entry = state.entry(id).or_default();
       if entry.expired(now_ms) {
         entry.invalidate();
       }
       increment(&mut entry.pinned, generation);
-      let desired = entry.pinned.keys().copied().collect::<Vec<_>>();
-      let stale = entry.expire_ms <= now_ms.saturating_add(READER_LEASE_TTL_MS / 2);
-      let need = !entry.live || stale || entry.durable != desired;
-      (desired, need, entry.epoch)
+      let epoch = entry.epoch;
+      let desired = entry.desired();
+      let need = !entry.live || entry.dirty || entry.stale(now_ms) || entry.durable != desired;
+      if !need {
+        return Ok(ReaderPin {
+          board: self.clone(),
+          org: id.0,
+          resource: id.1,
+          generation,
+          epoch,
+        });
+      }
+      entry.in_flight = true;
+      entry.dirty = false;
+      epoch
     };
-    if need
-      && let Err(err) = self
-        .sync(
-          store,
-          SyncReq {
-            org,
-            resource,
-            generation_li: desired,
-            now_ms,
-            epoch,
-          },
-        )
-        .await
-    {
-      // The durable lease was not written, so this session holds no pin.
-      self.release_epoch(id.0, id.1, generation, epoch);
-      self.mark_unhealthy(id);
-      return Err(err);
-    }
+    let mut flight_guard = InFlightGuard {
+      board: self,
+      id,
+      armed: true,
+    };
+    let mut pin_guard = PinGuard {
+      board: self,
+      org: id.0,
+      resource: id.1,
+      generation,
+      epoch,
+      armed: true,
+    };
+    let target = SyncTarget {
+      org,
+      resource,
+      now_ms,
+    };
+    self.drive_sync(store, target, &mut flight_guard).await?;
+    pin_guard.armed = false;
     Ok(ReaderPin {
       board: self.clone(),
       org: id.0,
@@ -334,20 +394,15 @@ impl ReaderBoard {
     })
   }
 
-  /// Releases one session reader registered by [`Self::pin`].
-  pub fn release(&self, org: u64, resource: u64, generation: u64) {
-    let mut state = self.inner.borrow_mut();
-    if let Some(entry) = state.get_mut(&(org, resource)) {
-      decrement(&mut entry.pinned, generation);
-    }
-  }
-
   fn release_epoch(&self, org: u64, resource: u64, generation: u64, epoch: u64) {
     let mut state = self.inner.borrow_mut();
     if let Some(entry) = state.get_mut(&(org, resource))
       && entry.epoch == epoch
     {
       decrement(&mut entry.pinned, generation);
+      if entry.in_flight {
+        entry.dirty = true;
+      }
     }
   }
 
@@ -382,148 +437,217 @@ impl ReaderBoard {
 
   /// Renews, updates or releases every lease that changed since the last sync.
   pub async fn refresh<K: KvStore>(&self, store: &K, now_ms: u64) -> Result<()> {
-    let mut plan = Vec::new();
-    let mut expired = Vec::new();
-    {
-      let state = self.inner.borrow();
-      for (&(org, resource), entry) in state.iter() {
-        if entry.expired(now_ms) {
-          expired.push((org, resource));
-          continue;
-        }
-        let desired = entry.pinned.keys().copied().collect::<Vec<_>>();
-        if desired.is_empty() {
-          if !entry.durable.is_empty() || entry.expire_ms != 0 {
-            plan.push((org, resource, desired));
-          }
-          continue;
-        }
-        let stale = entry.expire_ms <= now_ms.saturating_add(READER_LEASE_TTL_MS / 2);
-        if entry.live && (stale || entry.durable != desired) {
-          plan.push((org, resource, desired));
-        }
-      }
-    }
-    for (org, resource) in expired {
-      // A lease that ran out is never renewed silently: its readers lost their
-      // protection and must register again after verifying. The old epoch is
-      // invalidated before any new session can write a fresh lease.
-      if let Some(entry) = self.inner.borrow_mut().get_mut(&(org, resource)) {
-        entry.invalidate();
-      }
-      plan.push((org, resource, Vec::new()));
-    }
+    let key_li = self.inner.borrow().keys().copied().collect::<Vec<_>>();
     let mut failure = None;
-    for (org, resource, desired) in plan {
-      let release = desired.is_empty();
-      if release {
-        // A session may have pinned the resource while an earlier write was in
-        // flight, so an empty release never overwrites a fresh lease.
-        let state = self.inner.borrow();
-        let Some(entry) = state.get(&(org, resource)) else {
-          continue;
-        };
-        if !entry.pinned.is_empty() {
-          continue;
-        }
-      }
-      match self
-        .sync_for_org(store, OrgId::new(org), resource, desired, now_ms)
+    for (org, resource) in key_li {
+      if let Err(err) = self
+        .refresh_entry(store, OrgId::new(org), resource, now_ms)
         .await
+        && failure.is_none()
       {
-        Ok(()) => {
-          if release {
-            let mut state = self.inner.borrow_mut();
-            let removable = state
-              .get(&(org, resource))
-              .is_some_and(|entry| entry.pinned.is_empty() && entry.durable.is_empty());
-            if removable {
-              state.remove(&(org, resource));
-            }
-          }
-        }
-        Err(err) => {
-          self.mark_unhealthy((org, resource));
-          if failure.is_none() {
-            failure = Some(err);
-          }
-        }
+        failure = Some(err);
       }
     }
     self
       .inner
       .borrow_mut()
-      .retain(|_, entry| !entry.pinned.is_empty() || !entry.durable.is_empty());
+      .retain(|_, entry| !entry.is_removable());
     failure.map_or(Ok(()), Err)
   }
 
-  fn mark_unhealthy(&self, id: (u64, u64)) {
-    let mut state = self.inner.borrow_mut();
-    if let Some(entry) = state.get_mut(&id) {
-      entry.live = false;
-    }
-  }
-
-  async fn sync<K: KvStore>(&self, store: &K, req: SyncReq) -> Result<()> {
-    let expire_ms = if req.generation_li.is_empty() {
-      0
-    } else {
-      req
-        .now_ms
-        .checked_add(READER_LEASE_TTL_MS)
-        .ok_or(Error::Link("reader lease deadline overflow"))?
-    };
-    let lease = ReaderLease {
-      expire_ms,
-      generation_li: req.generation_li.clone(),
-    };
-    save_reader_lease(store, req.org, req.resource, self.owner, &lease).await?;
-    let mut state = self.inner.borrow_mut();
-    if let Some(entry) = state.get_mut(&(req.org.get(), req.resource))
-      && entry.epoch == req.epoch
-    {
-      entry.durable = req.generation_li;
-      entry.expire_ms = expire_ms;
-      entry.live = true;
-    }
-    Ok(())
-  }
-
-  async fn sync_for_org<K: KvStore>(
+  async fn refresh_entry<K: KvStore>(
     &self,
     store: &K,
     org: OrgId,
     resource: u64,
-    generation_li: Vec<u64>,
     now_ms: u64,
   ) -> Result<()> {
-    let epoch = self
-      .inner
-      .borrow()
-      .get(&(org.get(), resource))
-      .map_or(0, |entry| entry.epoch);
-    self
-      .sync(
-        store,
-        SyncReq {
-          org,
-          resource,
-          generation_li,
-          now_ms,
-          epoch,
-        },
-      )
-      .await
+    let id = (org.get(), resource);
+    self.wait_idle(id).await;
+    let release = {
+      let mut state = self.inner.borrow_mut();
+      let Some(entry) = state.get_mut(&id) else {
+        return Ok(());
+      };
+      let was_expired = entry.expired(now_ms);
+      if was_expired {
+        // A lease that ran out is never renewed silently: its readers lost
+        // protection and must register again after verifying.
+        entry.invalidate();
+      }
+      let desired = entry.desired();
+      let release = desired.is_empty();
+      let need = was_expired
+        || if release {
+          !entry.durable.is_empty() || entry.expire_ms != 0 || entry.dirty
+        } else {
+          entry.live && (entry.dirty || entry.stale(now_ms) || entry.durable != desired)
+        };
+      if !need {
+        return Ok(());
+      }
+      entry.in_flight = true;
+      entry.dirty = false;
+      release
+    };
+    let mut flight_guard = InFlightGuard {
+      board: self,
+      id,
+      armed: true,
+    };
+    let target = SyncTarget {
+      org,
+      resource,
+      now_ms,
+    };
+    self.drive_sync(store, target, &mut flight_guard).await?;
+    if release {
+      let mut state = self.inner.borrow_mut();
+      if state.get(&id).is_some_and(BoardEntry::is_removable) {
+        state.remove(&id);
+      }
+    }
+    Ok(())
+  }
+
+  fn finish_failed(&self, id: (u64, u64), guard: &mut InFlightGuard<'_>) {
+    let notify = {
+      let mut state = self.inner.borrow_mut();
+      if let Some(entry) = state.get_mut(&id) {
+        entry.live = false;
+        entry.in_flight = false;
+        Some(Rc::clone(&entry.notify))
+      } else {
+        None
+      }
+    };
+    guard.armed = false;
+    if let Some(notify) = notify {
+      notify.notify_waiter_li();
+    }
+  }
+
+  async fn drive_sync<K: KvStore>(
+    &self,
+    store: &K,
+    target: SyncTarget,
+    guard: &mut InFlightGuard<'_>,
+  ) -> Result<()> {
+    let id = (target.org.get(), target.resource);
+    loop {
+      let next = {
+        let mut state = self.inner.borrow_mut();
+        let Some(entry) = state.get_mut(&id) else {
+          guard.armed = false;
+          return Ok(());
+        };
+        entry.dirty = false;
+        entry.write_seq = entry.write_seq.wrapping_add(1);
+        let desired = entry.desired();
+        let expire_ms = if desired.is_empty() {
+          Some(0)
+        } else {
+          target.now_ms.checked_add(READER_LEASE_TTL_MS)
+        };
+        expire_ms.map(|expire_ms| (entry.epoch, entry.write_seq, desired, expire_ms))
+      };
+      let Some((req_epoch, write_seq, desired, expire_ms)) = next else {
+        self.finish_failed(id, guard);
+        return Err(Error::Link("reader lease deadline overflow"));
+      };
+      let lease = ReaderLease {
+        expire_ms,
+        generation_li: desired.clone(),
+      };
+      if let Err(err) =
+        save_reader_lease(store, target.org, target.resource, self.owner, &lease).await
+      {
+        self.finish_failed(id, guard);
+        return Err(err);
+      }
+      let (done, notify) = {
+        let mut state = self.inner.borrow_mut();
+        let Some(entry) = state.get_mut(&id) else {
+          guard.armed = false;
+          return Ok(());
+        };
+        if entry.write_seq == write_seq && entry.epoch == req_epoch {
+          entry.durable = desired;
+          entry.expire_ms = expire_ms;
+          entry.live = true;
+        }
+        if entry.dirty {
+          (false, None)
+        } else {
+          entry.in_flight = false;
+          (true, Some(Rc::clone(&entry.notify)))
+        }
+      };
+      if done {
+        guard.armed = false;
+        if let Some(notify) = notify {
+          notify.notify_waiter_li();
+        }
+        return Ok(());
+      }
+    }
   }
 }
 
-/// Parameters of one durable reader lease write of this board.
-struct SyncReq {
+/// Target resource and timestamp of one single-flight lease sync.
+struct SyncTarget {
   org: OrgId,
   resource: u64,
-  generation_li: Vec<u64>,
   now_ms: u64,
+}
+
+/// Releases the single-flight lock and fails closed if a sync future drops mid-await.
+struct InFlightGuard<'a> {
+  board: &'a ReaderBoard,
+  id: (u64, u64),
+  armed: bool,
+}
+
+impl Drop for InFlightGuard<'_> {
+  fn drop(&mut self) {
+    if !self.armed {
+      return;
+    }
+    let notify = {
+      let mut state = self.board.inner.borrow_mut();
+      if let Some(entry) = state.get_mut(&self.id) {
+        entry.in_flight = false;
+        entry.dirty = true;
+        entry.live = false;
+        Some(Rc::clone(&entry.notify))
+      } else {
+        None
+      }
+    };
+    if let Some(notify) = notify {
+      notify.notify_waiter_li();
+    }
+  }
+}
+
+/// Releases a pending pin reference if `ReaderBoard::pin` fails or is cancelled.
+struct PinGuard<'a> {
+  board: &'a ReaderBoard,
+  org: u64,
+  resource: u64,
+  generation: u64,
   epoch: u64,
+  armed: bool,
+}
+
+impl Drop for PinGuard<'_> {
+  fn drop(&mut self) {
+    if self.armed {
+      self
+        .board
+        .release_epoch(self.org, self.resource, self.generation, self.epoch);
+    }
+  }
 }
 
 /// Durable reader registration of one session generation.
