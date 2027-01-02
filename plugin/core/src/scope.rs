@@ -412,7 +412,7 @@ impl DbPluginState {
   #[must_use]
   pub(crate) fn snapshot_of(&self, ext: &InstalledExtension) -> InstalledSnapshot {
     let mut func_li = Vec::new();
-    let mut func_li_lookup = |name: &str| {
+    let func_li_lookup = |name: &str| {
       self
         .func_map
         .get(NameFold::plain(name).as_str())

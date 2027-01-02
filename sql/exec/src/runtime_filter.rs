@@ -171,15 +171,6 @@ pub fn canonical_encode_unified(key: &OwnedDatum, ty: SqlType) -> Vec<u8> {
   out
 }
 
-/// Appends the canonical encoding of one key to a reusable inline buffer.
-pub fn canonical_encode_into(
-  key: &OwnedDatum,
-  ty: SqlType,
-  out: &mut SmallVec<[u8; 64]>,
-) -> Option<()> {
-  encode_into_datum(key.as_datum(), ty, NumericHash::Unified, out)
-}
-
 /// Appends the canonical encoding of one borrowed key to an inline buffer.
 ///
 /// Hash joins and grouping read a column lane directly, so the key is never
@@ -199,15 +190,6 @@ pub(crate) fn canonical_encode_datum_into_exact(
   out: &mut SmallVec<[u8; 64]>,
 ) -> Option<()> {
   encode_into_datum(key, ty, NumericHash::ExactInt, out)
-}
-
-/// Appends the exact-integer canonical encoding of one owning key.
-pub(crate) fn canonical_encode_into_exact(
-  key: &OwnedDatum,
-  ty: SqlType,
-  out: &mut SmallVec<[u8; 64]>,
-) -> Option<()> {
-  encode_into_datum(key.as_datum(), ty, NumericHash::ExactInt, out)
 }
 
 /// Injective byte encoding of one dedup-key payload.

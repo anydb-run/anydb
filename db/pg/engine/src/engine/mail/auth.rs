@@ -5,7 +5,9 @@ use anydb_exec::{Error as ExecError, Result as ExecResult, SysViewError};
 use anydb_pg_err::{SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR};
 use anydb_rel_sys::GrantRow;
 use anydb_spi_kv::KvStore;
-use anydb_spi_rel::{Handle, RelCatalog, RelRow, ShardKey, StaticTable, TenantRow, TenantRowKey};
+use anydb_spi_rel::{
+  Handle, RelCatalog, RelKey, RelRow, ShardKey, StaticTable, TenantRow, TenantRowKey,
+};
 use anydb_spi_tenant::{CAP_TENANT_ADMIN, SessionIdentity};
 use anydb_spi_type::{RowScratch, SchemaId, TenantId};
 use anydb_store::{KvRelEngine, KvRelTable, SqlTxn};
@@ -91,7 +93,7 @@ fn decode_tenant_row(
 /// Loads `target_tid` and verifies via bottom-up `parent_id` traversal that it belongs to
 /// `caller.tenant_id`'s subtree unless `caller` is a root superuser.
 pub(super) async fn load_authorized_tenant_for_mail<B: KvStore + Clone + 'static>(
-  t_tbl: &KvRelTable<B>,
+  t_tbl: &KvRelTable,
   guard: &mut SqlTxn<B>,
   caller: &SessionIdentity,
   target_tid: TenantId,

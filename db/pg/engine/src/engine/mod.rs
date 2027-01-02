@@ -98,6 +98,7 @@ pub(crate) use auth_lookup::{
 pub use auth_lookup::{PgRoleMember, PgRoleRecord};
 pub(crate) use catalog_view::{CatalogSnapKey, EmbedCatalog, SysViewSnapKey};
 use core_state::CoreState;
+pub(crate) use directory::DdlTouchGuard;
 use hio_chan::{MAsyncTx, mpmc};
 use hio_sync::{AbortSource, AbortToken, Notify};
 use hipstr::LocalHipStr;

@@ -9,7 +9,7 @@ use anydb_rel_sys::{GlobalNameRow, GlobalNameRowKey};
 use anydb_spi_kv::{KvErr, KvStore};
 use anydb_spi_rel::{
   Handle, PutMode, RelCatalog, RelErr, RelKey, RelRow, RelTable, RelTxn, RowBuilder, RowBytes,
-  RowKeyAad, ShardKey, StaticTable, TenantRow, TenantRowKey, get_u64, static_row_aad_key,
+  RowKeyAad, ShardKey, TenantRow, TenantRowKey, get_u64, static_row_aad_key,
   try_encode_spi_key_col, unique_index_key,
 };
 use anydb_spi_tenant::{SessionIdentity, sys_table_id};
@@ -27,6 +27,7 @@ use super::{
   auth::load_authorized_tenant_for_mail, require_mail_tenant_admin,
 };
 use crate::static_rel::{
+  decode_projected_row_at,
   mail_schema::{
     MailDomainRow, MailQuotaGroupRow, QuotaMemberRowSpec, alloc_handle, decode_cname_base_domain,
     decode_row_ref_at, encode_quota_member, get_by_handle, quota_member_handle, schema_required,

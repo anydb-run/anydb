@@ -6,6 +6,7 @@ use anydb_base::SQLSTATE_OBJECT_NOT_IN_PREREQ as SQLSTATE_OBJECT_NOT_IN_PREREQUI
 use anydb_pg_parser::{AstArena, CursorDirection, Node, NodeList, Stmt, parse};
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
+use anydb_trigger::TransitionSpill;
 
 pub(super) use self::scroll::CursorScrollState;
 use self::scroll::{

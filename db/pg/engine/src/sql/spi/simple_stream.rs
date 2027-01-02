@@ -9,7 +9,7 @@
 mod chunk;
 
 use anydb_pg_parser::AstArena;
-use anydb_pg_proto::SimpleStreamStart;
+use anydb_pg_proto::{DataRowFieldList, SimpleStreamStart};
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
 

@@ -5,6 +5,8 @@ use super::*;
 mod catalog;
 mod object;
 
+pub(super) use catalog::DdlTouchGuard;
+
 impl DbCatalogDomain {
   /// Inserts or replaces one schema row in this domain.
   pub(super) fn insert_schema_inner(&mut self, schema: SchemaMeta) {

@@ -625,16 +625,14 @@ impl SpillDevice for HioSpillDevice {
             }
           }
         }
-      }) {
-        if let Err(err) = remove_file(&path_for_spawn)
-          && err.kind() != StdIoErrorKind::NotFound
-        {
-          self.discard_tracker.record_err();
-          warn!(
-            "spill discard fallback remove failed for run {id} ({}): {err} (spawn: {spawn_err})",
-            path_for_spawn.display()
-          );
-        }
+      }) && let Err(err) = remove_file(&path_for_spawn)
+        && err.kind() != StdIoErrorKind::NotFound
+      {
+        self.discard_tracker.record_err();
+        warn!(
+          "spill discard fallback remove failed for run {id} ({}): {err} (spawn: {spawn_err})",
+          path_for_spawn.display()
+        );
       }
     } else if let Some(file) = file {
       let guard = self.discard_tracker.enter();

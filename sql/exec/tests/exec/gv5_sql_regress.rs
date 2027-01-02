@@ -1,13 +1,11 @@
 use core::iter::once;
-use std::rc::Rc;
 
 use anydb_base::OwnedDatum;
 use anydb_exec::{
   AggSpec, AggregateExec, DEFAULT_CHUNK_ROW_CNT, FilterExec, HashJoinExec, JoinKind, PhysExec,
   Predicate, ProjectExec, ScalarExpr,
 };
-use anydb_expr::{BinaryOp, ExprNode};
-use anydb_plan::{AggFunc, ExprTy, PlanBuilder};
+use anydb_plan::AggFunc;
 use anydb_spi_type::SqlType;
 use hio::Runtime;
 
@@ -80,16 +78,8 @@ fn gv5_39_flat_ht_group_table_and_sparse_project_compaction() -> TestResult {
     let mut agg = PhysExec::Aggregate(Box::new(AggregateExec::new(
       agg_input,
       vec![0, 1],
-      vec![AggSpec {
-        func: AggFunc::Sum,
-        arg: Some(ScalarExpr::Col(2)),
-        distinct: false,
-        filter: None,
-        order_by: Vec::new(),
-        separator: None,
-        arg_ty: Some(SqlType::Int8),
-        ret_ty: SqlType::Int8,
-      }],
+      Vec::new(),
+      vec![AggSpec::new(AggFunc::Sum, Some(ScalarExpr::Col(2)))],
       vec![SqlType::Text, SqlType::Int8, SqlType::Int8],
     )));
     let grouped = collect(&mut agg).await?;
@@ -106,11 +96,11 @@ fn gv5_39_flat_ht_group_table_and_sparse_project_compaction() -> TestResult {
       })
       .collect();
     let base = value_exec(vec![SqlType::Int8, SqlType::Text], sparse_rows);
-    let mut passthrough = PhysExec::Project(Box::new(ProjectExec::new(
+    let mut passthrough = PhysExec::Project(ProjectExec::new(
       base,
       vec![ScalarExpr::Col(0), ScalarExpr::Col(1)],
       vec![SqlType::Int8, SqlType::Text],
-    )));
+    ));
     let pt_rows = collect(&mut passthrough).await?;
     assert_eq!(pt_rows.len(), 256);
 
@@ -122,30 +112,16 @@ fn gv5_39_flat_ht_group_table_and_sparse_project_compaction() -> TestResult {
         ]
       })
       .collect();
-    let mut b = PlanBuilder::new();
-    let c0 = b.push(ExprNode::Column(0), ExprTy::new(SqlType::Int8));
-    let ten = b.push(
-      ExprNode::Literal(OwnedDatum::Int8(10)),
-      ExprTy::new(SqlType::Int8),
-    );
-    let lt = b.push(
-      ExprNode::Binary {
-        op: BinaryOp::Lt,
-        left: c0,
-        right: ten,
-      },
-      ExprTy::new(SqlType::Bool),
-    );
-    let plan = Rc::new(b.finish(lt));
-    let filtered = Box::new(PhysExec::Filter(Box::new(FilterExec::new(
+    let filtered = Box::new(PhysExec::Filter(FilterExec::new(
       value_exec(vec![SqlType::Int8, SqlType::Text], sparse_rows2),
-      Predicate::bound(plan, lt),
-    ))));
-    let mut proj = PhysExec::Project(Box::new(ProjectExec::new(
+      Predicate::Lt(ScalarExpr::Col(0), ScalarExpr::Const(OwnedDatum::Int8(10))),
+      vec![SqlType::Int8, SqlType::Text],
+    )));
+    let mut proj = PhysExec::Project(ProjectExec::new(
       filtered,
       vec![ScalarExpr::Col(0)],
       vec![SqlType::Int8],
-    )));
+    ));
     let proj_rows = collect(&mut proj).await?;
     assert_eq!(proj_rows.len(), 10);
     assert_eq!(proj_rows[9], vec![OwnedDatum::Int8(9)]);
