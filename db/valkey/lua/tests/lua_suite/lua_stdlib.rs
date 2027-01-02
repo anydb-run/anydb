@@ -470,6 +470,8 @@ fn string_concat_gsub_and_struct_c0_enforce_limits_and_bit_shifts_mask() {
   assert_eq!(number("return bit.lshift(1, 32)"), 1.0);
   assert_eq!(number("return bit.rshift(8, 33)"), 4.0);
   assert_eq!(number("return bit.arshift(-8, 33)"), -4.0);
+  assert_eq!(number("return bit.arshift(1, -32)"), 1.0);
+  assert_eq!(number("return bit.arshift(-8, -1)"), -1.0);
   assert_eq!(
     number(
       "local p = cmsgpack.pack(-0.0) \

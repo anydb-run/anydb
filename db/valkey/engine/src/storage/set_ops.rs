@@ -7,13 +7,17 @@ use byte_wild::glob_match;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
-  Batch, Failure, InstanceHead, Result, SYNTAX, TAG_SET,
+  Batch, Failure, InstanceHead, Result, SYNTAX, TAG_SET, WRONGTYPE,
   collection_scan::{
     DEFAULT_SCAN_COUNT, MAX_SCAN_WORK, SCAN_PAGE_SIZE, advance_page_cursor, decode_key_cursor,
-    empty_scan_reply, resolve_next_cursor, seek_start,
+    empty_scan_reply, encode_key_cursor, resolve_next_cursor, seek_start,
   },
-  instance_subkey, instance_subkey_prefix, key, number, prefix_end,
+  decode_instance_head_ext,
+  inline_pack::{ENC_INLINE, inline_set_contains, try_encode_inline_set},
+  inline_state::SetState,
+  instance_subkey, instance_subkey_prefix, key, number, pack_tag, prefix_end,
   set::SET_SUBKEY_TAG,
+  split,
 };
 use crate::Access;
 
@@ -149,22 +153,29 @@ impl<'a, K: KvStore> Batch<'a, K> {
   }
 
   /// Executes `SISMEMBER <key> <member> [XX]`.
-  pub(super) async fn set_ismember(
-    &self,
-    head: Option<InstanceHead>,
-    k: &[u8],
-    args: &[CmdArg<'_>],
-  ) -> Result<Reply> {
+  pub(super) async fn set_ismember(&self, k: &[u8], args: &[CmdArg<'_>]) -> Result<Reply> {
     let xx = match args.len() {
       2 => false,
       3 if args[2].as_bytes().eq_ignore_ascii_case(b"XX") => true,
       _ => return Err(SYNTAX),
     };
-    let Some(head) = head else {
+    let Some(raw) = self.txn.get(k, None).await? else {
       return Ok(Reply::Integer(if xx { -1 } else { 0 }));
     };
-    let subkey = instance_subkey(k, SET_SUBKEY_TAG, head.instance, args[1].as_bytes());
-    let exists = self.txn.get(&subkey, None).await?.is_some();
+    let (expiry, tag, body) = split(&raw)?;
+    if expiry != 0 && expiry <= self.now {
+      return Ok(Reply::Integer(if xx { -1 } else { 0 }));
+    }
+    if tag != TAG_SET {
+      return Err(WRONGTYPE);
+    }
+    let exists = if body.first().copied() == Some(ENC_INLINE) {
+      inline_set_contains(body, args[1].as_bytes())?
+    } else {
+      let (instance, ..) = decode_instance_head_ext(body)?;
+      let subkey = instance_subkey(k, SET_SUBKEY_TAG, instance, args[1].as_bytes());
+      self.txn.get(&subkey, None).await?.is_some()
+    };
     Ok(Reply::Integer(i64::from(exists)))
   }
 
@@ -172,8 +183,21 @@ impl<'a, K: KvStore> Batch<'a, K> {
     if args.len() < 2 {
       return Err(SYNTAX);
     }
-    let Some(head) = self.load_instance_head(k, TAG_SET).await? else {
-      return Ok(Reply::Array(vec![Reply::Integer(0); args.len() - 1]));
+    let head = match self.load_set_state(k).await? {
+      None => return Ok(Reply::Array(vec![Reply::Integer(0); args.len() - 1])),
+      Some(SetState::Inline { members, .. }) => {
+        let out = args[1..]
+          .iter()
+          .map(|arg| {
+            let exists = members
+              .binary_search_by(|m| m.as_slice().cmp(arg.as_bytes()))
+              .is_ok();
+            Reply::Integer(i64::from(exists))
+          })
+          .collect();
+        return Ok(Reply::Array(out));
+      }
+      Some(SetState::Outline(head)) => head,
     };
     let req = &args[1..];
     let mut unique: Vec<&[u8]> = Vec::with_capacity(req.len());
@@ -219,30 +243,60 @@ impl<'a, K: KvStore> Batch<'a, K> {
     access.check(src_raw, true)?;
     access.check(dst_raw, true)?;
     let src_key = key(self.head, src_raw);
-    let Some(mut src_head) = self.load_instance_head(&src_key, TAG_SET).await? else {
+    let Some(src_state) = self.load_set_state(&src_key).await? else {
       return Ok(Reply::Integer(0));
     };
     if src_raw == dst_raw {
-      let subkey = instance_subkey(&src_key, SET_SUBKEY_TAG, src_head.instance, member);
-      let exists = self.txn.get(&subkey, None).await?.is_some();
+      let exists = match src_state {
+        SetState::Inline { members, .. } => members
+          .binary_search_by(|m| m.as_slice().cmp(member))
+          .is_ok(),
+        SetState::Outline(src_head) => {
+          let subkey = instance_subkey(&src_key, SET_SUBKEY_TAG, src_head.instance, member);
+          self.txn.get(&subkey, None).await?.is_some()
+        }
+      };
       return Ok(Reply::Integer(i64::from(exists)));
     }
     let dst_key = key(self.head, dst_raw);
     // Validate destination type before mutating the source set.
-    let dst_head = self.load_instance_head(&dst_key, TAG_SET).await?;
-    let src_subkey = instance_subkey(&src_key, SET_SUBKEY_TAG, src_head.instance, member);
-    if self.txn.get(&src_subkey, None).await?.is_none() {
-      return Ok(Reply::Integer(0));
+    let dst_state = self.load_set_state(&dst_key).await?;
+    match src_state {
+      SetState::Inline {
+        expiry,
+        mut members,
+      } => {
+        let Ok(idx) = members.binary_search_by(|m| m.as_slice().cmp(member)) else {
+          return Ok(Reply::Integer(0));
+        };
+        members.remove(idx);
+        self.save_set_members(src_key, expiry, members)?;
+      }
+      SetState::Outline(mut src_head) => {
+        let src_subkey = instance_subkey(&src_key, SET_SUBKEY_TAG, src_head.instance, member);
+        if self.txn.get(&src_subkey, None).await?.is_none() {
+          return Ok(Reply::Integer(0));
+        }
+        self.delete(src_subkey)?;
+        src_head.len = src_head.len.checked_sub(1).ok_or(Failure::Storage)?;
+        if src_head.len == 0 {
+          self.delete_main_key(src_key, src_head.expiry)?;
+        } else {
+          self.put_instance_head(src_key, TAG_SET, &src_head)?;
+        }
+      }
     }
-    self.delete(src_subkey)?;
-    src_head.len = src_head.len.checked_sub(1).ok_or(Failure::Storage)?;
-    if src_head.len == 0 {
-      self.delete_main_key(src_key, src_head.expiry)?;
-    } else {
-      self.put_instance_head(src_key, TAG_SET, &src_head)?;
-    }
-    match dst_head {
-      Some(mut dst_head) => {
+    match dst_state {
+      Some(SetState::Inline {
+        expiry,
+        mut members,
+      }) => {
+        if let Err(idx) = members.binary_search_by(|m| m.as_slice().cmp(member)) {
+          members.insert(idx, member.to_vec());
+          self.save_set_members(dst_key, expiry, members)?;
+        }
+      }
+      Some(SetState::Outline(mut dst_head)) => {
         let dst_subkey = instance_subkey(&dst_key, SET_SUBKEY_TAG, dst_head.instance, member);
         if self.txn.get(&dst_subkey, None).await?.is_none() {
           self.put(dst_subkey, Vec::new())?;
@@ -251,16 +305,20 @@ impl<'a, K: KvStore> Batch<'a, K> {
         }
       }
       None => {
-        let instance = self.next_instance_id()?;
-        let dst_subkey = instance_subkey(&dst_key, SET_SUBKEY_TAG, instance, member);
-        self.put(dst_subkey, Vec::new())?;
-        let dst_head = InstanceHead {
-          expiry: 0,
-          instance,
-          len: 1,
-          has_field_ttl: false,
-        };
-        self.put_instance_head(dst_key, TAG_SET, &dst_head)?;
+        if let Some(encoded) = try_encode_inline_set(1, [member])? {
+          self.put(dst_key, pack_tag(TAG_SET, &encoded, 0))?;
+        } else {
+          let instance = self.next_instance_id()?;
+          let dst_subkey = instance_subkey(&dst_key, SET_SUBKEY_TAG, instance, member);
+          self.put(dst_subkey, Vec::new())?;
+          let dst_head = InstanceHead {
+            expiry: 0,
+            instance,
+            len: 1,
+            has_field_ttl: false,
+          };
+          self.put_instance_head(dst_key, TAG_SET, &dst_head)?;
+        }
       }
     }
     Ok(Reply::Integer(1))
@@ -384,12 +442,41 @@ impl<'a, K: KvStore> Batch<'a, K> {
       }
       _ => return Err(SYNTAX),
     };
-    let Some(mut head) = self.load_instance_head(&k, TAG_SET).await? else {
-      return Ok(if requested.is_some() {
-        Reply::Array(Vec::new())
-      } else {
-        Reply::NullBulk
-      });
+    let mut head = match self.load_set_state(&k).await? {
+      None => {
+        return Ok(if requested.is_some() {
+          Reply::Array(Vec::new())
+        } else {
+          Reply::NullBulk
+        });
+      }
+      Some(SetState::Inline {
+        expiry,
+        mut members,
+      }) => {
+        if members.is_empty() {
+          return Ok(if requested.is_some() {
+            Reply::Array(Vec::new())
+          } else {
+            Reply::NullBulk
+          });
+        }
+        let Some(count) = requested else {
+          let idx = random_below(members.len() as u64)? as usize;
+          let member = members.swap_remove(idx);
+          self.save_set_members(k, expiry, members)?;
+          return Ok(Reply::Bulk(member));
+        };
+        if count == 0 {
+          return Ok(Reply::Array(Vec::new()));
+        }
+        let take = sample_count_limit(count.min(members.len() as u64))?;
+        shuffle_bytes(&mut members)?;
+        let popped: Vec<Reply> = members.drain(..take).map(Reply::Bulk).collect();
+        self.save_set_members(k, expiry, members)?;
+        return Ok(Reply::Array(popped));
+      }
+      Some(SetState::Outline(head)) => head,
     };
     if head.len == 0 {
       return Ok(if requested.is_some() {
@@ -450,12 +537,45 @@ impl<'a, K: KvStore> Batch<'a, K> {
       2 => Some(number::<i64>(args[1].as_bytes())?),
       _ => return Err(SYNTAX),
     };
-    let Some(head) = self.load_instance_head(k, TAG_SET).await? else {
-      return Ok(if requested.is_some() {
-        Reply::Array(Vec::new())
-      } else {
-        Reply::NullBulk
-      });
+    let head = match self.load_set_state(k).await? {
+      None => {
+        return Ok(if requested.is_some() {
+          Reply::Array(Vec::new())
+        } else {
+          Reply::NullBulk
+        });
+      }
+      Some(SetState::Inline { mut members, .. }) => {
+        if members.is_empty() {
+          return Ok(if requested.is_some() {
+            Reply::Array(Vec::new())
+          } else {
+            Reply::NullBulk
+          });
+        }
+        let Some(count) = requested else {
+          let idx = random_below(members.len() as u64)? as usize;
+          return Ok(Reply::Bulk(members.swap_remove(idx)));
+        };
+        if count == 0 {
+          return Ok(Reply::Array(Vec::new()));
+        }
+        if count > 0 {
+          let take = sample_count_limit((count as u64).min(members.len() as u64))?;
+          shuffle_bytes(&mut members)?;
+          members.truncate(take);
+          return Ok(Reply::Array(members.into_iter().map(Reply::Bulk).collect()));
+        }
+        let take = sample_count_limit(count.unsigned_abs())?;
+        let mut out = Vec::with_capacity(take);
+        for _ in 0..take {
+          let idx = random_below(members.len() as u64)? as usize;
+          let member = members.get(idx).ok_or(Failure::Storage)?;
+          out.push(Reply::Bulk(member.clone()));
+        }
+        return Ok(Reply::Array(out));
+      }
+      Some(SetState::Outline(head)) => head,
     };
     if head.len == 0 {
       return Ok(if requested.is_some() {
@@ -513,8 +633,32 @@ impl<'a, K: KvStore> Batch<'a, K> {
 
   async fn set_scan(&self, k: &[u8], args: &[CmdArg<'_>]) -> Result<Reply> {
     let opts = parse_sscan_opts(args)?;
-    let Some(head) = self.load_instance_head(k, TAG_SET).await? else {
-      return Ok(empty_scan_reply());
+    let head = match self.load_set_state(k).await? {
+      None => return Ok(empty_scan_reply()),
+      Some(SetState::Inline { members, .. }) => {
+        let start = match opts.after {
+          None => 0,
+          Some(after) => members.partition_point(|m| m.as_slice() <= after),
+        };
+        let slice = &members[start..];
+        let take = slice.len().min(opts.count);
+        let mut out = Vec::new();
+        for member in &slice[..take] {
+          if opts.pattern.is_none_or(|pat| glob_match(pat, member)) {
+            out.push(Reply::Bulk(member.clone()));
+          }
+        }
+        let next_cursor = if take < slice.len() {
+          encode_key_cursor(&slice[take - 1])
+        } else {
+          b"0".to_vec()
+        };
+        return Ok(Reply::Array(vec![
+          Reply::Bulk(next_cursor),
+          Reply::Array(out),
+        ]));
+      }
+      Some(SetState::Outline(head)) => head,
     };
     let prefix = instance_subkey_prefix(k, SET_SUBKEY_TAG, head.instance);
     let end = prefix_end(&prefix);

@@ -249,6 +249,7 @@ fn gv5_48_script_load_and_flush_enforce_write_and_replica() -> TestResult {
     );
 
     let mut replica = make_session(1, 1, true, true);
+    replica.access.prefix.clear();
     assert_eq!(
       run_session(&store, &mut replica, req).await?,
       format!("{READONLY_ERR}{READONLY_ERR}*1\r\n:0\r\n")
@@ -354,6 +355,7 @@ fn gv5_50_eval_fcall_rename_and_copy_wake_blocked_xread() -> TestResult {
     let (tx, _rx) = channel_pair(64);
     let meter = Meter::new(tx.sink());
     let mut writer = make_session(1, 1, true, false);
+    writer.access.prefix.clear();
     run_session(
       &store,
       &mut writer,

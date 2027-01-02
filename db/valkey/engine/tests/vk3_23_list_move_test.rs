@@ -127,7 +127,7 @@ async fn count_chunks<K: KvStore>(
     txn.rollback().await?;
     return Ok(0);
   };
-  let instance: [u8; 16] = head_raw[9..25].try_into()?;
+  let instance: [u8; 16] = head_raw[10..26].try_into()?;
   let mut prefix = base;
   prefix.push(LIST_TAG);
   prefix.extend_from_slice(&instance);

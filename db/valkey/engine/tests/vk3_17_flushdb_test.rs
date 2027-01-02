@@ -247,6 +247,15 @@ fn meta_key(head: ValkeyDbHead, raw: &[u8]) -> Vec<u8> {
   valkey_meta_key(head, fnv1a64(raw).to_be_bytes(), raw)
 }
 
+fn fn_dir_key(org: OrgId, resource: u64) -> Vec<u8> {
+  let mut out = Vec::with_capacity(SYS_VALKEY_DOMAIN_PREFIX.len() + 17);
+  out.extend_from_slice(SYS_VALKEY_DOMAIN_PREFIX);
+  out.extend_from_slice(&org.get().to_be_bytes());
+  out.push(b'F');
+  out.extend_from_slice(&resource.to_be_bytes());
+  out
+}
+
 fn pack_string(body: &[u8]) -> Vec<u8> {
   let mut out = Vec::with_capacity(9 + body.len());
   out.extend_from_slice(&0_u64.to_le_bytes());
@@ -354,8 +363,7 @@ fn async_flush_is_constant_cost_and_isolates_parallel_db() -> TestResult {
     seed_keys(&store_large, head_db0, 200).await?;
     seed_keys(&store_large, head_db1, 3).await?;
 
-    let mut fn_key = head_db0.encode().to_vec();
-    fn_key.extend_from_slice(b"Ffunctions");
+    let fn_key = fn_dir_key(org, resource);
     put_raw(&store_large, fn_key.clone(), b"keep-fn".to_vec()).await?;
 
     store_small.reset_ops();
@@ -566,12 +574,10 @@ fn flush_generations_never_collide_across_resources_or_replica_alloc() -> TestRe
     seed_keys(&store, head_r1, 3).await?;
     seed_keys(&store, head_r10, 3).await?;
 
-    let mut fn_r1 = head_r1.encode().to_vec();
-    fn_r1.extend_from_slice(b"Ffunctions");
+    let fn_r1 = fn_dir_key(org, res1);
     put_raw(&store, fn_r1.clone(), b"r1-fn".to_vec()).await?;
 
-    let mut fn_r10 = head_r10.encode().to_vec();
-    fn_r10.extend_from_slice(b"Ffunctions");
+    let fn_r10 = fn_dir_key(org, res10);
     put_raw(&store, fn_r10.clone(), b"r10-fn".to_vec()).await?;
 
     let p1 = publish_flush_db(&store, org, res10, 0, res10).await?;
@@ -648,8 +654,7 @@ fn empty_scan_with_more_does_not_skip_phase_or_keys() -> TestResult {
     let head = db_head(1, resource, VALKEY_SPACE_IDENTITY, 0);
     seed_keys(&store, head, 4).await?;
 
-    let mut fn_key = head.encode().to_vec();
-    fn_key.extend_from_slice(b"Ffunctions");
+    let fn_key = fn_dir_key(org, resource);
     put_raw(&store, fn_key.clone(), b"keep".to_vec()).await?;
 
     let published = publish_flush_db(&store, org, resource, 0, resource).await?;
@@ -678,7 +683,6 @@ fn empty_scan_with_more_does_not_skip_phase_or_keys() -> TestResult {
 
     let tasks = list_flush_tasks(&store, org, resource).await?;
     assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].phase, 0);
     assert!(tasks[0].cursor.is_empty());
     assert!(
       store

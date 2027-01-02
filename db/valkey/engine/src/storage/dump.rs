@@ -12,14 +12,19 @@ use anydb_valkey_lua::ScriptReply as Reply;
 use anydb_valkey_proto::CmdArg;
 use anydb_valkey_repl::{
   DEFAULT_RDB_BUFFER_BYTES, DEFAULT_RDB_ELEMENT_CNT, DEFAULT_RDB_STRING_BYTES, DUMP_CHECKSUM_LEN,
-  DUMP_VERSION_LEN, DumpError, HashField, SnapshotValue, ZSetItem, decode_dump_value,
-  encode_dump_value,
+  DUMP_VERSION_LEN, DumpError, HashField, RDB_TYPE_HASH, RDB_TYPE_LIST, RDB_TYPE_SET,
+  RDB_TYPE_ZSET_2, RdbVersion, RdbWriter, SnapshotValue, decode_dump_value, encode_dump_value,
 };
 
 use super::{
   Batch, Failure, HASH_SUBKEY_TAG, INTEGER, OK, Result, SYNTAX, TAG_HASH, TAG_LIST, TAG_SET,
-  TAG_STRING, TAG_ZSET, decode_instance_head, decode_instance_head_ext, instance_subkey_prefix,
-  key, number, prefix_end,
+  TAG_STRING, TAG_ZSET, decode_instance_head, decode_instance_head_ext,
+  inline_pack::{
+    ENC_INLINE, decode_inline_hash, decode_inline_list, decode_inline_set, decode_inline_zset,
+  },
+  instance_subkey_prefix, key,
+  list::decode_list_head,
+  number, prefix_end,
   set::SET_SUBKEY_TAG,
   split,
   zset::{ZSET_SCORE_TAG, parse_score_subkey},
@@ -259,23 +264,23 @@ impl<'a, K: KvStore> Batch<'a, K> {
     let mut budget = DumpBudget::new();
     // Reserve the 1-byte RDB object type and 10-byte version+CRC64 trailer up front.
     budget.add_fixed(1 + DUMP_TRAILER_LEN)?;
-    let value = match tag {
+    let payload = match tag {
       TAG_STRING => {
         budget.add_string(body)?;
-        SnapshotValue::String(body.to_vec())
+        let value = SnapshotValue::String(body.to_vec());
+        encode_dump_value(&value).map_err(|_| Failure::Storage)?
       }
       TAG_HASH => {
-        let Some(value) = self.read_dump_hash(&k, body, &mut budget).await? else {
+        let Some(payload) = self.stream_dump_hash(&k, body, &mut budget).await? else {
           return Ok(Reply::NullBulk);
         };
-        value
+        payload
       }
-      TAG_LIST => self.read_dump_list(&k, &mut budget).await?,
-      TAG_SET => self.read_dump_set(&k, body, &mut budget).await?,
-      TAG_ZSET => self.read_dump_zset(&k, body, &mut budget).await?,
+      TAG_LIST => self.stream_dump_list(&k, body, &mut budget).await?,
+      TAG_SET => self.stream_dump_set(&k, body, &mut budget).await?,
+      TAG_ZSET => self.stream_dump_zset(&k, body, &mut budget).await?,
       _ => return Err(UNSUPPORTED_TYPE),
     };
-    let payload = encode_dump_value(&value).map_err(|_| Failure::Storage)?;
     if payload.len() > MAX_DUMP_PAYLOAD_BYTES {
       return Err(DUMP_TOO_LARGE);
     }
@@ -324,12 +329,26 @@ impl<'a, K: KvStore> Batch<'a, K> {
     Ok(Reply::status(OK))
   }
 
-  async fn read_dump_hash(
+  async fn stream_dump_hash(
     &self,
     k: &[u8],
     body: &[u8],
     budget: &mut DumpBudget,
-  ) -> Result<Option<SnapshotValue>> {
+  ) -> Result<Option<Vec<u8>>> {
+    if body.first().copied() == Some(ENC_INLINE) {
+      let entries = decode_inline_hash(body)?;
+      budget.add_len(entries.len() as u64)?;
+      let mut writer = RdbWriter::new_value(RdbVersion::V81);
+      writer.begin_dump_collection(RDB_TYPE_HASH, entries.len() as u64);
+      for (field, val) in &entries {
+        budget.add_element()?;
+        budget.add_string(field)?;
+        budget.add_string(val)?;
+        writer.write_dump_bytes(field);
+        writer.write_dump_bytes(val);
+      }
+      return Ok(Some(writer.finish_dump()));
+    }
     let (instance, len, has_field_ttl) = decode_instance_head_ext(body)?;
     if len == 0 {
       return Err(Failure::Storage);
@@ -337,10 +356,53 @@ impl<'a, K: KvStore> Batch<'a, K> {
     let limit = usize::try_from(len).map_err(|_| Failure::Storage)?;
     let prefix = instance_subkey_prefix(k, HASH_SUBKEY_TAG, instance);
     let end = prefix_end(&prefix);
-    let mut fields = Vec::with_capacity(limit.min(64));
-    let mut scanned = 0_usize;
     let mut cursor = prefix.clone();
     let mut batch = KvBatch::new();
+    let mut scanned = 0_usize;
+    if !has_field_ttl {
+      budget.add_len(len)?;
+      let mut writer = RdbWriter::new_value(RdbVersion::V81);
+      writer.begin_dump_collection(RDB_TYPE_HASH, len);
+      loop {
+        let remaining = limit.checked_sub(scanned).ok_or(Failure::Storage)?;
+        let status = self
+          .txn
+          .scan_into(
+            &KeyRange::forward(cursor, end.clone(), remaining.min(DUMP_SCAN_PAGE_SIZE)),
+            &mut batch,
+            None,
+          )
+          .await?;
+        for (raw_key, raw_val) in batch.iter() {
+          let field = raw_key
+            .strip_prefix(prefix.as_slice())
+            .ok_or(Failure::Storage)?;
+          budget.add_element()?;
+          budget.add_string(field)?;
+          budget.add_string(raw_val)?;
+          writer.write_dump_bytes(field);
+          writer.write_dump_bytes(raw_val);
+          scanned = scanned.checked_add(1).ok_or(Failure::Storage)?;
+          if scanned > limit {
+            return Err(Failure::Storage);
+          }
+        }
+        match status {
+          ScanStatus::Exhausted => break,
+          ScanStatus::More(_) => {
+            if scanned == limit {
+              return Err(Failure::Storage);
+            }
+            cursor = advance_scan_cursor(&batch, &end)?;
+          }
+        }
+      }
+      if scanned as u64 != len {
+        return Err(Failure::Storage);
+      }
+      return Ok(Some(writer.finish_dump()));
+    }
+    let mut fields = Vec::with_capacity(limit.min(64));
     loop {
       let remaining = limit.checked_sub(scanned).ok_or(Failure::Storage)?;
       let status = self
@@ -366,7 +428,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
       if scanned > limit {
         return Err(Failure::Storage);
       }
-      let expiries = if has_field_ttl && !page_fields.is_empty() {
+      let expiries = if !page_fields.is_empty() {
         Some(
           self
             .batch_load_field_expiries(k, instance, &page_fields)
@@ -409,23 +471,48 @@ impl<'a, K: KvStore> Batch<'a, K> {
       return Ok(None);
     }
     budget.add_len(fields.len() as u64)?;
-    Ok(Some(SnapshotValue::Hash(fields)))
+    let mut writer = RdbWriter::new_value(RdbVersion::V81);
+    writer.begin_dump_collection(RDB_TYPE_HASH, fields.len() as u64);
+    for field in &fields {
+      writer.write_dump_bytes(&field.field);
+      writer.write_dump_bytes(&field.value);
+    }
+    Ok(Some(writer.finish_dump()))
   }
 
-  async fn read_dump_list(&self, k: &[u8], budget: &mut DumpBudget) -> Result<SnapshotValue> {
-    let head = self.load_list_head(k).await?.ok_or(Failure::Storage)?;
+  async fn stream_dump_list(
+    &self,
+    k: &[u8],
+    body: &[u8],
+    budget: &mut DumpBudget,
+  ) -> Result<Vec<u8>> {
+    if body.first().copied() == Some(ENC_INLINE) {
+      let items = decode_inline_list(body)?;
+      budget.add_len(items.len() as u64)?;
+      let mut writer = RdbWriter::new_value(RdbVersion::V81);
+      writer.begin_dump_collection(RDB_TYPE_LIST, items.len() as u64);
+      for item in &items {
+        budget.add_element()?;
+        budget.add_string(item)?;
+        writer.write_dump_bytes(item);
+      }
+      return Ok(writer.finish_dump());
+    }
+    let head = decode_list_head(0, body)?;
     budget.add_len(head.len)?;
-    let cap = usize::try_from(head.len).map_err(|_| Failure::Storage)?;
-    let mut items = Vec::with_capacity(cap.min(64));
+    let mut writer = RdbWriter::new_value(RdbVersion::V81);
+    writer.begin_dump_collection(RDB_TYPE_LIST, head.len);
+    let mut written = 0_u64;
     let mut idx = head.head_chunk;
     loop {
       let (chunk_items, _) = self.load_list_chunk(k, head.instance, idx).await?;
-      for item in chunk_items {
+      for item in &chunk_items {
         budget.add_element()?;
-        budget.add_string(&item)?;
-        items.push(item);
+        budget.add_string(item)?;
+        writer.write_dump_bytes(item);
+        written = written.checked_add(1).ok_or(Failure::Storage)?;
       }
-      if items.len() as u64 > head.len {
+      if written > head.len {
         return Err(Failure::Storage);
       }
       if idx == head.tail_chunk {
@@ -433,18 +520,30 @@ impl<'a, K: KvStore> Batch<'a, K> {
       }
       idx = idx.checked_add(1).ok_or(Failure::Storage)?;
     }
-    if items.len() as u64 != head.len {
+    if written != head.len {
       return Err(Failure::Storage);
     }
-    Ok(SnapshotValue::List(items))
+    Ok(writer.finish_dump())
   }
 
-  async fn read_dump_set(
+  async fn stream_dump_set(
     &self,
     k: &[u8],
     body: &[u8],
     budget: &mut DumpBudget,
-  ) -> Result<SnapshotValue> {
+  ) -> Result<Vec<u8>> {
+    if body.first().copied() == Some(ENC_INLINE) {
+      let members = decode_inline_set(body)?;
+      budget.add_len(members.len() as u64)?;
+      let mut writer = RdbWriter::new_value(RdbVersion::V81);
+      writer.begin_dump_collection(RDB_TYPE_SET, members.len() as u64);
+      for member in &members {
+        budget.add_element()?;
+        budget.add_string(member)?;
+        writer.write_dump_bytes(member);
+      }
+      return Ok(writer.finish_dump());
+    }
     let (instance, len) = decode_instance_head(body)?;
     if len == 0 {
       return Err(Failure::Storage);
@@ -453,11 +552,13 @@ impl<'a, K: KvStore> Batch<'a, K> {
     let limit = usize::try_from(len).map_err(|_| Failure::Storage)?;
     let prefix = instance_subkey_prefix(k, SET_SUBKEY_TAG, instance);
     let end = prefix_end(&prefix);
-    let mut members = Vec::with_capacity(limit.min(64));
+    let mut writer = RdbWriter::new_value(RdbVersion::V81);
+    writer.begin_dump_collection(RDB_TYPE_SET, len);
+    let mut written = 0_usize;
     let mut cursor = prefix.clone();
     let mut batch = KvBatch::new();
     loop {
-      let remaining = limit.checked_sub(members.len()).ok_or(Failure::Storage)?;
+      let remaining = limit.checked_sub(written).ok_or(Failure::Storage)?;
       let status = self
         .txn
         .scan_into(
@@ -472,33 +573,49 @@ impl<'a, K: KvStore> Batch<'a, K> {
           .ok_or(Failure::Storage)?;
         budget.add_element()?;
         budget.add_string(member)?;
-        members.push(member.to_vec());
+        writer.write_dump_bytes(member);
+        written = written.checked_add(1).ok_or(Failure::Storage)?;
       }
-      if members.len() > limit {
+      if written > limit {
         return Err(Failure::Storage);
       }
       match status {
         ScanStatus::Exhausted => break,
         ScanStatus::More(_) => {
-          if members.len() == limit {
+          if written == limit {
             return Err(Failure::Storage);
           }
           cursor = advance_scan_cursor(&batch, &end)?;
         }
       }
     }
-    if members.len() as u64 != len {
+    if written as u64 != len {
       return Err(Failure::Storage);
     }
-    Ok(SnapshotValue::Set(members))
+    Ok(writer.finish_dump())
   }
 
-  async fn read_dump_zset(
+  async fn stream_dump_zset(
     &self,
     k: &[u8],
     body: &[u8],
     budget: &mut DumpBudget,
-  ) -> Result<SnapshotValue> {
+  ) -> Result<Vec<u8>> {
+    if body.first().copied() == Some(ENC_INLINE) {
+      let items = decode_inline_zset(body)?;
+      budget.add_len(items.len() as u64)?;
+      let mut writer = RdbWriter::new_value(RdbVersion::V81);
+      writer.begin_dump_collection(RDB_TYPE_ZSET_2, items.len() as u64);
+      for (member, score) in &items {
+        budget.add_element()?;
+        budget.add_string(member)?;
+        budget.add_fixed(ZSET_SCORE_WIRE_BYTES)?;
+        writer
+          .write_dump_zset_item(member, *score)
+          .map_err(|_| Failure::Storage)?;
+      }
+      return Ok(writer.finish_dump());
+    }
     let (instance, len) = decode_instance_head(body)?;
     if len == 0 {
       return Err(Failure::Storage);
@@ -507,11 +624,13 @@ impl<'a, K: KvStore> Batch<'a, K> {
     let limit = usize::try_from(len).map_err(|_| Failure::Storage)?;
     let prefix = instance_subkey_prefix(k, ZSET_SCORE_TAG, instance);
     let end = prefix_end(&prefix);
-    let mut items = Vec::with_capacity(limit.min(64));
+    let mut writer = RdbWriter::new_value(RdbVersion::V81);
+    writer.begin_dump_collection(RDB_TYPE_ZSET_2, len);
+    let mut written = 0_usize;
     let mut cursor = prefix.clone();
     let mut batch = KvBatch::new();
     loop {
-      let remaining = limit.checked_sub(items.len()).ok_or(Failure::Storage)?;
+      let remaining = limit.checked_sub(written).ok_or(Failure::Storage)?;
       let status = self
         .txn
         .scan_into(
@@ -525,27 +644,27 @@ impl<'a, K: KvStore> Batch<'a, K> {
         budget.add_element()?;
         budget.add_string(member)?;
         budget.add_fixed(ZSET_SCORE_WIRE_BYTES)?;
-        items.push(ZSetItem {
-          member: member.to_vec(),
-          score,
-        });
+        writer
+          .write_dump_zset_item(member, score)
+          .map_err(|_| Failure::Storage)?;
+        written = written.checked_add(1).ok_or(Failure::Storage)?;
       }
-      if items.len() > limit {
+      if written > limit {
         return Err(Failure::Storage);
       }
       match status {
         ScanStatus::Exhausted => break,
         ScanStatus::More(_) => {
-          if items.len() == limit {
+          if written == limit {
             return Err(Failure::Storage);
           }
           cursor = advance_scan_cursor(&batch, &end)?;
         }
       }
     }
-    if items.len() as u64 != len {
+    if written as u64 != len {
       return Err(Failure::Storage);
     }
-    Ok(SnapshotValue::ZSet(items))
+    Ok(writer.finish_dump())
   }
 }

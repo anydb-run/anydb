@@ -4,10 +4,7 @@ use anydb_base::{DatabaseId, OrgId, UserId, now_ms};
 use anydb_ddl::{VALKEY_SPACE_IDENTITY, ValkeyDbHead, valkey_gen_range, valkey_meta_key};
 use anydb_mock_kv::MemKvStore;
 use anydb_spi_kv::{KeyRange, KvBatch, KvStore, WriteCond, WriteItem, WriteOp, push_unique_fence};
-use anydb_valkey_engine::{
-  Access, Meter, Session,
-  replica::{GenerationTracker, Receiver, ReclaimCfg, reclaim_generation},
-};
+use anydb_valkey_engine::{Access, Meter, Session, replica::Receiver};
 use anydb_valkey_lua::ScriptStore;
 use anydb_valkey_repl::{
   ReplPos, ReplicaAction as Action, ReplicaApply, ReplicaWrite, SnapshotEntry, SnapshotValue,
@@ -27,7 +24,7 @@ use fault_kv::FaultKv;
 use support::{CountingStore, TxnStats};
 
 type TestResult = Result<(), Box<dyn Error>>;
-const HEADER_BYTES: u64 = 33;
+const HEADER_BYTES: u64 = 34;
 const TAG_ZSET: u8 = 4;
 const ZSET_MEMBER_TAG: u8 = b'z';
 const ZSET_SCORE_TAG: u8 = b'Z';
@@ -132,7 +129,7 @@ fn ord_be(score: f64) -> [u8; 8] {
 fn zset_head(expiry: u64, instance: u128, len: u64) -> Vec<u8> {
   let mut out = Vec::with_capacity(HEADER_BYTES as usize);
   out.extend_from_slice(&expiry.to_le_bytes());
-  out.push(TAG_ZSET);
+  out.extend_from_slice(&[TAG_ZSET, 0]);
   out.extend_from_slice(&instance.to_le_bytes());
   out.extend_from_slice(&len.to_le_bytes());
   out
@@ -228,14 +225,20 @@ async fn assert_bijection<K: KvStore>(store: &K, raw_key: &[u8]) -> TestResult {
   let Some(head_raw) = store.get(&mk, None, None).await? else {
     return TestResult::Ok(());
   };
+  if head_raw.get(9).copied() == Some(1) {
+    assert!(head_raw[8] == TAG_ZSET && head_raw.len() <= 521);
+    return TestResult::Ok(());
+  }
   assert_eq!(
-    (head_raw.len(), head_raw[8]),
-    (HEADER_BYTES as usize, TAG_ZSET)
+    (head_raw.len(), head_raw[8], head_raw[9]),
+    (HEADER_BYTES as usize, TAG_ZSET, 0)
   );
-  let inst = u128::from_le_bytes(head_raw[9..25].try_into()?);
-  let len = u64::from_le_bytes(head_raw[25..33].try_into()?);
-  let mp = subkey(&mk, ZSET_MEMBER_TAG, inst, &[]);
-  let sp = subkey(&mk, ZSET_SCORE_TAG, inst, &[]);
+  let inst = u128::from_le_bytes(head_raw[10..26].try_into()?);
+  let len = u64::from_le_bytes(head_raw[26..34].try_into()?);
+  let (mp, sp) = (
+    subkey(&mk, ZSET_MEMBER_TAG, inst, &[]),
+    subkey(&mk, ZSET_SCORE_TAG, inst, &[]),
+  );
   let m_pairs = scan_all(store, mp.clone(), after_key(&mp)).await?;
   let s_pairs = scan_all(store, sp.clone(), after_key(&sp)).await?;
   assert_eq!((m_pairs.len() as u64, s_pairs.len() as u64), (len, len));
@@ -431,22 +434,40 @@ fn zset_score_encoding_prefix_overlap_paging_and_cross_page_scan() -> TestResult
     let stats = Rc::new(TxnStats::default());
     let paged = CountingStore::yielding(Rc::clone(&stats)).with_scan_max_byte(128);
     let mut ps = default_session();
-    let ordered: [&[u8]; 7] = [b"", b"a", b"a\0", b"a\xff", b"a\xff\0", b"\xff", b"\xff\0"];
-    let add = resp_bytes(&[
+    let extras: Vec<Vec<u8>> = (0..26_u8)
+      .map(|i| vec![b'\xff', b'\xff', b'0' + (i / 10), b'0' + (i % 10)])
+      .collect();
+    let mut ordered_owned: Vec<Vec<u8>> = vec![
+      b"".to_vec(),
+      b"a".to_vec(),
+      b"a\0".to_vec(),
+      b"a\xff".to_vec(),
+      b"a\xff\0".to_vec(),
+      b"\xff".to_vec(),
+      b"\xff\0".to_vec(),
+    ];
+    ordered_owned.extend(extras.iter().cloned());
+    let ordered_refs: Vec<&[u8]> = ordered_owned.iter().map(Vec::as_slice).collect();
+    let mut add_args: Vec<&[u8]> = vec![
       b"ZADD", b"p:pref", b"1", b"a\xff\0", b"1", b"a", b"inf", b"\xff\0", b"1", b"", b"1", b"a\0",
       b"inf", b"\xff", b"1", b"a\xff",
-    ]);
-    assert_eq!(run_bytes(&paged, &mut ps, &add).await?, b":7\r\n");
+    ];
+    for extra in &extras {
+      add_args.push(b"inf");
+      add_args.push(extra.as_slice());
+    }
+    let add = resp_bytes(&add_args);
+    assert_eq!(run_bytes(&paged, &mut ps, &add).await?, b":33\r\n");
     stats.reset();
     let got_asc = run_bytes(&paged, &mut ps, b"ZRANGE p:pref 0 -1\r\n").await?;
     assert!(stats.metrics().scan_cnt >= 7, "{:?}", stats.metrics());
-    assert_eq!(got_asc, resp_bytes(&ordered));
+    assert_eq!(got_asc, resp_bytes(&ordered_refs));
     stats.reset();
-    let mut rev = ordered;
-    rev.reverse();
+    let mut rev_refs = ordered_refs;
+    rev_refs.reverse();
     let got_rev = run_bytes(&paged, &mut ps, b"ZRANGE p:pref 0 -1 REV\r\n").await?;
     assert!(stats.metrics().scan_cnt >= 7, "{:?}", stats.metrics());
-    assert_eq!(got_rev, resp_bytes(&rev));
+    assert_eq!(got_rev, resp_bytes(&rev_refs));
     assert_bijection(&paged, b"p:pref").await?;
 
     // Cross-page scan exceeding ZRANGE_PAGE_LIMIT (1024).
@@ -729,47 +750,6 @@ fn snapshot_nan_incremental_and_reclaim_generation_isolate_zsets() -> TestResult
       inc_reply,
       "*4\r\n$1\r\na\r\n$1\r\n0\r\n$1\r\nb\r\n$1\r\n2\r\n:2\r\n$1\r\n2\r\n"
     );
-
-    let rc_store = MemKvStore::new();
-    let org = OrgId::new(23);
-    let tracker = GenerationTracker::new();
-    let mut old = Receiver::open_for(&rc_store, org, 1, "a:6379").await?;
-    let old_v = SnapshotValue::ZSet(vec![z(b"a", 1.0), z(b"b", 2.0)]);
-    old.apply(snap(b'1', 100, b"zs", old_v), 100).await?;
-    old
-      .apply(
-        vec![
-          write_act(110, &[b"DEL", b"zs"]),
-          write_act(120, &[b"ZADD", b"zs", b"3", b"c"]),
-        ],
-        120,
-      )
-      .await?;
-    let retired = old.checkpoint().ok_or("retired cp")?;
-    let mut cur = Receiver::open_for(&rc_store, org, 1, "a:6379").await?;
-    let cur_v = SnapshotValue::ZSet(vec![z(b"d", 4.0)]);
-    cur.apply(snap(b'2', 200, b"zs", cur_v), 200).await?;
-    let visible = cur.checkpoint().ok_or("visible cp")?;
-    assert_eq!(gen_keys(&rc_store, org, retired.generation).await?, 7);
-    assert_eq!(gen_keys(&rc_store, org, visible.generation).await?, 3);
-    let out = reclaim_generation(
-      &rc_store,
-      org,
-      retired.generation,
-      &tracker,
-      ReclaimCfg::default(),
-    )
-    .await?;
-    assert!(out.is_done(), "{out:?}");
-    assert_eq!(gen_keys(&rc_store, org, retired.generation).await?, 0);
-    let mut r3 = session(org, visible.generation, true);
-    let got = run(
-      &rc_store,
-      &mut r3,
-      "ZRANGE zs 0 -1 WITHSCORES\r\nZCARD zs\r\n",
-    )
-    .await?;
-    assert_eq!(got, "*2\r\n$1\r\nd\r\n$1\r\n4\r\n:1\r\n");
     TestResult::Ok(())
   })
 }

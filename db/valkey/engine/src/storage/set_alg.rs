@@ -10,7 +10,10 @@ use ihash::{HashSet, HashSetExt};
 
 use super::{
   Batch, Failure, InstanceHead, Result, SYNTAX, TAG_SET, WRONGTYPE, decode_instance_head,
-  instance_subkey, instance_subkey_prefix, key, number, prefix_end, set::SET_SUBKEY_TAG, split,
+  inline_pack::{ENC_INLINE, INLINE_MAX_BYTES, INLINE_MAX_LEN, decode_inline_set},
+  instance_subkey, instance_subkey_prefix, key, number, prefix_end,
+  set::SET_SUBKEY_TAG,
+  split,
 };
 use crate::Access;
 
@@ -56,9 +59,30 @@ struct ParsedArgs<'a, 'b> {
   sources: &'a [CmdArg<'b>],
 }
 
+enum SetSource {
+  Inline(Vec<Vec<u8>>),
+  Outline(InstanceHead),
+}
+
 struct SetRef {
   key: Vec<u8>,
-  head: InstanceHead,
+  source: SetSource,
+}
+
+impl SetRef {
+  fn len(&self) -> u64 {
+    match &self.source {
+      SetSource::Inline(members) => members.len() as u64,
+      SetSource::Outline(head) => head.len,
+    }
+  }
+
+  fn instance_id(&self) -> Option<u128> {
+    match &self.source {
+      SetSource::Inline(_) => None,
+      SetSource::Outline(head) => Some(head.instance),
+    }
+  }
 }
 
 struct LoadedSources {
@@ -68,13 +92,28 @@ struct LoadedSources {
   has_empty: bool,
 }
 
-struct SetScanner {
-  prefix: Vec<u8>,
-  end: Vec<u8>,
-  cursor: Vec<u8>,
-  expected: usize,
-  seen: usize,
-  done: bool,
+enum SetScanner<'a> {
+  Inline {
+    members: &'a [Vec<u8>],
+    pos: usize,
+    done: bool,
+  },
+  Outline {
+    prefix: Vec<u8>,
+    end: Vec<u8>,
+    cursor: Vec<u8>,
+    expected: usize,
+    seen: usize,
+    done: bool,
+  },
+}
+
+impl<'a> SetScanner<'a> {
+  fn is_done(&self) -> bool {
+    match self {
+      Self::Inline { done, .. } | Self::Outline { done, .. } => *done,
+    }
+  }
 }
 
 enum SetOutput {
@@ -86,6 +125,8 @@ enum SetOutput {
   Store {
     dest_key: Vec<u8>,
     instance: u128,
+    inline: Option<Vec<Vec<u8>>>,
+    bytes: usize,
     count: u64,
   },
 }
@@ -194,7 +235,7 @@ fn check_access(access: &Access, output: OutputKind<'_>, sources: &[CmdArg<'_>])
   Ok(())
 }
 
-fn decode_live_set_head(raw: Option<&[u8]>, now: u64) -> Result<Option<InstanceHead>> {
+fn decode_live_set_source(raw: Option<&[u8]>, now: u64) -> Result<Option<SetSource>> {
   let Some(raw) = raw else {
     return Ok(None);
   };
@@ -205,16 +246,23 @@ fn decode_live_set_head(raw: Option<&[u8]>, now: u64) -> Result<Option<InstanceH
   if tag != TAG_SET {
     return Err(WRONGTYPE);
   }
+  if body.first().copied() == Some(ENC_INLINE) {
+    let members = decode_inline_set(body)?;
+    if members.is_empty() {
+      return Ok(None);
+    }
+    return Ok(Some(SetSource::Inline(members)));
+  }
   let (instance, len) = decode_instance_head(body)?;
   if len == 0 {
     return Ok(None);
   }
-  Ok(Some(InstanceHead {
+  Ok(Some(SetSource::Outline(InstanceHead {
     expiry,
     instance,
     len,
     has_field_ttl: false,
-  }))
+  })))
 }
 
 fn dedup_source_keys(head: ValkeyDbHead, sources: &[CmdArg<'_>]) -> (Vec<Vec<u8>>, bool) {
@@ -239,7 +287,7 @@ fn fresh_instance_excluding<K: KvStore>(
   // overlapping `dest == source` commands read the untouched original snapshot.
   loop {
     let candidate = batch.next_instance_id()?;
-    if sources.iter().all(|s| s.head.instance != candidate) {
+    if sources.iter().all(|s| s.instance_id() != Some(candidate)) {
       return Ok(candidate);
     }
   }
@@ -258,20 +306,29 @@ async fn finish_empty<K: KvStore>(kind: OutputKind<'_>, batch: &mut Batch<'_, K>
   }
 }
 
-impl SetScanner {
-  fn new(set: &SetRef) -> Result<Self> {
-    let expected = usize::try_from(set.head.len).map_err(|_| Failure::Storage)?;
-    let prefix = instance_subkey_prefix(&set.key, SET_SUBKEY_TAG, set.head.instance);
-    let end = prefix_end(&prefix);
-    let cursor = prefix.clone();
-    Ok(Self {
-      prefix,
-      end,
-      cursor,
-      expected,
-      seen: 0,
-      done: expected == 0,
-    })
+impl<'a> SetScanner<'a> {
+  fn new(set: &'a SetRef) -> Result<Self> {
+    match &set.source {
+      SetSource::Inline(members) => Ok(Self::Inline {
+        members,
+        pos: 0,
+        done: members.is_empty(),
+      }),
+      SetSource::Outline(head) => {
+        let expected = usize::try_from(head.len).map_err(|_| Failure::Storage)?;
+        let prefix = instance_subkey_prefix(&set.key, SET_SUBKEY_TAG, head.instance);
+        let end = prefix_end(&prefix);
+        let cursor = prefix.clone();
+        Ok(Self::Outline {
+          prefix,
+          end,
+          cursor,
+          expected,
+          seen: 0,
+          done: expected == 0,
+        })
+      }
+    }
   }
 
   async fn next_page<K: KvStore>(
@@ -280,58 +337,75 @@ impl SetScanner {
     page_limit: usize,
     batch: &mut KvBatch,
   ) -> Result<Vec<Vec<u8>>> {
-    if self.done || page_limit == 0 {
+    if self.is_done() || page_limit == 0 {
       return Ok(Vec::new());
     }
-    let remaining = self
-      .expected
-      .checked_sub(self.seen)
-      .ok_or(Failure::Storage)?;
-    let limit = remaining.min(page_limit);
-    let status = txn
-      .scan_into(
-        &KeyRange::forward(self.cursor.clone(), self.end.clone(), limit),
-        batch,
-        None,
-      )
-      .await?;
-    let mut page = Vec::with_capacity(batch.len());
-    for (subkey, _) in batch.iter() {
-      let member = subkey
-        .strip_prefix(self.prefix.as_slice())
-        .ok_or(Failure::Storage)?;
-      page.push(member.to_vec());
-    }
-    self.seen = self.seen.checked_add(page.len()).ok_or(Failure::Storage)?;
-    if self.seen > self.expected {
-      return Err(Failure::Storage);
-    }
-    match status {
-      ScanStatus::Exhausted => {
-        if self.seen != self.expected {
-          return Err(Failure::Storage);
+    match self {
+      Self::Inline { members, pos, done } => {
+        let end = (*pos).saturating_add(page_limit).min(members.len());
+        let page = members[*pos..end].to_vec();
+        *pos = end;
+        if *pos >= members.len() {
+          *done = true;
         }
-        self.done = true;
+        Ok(page)
       }
-      ScanStatus::More(_) => {
-        if self.seen == self.expected {
+      Self::Outline {
+        prefix,
+        end,
+        cursor,
+        expected,
+        seen,
+        done,
+      } => {
+        let remaining = (*expected).checked_sub(*seen).ok_or(Failure::Storage)?;
+        let limit = remaining.min(page_limit);
+        let status = txn
+          .scan_into(
+            &KeyRange::forward(cursor.clone(), end.clone(), limit),
+            batch,
+            None,
+          )
+          .await?;
+        let mut page = Vec::with_capacity(batch.len());
+        for (subkey, _) in batch.iter() {
+          let member = subkey
+            .strip_prefix(prefix.as_slice())
+            .ok_or(Failure::Storage)?;
+          page.push(member.to_vec());
+        }
+        *seen = (*seen).checked_add(page.len()).ok_or(Failure::Storage)?;
+        if *seen > *expected {
           return Err(Failure::Storage);
         }
-        let last = batch
-          .iter()
-          .last()
-          .map(|(subkey, _)| subkey)
-          .ok_or(Failure::Storage)?;
-        // Append 0x00 so prefix-overlapping members like `a\0` are never skipped.
-        let mut next = last.to_vec();
-        next.push(0);
-        if !self.end.is_empty() && next >= self.end {
-          return Err(Failure::Storage);
+        match status {
+          ScanStatus::Exhausted => {
+            if *seen != *expected {
+              return Err(Failure::Storage);
+            }
+            *done = true;
+          }
+          ScanStatus::More(_) => {
+            if *seen == *expected {
+              return Err(Failure::Storage);
+            }
+            let last = batch
+              .iter()
+              .last()
+              .map(|(subkey, _)| subkey)
+              .ok_or(Failure::Storage)?;
+            // Append 0x00 so prefix-overlapping members like `a\0` are never skipped.
+            let mut next = last.to_vec();
+            next.push(0);
+            if !end.is_empty() && next >= *end {
+              return Err(Failure::Storage);
+            }
+            *cursor = next;
+          }
         }
-        self.cursor = next;
+        Ok(page)
       }
     }
-    Ok(page)
   }
 }
 
@@ -345,6 +419,18 @@ async fn filter_by_membership<K: KvStore>(
   if candidates.is_empty() {
     return Ok(());
   }
+  let other_head = match &other.source {
+    SetSource::Inline(members) => {
+      candidates.retain(|member| {
+        members
+          .binary_search_by(|m| m.as_slice().cmp(member.as_slice()))
+          .is_ok()
+          == keep_present
+      });
+      return Ok(());
+    }
+    SetSource::Outline(head) => head,
+  };
   let mut write_idx = 0_usize;
   let mut chunk_start = 0_usize;
   let mut subkeys = Vec::with_capacity(candidates.len().min(MEMBER_BATCH_LIMIT));
@@ -355,7 +441,7 @@ async fn filter_by_membership<K: KvStore>(
       subkeys.push(instance_subkey(
         &other.key,
         SET_SUBKEY_TAG,
-        other.head.instance,
+        other_head.instance,
         member,
       ));
     }
@@ -391,6 +477,8 @@ impl SetOutput {
       OutputKind::Store { dest } => Ok(Self::Store {
         dest_key: key(batch.head, dest),
         instance: fresh_instance_excluding(batch, sources)?,
+        inline: Some(Vec::new()),
+        bytes: 0,
         count: 0,
       }),
     }
@@ -409,8 +497,24 @@ impl SetOutput {
       Self::Store {
         dest_key,
         instance,
+        inline,
+        bytes,
         count,
       } => {
+        if let Some(buf) = inline {
+          let next_bytes = (*bytes).saturating_add(member.len());
+          if buf.len() < INLINE_MAX_LEN && next_bytes <= INLINE_MAX_BYTES {
+            *bytes = next_bytes;
+            buf.push(member);
+            *count = count.checked_add(1).ok_or(Failure::Storage)?;
+            return Ok(false);
+          }
+          for buffered in buf.drain(..) {
+            let subkey = instance_subkey(dest_key, SET_SUBKEY_TAG, *instance, &buffered);
+            batch.put(subkey, Vec::new())?;
+          }
+          *inline = None;
+        }
         let subkey = instance_subkey(dest_key, SET_SUBKEY_TAG, *instance, &member);
         batch.put(subkey, Vec::new())?;
         *count = count.checked_add(1).ok_or(Failure::Storage)?;
@@ -433,20 +537,26 @@ impl SetOutput {
       Self::Store {
         dest_key,
         instance,
+        inline,
         count,
+        ..
       } => {
         if count == 0 {
           batch.delete_existing_main_key(dest_key).await?;
           return Ok(Reply::Integer(0));
         }
         batch.clear_existing_expire_index(&dest_key).await?;
-        let head = InstanceHead {
-          expiry: 0,
-          instance,
-          len: count,
-          has_field_ttl: false,
-        };
-        batch.put_instance_head(dest_key, TAG_SET, &head)?;
+        if let Some(members) = inline {
+          batch.save_set_members(dest_key, 0, members)?;
+        } else {
+          let head = InstanceHead {
+            expiry: 0,
+            instance,
+            len: count,
+            has_field_ttl: false,
+          };
+          batch.put_instance_head(dest_key, TAG_SET, &head)?;
+        }
         Ok(Reply::Integer(count_i64(count)?))
       }
     }
@@ -469,11 +579,11 @@ impl<'a, K: KvStore> Batch<'a, K> {
         if loaded.has_empty || loaded.live.is_empty() {
           return finish_empty(parsed.output, self).await;
         }
-        loaded.live.sort_unstable_by_key(|s| s.head.len);
+        loaded.live.sort_unstable_by_key(SetRef::len);
         if let OutputKind::Count { limit } = parsed.output
           && loaded.live.len() == 1
         {
-          let card = loaded.live[0].head.len;
+          let card = loaded.live[0].len();
           let count = if limit > 0 { card.min(limit) } else { card };
           return Ok(Reply::Integer(count_i64(count)?));
         }
@@ -490,7 +600,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
         }
         let mut output = SetOutput::init(parsed.output, self, &loaded.live)?;
         let (driver, others) = loaded.live.split_first_mut().ok_or(Failure::Storage)?;
-        others.sort_unstable_by_key(|s| Reverse(s.head.len));
+        others.sort_unstable_by_key(|s| Reverse(s.len()));
         self
           .run_filtered_scan(driver, others, false, &mut output)
           .await?;
@@ -500,7 +610,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
         if loaded.live.is_empty() {
           return finish_empty(parsed.output, self).await;
         }
-        loaded.live.sort_unstable_by_key(|s| Reverse(s.head.len));
+        loaded.live.sort_unstable_by_key(|s| Reverse(s.len()));
         let mut output = SetOutput::init(parsed.output, self, &loaded.live)?;
         self.run_union_scan(&loaded.live, &mut output).await?;
         output.finish(self).await
@@ -523,10 +633,10 @@ impl<'a, K: KvStore> Batch<'a, K> {
       }
       for (offset, raw) in found.into_iter().enumerate() {
         let idx = start + offset;
-        match decode_live_set_head(raw.as_deref(), self.now)? {
-          Some(head) => live.push(SetRef {
+        match decode_live_set_source(raw.as_deref(), self.now)? {
+          Some(source) => live.push(SetRef {
             key: unique_keys[idx].clone(),
-            head,
+            source,
           }),
           None => {
             has_empty = true;
@@ -561,7 +671,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
         .clamp(1, SET_ALG_PAGE_LIMIT),
       _ => SET_ALG_PAGE_LIMIT,
     };
-    while !scanner.done {
+    while !scanner.is_done() {
       let rem_before = output.remaining_limit();
       let mut candidates = scanner
         .next_page::<K>(&self.txn, probe_budget, &mut scan_batch)
@@ -595,7 +705,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
     let mut scan_batch = KvBatch::new();
     if let [only] = sets {
       let mut scanner = SetScanner::new(only)?;
-      while !scanner.done {
+      while !scanner.is_done() {
         let page = scanner
           .next_page::<K>(&self.txn, SET_ALG_PAGE_LIMIT, &mut scan_batch)
           .await?;
@@ -610,7 +720,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     for set in sets {
       let mut scanner = SetScanner::new(set)?;
-      while !scanner.done {
+      while !scanner.is_done() {
         let page = scanner
           .next_page::<K>(&self.txn, SET_ALG_PAGE_LIMIT, &mut scan_batch)
           .await?;

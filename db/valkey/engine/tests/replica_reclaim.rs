@@ -225,12 +225,8 @@ fn expired_reader_lease_and_orphan_staging_are_reclaimed() -> TestResult {
     assert!(release_lease(&store, org, 2, token).await?);
     let reclaimed = reclaim_generation(&store, org, orphan, &tracker, cfg).await?;
     assert!(reclaimed.is_done(), "{reclaimed:?}");
-    assert_eq!(
-      load_generation(&store, org, orphan)
-        .await?
-        .map(|info| info.state),
-      Some(GenerationState::Reclaiming)
-    );
+    assert_eq!(load_generation(&store, org, orphan).await?, None);
+    assert_eq!(load_reclaim_progress(&store, org, orphan).await?, None);
     assert_eq!(Checkpoint::load_for(&store, org, 2, "a:6379").await?, None);
     assert_eq!(data_keys(&store, org, orphan).await?, 0);
     get(&store, org, 1, visible.generation, "$4\r\nlive\r\n").await?;
@@ -564,11 +560,14 @@ fn bounded_reclaim_resumes_after_restart_and_keeps_current_generation() -> TestR
     assert!(calls > 1);
     assert_eq!(total_deleted, 18);
     assert_eq!(data_keys(&store, org, retired.generation).await?, 0);
-    let final_progress = load_reclaim_progress(&store, org, retired.generation)
-      .await?
-      .ok_or("final progress")?;
-    assert!(final_progress.done);
-    assert_eq!(final_progress.deleted, 18);
+    assert_eq!(
+      load_reclaim_progress(&store, org, retired.generation).await?,
+      None
+    );
+    assert_eq!(
+      load_generation(&store, org, retired.generation).await?,
+      None
+    );
     let repeat = reclaim_generation(&store, org, retired.generation, &resumed_tracker, cfg).await?;
     assert!(repeat.is_done(), "{repeat:?}");
     assert_eq!((repeat.batches, repeat.deleted), (0, 0));

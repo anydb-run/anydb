@@ -34,6 +34,9 @@ pub const DEFAULT_RDB_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 pub const DEFAULT_RDB_STRING_BYTES: usize = 64 * 1024 * 1024;
 /// Default cap of one container element count.
 pub const DEFAULT_RDB_ELEMENT_CNT: u64 = 1 << 24;
+/// Idle buffer capacity ceiling before shrinking after a large record drains.
+const RDB_IDLE_CAP: usize = 64 * 1024;
+
 /// Cluster slot ceiling enforced on `RDB_OPCODE_SLOT_INFO`.
 const CLUSTER_SLOTS: u64 = 16_384;
 
@@ -199,17 +202,33 @@ impl RdbParser {
 
   /// Appends one received chunk while enforcing the configured buffer bound.
   ///
+  /// Compacts the internal ring lazily only when empty or when tail spare
+  /// capacity cannot absorb `chunk` and at least half of the buffer was
+  /// already consumed, avoiding repeated `O(N)` `drain` shifts across chunks.
+  ///
   /// # Errors
   ///
   /// Rejects chunks that would grow unconsumed buffered bytes past
   /// `RdbLimit::buffer_bytes`.
   pub fn feed(&mut self, chunk: &[u8]) -> Result<()> {
-    if self.pos > 0 {
-      self.buf.drain(..self.pos);
-      self.pos = 0;
-    }
-    if self.available().saturating_add(chunk.len()) > self.limit.buffer_bytes {
+    let avail = self.available();
+    if avail.saturating_add(chunk.len()) > self.limit.buffer_bytes {
       return Err(Error::Corrupt);
+    }
+    if avail == 0 {
+      self.buf.clear();
+      self.pos = 0;
+      if self.buf.capacity() > RDB_IDLE_CAP && chunk.len() <= RDB_IDLE_CAP {
+        self.buf.shrink_to(RDB_IDLE_CAP);
+      }
+    } else if self.pos > 0 && self.buf.len() + chunk.len() > self.buf.capacity() {
+      let half_dead = self.pos >= self.buf.len() / 2;
+      let fits_after_compact = avail.saturating_add(chunk.len()) <= self.buf.capacity();
+      if half_dead || fits_after_compact {
+        self.buf.copy_within(self.pos.., 0);
+        self.buf.truncate(avail);
+        self.pos = 0;
+      }
     }
     self.buf.extend_from_slice(chunk);
     Ok(())

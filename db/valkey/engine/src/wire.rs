@@ -5,7 +5,7 @@ use std::rc::Rc;
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_valkey_proto::{
-  CmdArg, CmdArgLi, CmdLimit, RequestCursor, RequestDecoder, RespVersion, put_noauth,
+  CmdArg, CmdArgLi, CmdLimit, MAX_BULK_LEN, RequestCursor, RequestDecoder, RespVersion, put_noauth,
 };
 use hio::{
   Either,
@@ -55,7 +55,8 @@ enum WireStep {
   Session(CoreResult<ResolvedCmd, ResolveErr>),
 }
 
-const MAX_PENDING: usize = 16 * 1024 * 1024;
+const MAX_PENDING: usize = MAX_BULK_LEN;
+const _: () = assert!(CmdLimit::DEFAULT.max_bulk == MAX_PENDING);
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 1024;
 const MAX_PIPELINE_BATCH: usize = 128;

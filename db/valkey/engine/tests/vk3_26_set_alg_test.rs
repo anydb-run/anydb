@@ -297,8 +297,8 @@ fn sinter_driver_selection_missing_and_duplicates() -> TestResult {
       sorted_bytes(&[b"m005", b"m042"])
     );
     let m = stats.metrics();
-    assert_eq!(m.scan_cnt, 1);
-    // 2 header reads plus 2 member probes against `p:large`.
+    assert_eq!(m.scan_cnt, 0);
+    // 2 header reads (with `p:small` decoded inline) plus 2 member probes against `p:large`.
     assert_eq!(m.get_cnt, 4);
 
     let single = run_bytes(&store, &mut s, &resp_cmd(&[b"SINTER", b"p:small"])).await?;

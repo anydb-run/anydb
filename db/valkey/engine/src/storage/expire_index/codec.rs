@@ -20,8 +20,11 @@ use anydb_ddl::{
 use thiserror::Error;
 
 use crate::storage::{
-  TAG_HASH, TAG_LIST, TAG_SET, TAG_STRING, TAG_ZSET, instance::INSTANCE_ID_LEN,
-  pathhash::TAG_PATHHASH, stream::TAG_STREAM,
+  TAG_HASH, TAG_LIST, TAG_SET, TAG_STRING, TAG_ZSET,
+  inline_pack::{ENC_INLINE, ENC_OUTLINE},
+  instance::INSTANCE_ID_LEN,
+  pathhash::TAG_PATHHASH,
+  stream::TAG_STREAM,
 };
 
 /// Domain tag for the physical-database expiry index (`b'X'`).
@@ -61,8 +64,15 @@ pub enum ExpireReclaimErr {
 pub enum IndexTarget {
   /// String key (`TAG_STRING`), encoded as an empty value.
   String,
+  /// Inline small collection (`HASH`/`LIST`/`SET`/`ZSET` with `ENC_INLINE`), encoded as `[tag]`.
+  Inline { tag: u8 },
   /// Instance-backed collection (`HASH`/`LIST`/`SET`/`ZSET`/`PATHHASH`/`STREAM`).
   Collection { tag: u8, instance: u128 },
+}
+
+#[inline]
+const fn supports_inline_tag(tag: u8) -> bool {
+  matches!(tag, TAG_HASH | TAG_LIST | TAG_SET | TAG_ZSET)
 }
 
 impl IndexTarget {
@@ -73,6 +83,23 @@ impl IndexTarget {
     }
     if !is_collection_tag(tag) {
       return Err(ExpireReclaimErr::Storage);
+    }
+    if supports_inline_tag(tag) {
+      let (&enc, rest) = body.split_first().ok_or(ExpireReclaimErr::Storage)?;
+      if enc == ENC_INLINE {
+        return Ok(Self::Inline { tag });
+      }
+      if enc != ENC_OUTLINE {
+        return Err(ExpireReclaimErr::Storage);
+      }
+      let bytes = rest
+        .get(..INSTANCE_ID_LEN)
+        .ok_or(ExpireReclaimErr::Storage)?;
+      let arr: [u8; INSTANCE_ID_LEN] = bytes.try_into().map_err(|_| ExpireReclaimErr::Storage)?;
+      return Ok(Self::Collection {
+        tag,
+        instance: u128::from_le_bytes(arr),
+      });
     }
     let bytes = body
       .get(..INSTANCE_ID_LEN)
@@ -88,6 +115,7 @@ impl IndexTarget {
   pub fn encode(self) -> Vec<u8> {
     match self {
       Self::String => Vec::new(),
+      Self::Inline { tag } => vec![tag],
       Self::Collection { tag, instance } => {
         let mut out = Vec::with_capacity(COLLECTION_VAL_LEN);
         out.push(tag);
@@ -262,6 +290,13 @@ pub(super) fn decode_index_key<'a>(
 pub fn decode_index_value(raw: &[u8]) -> CoreResult<IndexTarget, ExpireReclaimErr> {
   if raw.is_empty() {
     return Ok(IndexTarget::String);
+  }
+  if raw.len() == 1 {
+    let tag = raw[0];
+    if !supports_inline_tag(tag) {
+      return Err(ExpireReclaimErr::Storage);
+    }
+    return Ok(IndexTarget::Inline { tag });
   }
   if raw.len() != COLLECTION_VAL_LEN {
     return Err(ExpireReclaimErr::Storage);

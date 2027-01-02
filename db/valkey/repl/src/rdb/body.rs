@@ -5,7 +5,7 @@
 //! element count or stream identifier that does not fit the configured bound.
 
 use core::str::from_utf8;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::{
   error::{Error, Result},
@@ -16,7 +16,7 @@ use crate::{
       HashField, PathHashPath, SnapshotValue, StreamConsumer, StreamGroup, StreamId,
       StreamListpack, StreamPending, StreamRecord, ZSetItem,
     },
-    str_codec::{Attempt, DecodeBudget, element_cnt, plain_len, read_string},
+    str_codec::{Attempt, DecodeBudget, element_cnt, plain_len, read_string, read_string_cow},
     write::{
       EXPIRY_NONE, RDB_MODULE_OPCODE_EOF, RDB_MODULE_OPCODE_STRING, RDB_TYPE_HASH, RDB_TYPE_HASH_2,
       RDB_TYPE_HASH_LISTPACK, RDB_TYPE_LIST, RDB_TYPE_LIST_QUICKLIST_2, RDB_TYPE_MODULE_2,
@@ -26,6 +26,20 @@ use crate::{
     },
   },
 };
+
+fn ensure_unique_by<T>(items: &[T], key: impl Fn(&T) -> &[u8]) -> Result<()> {
+  if items.len() <= 1 {
+    return Ok(());
+  }
+  let mut order: Vec<usize> = (0..items.len()).collect();
+  order.sort_unstable_by(|&a, &b| key(&items[a]).cmp(key(&items[b])));
+  for pair in order.windows(2) {
+    if key(&items[pair[0]]) == key(&items[pair[1]]) {
+      return Err(Error::Corrupt);
+    }
+  }
+  Ok(())
+}
 
 /// Decodes the body of one key record.
 pub(super) fn read_body(
@@ -111,7 +125,7 @@ fn read_intset(
   limit: &RdbLimit,
   budget: &mut DecodeBudget,
 ) -> Attempt<SnapshotValue> {
-  let Decoded::Done(blob, next) = read_string(raw, at, limit, budget)? else {
+  let Decoded::Done(blob, next) = read_string_cow(raw, at, limit, budget)? else {
     return Ok(Decoded::Incomplete);
   };
   Ok(Decoded::Done(
@@ -127,25 +141,23 @@ fn read_hash_listpack(
   limit: &RdbLimit,
   budget: &mut DecodeBudget,
 ) -> Attempt<SnapshotValue> {
-  let Decoded::Done(blob, next) = read_string(raw, at, limit, budget)? else {
+  let Decoded::Done(blob, next) = read_string_cow(raw, at, limit, budget)? else {
     return Ok(Decoded::Incomplete);
   };
   let item_li = decode_listpack(&blob, limit.element_cnt)?;
   if item_li.is_empty() || !item_li.len().is_multiple_of(2) {
     return Err(Error::Corrupt);
   }
-  let mut seen = BTreeSet::new();
   let mut field_li = Vec::with_capacity(item_li.len() / 2);
-  for pair in item_li.as_chunks::<2>().0 {
-    if !seen.insert(pair[0].as_slice()) {
-      return Err(Error::Corrupt);
-    }
+  let mut iter = item_li.into_iter();
+  while let (Some(field), Some(value)) = (iter.next(), iter.next()) {
     field_li.push(HashField {
-      field: pair[0].clone(),
-      value: pair[1].clone(),
+      field,
+      value,
       expire_at_ms: None,
     });
   }
+  ensure_unique_by(&field_li, |entry| &entry.field)?;
   Ok(Decoded::Done(SnapshotValue::Hash(field_li), next))
 }
 
@@ -156,24 +168,22 @@ fn read_zset_listpack(
   limit: &RdbLimit,
   budget: &mut DecodeBudget,
 ) -> Attempt<SnapshotValue> {
-  let Decoded::Done(blob, next) = read_string(raw, at, limit, budget)? else {
+  let Decoded::Done(blob, next) = read_string_cow(raw, at, limit, budget)? else {
     return Ok(Decoded::Incomplete);
   };
   let item_li = decode_listpack(&blob, limit.element_cnt)?;
   if item_li.is_empty() || !item_li.len().is_multiple_of(2) {
     return Err(Error::Corrupt);
   }
-  let mut seen = BTreeSet::new();
   let mut zset_li = Vec::with_capacity(item_li.len() / 2);
-  for pair in item_li.as_chunks::<2>().0 {
-    if !seen.insert(pair[0].as_slice()) {
-      return Err(Error::Corrupt);
-    }
+  let mut iter = item_li.into_iter();
+  while let (Some(member), Some(score_raw)) = (iter.next(), iter.next()) {
     zset_li.push(ZSetItem {
-      member: pair[0].clone(),
-      score: parse_score(&pair[1])?,
+      member,
+      score: parse_score(&score_raw)?,
     });
   }
+  ensure_unique_by(&zset_li, |entry| &entry.member)?;
   Ok(Decoded::Done(SnapshotValue::ZSet(zset_li), next))
 }
 
@@ -184,19 +194,14 @@ fn read_set_listpack(
   limit: &RdbLimit,
   budget: &mut DecodeBudget,
 ) -> Attempt<SnapshotValue> {
-  let Decoded::Done(blob, next) = read_string(raw, at, limit, budget)? else {
+  let Decoded::Done(blob, next) = read_string_cow(raw, at, limit, budget)? else {
     return Ok(Decoded::Incomplete);
   };
   let member_li = decode_listpack(&blob, limit.element_cnt)?;
   if member_li.is_empty() {
     return Err(Error::Corrupt);
   }
-  let mut seen = BTreeSet::new();
-  for member in &member_li {
-    if !seen.insert(member.as_slice()) {
-      return Err(Error::Corrupt);
-    }
-  }
+  ensure_unique_by(&member_li, Vec::as_slice)?;
   Ok(Decoded::Done(SnapshotValue::Set(member_li), next))
 }
 
@@ -216,14 +221,14 @@ fn read_quicklist2(
     let Decoded::Done((container, body_at), _) = plain_len(raw, cursor)? else {
       return Ok(Decoded::Incomplete);
     };
-    let Decoded::Done(node, next) = read_string(raw, body_at, limit, budget)? else {
+    let Decoded::Done(node, next) = read_string_cow(raw, body_at, limit, budget)? else {
       return Ok(Decoded::Incomplete);
     };
     cursor = next;
     let added = match container {
       // A plain node carries one raw element.
       1 => {
-        element_li.push(node);
+        element_li.push(node.into_owned());
         1
       }
       // A packed node carries a listpack of elements. Only the remaining
@@ -272,18 +277,15 @@ fn read_string_list(
     return Ok(Decoded::Incomplete);
   };
   let mut item_li = Vec::with_capacity(cnt.min(PREALLOC_CAP));
-  let mut seen = BTreeSet::new();
   for _ in 0..cnt {
     let Decoded::Done(item, next) = read_string(raw, cursor, limit, budget)? else {
       return Ok(Decoded::Incomplete);
     };
-    if as_set && !seen.insert(item.clone()) {
-      return Err(Error::Corrupt);
-    }
     item_li.push(item);
     cursor = next;
   }
   let value = if as_set {
+    ensure_unique_by(&item_li, Vec::as_slice)?;
     SnapshotValue::Set(item_li)
   } else {
     SnapshotValue::List(item_li)
@@ -303,14 +305,10 @@ fn read_hash(
     return Ok(Decoded::Incomplete);
   };
   let mut field_li = Vec::with_capacity(cnt.min(PREALLOC_CAP));
-  let mut seen = BTreeSet::new();
   for _ in 0..cnt {
     let Decoded::Done(field, field_next) = read_string(raw, cursor, limit, budget)? else {
       return Ok(Decoded::Incomplete);
     };
-    if !seen.insert(field.clone()) {
-      return Err(Error::Corrupt);
-    }
     let Decoded::Done(value, value_next) = read_string(raw, field_next, limit, budget)? else {
       return Ok(Decoded::Incomplete);
     };
@@ -341,6 +339,7 @@ fn read_hash(
       expire_at_ms,
     });
   }
+  ensure_unique_by(&field_li, |entry| &entry.field)?;
   Ok(Decoded::Done(SnapshotValue::Hash(field_li), cursor))
 }
 
@@ -355,14 +354,10 @@ fn read_zset(
     return Ok(Decoded::Incomplete);
   };
   let mut item_li = Vec::with_capacity(cnt.min(PREALLOC_CAP));
-  let mut seen = BTreeSet::new();
   for _ in 0..cnt {
     let Decoded::Done(member, member_next) = read_string(raw, cursor, limit, budget)? else {
       return Ok(Decoded::Incomplete);
     };
-    if !seen.insert(member.clone()) {
-      return Err(Error::Corrupt);
-    }
     let Some(rest) = raw.get(member_next..) else {
       return Ok(Decoded::Incomplete);
     };
@@ -376,6 +371,7 @@ fn read_zset(
     cursor = member_next + width;
     item_li.push(ZSetItem { member, score });
   }
+  ensure_unique_by(&item_li, |entry| &entry.member)?;
   Ok(Decoded::Done(SnapshotValue::ZSet(item_li), cursor))
 }
 
@@ -393,14 +389,10 @@ fn read_path_hash(
     return Err(Error::Corrupt);
   }
   let mut path_li = Vec::with_capacity(path_cnt.min(PREALLOC_CAP));
-  let mut seen_paths = BTreeSet::new();
   for _ in 0..path_cnt {
     let Decoded::Done(path, path_next) = read_string(raw, cursor, limit, budget)? else {
       return Ok(Decoded::Incomplete);
     };
-    if !seen_paths.insert(path.clone()) {
-      return Err(Error::Corrupt);
-    }
     let Decoded::Done((field_cnt, field_next), _) = element_cnt(raw, path_next, limit)? else {
       return Ok(Decoded::Incomplete);
     };
@@ -409,22 +401,20 @@ fn read_path_hash(
     }
     cursor = field_next;
     let mut field_li = Vec::with_capacity(field_cnt.min(PREALLOC_CAP));
-    let mut seen_fields = BTreeSet::new();
     for _ in 0..field_cnt {
       let Decoded::Done(field, f_next) = read_string(raw, cursor, limit, budget)? else {
         return Ok(Decoded::Incomplete);
       };
-      if !seen_fields.insert(field.clone()) {
-        return Err(Error::Corrupt);
-      }
       let Decoded::Done(value, v_next) = read_string(raw, f_next, limit, budget)? else {
         return Ok(Decoded::Incomplete);
       };
       cursor = v_next;
       field_li.push((field, value));
     }
+    ensure_unique_by(&field_li, |(field, _)| field)?;
     path_li.push(PathHashPath { path, field_li });
   }
+  ensure_unique_by(&path_li, |entry| &entry.path)?;
   Ok(Decoded::Done(SnapshotValue::PathHash(path_li), cursor))
 }
 
@@ -440,16 +430,12 @@ fn read_stream(
     return Ok(Decoded::Incomplete);
   };
   let mut listpack_li = Vec::with_capacity(listpack_cnt.min(PREALLOC_CAP));
-  let mut seen_lp_ids = BTreeSet::new();
   let mut total_live = 0_u64;
   for _ in 0..listpack_cnt {
-    let Decoded::Done(id, id_next) = read_string(raw, cursor, limit, budget)? else {
+    let Decoded::Done(id, id_next) = read_string_cow(raw, cursor, limit, budget)? else {
       return Ok(Decoded::Incomplete);
     };
-    let lp_id: [u8; 16] = id.try_into().map_err(|_| Error::Corrupt)?;
-    if !seen_lp_ids.insert(lp_id) {
-      return Err(Error::Corrupt);
-    }
+    let lp_id: [u8; 16] = id.as_ref().try_into().map_err(|_| Error::Corrupt)?;
     let Decoded::Done(body, body_next) = read_string(raw, id_next, limit, budget)? else {
       return Ok(Decoded::Incomplete);
     };
@@ -463,6 +449,7 @@ fn read_stream(
     cursor = body_next;
     listpack_li.push(StreamListpack { id: lp_id, body });
   }
+  ensure_unique_by(&listpack_li, |entry| &entry.id)?;
   let Decoded::Done((length, length_next), _) = element_cnt(raw, cursor, limit)? else {
     return Ok(Decoded::Incomplete);
   };
@@ -486,19 +473,16 @@ fn read_stream(
   };
   cursor = group_next;
   let mut group_li = Vec::with_capacity(group_cnt.min(PREALLOC_CAP));
-  let mut seen_groups = BTreeSet::new();
   for _ in 0..group_cnt {
     let Decoded::Done((group, group_end), _) =
       read_stream_group(raw, cursor, limit, budget, active_time)?
     else {
       return Ok(Decoded::Incomplete);
     };
-    if !seen_groups.insert(group.name.clone()) {
-      return Err(Error::Corrupt);
-    }
     group_li.push(group);
     cursor = group_end;
   }
+  ensure_unique_by(&group_li, |entry| &entry.name)?;
   Ok(Decoded::Done(
     SnapshotValue::Stream(Box::new(StreamRecord {
       listpack_li,
@@ -594,16 +578,12 @@ fn read_stream_group(
   };
   cursor = consumer_next;
   let mut consumer_li = Vec::with_capacity(consumer_cnt.min(PREALLOC_CAP));
-  let mut seen_consumers = BTreeSet::new();
   for _ in 0..consumer_cnt {
     let Decoded::Done((consumer, consumer_end), _) =
       read_stream_consumer(raw, cursor, limit, budget, active_time)?
     else {
       return Ok(Decoded::Incomplete);
     };
-    if !seen_consumers.insert(consumer.name.clone()) {
-      return Err(Error::Corrupt);
-    }
     for &id in &consumer.pel_id_li {
       let Some(assigned) = pel_owners.get_mut(&id) else {
         return Err(Error::Corrupt);
@@ -616,6 +596,7 @@ fn read_stream_group(
     consumer_li.push(consumer);
     cursor = consumer_end;
   }
+  ensure_unique_by(&consumer_li, |entry| &entry.name)?;
   if pel_owners.values().any(|&owned| !owned) {
     return Err(Error::Corrupt);
   }

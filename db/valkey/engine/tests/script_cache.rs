@@ -23,7 +23,7 @@ fn session(org: u64, resource: u64, user: u64) -> Session {
     generation: resource,
     db: 0,
     access: Access {
-      prefix: b"p:".to_vec(),
+      prefix: Vec::new(),
       read: true,
       write: true,
       script: true,
@@ -293,6 +293,7 @@ fn rejected_requests_do_not_bind_resource_caches() -> TestResult {
     let store = MemKvStore::new();
     let before = ScriptStore::resource_count();
     let mut denied = session(50, 5001, 1);
+    denied.access.prefix = b"p:".to_vec();
     let eval = "EVAL \"return 1\" 1 q:key\r\n";
     assert!(run(&store, &mut denied, eval).await?.contains("NOPERM"));
     assert_eq!(ScriptStore::resource_count(), before);

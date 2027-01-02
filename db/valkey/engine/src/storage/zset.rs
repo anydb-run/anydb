@@ -11,9 +11,14 @@ use anydb_valkey_repl::ZSetItem;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
-  Batch, FLOAT, Failure, InstanceHead, NAN, Result, SYNTAX, TAG_ZSET, collection::ZsetCmd,
-  count_reply, expire_index::IndexTarget, float, instance_subkey, instance_subkey_prefix,
-  zadd_flag,
+  Batch, FLOAT, Failure, InstanceHead, NAN, Result, SYNTAX, TAG_ZSET, WRONGTYPE,
+  collection::ZsetCmd,
+  count_reply, decode_instance_head_ext,
+  expire_index::IndexTarget,
+  float,
+  inline_pack::{ENC_INLINE, INLINE_MAX_LEN, inline_zset_score, try_encode_inline_zset},
+  inline_state::ZsetState,
+  instance_subkey, instance_subkey_prefix, pack_tag, split, zadd_flag,
 };
 
 /// Domain byte for the member -> score index subkeys.
@@ -296,6 +301,17 @@ pub(super) async fn put_zset_snapshot<K: KvStore>(
       order.push(member);
     }
   }
+  if order.len() <= INLINE_MAX_LEN {
+    let inline_items: Vec<(Vec<u8>, f64)> = order
+      .iter()
+      .filter_map(|&m| scores.get(m).copied().map(|s| (m.to_vec(), s)))
+      .collect();
+    if let Some(encoded) = try_encode_inline_zset(&inline_items)? {
+      batch.put_expire_index(&k, expiry, IndexTarget::Inline { tag: TAG_ZSET })?;
+      batch.put(k, pack_tag(TAG_ZSET, &encoded, expiry))?;
+      return Ok(true);
+    }
+  }
   let instance = batch.next_instance_id()?;
   let mut len = 0_u64;
   for member in order {
@@ -331,53 +347,108 @@ impl<'a, K: KvStore> Batch<'a, K> {
     k: Vec<u8>,
     args: &[CmdArg<'_>],
   ) -> Result<Reply> {
-    let head = self.load_instance_head(&k, TAG_ZSET).await?;
     match cmd {
-      ZsetCmd::Zadd => self.zset_add(head, k, args).await,
-      ZsetCmd::Zrem => self.zset_rem(head, k, args).await,
-      ZsetCmd::Zscore => self.zset_score(head, &k, args).await,
+      ZsetCmd::Zadd => self.zset_add(k, args).await,
+      ZsetCmd::Zrem => self.zset_rem(k, args).await,
+      ZsetCmd::Zscore => self.zset_score(&k, args).await,
       ZsetCmd::Zcard => {
         if args.len() != 1 {
           return Err(SYNTAX);
         }
-        count_reply(usize::try_from(head.map_or(0, |h| h.len)).map_err(|_| Failure::Storage)?)
+        let len = match self.load_zset_state(&k).await? {
+          None => 0,
+          Some(ZsetState::Inline { items, .. }) => items.len(),
+          Some(ZsetState::Outline(head)) => {
+            usize::try_from(head.len).map_err(|_| Failure::Storage)?
+          }
+        };
+        count_reply(len)
       }
     }
   }
 
-  pub(super) async fn zset_add(
-    &mut self,
-    head: Option<InstanceHead>,
-    k: Vec<u8>,
-    args: &[CmdArg<'_>],
-  ) -> Result<Reply> {
+  pub(super) async fn zset_add(&mut self, k: Vec<u8>, args: &[CmdArg<'_>]) -> Result<Reply> {
     let (opts, pairs) = parse_zadd_args(args)?;
-    let initial = if let Some(head) = head {
-      let members = dedup_members(pairs.iter().map(|&(m, _)| m));
-      batch_get_scores::<K>(&self.txn, &k, head.instance, &members).await?
-    } else {
-      HashMap::new()
+    let (head, initial) = match self.load_zset_state(&k).await? {
+      None => (None, HashMap::new()),
+      Some(ZsetState::Inline { expiry, mut items }) => {
+        let mut initial: HashMap<&[u8], Option<f64>> = HashMap::with_capacity(pairs.len());
+        for &(member, _) in &pairs {
+          if !initial.contains_key(member) {
+            let found = items
+              .iter()
+              .find(|(m, _)| m.as_slice() == member)
+              .map(|&(_, s)| s);
+            initial.insert(member, found);
+          }
+        }
+        let plan = plan_zadd(&pairs, &initial, opts)?;
+        if plan.blocked_incr {
+          return Ok(Reply::Null);
+        }
+        if !plan.final_scores.is_empty() {
+          for (member, next_score) in plan.final_scores {
+            if let Some(slot) = items.iter_mut().find(|(m, _)| m.as_slice() == member) {
+              slot.1 = next_score;
+            } else {
+              items.push((member.to_vec(), next_score));
+            }
+          }
+          self.save_zset_items(k, expiry, items)?;
+        }
+        if opts.incr {
+          return Ok(plan.incr_score.map_or(Reply::Null, Reply::Double));
+        }
+        return Ok(Reply::Integer(if opts.ch {
+          plan.changed
+        } else {
+          plan.added
+        }));
+      }
+      Some(ZsetState::Outline(head)) => {
+        let members = dedup_members(pairs.iter().map(|&(m, _)| m));
+        let initial = batch_get_scores::<K>(&self.txn, &k, head.instance, &members).await?;
+        (Some(head), initial)
+      }
     };
     let plan = plan_zadd(&pairs, &initial, opts)?;
     if plan.blocked_incr {
       return Ok(Reply::Null);
     }
+    if head.is_none() && plan.final_scores.is_empty() {
+      return Ok(if opts.incr {
+        plan.incr_score.map_or(Reply::Null, Reply::Double)
+      } else {
+        Reply::Integer(0)
+      });
+    }
+    if head.is_none() && plan.final_scores.len() <= INLINE_MAX_LEN {
+      let inline_items: Vec<(Vec<u8>, f64)> = plan
+        .final_scores
+        .iter()
+        .map(|&(m, s)| (m.to_vec(), s))
+        .collect();
+      if let Some(encoded) = try_encode_inline_zset(&inline_items)? {
+        self.put(k, pack_tag(TAG_ZSET, &encoded, 0))?;
+        if opts.incr {
+          return Ok(plan.incr_score.map_or(Reply::Null, Reply::Double));
+        }
+        return Ok(Reply::Integer(if opts.ch {
+          plan.changed
+        } else {
+          plan.added
+        }));
+      }
+    }
     let created = head.is_none();
     let mut head = match head {
       Some(head) => head,
-      None if !plan.final_scores.is_empty() => InstanceHead {
+      None => InstanceHead {
         expiry: 0,
         instance: self.next_instance_id()?,
         len: 0,
         has_field_ttl: false,
       },
-      None => {
-        return Ok(if opts.incr {
-          plan.incr_score.map_or(Reply::Null, Reply::Double)
-        } else {
-          Reply::Integer(0)
-        });
-      }
     };
     let mut len_added = 0_u64;
     for (member, next_score) in plan.final_scores {
@@ -410,17 +481,27 @@ impl<'a, K: KvStore> Batch<'a, K> {
     }))
   }
 
-  async fn zset_rem(
-    &mut self,
-    head: Option<InstanceHead>,
-    k: Vec<u8>,
-    args: &[CmdArg<'_>],
-  ) -> Result<Reply> {
+  async fn zset_rem(&mut self, k: Vec<u8>, args: &[CmdArg<'_>]) -> Result<Reply> {
     if args.len() < 2 {
       return Err(SYNTAX);
     }
-    let Some(mut head) = head else {
-      return Ok(Reply::Integer(0));
+    let mut head = match self.load_zset_state(&k).await? {
+      None => return Ok(Reply::Integer(0)),
+      Some(ZsetState::Inline { expiry, mut items }) => {
+        let members = dedup_members(args[1..].iter().map(CmdArg::as_bytes));
+        let mut removed = 0_usize;
+        for member in members {
+          if let Some(idx) = items.iter().position(|(m, _)| m.as_slice() == member) {
+            items.swap_remove(idx);
+            removed = removed.checked_add(1).ok_or(Failure::Storage)?;
+          }
+        }
+        if removed > 0 {
+          self.save_zset_items(k, expiry, items)?;
+        }
+        return count_reply(removed);
+      }
+      Some(ZsetState::Outline(head)) => head,
     };
     let members = dedup_members(args[1..].iter().map(CmdArg::as_bytes));
     let existing = batch_get_scores::<K>(&self.txn, &k, head.instance, &members).await?;
@@ -448,19 +529,25 @@ impl<'a, K: KvStore> Batch<'a, K> {
     count_reply(usize::try_from(removed).map_err(|_| Failure::Storage)?)
   }
 
-  async fn zset_score(
-    &self,
-    head: Option<InstanceHead>,
-    k: &[u8],
-    args: &[CmdArg<'_>],
-  ) -> Result<Reply> {
+  async fn zset_score(&self, k: &[u8], args: &[CmdArg<'_>]) -> Result<Reply> {
     if args.len() != 2 {
       return Err(SYNTAX);
     }
-    let Some(head) = head else {
+    let Some(raw) = self.txn.get(k, None).await? else {
       return Ok(Reply::Null);
     };
-    let subkey = instance_subkey(k, ZSET_MEMBER_TAG, head.instance, args[1].as_bytes());
+    let (expiry, tag, body) = split(&raw)?;
+    if expiry != 0 && expiry <= self.now {
+      return Ok(Reply::Null);
+    }
+    if tag != TAG_ZSET {
+      return Err(WRONGTYPE);
+    }
+    if body.first().copied() == Some(ENC_INLINE) {
+      return Ok(inline_zset_score(body, args[1].as_bytes())?.map_or(Reply::Null, Reply::Double));
+    }
+    let (instance, ..) = decode_instance_head_ext(body)?;
+    let subkey = instance_subkey(k, ZSET_MEMBER_TAG, instance, args[1].as_bytes());
     let Some(raw) = self.txn.get(&subkey, None).await? else {
       return Ok(Reply::Null);
     };

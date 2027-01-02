@@ -1,9 +1,10 @@
 //! Reusable instance-scoped subkey prefix and header codecs for collections.
 
+use super::inline_pack::ENC_OUTLINE;
 use crate::{Failure, Result};
 
-/// Fixed collection header body: 16-byte instance id plus 8-byte element count.
-pub(super) const INSTANCE_HEAD_LEN: usize = 24;
+/// Fixed collection header body: 1-byte `ENC_OUTLINE` + 16-byte instance id + 8-byte element count.
+pub(super) const INSTANCE_HEAD_LEN: usize = 25;
 pub(crate) const INSTANCE_ID_LEN: usize = 16;
 /// Domain byte separating hash field subkeys from ordinary user keys.
 pub(crate) const HASH_SUBKEY_TAG: u8 = b'H';
@@ -74,6 +75,7 @@ pub(super) fn encode_instance_head(
     len
   };
   let mut out = Vec::with_capacity(INSTANCE_HEAD_LEN);
+  out.push(ENC_OUTLINE);
   out.extend_from_slice(&instance.to_le_bytes());
   out.extend_from_slice(&packed.to_le_bytes());
   Ok(out)
@@ -81,16 +83,16 @@ pub(super) fn encode_instance_head(
 
 /// Decodes the fixed-size instance header body, returning `(instance, len, has_field_ttl)`.
 pub(crate) fn decode_instance_head_ext(body: &[u8]) -> Result<(u128, u64, bool)> {
-  if body.len() != INSTANCE_HEAD_LEN {
+  if body.len() != INSTANCE_HEAD_LEN || body[0] != ENC_OUTLINE {
     return Err(Failure::Storage);
   }
   let instance = u128::from_le_bytes(
-    body[..INSTANCE_ID_LEN]
+    body[1..1 + INSTANCE_ID_LEN]
       .try_into()
       .map_err(|_| Failure::Storage)?,
   );
   let raw_len = u64::from_le_bytes(
-    body[INSTANCE_ID_LEN..]
+    body[1 + INSTANCE_ID_LEN..]
       .try_into()
       .map_err(|_| Failure::Storage)?,
   );

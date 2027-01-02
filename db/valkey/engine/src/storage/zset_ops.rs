@@ -12,9 +12,12 @@ use super::{
   Batch, Failure, InstanceHead, Result, SYNTAX, TAG_ZSET,
   collection_scan::{
     DEFAULT_SCAN_COUNT, MAX_SCAN_WORK, SCAN_PAGE_SIZE, advance_page_cursor, decode_key_cursor,
-    empty_scan_reply, resolve_next_cursor, seek_start,
+    empty_scan_reply, encode_key_cursor, resolve_next_cursor, seek_start,
   },
-  float, instance_subkey, instance_subkey_prefix, key, number, prefix_end,
+  float,
+  inline_pack::InlineZsetItem,
+  inline_state::ZsetState,
+  instance_subkey, instance_subkey_prefix, key, number, prefix_end,
   zset::{
     ZSET_MEMBER_TAG, ZSET_SCORE_TAG, batch_get_scores, decode_score_val, dedup_members,
     parse_score_subkey, score_subkey,
@@ -269,24 +272,36 @@ impl<'a, K: KvStore> Batch<'a, K> {
     // Validate increment before forwarding so flag-like tokens (e.g. `NX`)
     // report an invalid float instead of a `ZADD` syntax error.
     float(args[1].as_bytes())?;
-    let head = self.load_instance_head(&k, TAG_ZSET).await?;
     let forwarded = [
       CmdArg::Borrowed(args[0].as_bytes()),
       CmdArg::Borrowed(b"INCR"),
       CmdArg::Borrowed(args[1].as_bytes()),
       CmdArg::Borrowed(args[2].as_bytes()),
     ];
-    self.zset_add(head, k, &forwarded).await
+    self.zset_add(k, &forwarded).await
   }
 
   async fn zset_mscore(&self, k: &[u8], args: &[CmdArg<'_>]) -> Result<Reply> {
     if args.len() < 2 {
       return Err(SYNTAX);
     }
-    let Some(head) = self.load_instance_head(k, TAG_ZSET).await? else {
-      return Ok(Reply::Array(vec![Reply::Null; args.len() - 1]));
-    };
     let req = &args[1..];
+    let head = match self.load_zset_state(k).await? {
+      None => return Ok(Reply::Array(vec![Reply::Null; req.len()])),
+      Some(ZsetState::Inline { items, .. }) => {
+        let out = req
+          .iter()
+          .map(|arg| {
+            items
+              .iter()
+              .find(|(m, _)| m.as_slice() == arg.as_bytes())
+              .map_or(Reply::Null, |&(_, s)| Reply::Double(s))
+          })
+          .collect();
+        return Ok(Reply::Array(out));
+      }
+      Some(ZsetState::Outline(head)) => head,
+    };
     let members = dedup_members(req.iter().map(CmdArg::as_bytes));
     let scores = batch_get_scores::<K>(&self.txn, k, head.instance, &members).await?;
     let out = req
@@ -330,15 +345,45 @@ impl<'a, K: KvStore> Batch<'a, K> {
     Ok(popped)
   }
 
+  fn pop_inline_zset_entries(
+    &mut self,
+    k: Vec<u8>,
+    expiry: u64,
+    mut items: Vec<InlineZsetItem>,
+    reverse: bool,
+    count: u64,
+  ) -> Result<Vec<InlineZsetItem>> {
+    let take = usize::try_from(count.min(items.len() as u64)).map_err(|_| Failure::Storage)?;
+    if take == 0 {
+      return Ok(Vec::new());
+    }
+    let popped: Vec<InlineZsetItem> = if reverse {
+      let split_at = items.len() - take;
+      items.drain(split_at..).rev().collect()
+    } else {
+      items.drain(..take).collect()
+    };
+    self.save_zset_items(k, expiry, items)?;
+    Ok(popped)
+  }
+
   async fn zset_pop(&mut self, k: Vec<u8>, args: &[CmdArg<'_>], reverse: bool) -> Result<Reply> {
     let count = parse_zpop_count(args)?;
-    let Some(mut head) = self.load_instance_head(&k, TAG_ZSET).await? else {
-      return Ok(Reply::Array(Vec::new()));
+    let popped = match self.load_zset_state(&k).await? {
+      None => return Ok(Reply::Array(Vec::new())),
+      Some(ZsetState::Inline { expiry, items }) => {
+        if items.is_empty() || count == 0 {
+          return Ok(Reply::Array(Vec::new()));
+        }
+        self.pop_inline_zset_entries(k, expiry, items, reverse, count)?
+      }
+      Some(ZsetState::Outline(mut head)) => {
+        if head.len == 0 || count == 0 {
+          return Ok(Reply::Array(Vec::new()));
+        }
+        self.pop_zset_entries(k, &mut head, reverse, count).await?
+      }
     };
-    if head.len == 0 || count == 0 {
-      return Ok(Reply::Array(Vec::new()));
-    }
-    let popped = self.pop_zset_entries(k, &mut head, reverse, count).await?;
     Ok(format_flat_items(popped))
   }
 
@@ -351,16 +396,25 @@ impl<'a, K: KvStore> Batch<'a, K> {
     for key_arg in spec.keys {
       let key_raw = key_arg.as_bytes();
       let k = key(self.head, key_raw);
-      let Some(mut head) = self.load_instance_head(&k, TAG_ZSET).await? else {
-        continue;
-      };
-      if head.len == 0 {
-        continue;
+      match self.load_zset_state(&k).await? {
+        None => continue,
+        Some(ZsetState::Inline { expiry, items }) => {
+          if items.is_empty() {
+            continue;
+          }
+          let popped = self.pop_inline_zset_entries(k, expiry, items, spec.reverse, spec.count)?;
+          return Ok(format_mpop_reply(key_raw, popped));
+        }
+        Some(ZsetState::Outline(mut head)) => {
+          if head.len == 0 {
+            continue;
+          }
+          let popped = self
+            .pop_zset_entries(k, &mut head, spec.reverse, spec.count)
+            .await?;
+          return Ok(format_mpop_reply(key_raw, popped));
+        }
       }
-      let popped = self
-        .pop_zset_entries(k, &mut head, spec.reverse, spec.count)
-        .await?;
-      return Ok(format_mpop_reply(key_raw, popped));
     }
     Ok(Reply::NullArray)
   }
@@ -446,12 +500,45 @@ impl<'a, K: KvStore> Batch<'a, K> {
 
   async fn zset_randmember(&self, k: &[u8], args: &[CmdArg<'_>]) -> Result<Reply> {
     let (requested, withscores) = parse_zrand_opts(args)?;
-    let Some(head) = self.load_instance_head(k, TAG_ZSET).await? else {
-      return Ok(if requested.is_some() {
-        Reply::Array(Vec::new())
-      } else {
-        Reply::Null
-      });
+    let head = match self.load_zset_state(k).await? {
+      None => {
+        return Ok(if requested.is_some() {
+          Reply::Array(Vec::new())
+        } else {
+          Reply::Null
+        });
+      }
+      Some(ZsetState::Inline { mut items, .. }) => {
+        if items.is_empty() {
+          return Ok(if requested.is_some() {
+            Reply::Array(Vec::new())
+          } else {
+            Reply::Null
+          });
+        }
+        let Some(count) = requested else {
+          let idx = random_below(items.len() as u64)? as usize;
+          return Ok(Reply::Bulk(items.swap_remove(idx).0));
+        };
+        if count == 0 {
+          return Ok(Reply::Array(Vec::new()));
+        }
+        if count > 0 {
+          let take = sample_count_limit((count as u64).min(items.len() as u64))?;
+          shuffle_pairs(&mut items)?;
+          items.truncate(take);
+          return Ok(format_rand_reply(items, withscores));
+        }
+        let take = sample_count_limit(count.unsigned_abs())?;
+        let mut out = Vec::with_capacity(take);
+        for _ in 0..take {
+          let idx = random_below(items.len() as u64)? as usize;
+          let item = items.get(idx).ok_or(Failure::Storage)?;
+          out.push(item.clone());
+        }
+        return Ok(format_rand_reply(out, withscores));
+      }
+      Some(ZsetState::Outline(head)) => head,
     };
     if head.len == 0 {
       return Ok(if requested.is_some() {
@@ -509,8 +596,36 @@ impl<'a, K: KvStore> Batch<'a, K> {
 
   async fn zset_scan(&self, k: &[u8], args: &[CmdArg<'_>]) -> Result<Reply> {
     let opts = parse_zscan_opts(args)?;
-    let Some(head) = self.load_instance_head(k, TAG_ZSET).await? else {
-      return Ok(empty_scan_reply());
+    let head = match self.load_zset_state(k).await? {
+      None => return Ok(empty_scan_reply()),
+      Some(ZsetState::Inline { mut items, .. }) => {
+        items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let start = match opts.after {
+          None => 0,
+          Some(after) => items.partition_point(|(m, _)| m.as_slice() <= after),
+        };
+        let slice = &items[start..];
+        let take = slice.len().min(opts.count);
+        let mut out = Vec::new();
+        for &(ref member, score) in &slice[..take] {
+          if opts.pattern.is_none_or(|pat| glob_match(pat, member)) {
+            out.push(Reply::Bulk(member.clone()));
+            if !opts.noscores {
+              out.push(Reply::Double(score));
+            }
+          }
+        }
+        let next_cursor = if take < slice.len() {
+          encode_key_cursor(&slice[take - 1].0)
+        } else {
+          b"0".to_vec()
+        };
+        return Ok(Reply::Array(vec![
+          Reply::Bulk(next_cursor),
+          Reply::Array(out),
+        ]));
+      }
+      Some(ZsetState::Outline(head)) => head,
     };
     let prefix = instance_subkey_prefix(k, ZSET_MEMBER_TAG, head.instance);
     let end = prefix_end(&prefix);

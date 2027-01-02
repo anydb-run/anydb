@@ -10,8 +10,8 @@ use anydb_valkey_engine::{
   Access, Meter, Session,
   replica::{
     Checkpoint, GenerationState, GenerationTracker, Receiver as Rx, Receiver, ReclaimBlock,
-    ReclaimCfg, list_generation_info, load_generation, load_reclaim_progress, reclaim_generation,
-    reclaim_generations,
+    ReclaimCfg, encode_lifecycle, list_generation_info, load_generation, load_reclaim_progress,
+    reclaim_generation, reclaim_generations,
   },
 };
 use anydb_valkey_lua::ScriptStore;
@@ -31,6 +31,12 @@ use hio_sync::AbortSource;
 
 mod support;
 type TestResult = Result<(), Box<dyn Error>>;
+
+async fn assert_gc_cleaned(s: &MemKvStore, o: OrgId, g: u64) -> TestResult {
+  assert!(load_reclaim_progress(s, o, g).await?.is_none());
+  assert!(load_generation(s, o, g).await?.is_none());
+  Ok(())
+}
 
 fn session(org: OrgId, resource: u64, generation: u64, db: u64) -> Session {
   Session {
@@ -278,12 +284,13 @@ fn cached_scripts_use_current_arguments_and_privileges() -> TestResult {
     let store=MemKvStore::new();
     let mut s=session(OrgId::new(3), 1,1,0);
     s.access.replica=false;
-    s.access.prefix=b"p:".to_vec();
+    s.access.prefix.clear();
     let src="return redis.call('SET',KEYS[1],ARGV[1])";
     let digest=ScriptStore::sha1hex(src.as_bytes());
     let sha=str::from_utf8(&digest)?;
     let load=format!("SCRIPT LOAD \"{src}\"\r\n");
     assert_eq!(run(&store,&mut s,&load).await?,format!("$40\r\n{sha}\r\n"));
+    s.access.prefix=b"p:".to_vec();
     let proto=s.scripts.find(&digest)?;
     let call=format!("EVAL \"{src}\" 1 p:a 2\r\nEVAL \"{src}\" 1 p:b 3\r\nMGET p:a p:b\r\n");
     assert_eq!(run(&store,&mut s,&call).await?, "+OK\r\n+OK\r\n*2\r\n$1\r\n2\r\n$1\r\n3\r\n");
@@ -299,6 +306,7 @@ fn cached_scripts_use_current_arguments_and_privileges() -> TestResult {
     assert!(run(&store,&mut s,&call).await?.contains("READONLY"));
     s.access.replica=false;
     assert_eq!(run(&store,&mut s,"GET p:a\r\n").await?, "$1\r\n2\r\n");
+    s.access.prefix.clear();
     let flush=format!("SCRIPT EXISTS {sha}\r\nSCRIPT FLUSH\r\nSCRIPT EXISTS {sha}\r\n{call}");
     assert!(run(&store,&mut s,&flush).await?.starts_with("*1\r\n:1\r\n+OK\r\n*1\r\n:0\r\n-NOSCRIPT"));
     TestResult::Ok(())
@@ -368,13 +376,8 @@ fn retired_generation_waits_for_last_reader_and_keeps_visible_data() -> TestResu
     get(&store, org, 1, old.generation, "$-1\r\n").await?;
     get(&store, org, 1, current.generation, "$1\r\n2\r\n").await?;
     let repeat = reclaim_generation(&store, org, old.generation, &tracker, cfg).await?;
-    assert!(repeat.is_done());
-    assert_eq!((repeat.batches, repeat.deleted), (0, 0));
-    let progress = load_reclaim_progress(&store, org, old.generation)
-      .await?
-      .ok_or("progress")?;
-    assert!(progress.done);
-    assert_eq!(progress.deleted, 1);
+    assert!(repeat.is_done() && (repeat.batches, repeat.deleted) == (0, 0));
+    assert_gc_cleaned(&store, org, old.generation).await?;
     TestResult::Ok(())
   })
 }
@@ -422,7 +425,7 @@ fn reclaim_skips_active_staging_and_removes_abandoned_snapshot() -> TestResult {
     );
     assert_eq!(Checkpoint::load_for(&store, org, 2, "a:6379").await?, None);
     let report_li = reclaim_generations(&store, org, &tracker, cfg).await?;
-    assert_eq!(report_li.len(), 3);
+    assert_eq!(report_li.len(), 2);
     assert!(
       report_li
         .iter()
@@ -494,11 +497,7 @@ fn bounded_reclaim_resumes_progress_and_preserves_visible_generation() -> TestRe
       }
     }
     assert!(saw_partial && calls > 1);
-    let progress = load_reclaim_progress(&store, org, retired.generation)
-      .await?
-      .ok_or("final progress")?;
-    assert!(progress.done);
-    assert_eq!(progress.deleted, 20);
+    assert_gc_cleaned(&store, org, retired.generation).await?;
     assert_eq!(
       run(
         &store,
@@ -547,7 +546,7 @@ fn reclaim_is_scoped_and_protects_visible_without_position() -> TestResult {
     assert_eq!(b, Some(ReclaimBlock::Visible));
     get(&s, o, 1, cur.generation, "$3\r\ncur\r\n").await?;
     raw(&s, pos, WriteOp::Put(raw_pos)).await?;
-    let vis = [&[1_u8][..], &1_u64.to_be_bytes()].concat();
+    let vis = encode_lifecycle(GenerationState::Visible, 1)?;
     raw(&s, ctrl(o, b'l', old.generation), WriteOp::Put(vis)).await?;
     let b = blk(&s, o, old.generation, &t).await?;
     assert_eq!(b, Some(ReclaimBlock::Visible));
@@ -655,8 +654,7 @@ fn reclaim_rejects_bad_scope_and_reports_busy() -> TestResult {
     assert!(load_generation(&s, z, 1).await.is_err());
     let out = reclaim_generations(&s, o, &t, c).await?;
     assert!(out.iter().any(|o| o.generation == og && o.is_done()));
-    let st = load_generation(&s, o, og).await?.map(|i| i.state);
-    assert_eq!(st, Some(GenerationState::Retired));
+    assert_gc_cleaned(&s, o, og).await?;
     raw(&s, ctrl(o, b'l', 999), WriteOp::Put(vec![9])).await?;
     assert!(reclaim_generations(&s, o, &t, c).await.is_err());
     TestResult::Ok(())
@@ -702,10 +700,8 @@ fn upstream_full_and_partial_resync() -> TestResult {
       if i == 0 {
         first = Some(state);
         let mut reader = session(org, 1, state.generation, 0);
-        assert_eq!(
-          run(&store, &mut reader, "GET probe\r\n").await?,
-          "$2\r\n41\r\n"
-        );
+        let reply = run(&store, &mut reader, "GET probe\r\n").await?;
+        assert_eq!(reply, "$2\r\n41\r\n");
         // Issue writes while disconnected. They must be replayed once by PSYNC.
         let update = async {
           let mut primary = connect_host("127.0.0.1", port).await?;
@@ -736,18 +732,15 @@ fn upstream_full_and_partial_resync() -> TestResult {
         assert_eq!(first.map(|c| c.generation), Some(state.generation));
         let mut reader = session(org, 1, state.generation, 0);
         reader.access.replica = false;
-        assert_eq!(
-          run(
-            &store,
-            &mut reader,
-            "MGET probe marker\r\nZSCORE zdup a\r\n"
-          )
-          .await?,
-          "*2\r\n$2\r\n42\r\n$1\r\n9\r\n$1\r\n1\r\n"
-        );
+        let rep = run(
+          &store,
+          &mut reader,
+          "MGET probe marker\r\nZSCORE zdup a\r\n",
+        )
+        .await?;
+        assert_eq!(rep, "*2\r\n$2\r\n42\r\n$1\r\n9\r\n$1\r\n1\r\n");
         let pttl = run(&store, &mut reader, "PTTL probe\r\n").await?;
-        let ms = pttl.trim_end().strip_prefix(':').ok_or("pttl")?;
-        let ms = ms.parse::<i64>()?;
+        let ms: i64 = pttl.trim_end().strip_prefix(':').ok_or("pttl")?.parse()?;
         assert!((ms - (probe_ts - now_ms() as i64)).abs() < 5_000, "{pttl}");
         let (t1, t2) = (probe_ts + 1, probe_ts + 2);
         let cmd = format!(

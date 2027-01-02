@@ -5,8 +5,13 @@ use anydb_valkey_proto::CmdArg;
 use ihash::{HashSet, HashSetExt};
 
 use super::{
-  Batch, Failure, InstanceHead, Result, SYNTAX, TAG_SET, collection::SetCmd, count_reply,
-  expire_index::IndexTarget, instance_subkey, instance_subkey_prefix, prefix_end,
+  Batch, Failure, InstanceHead, Result, SYNTAX, TAG_SET,
+  collection::SetCmd,
+  count_reply,
+  expire_index::IndexTarget,
+  inline_pack::{INLINE_MAX_LEN, try_encode_inline_set},
+  inline_state::SetState,
+  instance_subkey, instance_subkey_prefix, pack_tag, prefix_end,
 };
 
 /// Domain byte separating set member subkeys from ordinary user keys.
@@ -64,6 +69,15 @@ pub(super) async fn put_set_snapshot<K: KvStore>(
     return Ok(false);
   }
   let members = dedup_bytes(member_li.iter().map(Vec::as_slice));
+  if members.len() <= INLINE_MAX_LEN {
+    let mut sorted = members.clone();
+    sorted.sort_unstable();
+    if let Some(encoded) = try_encode_inline_set(sorted.len(), sorted.iter().copied())? {
+      batch.put_expire_index(&k, expiry, IndexTarget::Inline { tag: TAG_SET })?;
+      batch.put(k, pack_tag(TAG_SET, &encoded, expiry))?;
+      return Ok(true);
+    }
+  }
   let instance = batch.next_instance_id()?;
   let mut len = 0_u64;
   for member in members {
@@ -96,29 +110,43 @@ impl<'a, K: KvStore> Batch<'a, K> {
     k: Vec<u8>,
     args: &[CmdArg<'_>],
   ) -> Result<Reply> {
-    let head = self.load_instance_head(&k, TAG_SET).await?;
     match cmd {
-      SetCmd::Sadd => self.set_add(head, k, args).await,
-      SetCmd::Srem => self.set_rem(head, k, args).await,
+      SetCmd::Sadd => {
+        let state = self.load_set_state(&k).await?;
+        self.set_add(state, k, args).await
+      }
+      SetCmd::Srem => {
+        let state = self.load_set_state(&k).await?;
+        self.set_rem(state, k, args).await
+      }
       SetCmd::Scard => {
         if args.len() != 1 {
           return Err(SYNTAX);
         }
-        count_reply(usize::try_from(head.map_or(0, |h| h.len)).map_err(|_| Failure::Storage)?)
+        let state = self.load_set_state(&k).await?;
+        let len = match state {
+          None => 0,
+          Some(SetState::Inline { members, .. }) => members.len(),
+          Some(SetState::Outline(head)) => {
+            usize::try_from(head.len).map_err(|_| Failure::Storage)?
+          }
+        };
+        count_reply(len)
       }
-      SetCmd::Sismember => self.set_ismember(head, &k, args).await,
+      SetCmd::Sismember => self.set_ismember(&k, args).await,
       SetCmd::Smembers => {
         if args.len() != 1 {
           return Err(SYNTAX);
         }
-        self.set_members(head, &k).await
+        let state = self.load_set_state(&k).await?;
+        self.set_members(state, &k).await
       }
     }
   }
 
   async fn set_add(
     &mut self,
-    head: Option<InstanceHead>,
+    state: Option<SetState>,
     k: Vec<u8>,
     args: &[CmdArg<'_>],
   ) -> Result<Reply> {
@@ -126,44 +154,66 @@ impl<'a, K: KvStore> Batch<'a, K> {
       return Err(SYNTAX);
     }
     let members = dedup_bytes(args[1..].iter().map(CmdArg::as_bytes));
-    let created = head.is_none();
-    let mut head = match head {
-      Some(head) => head,
-      None => InstanceHead {
-        expiry: 0,
-        instance: self.next_instance_id()?,
-        len: 0,
-        has_field_ttl: false,
-      },
-    };
-    let mut added = 0_u64;
-    if created {
-      // A fresh random instance id cannot have existing member subkeys.
-      for member in members {
-        let subkey = instance_subkey(&k, SET_SUBKEY_TAG, head.instance, member);
-        self.put(subkey, Vec::new())?;
-        added = added.checked_add(1).ok_or(Failure::Storage)?;
-      }
-      head.len = added;
-    } else {
-      let mut iter = members.into_iter();
-      let mut chunk = Vec::with_capacity(iter.len().min(MEMBER_BATCH_LIMIT));
-      loop {
-        fill_subkey_chunk(&mut chunk, &mut iter, &k, head.instance);
-        if chunk.is_empty() {
-          break;
+    let mut head = match state {
+      None => {
+        if members.len() <= INLINE_MAX_LEN {
+          let mut sorted = members.clone();
+          sorted.sort_unstable();
+          if let Some(encoded) = try_encode_inline_set(sorted.len(), sorted.iter().copied())? {
+            self.put(k, pack_tag(TAG_SET, &encoded, 0))?;
+            return count_reply(sorted.len());
+          }
         }
-        let found = batch_get_chunk::<K>(&self.txn, &chunk).await?;
-        for (subkey, existing) in chunk.drain(..).zip(found) {
-          if existing.is_none() {
-            self.put(subkey, Vec::new())?;
-            head.len = head.len.checked_add(1).ok_or(Failure::Storage)?;
+        let head = InstanceHead {
+          expiry: 0,
+          instance: self.next_instance_id()?,
+          len: u64::try_from(members.len()).map_err(|_| Failure::Storage)?,
+          has_field_ttl: false,
+        };
+        // A fresh random instance id cannot have existing member subkeys.
+        for member in members {
+          let subkey = instance_subkey(&k, SET_SUBKEY_TAG, head.instance, member);
+          self.put(subkey, Vec::new())?;
+        }
+        self.put_instance_head(k, TAG_SET, &head)?;
+        return count_reply(usize::try_from(head.len).map_err(|_| Failure::Storage)?);
+      }
+      Some(SetState::Inline {
+        expiry,
+        members: mut existing,
+      }) => {
+        let mut added = 0_usize;
+        for member in members {
+          if let Err(idx) = existing.binary_search_by(|m| m.as_slice().cmp(member)) {
+            existing.insert(idx, member.to_vec());
             added = added.checked_add(1).ok_or(Failure::Storage)?;
           }
         }
+        if added > 0 {
+          self.save_set_members(k, expiry, existing)?;
+        }
+        return count_reply(added);
+      }
+      Some(SetState::Outline(head)) => head,
+    };
+    let mut added = 0_u64;
+    let mut iter = members.into_iter();
+    let mut chunk = Vec::with_capacity(iter.len().min(MEMBER_BATCH_LIMIT));
+    loop {
+      fill_subkey_chunk(&mut chunk, &mut iter, &k, head.instance);
+      if chunk.is_empty() {
+        break;
+      }
+      let found = batch_get_chunk::<K>(&self.txn, &chunk).await?;
+      for (subkey, existing) in chunk.drain(..).zip(found) {
+        if existing.is_none() {
+          self.put(subkey, Vec::new())?;
+          head.len = head.len.checked_add(1).ok_or(Failure::Storage)?;
+          added = added.checked_add(1).ok_or(Failure::Storage)?;
+        }
       }
     }
-    if created || added > 0 {
+    if added > 0 {
       self.put_instance_head(k, TAG_SET, &head)?;
     }
     count_reply(usize::try_from(added).map_err(|_| Failure::Storage)?)
@@ -171,15 +221,32 @@ impl<'a, K: KvStore> Batch<'a, K> {
 
   async fn set_rem(
     &mut self,
-    head: Option<InstanceHead>,
+    state: Option<SetState>,
     k: Vec<u8>,
     args: &[CmdArg<'_>],
   ) -> Result<Reply> {
     if args.len() < 2 {
       return Err(SYNTAX);
     }
-    let Some(mut head) = head else {
-      return Ok(Reply::Integer(0));
+    let mut head = match state {
+      None => return Ok(Reply::Integer(0)),
+      Some(SetState::Inline {
+        expiry,
+        mut members,
+      }) => {
+        let mut removed = 0_usize;
+        for arg in &args[1..] {
+          if let Ok(idx) = members.binary_search_by(|m| m.as_slice().cmp(arg.as_bytes())) {
+            members.remove(idx);
+            removed = removed.checked_add(1).ok_or(Failure::Storage)?;
+          }
+        }
+        if removed > 0 {
+          self.save_set_members(k, expiry, members)?;
+        }
+        return count_reply(removed);
+      }
+      Some(SetState::Outline(head)) => head,
     };
     let members = dedup_bytes(args[1..].iter().map(CmdArg::as_bytes));
     let mut removed = 0_u64;
@@ -211,9 +278,13 @@ impl<'a, K: KvStore> Batch<'a, K> {
     count_reply(usize::try_from(removed).map_err(|_| Failure::Storage)?)
   }
 
-  async fn set_members(&self, head: Option<InstanceHead>, k: &[u8]) -> Result<Reply> {
-    let Some(head) = head else {
-      return Ok(Reply::Set(Vec::new()));
+  async fn set_members(&self, state: Option<SetState>, k: &[u8]) -> Result<Reply> {
+    let head = match state {
+      None => return Ok(Reply::Set(Vec::new())),
+      Some(SetState::Inline { members, .. }) => {
+        return Ok(Reply::Set(members.into_iter().map(Reply::Bulk).collect()));
+      }
+      Some(SetState::Outline(head)) => head,
     };
     let limit = usize::try_from(head.len).map_err(|_| Failure::Storage)?;
     if limit == 0 {

@@ -20,7 +20,7 @@ use ihash::fnv1a64;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-const HEADER_BYTES: u64 = 33;
+const HEADER_BYTES: u64 = 34;
 const VALUE_BYTES: usize = 64;
 
 fn session() -> Session {
@@ -358,9 +358,10 @@ fn meta_key(raw: &[u8]) -> Vec<u8> {
 }
 
 fn hash_head_value(expiry: u64, instance: u128, len: u64) -> Vec<u8> {
-  let mut out = Vec::with_capacity(33);
+  let mut out = Vec::with_capacity(HEADER_BYTES as usize);
   out.extend_from_slice(&expiry.to_le_bytes());
   out.push(1);
+  out.push(0);
   out.extend_from_slice(&instance.to_le_bytes());
   out.extend_from_slice(&len.to_le_bytes());
   out
@@ -478,7 +479,7 @@ fn hgetall_pages_bounded_batches_until_exhausted() -> TestResult {
     let mut args = vec!["HSET".to_owned(), "p:h".to_owned()];
     for idx in 0..5_usize {
       let field = format!("f{idx}");
-      let value = format!("value-{idx:010}");
+      let value = format!("value-{idx:0114}");
       args.push(field.clone());
       args.push(value.clone());
       expected.push_str(&format!(
@@ -502,7 +503,7 @@ fn hgetall_pages_bounded_batches_until_exhausted() -> TestResult {
       .ok_or("missing hash head")?;
     let mut extra = k.clone();
     extra.push(b'H');
-    extra.extend_from_slice(&raw[9..25]);
+    extra.extend_from_slice(&raw[10..26]);
     extra.extend_from_slice(b"extra");
     raw_put(&store, extra, b"orphan".to_vec()).await?;
     assert_eq!(
@@ -519,6 +520,10 @@ fn reclaim_generation_removes_orphan_subkeys_and_keeps_new_hash() -> TestResult 
     let store = MemKvStore::new();
     let org = OrgId::new(9);
     let tracker = GenerationTracker::new();
+    let big_val_a = vec![b'1'; 300];
+    let big_val_b = vec![b'2'; 300];
+    let big_val_c = vec![b'3'; 600];
+    let big_val_d = vec![b'4'; 600];
     let mut old = Receiver::open_for(&store, org, 1, "a:6379").await?;
     old
       .apply(
@@ -528,7 +533,10 @@ fn reclaim_generation_removes_orphan_subkeys_and_keeps_new_hash() -> TestResult 
             db_id: 0,
             key: b"h".to_vec(),
             expire_at_ms: None,
-            value: SnapshotValue::Hash(vec![hash_field(b"a", b"1"), hash_field(b"b", b"2")]),
+            value: SnapshotValue::Hash(vec![
+              hash_field(b"a", &big_val_a),
+              hash_field(b"b", &big_val_b),
+            ]),
           }),
           Action::Streaming,
         ],
@@ -539,7 +547,7 @@ fn reclaim_generation_removes_orphan_subkeys_and_keeps_new_hash() -> TestResult 
       .apply(
         vec![
           write(110, &[b"DEL", b"h"]),
-          write(120, &[b"HSET", b"h", b"c", b"3"]),
+          write(120, &[b"HSET", b"h", b"c", &big_val_c]),
         ],
         120,
       )
@@ -554,7 +562,7 @@ fn reclaim_generation_removes_orphan_subkeys_and_keeps_new_hash() -> TestResult 
             db_id: 0,
             key: b"h".to_vec(),
             expire_at_ms: None,
-            value: SnapshotValue::Hash(vec![hash_field(b"d", b"4")]),
+            value: SnapshotValue::Hash(vec![hash_field(b"d", &big_val_d)]),
           }),
           Action::Streaming,
         ],
@@ -589,9 +597,10 @@ fn reclaim_generation_removes_orphan_subkeys_and_keeps_new_hash() -> TestResult 
       2
     );
     let mut reader = replica_session(org, visible.generation);
+    let big_str_d = str::from_utf8(&big_val_d)?;
     assert_eq!(
       run(&store, &mut reader, "HGETALL h\r\nHLEN h\r\nHGET h d\r\n").await?,
-      "*2\r\n$1\r\nd\r\n$1\r\n4\r\n:1\r\n$1\r\n4\r\n"
+      format!("*2\r\n$1\r\nd\r\n$600\r\n{big_str_d}\r\n:1\r\n$600\r\n{big_str_d}\r\n")
     );
     TestResult::Ok(())
   })

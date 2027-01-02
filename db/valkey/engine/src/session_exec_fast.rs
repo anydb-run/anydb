@@ -22,6 +22,7 @@ use crate::{
     expire::ms_to_rounded_secs,
     expire_index::encode_index_key,
     hash_ttl::{HASH_TTL_SUBKEY_TAG, decode_field_expiry},
+    inline_pack::{ENC_INLINE, inline_hash_get},
     key, number, pack, split,
     string_cond::parse_unconditional_set_expiry,
   },
@@ -436,6 +437,10 @@ async fn exec_hget<K: KvStore>(
   }
   if tag != TAG_HASH {
     return Err(WRONGTYPE);
+  }
+  if body.first().copied() == Some(ENC_INLINE) {
+    let val = inline_hash_get(body, field)?;
+    return put_bulk_checked(io.sink, val);
   }
   let (instance, _, has_field_ttl) = decode_instance_head_ext(body)?;
   let val_subkey = HashSubkey {

@@ -1,19 +1,26 @@
 //! `SORT` and `SORT_RO` execution with dynamic external key lookups and bounded memory.
 
-use core::cmp::Ordering;
-
 use anydb_spi_kv::{KeyRange, KvBatch, KvStore, KvTxn, ScanStatus};
 use anydb_valkey_lua::ScriptReply as Reply;
 use anydb_valkey_proto::CmdArg;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
+pub(super) use super::sort_parse::SortCmd;
 use super::{
-  Batch, Failure, HASH_SUBKEY_TAG, Result, SYNTAX, TAG_HASH, TAG_LIST, TAG_SET, TAG_STRING,
-  TAG_ZSET, WRONGTYPE, count_reply, decode_instance_head, float, instance_subkey,
-  instance_subkey_prefix, key,
-  list::{ListHead, put_list_snapshot},
-  number, prefix_end,
+  Batch, Failure, HASH_SUBKEY_TAG, Result, TAG_HASH, TAG_LIST, TAG_SET, TAG_STRING, TAG_ZSET,
+  WRONGTYPE, count_reply, decode_instance_head, float,
+  inline_pack::{
+    ENC_INLINE, decode_inline_list, decode_inline_set, decode_inline_zset, inline_hash_get,
+  },
+  instance_subkey, instance_subkey_prefix, key,
+  list::{ListHead, decode_list_head, put_list_snapshot},
+  prefix_end,
   set::SET_SUBKEY_TAG,
+  sort_parse::{
+    LIMIT_EXCEEDED, PatternKey, SORT_MAX_ITEMS, SORT_MAX_OUTPUT_ITEMS, SortItem, SortPattern,
+    SortPlan, SortWeight, add_work_bytes, check_get_access, check_items_limit, cmp_sort_items,
+    expand_key, limit_window, parse_sort_plan,
+  },
   split,
   zset::{ZSET_SCORE_TAG, parse_score_subkey},
 };
@@ -21,69 +28,13 @@ use crate::Access;
 
 const SCORE_CONVERT: Failure =
   Failure::Command("ERR One or more scores can't be converted into double");
-const LIMIT_EXCEEDED: Failure = Failure::Command("ERR SORT exceeds working memory limit");
 
 /// Upper bound on collection subkeys requested per scan page.
 const SORT_PAGE_LIMIT: usize = 1024;
 /// Upper bound on external keys fetched in one `batch_get` call.
 const SORT_BATCH_LIMIT: usize = 1024;
-/// Hard ceiling on source elements scanned or sorted by one invocation.
-const SORT_MAX_ITEMS: usize = 100_000;
-/// Hard ceiling on output items produced after `GET` expansion.
-const SORT_MAX_OUTPUT_ITEMS: usize = 100_000;
-/// Hard ceiling on combined working bytes (elements, weights, and output).
-const SORT_MAX_WORK_BYTES: usize = 64 * 1024 * 1024;
 type KeyFieldPair = (Vec<u8>, Vec<u8>);
 type LookupMap = HashMap<Vec<u8>, Option<Vec<u8>>>;
-
-/// Dispatched command variants for `SORT` and `SORT_RO`.
-#[derive(Clone, Copy)]
-pub(super) enum SortCmd {
-  Sort,
-  SortRo,
-}
-
-#[derive(Clone, Copy)]
-struct SortLimit {
-  offset: i64,
-  count: i64,
-}
-
-#[derive(Clone, Copy)]
-struct PatternKey<'a> {
-  prefix: &'a [u8],
-  suffix: &'a [u8],
-  hash_field: Option<&'a [u8]>,
-}
-
-#[derive(Clone, Copy)]
-enum SortPattern<'a> {
-  SelfElem,
-  Constant,
-  Key(PatternKey<'a>),
-}
-
-struct SortPlan<'a> {
-  source: &'a [u8],
-  by: Option<SortPattern<'a>>,
-  dont_sort: bool,
-  limit: Option<SortLimit>,
-  gets: Vec<SortPattern<'a>>,
-  desc: bool,
-  alpha: bool,
-  store: Option<&'a [u8]>,
-}
-
-enum SortWeight {
-  None,
-  Numeric(f64),
-  ExternalAlpha(Option<Vec<u8>>),
-}
-
-struct SortItem {
-  elem: Vec<u8>,
-  weight: SortWeight,
-}
 
 #[derive(Clone, Copy)]
 enum ScanKind {
@@ -99,183 +50,36 @@ struct ScanSpec<'a> {
   slice: Option<(usize, usize)>,
 }
 
-fn find_arrow(raw: &[u8]) -> Option<usize> {
-  raw.windows(2).position(|pair| pair == b"->")
+struct SortSource<'a> {
+  key: &'a [u8],
+  expiry: u64,
+  tag: u8,
+  body: &'a [u8],
 }
 
-fn parse_pattern(raw: &[u8]) -> SortPattern<'_> {
-  if raw == b"#" {
-    return SortPattern::SelfElem;
-  }
-  let Some(star) = raw.iter().position(|&b| b == b'*') else {
-    return SortPattern::Constant;
-  };
-  let after_star = &raw[star + 1..];
-  if let Some(arrow) = find_arrow(after_star) {
-    SortPattern::Key(PatternKey {
-      prefix: &raw[..star],
-      suffix: &after_star[..arrow],
-      hash_field: Some(&after_star[arrow + 2..]),
-    })
+fn inline_to_sort_items(
+  elems: Vec<Vec<u8>>,
+  plan: &SortPlan<'_>,
+  work_bytes: &mut usize,
+) -> Result<Vec<SortItem>> {
+  let (start, end) = if plan.dont_sort {
+    limit_window(elems.len(), plan.limit)
   } else {
-    SortPattern::Key(PatternKey {
-      prefix: &raw[..star],
-      suffix: after_star,
-      hash_field: None,
-    })
+    (0, elems.len())
+  };
+  let mut out = Vec::with_capacity(end.saturating_sub(start));
+  for elem in elems
+    .into_iter()
+    .skip(start)
+    .take(end.saturating_sub(start))
+  {
+    add_work_bytes(work_bytes, elem.len())?;
+    out.push(SortItem {
+      elem,
+      weight: SortWeight::None,
+    });
   }
-}
-
-fn parse_sort_plan<'a>(cmd: SortCmd, args: &'a [CmdArg<'_>]) -> Result<SortPlan<'a>> {
-  let source = args.first().ok_or(SYNTAX)?.as_bytes();
-  let mut by = None;
-  let mut dont_sort = false;
-  let mut limit = None;
-  let mut gets = Vec::new();
-  let mut desc = false;
-  let mut alpha = false;
-  let mut store = None;
-  let mut idx = 1_usize;
-  while let Some(arg) = args.get(idx) {
-    let opt = arg.as_bytes();
-    idx += 1;
-    if opt.eq_ignore_ascii_case(b"BY") {
-      let raw = args.get(idx).ok_or(SYNTAX)?.as_bytes();
-      idx += 1;
-      if raw.eq_ignore_ascii_case(b"nosort") {
-        dont_sort = true;
-        by = None;
-      } else {
-        let pat = parse_pattern(raw);
-        // Any BY pattern without `*` (constant or `#`) preserves container order.
-        dont_sort = !matches!(pat, SortPattern::Key(_));
-        by = if dont_sort { None } else { Some(pat) };
-      }
-    } else if opt.eq_ignore_ascii_case(b"LIMIT") {
-      let offset_raw = args.get(idx).ok_or(SYNTAX)?.as_bytes();
-      let count_raw = args.get(idx + 1).ok_or(SYNTAX)?.as_bytes();
-      idx += 2;
-      limit = Some(SortLimit {
-        offset: number::<i64>(offset_raw)?,
-        count: number::<i64>(count_raw)?,
-      });
-    } else if opt.eq_ignore_ascii_case(b"GET") {
-      let raw = args.get(idx).ok_or(SYNTAX)?.as_bytes();
-      idx += 1;
-      gets.push(parse_pattern(raw));
-    } else if opt.eq_ignore_ascii_case(b"ASC") {
-      desc = false;
-    } else if opt.eq_ignore_ascii_case(b"DESC") {
-      desc = true;
-    } else if opt.eq_ignore_ascii_case(b"ALPHA") {
-      alpha = true;
-    } else if opt.eq_ignore_ascii_case(b"STORE") {
-      if matches!(cmd, SortCmd::SortRo) {
-        return Err(SYNTAX);
-      }
-      store = Some(args.get(idx).ok_or(SYNTAX)?.as_bytes());
-      idx += 1;
-    } else {
-      return Err(SYNTAX);
-    }
-  }
-  Ok(SortPlan {
-    source,
-    by,
-    dont_sort,
-    limit,
-    gets,
-    desc,
-    alpha,
-    store,
-  })
-}
-
-fn add_work_bytes(total: &mut usize, add: usize) -> Result<()> {
-  let next = total.checked_add(add).ok_or(LIMIT_EXCEEDED)?;
-  if next > SORT_MAX_WORK_BYTES {
-    return Err(LIMIT_EXCEEDED);
-  }
-  *total = next;
-  Ok(())
-}
-
-fn expand_key(pat: PatternKey<'_>, elem: &[u8]) -> Result<Vec<u8>> {
-  let total = pat
-    .prefix
-    .len()
-    .checked_add(elem.len())
-    .and_then(|n| n.checked_add(pat.suffix.len()))
-    .ok_or(LIMIT_EXCEEDED)?;
-  let mut out = Vec::with_capacity(total);
-  out.extend_from_slice(pat.prefix);
-  out.extend_from_slice(elem);
-  out.extend_from_slice(pat.suffix);
   Ok(out)
-}
-
-fn limit_window(len: usize, limit: Option<SortLimit>) -> (usize, usize) {
-  let Some(limit) = limit else {
-    return (0, len);
-  };
-  let start = if limit.offset <= 0 {
-    0
-  } else {
-    usize::try_from(limit.offset).unwrap_or(len).min(len)
-  };
-  let avail = len.saturating_sub(start);
-  let take = if limit.count < 0 {
-    avail
-  } else if limit.count == 0 {
-    0
-  } else {
-    usize::try_from(limit.count).unwrap_or(avail).min(avail)
-  };
-  (start, start + take)
-}
-
-fn check_items_limit(count: u64) -> Result<()> {
-  if count > SORT_MAX_ITEMS as u64 {
-    return Err(LIMIT_EXCEEDED);
-  }
-  Ok(())
-}
-
-fn cmp_sort_items(a: &SortItem, b: &SortItem, alpha: bool, desc: bool) -> Ordering {
-  let ord = match (&a.weight, &b.weight) {
-    (SortWeight::Numeric(x), SortWeight::Numeric(y)) => x.total_cmp(y),
-    (SortWeight::ExternalAlpha(x), SortWeight::ExternalAlpha(y)) => {
-      let empty: &[u8] = b"";
-      x.as_deref()
-        .unwrap_or(empty)
-        .cmp(y.as_deref().unwrap_or(empty))
-    }
-    _ if alpha => a.elem.cmp(&b.elem),
-    _ => Ordering::Equal,
-  };
-  let ord = if ord == Ordering::Equal {
-    a.elem.cmp(&b.elem)
-  } else {
-    ord
-  };
-  if desc { ord.reverse() } else { ord }
-}
-
-fn check_get_access(access: &Access, gets: &[SortPattern<'_>], items: &[SortItem]) -> Result<()> {
-  for pat in gets {
-    let SortPattern::Key(spec) = *pat else {
-      continue;
-    };
-    let mut seen: HashSet<&[u8]> = HashSet::with_capacity(items.len());
-    for item in items {
-      let elem = item.elem.as_slice();
-      if seen.insert(elem) {
-        let raw_key = expand_key(spec, elem)?;
-        access.check(&raw_key, false)?;
-      }
-    }
-  }
-  Ok(())
 }
 
 fn advance_cursor(batch: &KvBatch, end: &[u8]) -> Result<Vec<u8>> {
@@ -508,6 +312,13 @@ async fn fetch_pattern_values<K: KvStore>(
         Some(field) => {
           if tag != TAG_HASH {
             out.insert(elem.clone(), None);
+          } else if body.first().copied() == Some(ENC_INLINE) {
+            if let Some(val) = inline_hash_get(body, field)? {
+              add_work_bytes(work_bytes, val.len())?;
+              out.insert(elem.clone(), Some(val.to_vec()));
+            } else {
+              out.insert(elem.clone(), None);
+            }
           } else {
             let (instance, _) = decode_instance_head(body)?;
             let subkey = instance_subkey(mk, HASH_SUBKEY_TAG, instance, field);
@@ -546,7 +357,16 @@ impl<'a, K: KvStore> Batch<'a, K> {
     }
     let mut work_bytes = 0_usize;
     let mut items = self
-      .load_sort_source(&src_key, tag, body, &plan, &mut work_bytes)
+      .load_sort_source(
+        SortSource {
+          key: &src_key,
+          expiry,
+          tag,
+          body,
+        },
+        &plan,
+        &mut work_bytes,
+      )
       .await?;
     if items.is_empty() {
       return self.finish_empty_sort(plan.store).await;
@@ -585,27 +405,38 @@ impl<'a, K: KvStore> Batch<'a, K> {
 
   async fn load_sort_source(
     &self,
-    src_key: &[u8],
-    tag: u8,
-    body: &[u8],
+    src: SortSource<'_>,
     plan: &SortPlan<'_>,
     work_bytes: &mut usize,
   ) -> Result<Vec<SortItem>> {
-    match tag {
+    match src.tag {
       TAG_LIST => {
-        let Some(head) = self.load_list_head(src_key).await? else {
-          return Ok(Vec::new());
-        };
+        if src.body.first().copied() == Some(ENC_INLINE) {
+          let elems = decode_inline_list(src.body)?;
+          return inline_to_sort_items(elems, plan, work_bytes);
+        }
+        let head = decode_list_head(src.expiry, src.body)?;
         let slice = if plan.dont_sort {
           let len = usize::try_from(head.len).map_err(|_| LIMIT_EXCEEDED)?;
           Some(limit_window(len, plan.limit))
         } else {
           None
         };
-        load_list_items(self, src_key, &head, slice, work_bytes).await
+        load_list_items(self, src.key, &head, slice, work_bytes).await
       }
       TAG_SET | TAG_ZSET => {
-        let (instance, len) = decode_instance_head(body)?;
+        if src.body.first().copied() == Some(ENC_INLINE) {
+          let elems = if src.tag == TAG_SET {
+            decode_inline_set(src.body)?
+          } else {
+            decode_inline_zset(src.body)?
+              .into_iter()
+              .map(|(member, _)| member)
+              .collect()
+          };
+          return inline_to_sort_items(elems, plan, work_bytes);
+        }
+        let (instance, len) = decode_instance_head(src.body)?;
         if len == 0 {
           return Ok(Vec::new());
         }
@@ -615,7 +446,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
         } else {
           None
         };
-        let kind = if tag == TAG_SET {
+        let kind = if src.tag == TAG_SET {
           ScanKind::Set
         } else {
           ScanKind::Zset
@@ -623,7 +454,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
         load_indexed_items(
           self,
           ScanSpec {
-            key: src_key,
+            key: src.key,
             instance,
             len,
             kind,

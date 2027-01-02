@@ -4,7 +4,7 @@ use anydb_base::{OrgId, now_ms};
 use anydb_ddl::valkey_gen_range;
 use anydb_spi_kv::{
   KeyRange, KvBatch, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, ScanStatus, WriteCond,
-  WriteItem, WriteOp,
+  WriteItem, WriteOp, push_unique_fence,
 };
 use anydb_valkey_repl::{Error, Result};
 
@@ -119,6 +119,11 @@ fn outcome_done(generation: u64) -> ReclaimOutcome {
   }
 }
 
+async fn rollback_best_effort<T: KvTxn>(txn: T) {
+  // reason: best-effort rollback before returning the primary outcome or error
+  let _ = txn.rollback().await;
+}
+
 async fn outcome_busy<K: KvStore>(s: &K, o: OrgId, g: u64) -> Result<ReclaimOutcome> {
   let p = load_reclaim_progress(s, o, g).await?.unwrap_or_default();
   Ok(outcome_blocked(g, ReclaimBlock::Busy, p))
@@ -212,13 +217,17 @@ pub async fn reclaim_generation<K: KvStore>(
       None,
     )
     .await;
-  let outcome = match locked {
-    Ok(()) => reclaim_locked(store, org, generation, &mut txn, tracker, cfg).await,
-    Err(KvErr::KeyLocked) => outcome_busy(store, org, generation).await,
-    Err(err) => Err(storage(err)),
-  };
-  let _ = txn.rollback().await;
-  outcome
+  match locked {
+    Ok(()) => reclaim_locked(store, org, generation, txn, tracker, cfg).await,
+    Err(KvErr::KeyLocked) => {
+      rollback_best_effort(txn).await;
+      outcome_busy(store, org, generation).await
+    }
+    Err(err) => {
+      rollback_best_effort(txn).await;
+      Err(storage(err))
+    }
+  }
 }
 
 /// Reclaims every recorded generation of one org with the same bounded budget.
@@ -369,58 +378,109 @@ async fn prepare_reclaim<K: KvStore>(
   {
     Ok(()) => {}
     Err(KvErr::KeyLocked) => {
-      let _ = txn.rollback().await;
+      rollback_best_effort(txn).await;
       return Ok(Some(outcome_busy(store, org, generation).await?));
     }
     Err(err) => {
-      let _ = txn.rollback().await;
+      rollback_best_effort(txn).await;
       return Err(storage(err));
     }
   }
   let prepared = prepare_meta(&txn, org, generation, meta_key, tracker).await;
   match prepared {
     Ok(Prepare::Outcome(outcome)) => {
-      let _ = txn.rollback().await;
+      rollback_best_effort(txn).await;
       Ok(Some(outcome))
     }
     Ok(Prepare::Ready) => {
-      let _ = txn.rollback().await;
+      rollback_best_effort(txn).await;
       Ok(None)
     }
     Ok(Prepare::Transition(resource)) => {
-      let value = encode_lifecycle(GenerationState::Reclaiming, resource);
+      let value = match encode_lifecycle(GenerationState::Reclaiming, resource) {
+        Ok(value) => value,
+        Err(err) => {
+          rollback_best_effort(txn).await;
+          return Err(err);
+        }
+      };
       txn.put(meta_key.to_vec(), value).map_err(storage)?;
       let fence = store.shard_fence(meta_key).map_err(storage)?;
       txn.commit(&[fence], None).await.map_err(storage)?;
       Ok(None)
     }
     Err(err) => {
-      let _ = txn.rollback().await;
+      rollback_best_effort(txn).await;
       Err(err)
     }
   }
+}
+
+async fn finish_reclaimed_generation<K: KvStore>(
+  store: &K,
+  org: OrgId,
+  generation: u64,
+  mut txn: K::Txn,
+) -> Result<()> {
+  let meta_key = lifecycle_key(org, generation);
+  let q_key = progress_key(org, generation);
+  let mut fences = Vec::new();
+  if let Err(err) = push_unique_fence(store, &mut fences, &meta_key)
+    .and_then(|()| push_unique_fence(store, &mut fences, &q_key))
+  {
+    rollback_best_effort(txn).await;
+    return Err(storage(err));
+  }
+  if let Err(err) = txn.delete(meta_key).and_then(|()| txn.delete(q_key)) {
+    rollback_best_effort(txn).await;
+    return Err(storage(err));
+  }
+  txn.commit(&fences, None).await.map_err(storage)?;
+  Ok(())
 }
 
 async fn reclaim_locked<K: KvStore>(
   store: &K,
   org: OrgId,
   generation: u64,
-  txn: &mut K::Txn,
+  txn: K::Txn,
   tracker: &GenerationTracker,
   cfg: ReclaimCfg,
 ) -> Result<ReclaimOutcome> {
   let meta_key = lifecycle_key(org, generation);
-  let Some(raw) = txn.get(&meta_key, None).await.map_err(storage)? else {
+  let Some(raw) = (match txn.get(&meta_key, None).await {
+    Ok(raw) => raw,
+    Err(err) => {
+      rollback_best_effort(txn).await;
+      return Err(storage(err));
+    }
+  }) else {
+    rollback_best_effort(txn).await;
     return Ok(outcome_done(generation));
   };
-  let (state, resource) = decode_lifecycle(&raw)?;
+  let (state, resource) = match decode_lifecycle(&raw) {
+    Ok(pair) => pair,
+    Err(err) => {
+      rollback_best_effort(txn).await;
+      return Err(err);
+    }
+  };
   let (start, end) = valkey_gen_range(org.get(), generation);
-  let stored = txn
-    .get(&progress_key(org, generation), None)
-    .await
-    .map_err(storage)?;
+  let stored = match txn.get(&progress_key(org, generation), None).await {
+    Ok(stored) => stored,
+    Err(err) => {
+      rollback_best_effort(txn).await;
+      return Err(storage(err));
+    }
+  };
   let mut progress = match stored.as_deref() {
-    Some(raw) => decode_progress(raw)?,
+    Some(raw) => match decode_progress(raw) {
+      Ok(progress) => progress,
+      Err(err) => {
+        rollback_best_effort(txn).await;
+        return Err(err);
+      }
+    },
     None => ReclaimProgress {
       done: false,
       cursor: start.clone(),
@@ -431,12 +491,22 @@ async fn reclaim_locked<K: KvStore>(
     progress.cursor = start.clone();
   }
   if progress.cursor < start || progress.cursor > end {
+    rollback_best_effort(txn).await;
     return Err(Error::Corrupt);
   }
-  if let Some(blocked) = block_reason(txn, org, generation, state, resource, tracker).await? {
-    return Ok(outcome_blocked(generation, blocked, progress));
+  match block_reason(&txn, org, generation, state, resource, tracker).await {
+    Ok(Some(blocked)) => {
+      rollback_best_effort(txn).await;
+      return Ok(outcome_blocked(generation, blocked, progress));
+    }
+    Ok(None) => {}
+    Err(err) => {
+      rollback_best_effort(txn).await;
+      return Err(err);
+    }
   }
   if progress.done {
+    finish_reclaimed_generation(store, org, generation, txn).await?;
     return Ok(ReclaimOutcome {
       generation,
       blocked: None,
@@ -453,51 +523,81 @@ async fn reclaim_locked<K: KvStore>(
   let mut batch = KvBatch::new();
   while batch_count < max_batches {
     let range = KeyRange::forward(progress.cursor.clone(), end.clone(), batch_keys);
-    let status = txn
-      .scan_into(&range, &mut batch, None)
-      .await
-      .map_err(storage)?;
+    let status = match txn.scan_into(&range, &mut batch, None).await {
+      Ok(status) => status,
+      Err(err) => {
+        rollback_best_effort(txn).await;
+        return Err(storage(err));
+      }
+    };
     if batch.is_empty() {
       if matches!(status, ScanStatus::More(_)) {
+        rollback_best_effort(txn).await;
         return Err(Error::Corrupt);
       }
       progress.cursor = end.clone();
       progress.done = true;
-      persist_progress(store, org, generation, &progress).await?;
-      break;
+      finish_reclaimed_generation(store, org, generation, txn).await?;
+      return Ok(ReclaimOutcome {
+        generation,
+        blocked: None,
+        progress,
+        batches: saturating_u32(batch_count),
+        deleted: total_deleted,
+      });
     }
-    let last_key = batch
-      .iter()
-      .last()
-      .map(|(raw_key, _)| raw_key)
-      .ok_or(Error::Corrupt)?;
+    let Some(last_key) = batch.iter().last().map(|(raw_key, _)| raw_key) else {
+      rollback_best_effort(txn).await;
+      return Err(Error::Corrupt);
+    };
     let exhausted = matches!(status, ScanStatus::Exhausted);
     let mut boundary = after_key(last_key);
     if boundary > end {
       boundary = end.clone();
     }
-    let removed = delete_data_range(store, &progress.cursor, &boundary).await?;
+    let removed = match delete_data_range(store, &progress.cursor, &boundary).await {
+      Ok(removed) => removed,
+      Err(err) => {
+        rollback_best_effort(txn).await;
+        return Err(err);
+      }
+    };
     progress.deleted = progress.deleted.saturating_add(removed);
     total_deleted = total_deleted.saturating_add(removed);
     batch_count += 1;
     if boundary >= end || exhausted {
       progress.cursor = end.clone();
       progress.done = true;
-    } else {
-      progress.cursor = boundary;
+      finish_reclaimed_generation(store, org, generation, txn).await?;
+      return Ok(ReclaimOutcome {
+        generation,
+        blocked: None,
+        progress,
+        batches: saturating_u32(batch_count),
+        deleted: total_deleted,
+      });
     }
-    persist_progress(store, org, generation, &progress).await?;
-    if progress.done {
-      break;
+    progress.cursor = boundary;
+    if let Err(err) = persist_progress(store, org, generation, &progress).await {
+      rollback_best_effort(txn).await;
+      return Err(err);
     }
   }
+  rollback_best_effort(txn).await;
   Ok(ReclaimOutcome {
     generation,
     blocked: None,
     progress,
-    batches: u32::try_from(batch_count).unwrap_or(u32::MAX),
+    batches: saturating_u32(batch_count),
     deleted: total_deleted,
   })
+}
+
+fn saturating_u32(val: usize) -> u32 {
+  let Ok(n) = u32::try_from(val) else {
+    return u32::MAX;
+  };
+  n
 }
 
 async fn list_generations<K: KvStore>(store: &K, org: OrgId) -> Result<Vec<u64>> {
@@ -558,7 +658,7 @@ async fn persist_progress<K: KvStore>(
   let fence = store.shard_fence(&key).map_err(storage)?;
   let item = WriteItem {
     key,
-    op: WriteOp::Put(encode_progress(progress)),
+    op: WriteOp::Put(encode_progress(progress)?),
     cond: WriteCond::None,
   };
   store

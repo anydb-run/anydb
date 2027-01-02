@@ -339,3 +339,49 @@ fn leading_spaces_before_multibulk_decode_as_resp_even_when_split() {
     );
   }
 }
+
+#[test]
+fn gv7_21_custom_max_bulk_enforced_across_split_pending_state() {
+  assert_eq!(CmdLimit::DEFAULT.max_bulk, MAX_BULK_LEN);
+  assert_eq!(MAX_BULK_LEN, 16 * 1024 * 1024);
+
+  let limit = CmdLimit {
+    max_bulk: 64,
+    ..CmdLimit::DEFAULT
+  };
+  let mut cursor = RequestCursor::new();
+  let mut cmd = CmdArgLi::new();
+
+  // Split mid-command (`SET` + key complete, value bulk header arrives in second chunk)
+  // so `PendingState::collect_remaining_spans` validates against `limit.max_bulk`.
+  let ok_wire = format!(
+    "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$64\r\n{}\r\n",
+    "x".repeat(64)
+  );
+  let mut dec = RequestDecoder::new(&ok_wire.as_bytes()[..16]);
+  assert!(matches!(
+    dec.next_cmd_into_limited(&mut cursor, &mut cmd, limit),
+    Err(Error::Incomplete)
+  ));
+  let mut dec = RequestDecoder::new(ok_wire.as_bytes());
+  assert!(matches!(
+    dec.next_cmd_into_limited(&mut cursor, &mut cmd, limit),
+    Ok(true)
+  ));
+  assert_eq!(cmd.arg_li().len(), 3);
+  assert_eq!(cmd.arg_li()[2].as_bytes().len(), 64);
+
+  cursor.reset();
+  cmd.clear();
+  let bad_wire = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$65\r\n";
+  let mut dec = RequestDecoder::new(&bad_wire[..16]);
+  assert!(matches!(
+    dec.next_cmd_into_limited(&mut cursor, &mut cmd, limit),
+    Err(Error::Incomplete)
+  ));
+  let mut dec = RequestDecoder::new(bad_wire);
+  assert!(matches!(
+    dec.next_cmd_into_limited(&mut cursor, &mut cmd, limit),
+    Err(Error::Length)
+  ));
+}

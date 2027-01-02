@@ -1,6 +1,7 @@
 //! RDB length, integer-string, LZF-string, and decompression budget helpers.
 
 use core::result::Result as CoreResult;
+use std::borrow::Cow;
 
 use itoa::Buffer;
 
@@ -103,13 +104,14 @@ pub(super) fn element_cnt(raw: &[u8], at: usize, limit: &RdbLimit) -> Attempt<(u
   Ok(Decoded::Done((cnt as usize, next), next))
 }
 
-/// Reads one length-prefixed string, expanding integer and LZF encodings.
-pub(super) fn read_string(
-  raw: &[u8],
+/// Reads one length-prefixed string zero-copy for plain payloads, expanding
+/// integer and LZF encodings into owned buffers only when required.
+pub(super) fn read_string_cow<'a>(
+  raw: &'a [u8],
   at: usize,
   limit: &RdbLimit,
   budget: &mut DecodeBudget,
-) -> Attempt<Vec<u8>> {
+) -> Attempt<Cow<'a, [u8]>> {
   match read_len_value(raw, at)? {
     Decoded::Incomplete => Ok(Decoded::Incomplete),
     Decoded::Done(LenValue::Len(len), next) => {
@@ -121,9 +123,27 @@ pub(super) fn read_string(
         return Ok(Decoded::Incomplete);
       };
       budget.charge(len)?;
-      Ok(Decoded::Done(bytes.to_vec(), next + len))
+      Ok(Decoded::Done(Cow::Borrowed(bytes), next + len))
     }
-    Decoded::Done(LenValue::Special(kind), next) => special_string(raw, next, kind, limit, budget),
+    Decoded::Done(LenValue::Special(kind), next) => {
+      match special_string(raw, next, kind, limit, budget)? {
+        Decoded::Done(owned, end) => Ok(Decoded::Done(Cow::Owned(owned), end)),
+        Decoded::Incomplete => Ok(Decoded::Incomplete),
+      }
+    }
+  }
+}
+
+/// Reads one length-prefixed string, expanding integer and LZF encodings.
+pub(super) fn read_string(
+  raw: &[u8],
+  at: usize,
+  limit: &RdbLimit,
+  budget: &mut DecodeBudget,
+) -> Attempt<Vec<u8>> {
+  match read_string_cow(raw, at, limit, budget)? {
+    Decoded::Done(bytes, next) => Ok(Decoded::Done(bytes.into_owned(), next)),
+    Decoded::Incomplete => Ok(Decoded::Incomplete),
   }
 }
 

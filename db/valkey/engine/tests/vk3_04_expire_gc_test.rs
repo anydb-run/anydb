@@ -39,9 +39,10 @@ fn pack_string(body: &[u8], expiry: u64) -> Vec<u8> {
 }
 
 fn pack_collection_head(tag: u8, instance: u128, len: u64, expiry: u64) -> Vec<u8> {
-  let mut out = Vec::with_capacity(9 + 24);
+  let mut out = Vec::with_capacity(9 + 25);
   out.extend_from_slice(&expiry.to_le_bytes());
   out.push(tag);
+  out.push(0);
   out.extend_from_slice(&instance.to_le_bytes());
   out.extend_from_slice(&len.to_le_bytes());
   out

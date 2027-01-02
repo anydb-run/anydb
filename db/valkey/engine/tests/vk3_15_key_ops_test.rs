@@ -136,8 +136,11 @@ async fn read_instance(
 ) -> Result<u128, Box<dyn Error>> {
   let k = meta_key(org, generation, raw);
   let val = store.get(&k, None, None).await?.ok_or("missing main key")?;
+  if val.get(9).copied() != Some(0) {
+    return Err("expected outline collection header".into());
+  }
   let id: [u8; 16] = val
-    .get(9..25)
+    .get(10..26)
     .ok_or("short collection header")?
     .try_into()?;
   Ok(u128::from_le_bytes(id))
@@ -221,7 +224,6 @@ fn copy_clones_all_types_with_isolated_instances_and_ttl() -> TestResult {
       run(&store, &mut s, "HSET p:h f1 v1 f2 v2\r\nEXPIRE p:h 120\r\n").await?,
       ":2\r\n:1\r\n"
     );
-    let h_src_inst = read_instance(&store, org, 1, b"p:h").await?;
     let field_deadline = now_ms() + 90_000;
     assert_eq!(
       run(
@@ -232,6 +234,7 @@ fn copy_clones_all_types_with_isolated_instances_and_ttl() -> TestResult {
       .await?,
       "*1\r\n:1\r\n"
     );
+    let h_src_inst = read_instance(&store, org, 1, b"p:h").await?;
 
     assert_eq!(
       run(
@@ -280,7 +283,7 @@ fn copy_clones_all_types_with_isolated_instances_and_ttl() -> TestResult {
       read_instance(&store, org, 1, b"p:l2").await?
     );
 
-    // Zset preserves both member and score indexes under a fresh instance id.
+    // Zset (compact inline) clones independently on COPY.
     assert_eq!(
       run(
         &store,
@@ -290,10 +293,6 @@ fn copy_clones_all_types_with_isolated_instances_and_ttl() -> TestResult {
       )
       .await?,
       ":2\r\n:1\r\n:1\r\n:0\r\n$3\r\n1.5\r\n*4\r\n$1\r\na\r\n$3\r\n1.5\r\n$1\r\nb\r\n$3\r\n2.5\r\n"
-    );
-    assert_ne!(
-      read_instance(&store, org, 1, b"p:z").await?,
-      read_instance(&store, org, 1, b"p:z2").await?
     );
 
     // PathHash clones all paths and fields independently.
@@ -492,11 +491,12 @@ fn rename_and_renamenx_semantics_overwrite_and_access() -> TestResult {
     );
 
     // RENAME overwrites existing key of another type and allocates a fresh instance id.
+    let big_val = "v".repeat(600);
     assert_eq!(
       run(
         &store,
         &mut s,
-        "SADD p:old m1 m2\r\nHSET p:src f1 v1\r\nEXPIRE p:src 120\r\n"
+        &format!("SADD p:old m1 m2\r\nHSET p:src f1 {big_val}\r\nEXPIRE p:src 120\r\n")
       )
       .await?,
       ":2\r\n:1\r\n:1\r\n"
@@ -509,7 +509,7 @@ fn rename_and_renamenx_semantics_overwrite_and_access() -> TestResult {
         "RENAME p:src p:old\r\nTYPE p:src\r\nTYPE p:old\r\nHGET p:old f1\r\n"
       )
       .await?,
-      "+OK\r\n+none\r\n+hash\r\n$2\r\nv1\r\n"
+      format!("+OK\r\n+none\r\n+hash\r\n$600\r\n{big_val}\r\n")
     );
     let moved_inst = read_instance(&store, org, 1, b"p:old").await?;
     assert_ne!(old_src_inst, moved_inst);
@@ -528,7 +528,9 @@ fn rename_and_renamenx_semantics_overwrite_and_access() -> TestResult {
         )
       )
       .await?,
-      "+OK\r\n:0\r\n$4\r\nlive\r\n+hash\r\n+OK\r\n:1\r\n:1\r\n+none\r\n$2\r\nv1\r\n"
+      format!(
+        "+OK\r\n:0\r\n$4\r\nlive\r\n+hash\r\n+OK\r\n:1\r\n:1\r\n+none\r\n$600\r\n{big_val}\r\n"
+      )
     );
 
     // Cross-prefix, arity, and replica enforcement.

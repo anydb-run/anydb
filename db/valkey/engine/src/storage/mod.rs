@@ -36,6 +36,8 @@ mod hash;
 pub(crate) mod hash_ttl;
 mod hll;
 mod incr;
+pub(crate) mod inline_pack;
+mod inline_state;
 mod instance;
 mod key_ops;
 pub(crate) mod key_scan;
@@ -44,6 +46,7 @@ mod lcs;
 mod list;
 mod list_move;
 mod list_ops;
+mod list_ops_chunk;
 mod mset;
 mod op;
 mod pathhash;
@@ -51,6 +54,7 @@ mod set;
 mod set_alg;
 mod set_ops;
 mod sort;
+mod sort_parse;
 mod stream;
 mod stream_group;
 pub(crate) mod stream_read;
@@ -412,6 +416,20 @@ impl<'a, K: KvStore> Batch<'a, K> {
         }
         if live_fields.is_empty() {
           return Ok(false);
+        }
+        if !head.has_field_ttl && live_fields.len() <= inline_pack::INLINE_MAX_LEN {
+          let mut refs: Vec<inline_pack::InlineRefPair<'_>> = live_fields
+            .iter()
+            .rev()
+            .map(|f| (f.field.as_slice(), f.value.as_slice()))
+            .collect();
+          refs.sort_by(|a, b| a.0.cmp(b.0));
+          refs.dedup_by(|a, b| a.0 == b.0);
+          if let Some(encoded) = inline_pack::try_encode_inline_hash(refs.len(), refs)? {
+            self.put_expire_index(&k, expiry, IndexTarget::Inline { tag: TAG_HASH })?;
+            self.put(k, pack_tag(TAG_HASH, &encoded, expiry))?;
+            return Ok(true);
+          }
         }
         for field in &live_fields {
           let subkey = instance_subkey(&k, HASH_SUBKEY_TAG, head.instance, &field.field);

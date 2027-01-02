@@ -123,6 +123,7 @@ fn collect_remaining_spans(
   rest: &[u8],
   mut pos: usize,
   count: usize,
+  max_bulk: usize,
   spans: &mut Vec<(usize, usize)>,
 ) {
   for _ in 0..count {
@@ -136,7 +137,7 @@ fn collect_remaining_spans(
       break;
     };
     let line = &rest[pos + 1..pos + 1 + rel_end];
-    let Ok(Some(len)) = parse_len_bytes(line, MAX_BULK_LEN) else {
+    let Ok(Some(len)) = parse_len_bytes(line, max_bulk) else {
       break;
     };
     let arg_start = pos + 1 + rel_end + CRLF.len();
@@ -152,6 +153,7 @@ struct PendingState {
   pos: usize,
   remaining: usize,
   bulk_len: Option<usize>,
+  max_bulk: usize,
   stack_spans: [(usize, usize); INLINE_STACK_SPANS],
   stack_cnt: usize,
 }
@@ -179,6 +181,7 @@ fn save_incomplete(
         rest,
         resume_pos,
         completed - INLINE_STACK_SPANS,
+        state.max_bulk,
         &mut cursor.spans,
       );
     }
@@ -253,6 +256,7 @@ pub(crate) fn parse_resp_cmd<'a>(
             pos,
             remaining,
             bulk_len: Some(len),
+            max_bulk: limit.max_bulk,
             stack_spans,
             stack_cnt,
           },
@@ -291,6 +295,7 @@ pub(crate) fn parse_resp_cmd<'a>(
           pos,
           remaining,
           bulk_len: None,
+          max_bulk: limit.max_bulk,
           stack_spans,
           stack_cnt,
         },
@@ -317,6 +322,7 @@ pub(crate) fn parse_resp_cmd<'a>(
               pos,
               remaining,
               bulk_len: None,
+              max_bulk: limit.max_bulk,
               stack_spans,
               stack_cnt,
             },

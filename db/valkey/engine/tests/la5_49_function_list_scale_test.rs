@@ -27,7 +27,7 @@ fn session_with_version(version: RespVersion, scripts: ScriptStore) -> Session {
     generation: 4901,
     db: 0,
     access: Access {
-      prefix: b"p:".to_vec(),
+      prefix: Vec::new(),
       read: true,
       write: true,
       script: true,

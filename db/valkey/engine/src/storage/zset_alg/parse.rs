@@ -78,10 +78,6 @@ pub(super) fn decode_score_val(raw: &[u8]) -> Result<f64> {
   Ok(normalize_score(score))
 }
 
-pub(super) fn encode_score_val(score: f64) -> [u8; 8] {
-  normalize_score(score).to_le_bytes()
-}
-
 pub(super) fn apply_weight(score: f64, weight: f64) -> f64 {
   let scaled = score * weight;
   // Valkey turns NaN produced by weighting (such as `0 * ±inf`) into 0.0.

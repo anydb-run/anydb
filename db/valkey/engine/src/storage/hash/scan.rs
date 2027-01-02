@@ -8,11 +8,12 @@ use byte_wild::glob_match;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::storage::{
-  Batch, Failure, HASH_SUBKEY_TAG, InstanceHead, Result, SYNTAX, TAG_HASH,
+  Batch, Failure, HASH_SUBKEY_TAG, InstanceHead, Result, SYNTAX,
   collection_scan::{
     DEFAULT_SCAN_COUNT, MAX_SCAN_WORK, SCAN_PAGE_SIZE, advance_page_cursor, decode_key_cursor,
-    empty_scan_reply, resolve_next_cursor, seek_start,
+    empty_scan_reply, encode_key_cursor, resolve_next_cursor, seek_start,
   },
+  inline_state::HashState,
   instance_subkey_prefix, number, prefix_end,
 };
 
@@ -166,6 +167,39 @@ fn format_rand_entries(entries: Vec<HashEntry>, with_values: bool) -> Result<Rep
   Ok(Reply::Pairs(pairs))
 }
 
+fn sample_loaded_entries(mut live: Vec<HashEntry>, opts: HrandOpts) -> Result<Reply> {
+  if live.is_empty() {
+    return Ok(if opts.count.is_some() {
+      Reply::Array(Vec::new())
+    } else {
+      Reply::NullBulk
+    });
+  }
+  let live_len = live.len() as u64;
+  let Some(count) = opts.count else {
+    let idx = random_below(live_len)? as usize;
+    let (field, _) = live.swap_remove(idx);
+    return Ok(Reply::Bulk(field));
+  };
+  if count == 0 {
+    return Ok(Reply::Array(Vec::new()));
+  }
+  if count > 0 {
+    let take = sample_count_limit((count as u64).min(live_len))?;
+    shuffle_entries(&mut live)?;
+    live.truncate(take);
+    return format_rand_entries(live, opts.with_values);
+  }
+  let take = sample_count_limit(count.unsigned_abs())?;
+  let mut entries = Vec::with_capacity(take);
+  for _ in 0..take {
+    let idx = random_below(live_len)? as usize;
+    let entry = live.get(idx).ok_or(Failure::Storage)?;
+    entries.push(entry.clone());
+  }
+  format_rand_entries(entries, opts.with_values)
+}
+
 impl<'a, K: KvStore> Batch<'a, K> {
   pub(super) async fn hash_keys_or_vals(
     &self,
@@ -176,8 +210,17 @@ impl<'a, K: KvStore> Batch<'a, K> {
     if args.len() != 1 {
       return Err(SYNTAX);
     }
-    let Some(head) = self.load_instance_head(k, TAG_HASH).await? else {
-      return Ok(Reply::Array(Vec::new()));
+    let head = match self.load_hash_state(k).await? {
+      None => return Ok(Reply::Array(Vec::new())),
+      Some(HashState::Inline { entries, .. }) => {
+        return Ok(Reply::Array(
+          entries
+            .into_iter()
+            .map(|(field, val)| Reply::Bulk(if values { val } else { field }))
+            .collect(),
+        ));
+      }
+      Some(HashState::Outline(head)) => head,
     };
     let entries = self.fetch_all_hash_entries(k, head, values).await?;
     let out = if values {
@@ -349,12 +392,22 @@ impl<'a, K: KvStore> Batch<'a, K> {
 
   pub(super) async fn hash_randfield(&self, k: &[u8], args: &[CmdArg<'_>]) -> Result<Reply> {
     let opts = parse_hrandfield_opts(args)?;
-    let Some(head) = self.load_instance_head(k, TAG_HASH).await? else {
-      return Ok(if opts.count.is_some() {
-        Reply::Array(Vec::new())
-      } else {
-        Reply::NullBulk
-      });
+    let head = match self.load_hash_state(k).await? {
+      None => {
+        return Ok(if opts.count.is_some() {
+          Reply::Array(Vec::new())
+        } else {
+          Reply::NullBulk
+        });
+      }
+      Some(HashState::Inline { entries, .. }) => {
+        let live: Vec<HashEntry> = entries
+          .into_iter()
+          .map(|(field, val)| (field, opts.with_values.then_some(val)))
+          .collect();
+        return sample_loaded_entries(live, opts);
+      }
+      Some(HashState::Outline(head)) => head,
     };
     if head.len == 0 {
       return Ok(if opts.count.is_some() {
@@ -364,39 +417,10 @@ impl<'a, K: KvStore> Batch<'a, K> {
       });
     }
     if head.has_field_ttl {
-      let mut live = self
+      let live = self
         .fetch_all_hash_entries(k, head, opts.with_values)
         .await?;
-      if live.is_empty() {
-        return Ok(if opts.count.is_some() {
-          Reply::Array(Vec::new())
-        } else {
-          Reply::NullBulk
-        });
-      }
-      let live_len = live.len() as u64;
-      let Some(count) = opts.count else {
-        let idx = random_below(live_len)? as usize;
-        let (field, _) = live.swap_remove(idx);
-        return Ok(Reply::Bulk(field));
-      };
-      if count == 0 {
-        return Ok(Reply::Array(Vec::new()));
-      }
-      if count > 0 {
-        let take = sample_count_limit((count as u64).min(live_len))?;
-        shuffle_entries(&mut live)?;
-        live.truncate(take);
-        return format_rand_entries(live, opts.with_values);
-      }
-      let take = sample_count_limit(count.unsigned_abs())?;
-      let mut entries = Vec::with_capacity(take);
-      for _ in 0..take {
-        let idx = random_below(live_len)? as usize;
-        let entry = live.get(idx).ok_or(Failure::Storage)?;
-        entries.push(entry.clone());
-      }
-      return format_rand_entries(entries, opts.with_values);
+      return sample_loaded_entries(live, opts);
     }
     let Some(count) = opts.count else {
       let target = random_below(head.len)?;
@@ -453,8 +477,35 @@ impl<'a, K: KvStore> Batch<'a, K> {
 
   pub(super) async fn hash_scan(&self, k: &[u8], args: &[CmdArg<'_>]) -> Result<Reply> {
     let opts = parse_hscan_opts(args)?;
-    let Some(head) = self.load_instance_head(k, TAG_HASH).await? else {
-      return Ok(empty_scan_reply());
+    let head = match self.load_hash_state(k).await? {
+      None => return Ok(empty_scan_reply()),
+      Some(HashState::Inline { entries, .. }) => {
+        let start = match opts.after {
+          None => 0,
+          Some(after) => entries.partition_point(|(f, _)| f.as_slice() <= after),
+        };
+        let slice = &entries[start..];
+        let take = slice.len().min(opts.count);
+        let mut out = Vec::new();
+        for (field, val) in &slice[..take] {
+          if opts.pattern.is_none_or(|pat| glob_match(pat, field)) {
+            out.push(Reply::Bulk(field.clone()));
+            if !opts.no_values {
+              out.push(Reply::Bulk(val.clone()));
+            }
+          }
+        }
+        let next_cursor = if take < slice.len() {
+          encode_key_cursor(&slice[take - 1].0)
+        } else {
+          b"0".to_vec()
+        };
+        return Ok(Reply::Array(vec![
+          Reply::Bulk(next_cursor),
+          Reply::Array(out),
+        ]));
+      }
+      Some(HashState::Outline(head)) => head,
     };
     if head.len == 0 {
       return Ok(empty_scan_reply());

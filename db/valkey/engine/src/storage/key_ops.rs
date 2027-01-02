@@ -10,8 +10,12 @@ use super::{
   SYNTAX, TAG_HASH, TAG_LIST, TAG_PATHHASH, TAG_SET, TAG_STRING, TAG_ZSET, decode_instance_head,
   decode_instance_head_ext,
   expire_index::IndexTarget,
+  inline_pack::{
+    ENC_INLINE, ENC_OUTLINE, decode_inline_hash, decode_inline_list, decode_inline_set,
+    decode_inline_zset,
+  },
   instance_subkey_prefix, key,
-  list::LIST_SUBKEY_TAG,
+  list::{LIST_HEAD_LEN, LIST_SUBKEY_TAG, decode_list_head},
   number, pack_tag,
   pathhash::PATHHASH_SUBKEY_TAG,
   prefix_end,
@@ -31,8 +35,6 @@ const DB_DENIED: Failure = Failure::Command("NOPERM database not granted");
 /// Subkey batch size used when cloning instance-scoped collections.
 const COPY_PAGE_SIZE: usize = 256;
 type StagedKv = Vec<(Vec<u8>, Vec<u8>)>;
-/// Fixed list header layout: 16-byte instance id plus len, head_chunk, tail_chunk.
-const LIST_HEAD_LEN: usize = INSTANCE_ID_LEN + 24;
 /// Fixed byte width of an encoded hash field millisecond deadline.
 const FIELD_EXPIRY_LEN: usize = 8;
 
@@ -96,36 +98,17 @@ fn type_name(tag: u8) -> Result<&'static [u8]> {
   }
 }
 
-fn decode_u64_le(raw: &[u8], start: usize) -> Result<u64> {
-  let end = start.checked_add(8).ok_or(Failure::Storage)?;
-  let slice = raw.get(start..end).ok_or(Failure::Storage)?;
-  let bytes: [u8; 8] = slice.try_into().map_err(|_| Failure::Storage)?;
-  Ok(u64::from_le_bytes(bytes))
-}
-
 fn decode_list_instance(body: &[u8]) -> Result<(u128, u64, u64)> {
-  if body.len() != LIST_HEAD_LEN {
-    return Err(Failure::Storage);
-  }
-  let id_bytes: [u8; INSTANCE_ID_LEN] = body[..INSTANCE_ID_LEN]
-    .try_into()
-    .map_err(|_| Failure::Storage)?;
-  let instance = u128::from_le_bytes(id_bytes);
-  let len = decode_u64_le(body, 16)?;
-  let head_chunk = decode_u64_le(body, 24)?;
-  let tail_chunk = decode_u64_le(body, 32)?;
-  if len == 0 || head_chunk > tail_chunk {
-    return Err(Failure::Storage);
-  }
-  Ok((instance, head_chunk, tail_chunk))
+  let head = decode_list_head(0, body)?;
+  Ok((head.instance, head.head_chunk, head.tail_chunk))
 }
 
 fn rewrite_list_head(body: &[u8], new_instance: u128) -> Result<Vec<u8>> {
-  if body.len() != LIST_HEAD_LEN {
+  if body.len() != LIST_HEAD_LEN || body.first().copied() != Some(ENC_OUTLINE) {
     return Err(Failure::Storage);
   }
   let mut out = body.to_vec();
-  out[..INSTANCE_ID_LEN].copy_from_slice(&new_instance.to_le_bytes());
+  out[1..1 + INSTANCE_ID_LEN].copy_from_slice(&new_instance.to_le_bytes());
   Ok(out)
 }
 
@@ -297,6 +280,11 @@ impl<'a, K: KvStore> Batch<'a, K> {
     expiry: u64,
     body: &[u8],
   ) -> Result<()> {
+    if body.first().copied() == Some(ENC_INLINE) {
+      decode_inline_hash(body)?;
+      self.put_expire_index(&dst_k, expiry, IndexTarget::Inline { tag: TAG_HASH })?;
+      return self.put(dst_k, pack_tag(TAG_HASH, body, expiry));
+    }
     let (old_inst, len, has_field_ttl) = decode_instance_head_ext(body)?;
     // Allocate a fresh instance id so subsequent mutations on either key stay isolated.
     let new_inst = self.next_instance_id()?;
@@ -342,6 +330,11 @@ impl<'a, K: KvStore> Batch<'a, K> {
     expiry: u64,
     body: &[u8],
   ) -> Result<()> {
+    if body.first().copied() == Some(ENC_INLINE) {
+      decode_inline_list(body)?;
+      self.put_expire_index(&dst_k, expiry, IndexTarget::Inline { tag: TAG_LIST })?;
+      return self.put(dst_k, pack_tag(TAG_LIST, body, expiry));
+    }
     let (old_inst, head_chunk, tail_chunk) = decode_list_instance(body)?;
     let expected_chunks = tail_chunk
       .checked_sub(head_chunk)
@@ -379,6 +372,11 @@ impl<'a, K: KvStore> Batch<'a, K> {
     expiry: u64,
     body: &[u8],
   ) -> Result<()> {
+    if body.first().copied() == Some(ENC_INLINE) {
+      decode_inline_set(body)?;
+      self.put_expire_index(&dst_k, expiry, IndexTarget::Inline { tag: TAG_SET })?;
+      return self.put(dst_k, pack_tag(TAG_SET, body, expiry));
+    }
     let (old_inst, len) = decode_instance_head(body)?;
     let new_inst = self.next_instance_id()?;
     let src_prefix = instance_subkey_prefix(src_k, SET_SUBKEY_TAG, old_inst);
@@ -413,6 +411,11 @@ impl<'a, K: KvStore> Batch<'a, K> {
     expiry: u64,
     body: &[u8],
   ) -> Result<()> {
+    if body.first().copied() == Some(ENC_INLINE) {
+      decode_inline_zset(body)?;
+      self.put_expire_index(&dst_k, expiry, IndexTarget::Inline { tag: TAG_ZSET })?;
+      return self.put(dst_k, pack_tag(TAG_ZSET, body, expiry));
+    }
     let (old_inst, len) = decode_instance_head(body)?;
     let new_inst = self.next_instance_id()?;
     let src_members = instance_subkey_prefix(src_k, ZSET_MEMBER_TAG, old_inst);

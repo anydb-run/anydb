@@ -41,6 +41,20 @@ impl ScoreRange {
     self.min.val > self.max.val
       || (self.min.val == self.max.val && (self.min.exclusive || self.max.exclusive))
   }
+
+  pub(super) fn contains(self, score: f64) -> bool {
+    let above_min = if self.min.exclusive {
+      score > self.min.val
+    } else {
+      score >= self.min.val
+    };
+    let below_max = if self.max.exclusive {
+      score < self.max.val
+    } else {
+      score <= self.max.val
+    };
+    above_min && below_max
+  }
 }
 
 /// One parsed lexicographical bound (`-`, `+`, `[x`, `(x`).
@@ -473,5 +487,93 @@ pub(super) fn parse_rank_opts(args: &[CmdArg<'_>]) -> Result<bool> {
     [_, _] => Ok(false),
     [_, _, flag] if flag.as_bytes().eq_ignore_ascii_case(b"WITHSCORE") => Ok(true),
     _ => Err(SYNTAX),
+  }
+}
+
+fn take_window(
+  items: &[(Vec<u8>, f64)],
+  rev: bool,
+  offset: i64,
+  count: i64,
+  pred: impl Fn(&(Vec<u8>, f64)) -> bool,
+) -> Vec<(Vec<u8>, f64)> {
+  if offset < 0 || count == 0 {
+    return Vec::new();
+  }
+  let Ok(skip) = usize::try_from(offset) else {
+    return Vec::new();
+  };
+  let limit = if count < 0 {
+    usize::MAX
+  } else if let Ok(n) = usize::try_from(count) {
+    n
+  } else {
+    usize::MAX
+  };
+  if rev {
+    items
+      .iter()
+      .rev()
+      .filter(|item| pred(item))
+      .skip(skip)
+      .take(limit)
+      .cloned()
+      .collect()
+  } else {
+    items
+      .iter()
+      .filter(|item| pred(item))
+      .skip(skip)
+      .take(limit)
+      .cloned()
+      .collect()
+  }
+}
+
+pub(super) fn resolve_inline_range_entries(
+  items: &[(Vec<u8>, f64)],
+  query: &RangeQuery<'_>,
+) -> Vec<(Vec<u8>, f64)> {
+  if items.is_empty() {
+    return Vec::new();
+  }
+  match query.spec {
+    RangeSpec::Rank { start, stop } => {
+      let Some((lo, hi)) = clamp_rank_bounds(items.len(), start, stop) else {
+        return Vec::new();
+      };
+      if !query.rev {
+        return items[lo..=hi].to_vec();
+      }
+      let rev_lo = (items.len() - 1) - hi;
+      let rev_hi = (items.len() - 1) - lo;
+      let mut out = items[rev_lo..=rev_hi].to_vec();
+      out.reverse();
+      out
+    }
+    RangeSpec::Score(range) => {
+      if range.is_empty() {
+        return Vec::new();
+      }
+      take_window(
+        items,
+        query.rev,
+        query.offset,
+        query.count,
+        |&(_, score)| range.contains(score),
+      )
+    }
+    RangeSpec::Lex(range) => {
+      if range.is_empty() {
+        return Vec::new();
+      }
+      take_window(
+        items,
+        query.rev,
+        query.offset,
+        query.count,
+        |(member, _)| range.contains(member),
+      )
+    }
   }
 }

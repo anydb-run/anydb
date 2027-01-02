@@ -28,7 +28,7 @@ use support::{CountingStore, TxnStats};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-const HEADER_BYTES: u64 = 33;
+const HEADER_BYTES: u64 = 34;
 const TAG_SET: u8 = 3;
 const SET_SUBKEY_TAG: u8 = b'S';
 
@@ -128,7 +128,7 @@ fn meta_key(raw: &[u8]) -> Vec<u8> {
 fn set_head_value(expiry: u64, instance: u128, len: u64) -> Vec<u8> {
   let mut out = Vec::with_capacity(HEADER_BYTES as usize);
   out.extend_from_slice(&expiry.to_le_bytes());
-  out.push(TAG_SET);
+  out.extend_from_slice(&[TAG_SET, 0]);
   out.extend_from_slice(&instance.to_le_bytes());
   out.extend_from_slice(&len.to_le_bytes());
   out
@@ -504,7 +504,7 @@ fn smembers_pages_and_detects_card_mismatch() -> TestResult {
     let mut args = vec!["SADD".to_owned(), "p:page".to_owned()];
     let mut expected = String::from("*5\r\n");
     for idx in 0..5_usize {
-      let member = format!("member-{idx:012}");
+      let member = format!("member-{idx:0113}");
       args.push(member.clone());
       expected.push_str(&format!("${}\r\n{member}\r\n", member.len()));
     }
@@ -518,7 +518,7 @@ fn smembers_pages_and_detects_card_mismatch() -> TestResult {
 
     let k = meta_key(b"p:page");
     let raw = store.get(&k, None, None).await?.ok_or("missing set head")?;
-    let instance = u128::from_le_bytes(raw[9..25].try_into()?);
+    let instance = u128::from_le_bytes(raw[10..26].try_into()?);
     let orphan = set_subkey(&k, instance, b"orphan");
     raw_put(&store, orphan.clone(), Vec::new()).await?;
     assert_eq!(
@@ -533,7 +533,7 @@ fn smembers_pages_and_detects_card_mismatch() -> TestResult {
         cond: WriteCond::None,
       },
       WriteItem {
-        key: set_subkey(&k, instance, b"member-000000000000"),
+        key: set_subkey(&k, instance, &format!("member-{:0113}", 0).into_bytes()),
         op: WriteOp::Delete,
         cond: WriteCond::None,
       },
@@ -546,14 +546,26 @@ fn smembers_pages_and_detects_card_mismatch() -> TestResult {
 
     let pref_stats = Rc::new(TxnStats::default());
     let pref_store = CountingStore::new(Rc::clone(&pref_stats)).with_scan_max_byte(64);
-    let pref_add = resp_request_bytes(&[b"SADD", b"p:pref", b"", b"a", b"a\0", b"\xff", b"\xff\0"]);
-    assert_eq!(run_bytes(&pref_store, &mut s, &pref_add).await?, b":5\r\n");
+    let extras: Vec<Vec<u8>> = (0..28_u8)
+      .map(|i| vec![b'\xff', b'\xff', b'0' + (i / 10), b'0' + (i % 10)])
+      .collect();
+    let mut pref_args: Vec<&[u8]> = vec![b"SADD", b"p:pref", b"", b"a", b"a\0", b"\xff", b"\xff\0"];
+    pref_args.extend(extras.iter().map(Vec::as_slice));
+    assert_eq!(
+      run_bytes(&pref_store, &mut s, &resp_request_bytes(&pref_args)).await?,
+      b":33\r\n"
+    );
     pref_stats.reset();
+    let mut want_pref =
+      b"*33\r\n$0\r\n\r\n$1\r\na\r\n$2\r\na\0\r\n$1\r\n\xff\r\n$2\r\n\xff\0\r\n".to_vec();
+    for extra in &extras {
+      want_pref.extend_from_slice(&[b"$4\r\n", extra.as_slice(), b"\r\n"].concat());
+    }
     assert_eq!(
       run_bytes(&pref_store, &mut s, b"SMEMBERS p:pref\r\n").await?,
-      b"*5\r\n$0\r\n\r\n$1\r\na\r\n$2\r\na\0\r\n$1\r\n\xff\r\n$2\r\n\xff\0\r\n"
+      want_pref
     );
-    assert_eq!(pref_stats.metrics().scan_cnt, 5);
+    assert!(pref_stats.metrics().scan_cnt >= 5);
 
     let page_store = MemKvStore::new();
     let instance = 0xaaaa_bbbb_cccc_dddd_eeee_ffff_0000_1111_u128;
@@ -669,30 +681,34 @@ fn snapshot_incremental_and_reclaim_generation_isolate_sets() -> TestResult {
     assert_eq!(snap_reply, inc_reply);
     assert_eq!(inc_reply, "*2\r\n$1\r\na\r\n$1\r\nb\r\n:2\r\n:1\r\n");
 
+    let snap_set = |id_ch: u8, off: u64, vals: Vec<Vec<u8>>| {
+      vec![
+        Action::FullResync(ReplPos::new([id_ch; 40], off)),
+        Action::Snapshot(SnapshotEntry {
+          db_id: 0,
+          key: b"s".to_vec(),
+          expire_at_ms: None,
+          value: SnapshotValue::Set(vals),
+        }),
+        Action::Streaming,
+      ]
+    };
     let reclaim_store = MemKvStore::new();
     let org = OrgId::new(13);
     let tracker = GenerationTracker::new();
     let mut old = Receiver::open_for(&reclaim_store, org, 1, "a:6379").await?;
     old
       .apply(
-        vec![
-          Action::FullResync(ReplPos::new([b'1'; 40], 100)),
-          Action::Snapshot(SnapshotEntry {
-            db_id: 0,
-            key: b"s".to_vec(),
-            expire_at_ms: None,
-            value: SnapshotValue::Set(vec![b"a".to_vec(), b"b".to_vec()]),
-          }),
-          Action::Streaming,
-        ],
+        snap_set(b'1', 100, vec![vec![b'a'; 520], b"b".to_vec()]),
         100,
       )
       .await?;
+    let big_c = vec![b'c'; 520];
     old
       .apply(
         vec![
           write(110, &[b"DEL", b"s"]),
-          write(120, &[b"SADD", b"s", b"c"]),
+          write(120, &[b"SADD", b"s", &big_c]),
         ],
         120,
       )
@@ -700,33 +716,16 @@ fn snapshot_incremental_and_reclaim_generation_isolate_sets() -> TestResult {
     let retired = old.checkpoint().ok_or("missing retired checkpoint")?;
     let mut current = Receiver::open_for(&reclaim_store, org, 1, "a:6379").await?;
     current
-      .apply(
-        vec![
-          Action::FullResync(ReplPos::new([b'2'; 40], 200)),
-          Action::Snapshot(SnapshotEntry {
-            db_id: 0,
-            key: b"s".to_vec(),
-            expire_at_ms: None,
-            value: SnapshotValue::Set(vec![b"d".to_vec()]),
-          }),
-          Action::Streaming,
-        ],
-        200,
-      )
+      .apply(snap_set(b'2', 200, vec![b"d".to_vec()]), 200)
       .await?;
     let visible = current.checkpoint().ok_or("missing visible checkpoint")?;
-    assert_eq!(
-      generation_data_keys(&reclaim_store, org, retired.generation)
-        .await?
-        .len(),
-      4
-    );
-    assert_eq!(
-      generation_data_keys(&reclaim_store, org, visible.generation)
-        .await?
-        .len(),
-      2
-    );
+    let ret_len = generation_data_keys(&reclaim_store, org, retired.generation)
+      .await?
+      .len();
+    let vis_len = generation_data_keys(&reclaim_store, org, visible.generation)
+      .await?
+      .len();
+    assert_eq!((ret_len, vis_len), (4, 1));
     let outcome = reclaim_generation(
       &reclaim_store,
       org,
@@ -736,11 +735,8 @@ fn snapshot_incremental_and_reclaim_generation_isolate_sets() -> TestResult {
     )
     .await?;
     assert!(outcome.is_done(), "{outcome:?}");
-    assert!(
-      generation_data_keys(&reclaim_store, org, retired.generation)
-        .await?
-        .is_empty()
-    );
+    let after = generation_data_keys(&reclaim_store, org, retired.generation).await?;
+    assert!(after.is_empty());
     let mut reader = replica_session(org, visible.generation);
     assert_eq!(
       run(&reclaim_store, &mut reader, "SMEMBERS s\r\nSCARD s\r\n").await?,

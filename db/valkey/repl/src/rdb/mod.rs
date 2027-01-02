@@ -10,6 +10,7 @@ mod model;
 mod str_codec;
 
 mod write;
+mod write_stream;
 
 pub use crc64::{Crc64, crc64};
 pub use decode::{
@@ -34,5 +35,6 @@ pub use write::{
   RDB_TYPE_HASH_LISTPACK, RDB_TYPE_LIST, RDB_TYPE_LIST_QUICKLIST_2, RDB_TYPE_PATH_HASH,
   RDB_TYPE_SET, RDB_TYPE_SET_INTSET, RDB_TYPE_SET_LISTPACK, RDB_TYPE_STREAM_LISTPACKS_2,
   RDB_TYPE_STREAM_LISTPACKS_3, RDB_TYPE_STRING, RDB_TYPE_ZSET_2, RDB_TYPE_ZSET_LISTPACK,
-  RdbVersion, RdbWriter, encode_snapshot, write_rdb_len,
+  RdbVersion, RdbWriter, write_rdb_len,
 };
+pub use write_stream::{encode_snapshot, encode_snapshot_stream};

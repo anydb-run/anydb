@@ -1,69 +1,27 @@
 //! Multi-key sorted-set algebra commands (`ZDIFF`, `ZINTER`, `ZINTERCARD`, `ZUNION`, `*STORE`).
 
 mod parse;
+mod scan;
 
 use core::cmp::Reverse;
 
 use anydb_ddl::ValkeyDbHead;
-use anydb_spi_kv::{KeyRange, KvBatch, KvStore, KvTxn, ScanStatus};
+use anydb_spi_kv::{KvBatch, KvStore, KvTxn};
 use anydb_valkey_lua::ScriptReply as Reply;
 use anydb_valkey_proto::CmdArg;
 use ihash::{HashMap, HashMapExt};
 pub(super) use parse::ZsetAlgCmd;
 use parse::{
   Aggregate, AlgOp, OutputKind, aggregate_score, apply_weight, check_access, cmp_entry,
-  decode_score_val, encode_score_val, fold_weighted, normalize_score, parse_args,
+  fold_weighted, parse_args,
+};
+use scan::{
+  InterCandidate, LoadedSources, MEMBER_BATCH_LIMIT, SourceRef, SourceScanner, ZALG_PAGE_LIMIT,
+  decode_live_source, filter_by_presence, filter_by_score, finish_empty, finish_entries,
 };
 
-use super::{
-  Batch, Failure, InstanceHead, Result, TAG_SET, TAG_ZSET, WRONGTYPE, count_reply,
-  decode_instance_head, instance_subkey, instance_subkey_prefix, key, prefix_end,
-  set::SET_SUBKEY_TAG,
-  split,
-  zset::{ZSET_MEMBER_TAG, ZSET_SCORE_TAG, decode_ord_score, encode_ord_score},
-};
+use super::{Batch, Failure, Result, key, zset::decode_ord_score};
 use crate::Access;
-
-/// Upper bound on keys fetched in one `batch_get` call.
-const MEMBER_BATCH_LIMIT: usize = 1024;
-/// Upper bound on subkeys requested per scan page.
-const ZALG_PAGE_LIMIT: usize = 1024;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SourceKind {
-  Set,
-  Zset,
-}
-
-struct SourceRef {
-  key: Vec<u8>,
-  kind: SourceKind,
-  head: InstanceHead,
-}
-
-struct LoadedSources {
-  unique: Vec<SourceRef>,
-  inputs: Vec<(usize, f64)>,
-  first_missing: bool,
-  first_repeated: bool,
-  has_empty: bool,
-  dest_exists: Option<bool>,
-}
-
-struct SourceScanner {
-  kind: SourceKind,
-  prefix: Vec<u8>,
-  end: Vec<u8>,
-  cursor: Vec<u8>,
-  expected: usize,
-  seen: usize,
-  done: bool,
-}
-
-struct InterCandidate {
-  member: Vec<u8>,
-  scores: Vec<f64>,
-}
 
 struct DeduplicatedSources {
   keys: Vec<Vec<u8>>,
@@ -72,48 +30,11 @@ struct DeduplicatedSources {
   dest_pos: Option<usize>,
 }
 
-fn score_subkey(key: &[u8], instance: u128, score: f64, member: &[u8]) -> Result<Vec<u8>> {
-  let ord = encode_ord_score(score)?;
-  let mut out = instance_subkey_prefix(key, ZSET_SCORE_TAG, instance);
-  out.reserve(ord.len() + member.len());
-  out.extend_from_slice(&ord);
-  out.extend_from_slice(member);
-  Ok(out)
-}
-
 fn parse_score_subkey<'a>(prefix: &[u8], full_key: &'a [u8]) -> Result<(f64, &'a [u8])> {
   let rest = full_key.strip_prefix(prefix).ok_or(Failure::Storage)?;
   let (score_bytes, member) = rest.split_first_chunk::<8>().ok_or(Failure::Storage)?;
   let score = decode_ord_score(*score_bytes)?;
   Ok((score, member))
-}
-
-fn decode_live_source(raw: Option<&[u8]>, now: u64) -> Result<Option<(SourceKind, InstanceHead)>> {
-  let Some(raw) = raw else {
-    return Ok(None);
-  };
-  let (expiry, tag, body) = split(raw)?;
-  if expiry != 0 && expiry <= now {
-    return Ok(None);
-  }
-  let kind = match tag {
-    TAG_SET => SourceKind::Set,
-    TAG_ZSET => SourceKind::Zset,
-    _ => return Err(WRONGTYPE),
-  };
-  let (instance, len) = decode_instance_head(body)?;
-  if len == 0 {
-    return Ok(None);
-  }
-  Ok(Some((
-    kind,
-    InstanceHead {
-      expiry,
-      instance,
-      len,
-      has_field_ttl: false,
-    },
-  )))
 }
 
 fn dedup_source_keys(
@@ -145,284 +66,6 @@ fn dedup_source_keys(
     first_repeated,
     dest_pos,
   }
-}
-
-fn fresh_instance_excluding<K: KvStore>(
-  batch: &mut Batch<'_, K>,
-  sources: &[SourceRef],
-) -> Result<u128> {
-  // Keep the staged destination instance distinct from every live source so
-  // `dest == source` commands read the untouched original snapshot.
-  loop {
-    let candidate = batch.next_instance_id()?;
-    if sources.iter().all(|s| s.head.instance != candidate) {
-      return Ok(candidate);
-    }
-  }
-}
-
-fn format_entries(entries: Vec<(Vec<u8>, f64)>, withscores: bool) -> Reply {
-  if withscores {
-    return Reply::Pairs(
-      entries
-        .into_iter()
-        .map(|(member, score)| (Reply::Bulk(member), Reply::Double(normalize_score(score))))
-        .collect(),
-    );
-  }
-  Reply::Array(
-    entries
-      .into_iter()
-      .map(|(member, _)| Reply::Bulk(member))
-      .collect(),
-  )
-}
-
-async fn finish_empty<K: KvStore>(
-  kind: OutputKind<'_>,
-  dest_exists: Option<bool>,
-  batch: &mut Batch<'_, K>,
-) -> Result<Reply> {
-  match kind {
-    OutputKind::Collect { .. } => Ok(Reply::Array(Vec::new())),
-    OutputKind::Count { .. } => Ok(Reply::Integer(0)),
-    OutputKind::Store { dest } => {
-      let dest_key = key(batch.head, dest);
-      let should_delete = match dest_exists {
-        Some(exists) => exists,
-        None => batch.txn.get(&dest_key, None).await?.is_some(),
-      };
-      if should_delete {
-        batch.delete_existing_main_key(dest_key).await?;
-      }
-      Ok(Reply::Integer(0))
-    }
-  }
-}
-
-async fn finish_entries<K: KvStore>(
-  kind: OutputKind<'_>,
-  entries: Vec<(Vec<u8>, f64)>,
-  loaded: &LoadedSources,
-  batch: &mut Batch<'_, K>,
-) -> Result<Reply> {
-  if entries.is_empty() {
-    return finish_empty(kind, loaded.dest_exists, batch).await;
-  }
-  match kind {
-    OutputKind::Collect { withscores } => Ok(format_entries(entries, withscores)),
-    OutputKind::Count { .. } => Ok(Reply::Integer(
-      i64::try_from(entries.len()).map_err(|_| Failure::Storage)?,
-    )),
-    OutputKind::Store { dest } => {
-      let dest_key = key(batch.head, dest);
-      batch.clear_existing_expire_index(&dest_key).await?;
-      let instance = fresh_instance_excluding(batch, &loaded.unique)?;
-      let len = u64::try_from(entries.len()).map_err(|_| Failure::Storage)?;
-      for (member, score) in &entries {
-        let score = normalize_score(*score);
-        let mkey = instance_subkey(&dest_key, ZSET_MEMBER_TAG, instance, member);
-        let skey = score_subkey(&dest_key, instance, score, member)?;
-        batch.put(mkey, encode_score_val(score).to_vec())?;
-        batch.put(skey, Vec::new())?;
-      }
-      let head = InstanceHead {
-        expiry: 0,
-        instance,
-        len,
-        has_field_ttl: false,
-      };
-      batch.put_instance_head(dest_key, TAG_ZSET, &head)?;
-      count_reply(entries.len())
-    }
-  }
-}
-
-impl SourceScanner {
-  fn new(source: &SourceRef) -> Result<Self> {
-    let expected = usize::try_from(source.head.len).map_err(|_| Failure::Storage)?;
-    let tag = match source.kind {
-      SourceKind::Set => SET_SUBKEY_TAG,
-      SourceKind::Zset => ZSET_SCORE_TAG,
-    };
-    let prefix = instance_subkey_prefix(&source.key, tag, source.head.instance);
-    let end = prefix_end(&prefix);
-    let cursor = prefix.clone();
-    Ok(Self {
-      kind: source.kind,
-      prefix,
-      end,
-      cursor,
-      expected,
-      seen: 0,
-      done: expected == 0,
-    })
-  }
-
-  async fn next_page<K: KvStore>(
-    &mut self,
-    txn: &K::Txn,
-    page_limit: usize,
-    batch: &mut KvBatch,
-  ) -> Result<Vec<(Vec<u8>, f64)>> {
-    if self.done || page_limit == 0 {
-      return Ok(Vec::new());
-    }
-    let remaining = self
-      .expected
-      .checked_sub(self.seen)
-      .ok_or(Failure::Storage)?;
-    let limit = remaining.min(page_limit);
-    let status = txn
-      .scan_into(
-        &KeyRange::forward(self.cursor.clone(), self.end.clone(), limit),
-        batch,
-        None,
-      )
-      .await?;
-    let mut page = Vec::with_capacity(batch.len());
-    for (subkey, _) in batch.iter() {
-      match self.kind {
-        SourceKind::Set => {
-          let member = subkey
-            .strip_prefix(self.prefix.as_slice())
-            .ok_or(Failure::Storage)?;
-          page.push((member.to_vec(), 1.0));
-        }
-        SourceKind::Zset => {
-          let (score, member) = parse_score_subkey(&self.prefix, subkey)?;
-          page.push((member.to_vec(), score));
-        }
-      }
-    }
-    self.seen = self.seen.checked_add(page.len()).ok_or(Failure::Storage)?;
-    if self.seen > self.expected {
-      return Err(Failure::Storage);
-    }
-    match status {
-      ScanStatus::Exhausted => {
-        if self.seen != self.expected {
-          return Err(Failure::Storage);
-        }
-        self.done = true;
-      }
-      ScanStatus::More(_) => {
-        if self.seen == self.expected {
-          return Err(Failure::Storage);
-        }
-        let last = batch
-          .iter()
-          .last()
-          .map(|(subkey, _)| subkey)
-          .ok_or(Failure::Storage)?;
-        // Append 0x00 so prefix-overlapping members like `a\0` are never skipped.
-        let mut next = last.to_vec();
-        next.push(0);
-        if !self.end.is_empty() && next >= self.end {
-          return Err(Failure::Storage);
-        }
-        self.cursor = next;
-      }
-    }
-    Ok(page)
-  }
-}
-
-fn member_subkey(source: &SourceRef, member: &[u8]) -> Vec<u8> {
-  let tag = match source.kind {
-    SourceKind::Set => SET_SUBKEY_TAG,
-    SourceKind::Zset => ZSET_MEMBER_TAG,
-  };
-  instance_subkey(&source.key, tag, source.head.instance, member)
-}
-
-/// Filters `candidates` in place by membership presence in `other`.
-async fn filter_by_presence<K: KvStore, T>(
-  txn: &K::Txn,
-  other: &SourceRef,
-  candidates: &mut Vec<T>,
-  keep_present: bool,
-  member_of: impl Fn(&T) -> &[u8],
-) -> Result<()> {
-  if candidates.is_empty() {
-    return Ok(());
-  }
-  let mut write_idx = 0_usize;
-  let mut chunk_start = 0_usize;
-  let mut subkeys = Vec::with_capacity(candidates.len().min(MEMBER_BATCH_LIMIT));
-  while chunk_start < candidates.len() {
-    let chunk_end = (chunk_start + MEMBER_BATCH_LIMIT).min(candidates.len());
-    subkeys.clear();
-    for item in &candidates[chunk_start..chunk_end] {
-      subkeys.push(member_subkey(other, member_of(item)));
-    }
-    let refs: Vec<&[u8]> = subkeys.iter().map(Vec::as_slice).collect();
-    let found = txn.batch_get(&refs, None).await?;
-    if found.len() != subkeys.len() {
-      return Err(Failure::Storage);
-    }
-    for (idx, exists) in found.into_iter().enumerate() {
-      if exists.is_some() == keep_present {
-        let src_idx = chunk_start + idx;
-        if write_idx != src_idx {
-          candidates.swap(write_idx, src_idx);
-        }
-        write_idx += 1;
-      }
-    }
-    chunk_start = chunk_end;
-  }
-  candidates.truncate(write_idx);
-  Ok(())
-}
-
-/// Filters `candidates` in place to members present in `other`, recording their scores.
-async fn filter_by_score<K: KvStore>(
-  txn: &K::Txn,
-  other: &SourceRef,
-  other_idx: usize,
-  candidates: &mut Vec<InterCandidate>,
-) -> Result<()> {
-  if candidates.is_empty() {
-    return Ok(());
-  }
-  let mut write_idx = 0_usize;
-  let mut chunk_start = 0_usize;
-  let mut subkeys = Vec::with_capacity(candidates.len().min(MEMBER_BATCH_LIMIT));
-  while chunk_start < candidates.len() {
-    let chunk_end = (chunk_start + MEMBER_BATCH_LIMIT).min(candidates.len());
-    subkeys.clear();
-    for item in &candidates[chunk_start..chunk_end] {
-      subkeys.push(member_subkey(other, &item.member));
-    }
-    let refs: Vec<&[u8]> = subkeys.iter().map(Vec::as_slice).collect();
-    let found = txn.batch_get(&refs, None).await?;
-    if found.len() != subkeys.len() {
-      return Err(Failure::Storage);
-    }
-    for (idx, raw) in found.into_iter().enumerate() {
-      let Some(raw) = raw else {
-        continue;
-      };
-      let score = match other.kind {
-        SourceKind::Set => 1.0,
-        SourceKind::Zset => decode_score_val(&raw)?,
-      };
-      let src_idx = chunk_start + idx;
-      let slot = candidates[src_idx]
-        .scores
-        .get_mut(other_idx)
-        .ok_or(Failure::Storage)?;
-      *slot = score;
-      if write_idx != src_idx {
-        candidates.swap(write_idx, src_idx);
-      }
-      write_idx += 1;
-    }
-    chunk_start = chunk_end;
-  }
-  candidates.truncate(write_idx);
-  Ok(())
 }
 
 impl<'a, K: KvStore> Batch<'a, K> {
@@ -476,12 +119,12 @@ impl<'a, K: KvStore> Batch<'a, K> {
           dest_exists = Some(raw.is_some());
         }
         match decode_live_source(raw.as_deref(), self.now)? {
-          Some((kind, head)) => {
+          Some((kind, data)) => {
             let live_idx = unique.len();
             unique.push(SourceRef {
               key: dedup.keys[pos].clone(),
               kind,
-              head,
+              data,
             });
             live_by_pos[pos] = Some(live_idx);
           }
@@ -520,11 +163,11 @@ impl<'a, K: KvStore> Batch<'a, K> {
     let (driver, rest) = loaded.unique.split_first().ok_or(Failure::Storage)?;
     let mut others: Vec<&SourceRef> = rest.iter().collect();
     // Probe largest sets first so subtracting them drops candidates earliest.
-    others.sort_unstable_by_key(|s| Reverse(s.head.len));
+    others.sort_unstable_by_key(|s| Reverse(s.len()));
     let mut scanner = SourceScanner::new(driver)?;
     let mut scan_batch = KvBatch::new();
     let mut entries = Vec::new();
-    while !scanner.done {
+    while !scanner.is_done() {
       let mut page = scanner
         .next_page::<K>(&self.txn, ZALG_PAGE_LIMIT, &mut scan_batch)
         .await?;
@@ -548,14 +191,11 @@ impl<'a, K: KvStore> Batch<'a, K> {
       return Ok(Reply::Integer(0));
     }
     let mut order: Vec<&SourceRef> = loaded.unique.iter().collect();
-    order.sort_unstable_by_key(|s| s.head.len);
+    order.sort_unstable_by_key(|s| s.len());
     let (driver, others) = order.split_first().ok_or(Failure::Storage)?;
     if others.is_empty() {
-      let card = if limit > 0 {
-        driver.head.len.min(limit)
-      } else {
-        driver.head.len
-      };
+      let len = driver.len();
+      let card = if limit > 0 { len.min(limit) } else { len };
       return Ok(Reply::Integer(
         i64::try_from(card).map_err(|_| Failure::Storage)?,
       ));
@@ -570,7 +210,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
       ZALG_PAGE_LIMIT
     };
     let mut count = 0_u64;
-    while !scanner.done {
+    while !scanner.is_done() {
       let rem_before = if limit > 0 {
         Some(limit.saturating_sub(count))
       } else {
@@ -617,21 +257,20 @@ impl<'a, K: KvStore> Batch<'a, K> {
     if loaded.has_empty || loaded.unique.is_empty() {
       return finish_empty(output, loaded.dest_exists, self).await;
     }
-    let Some(driver_idx) = (0..loaded.unique.len()).min_by_key(|&i| loaded.unique[i].head.len)
-    else {
+    let Some(driver_idx) = (0..loaded.unique.len()).min_by_key(|&i| loaded.unique[i].len()) else {
       return finish_empty(output, loaded.dest_exists, self).await;
     };
     let mut others: Vec<usize> = (0..loaded.unique.len())
       .filter(|&i| i != driver_idx)
       .collect();
     // Probe smaller sets first so non-members drop out earliest.
-    others.sort_unstable_by_key(|&i| loaded.unique[i].head.len);
+    others.sort_unstable_by_key(|&i| loaded.unique[i].len());
     let mut scanner = SourceScanner::new(&loaded.unique[driver_idx])?;
     let mut scan_batch = KvBatch::new();
     let mut entries = Vec::new();
     if others.is_empty() {
       let weights: Vec<f64> = loaded.inputs.iter().map(|&(_, w)| w).collect();
-      while !scanner.done {
+      while !scanner.is_done() {
         let page = scanner
           .next_page::<K>(&self.txn, ZALG_PAGE_LIMIT, &mut scan_batch)
           .await?;
@@ -642,7 +281,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
       entries.sort_unstable_by(cmp_entry);
       return finish_entries(output, entries, loaded, self).await;
     }
-    while !scanner.done {
+    while !scanner.is_done() {
       let page = scanner
         .next_page::<K>(&self.txn, ZALG_PAGE_LIMIT, &mut scan_batch)
         .await?;
@@ -699,7 +338,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
     // match Valkey exactly.
     for &(src_idx, weight) in &loaded.inputs {
       let mut scanner = SourceScanner::new(&loaded.unique[src_idx])?;
-      while !scanner.done {
+      while !scanner.is_done() {
         let page = scanner
           .next_page::<K>(&self.txn, ZALG_PAGE_LIMIT, &mut scan_batch)
           .await?;

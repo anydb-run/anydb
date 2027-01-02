@@ -29,8 +29,8 @@ use support::{CountingStore, TxnStats};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-/// 8-byte expiry + 1-byte tag + 16-byte instance + 8-byte len + 8-byte head + 8-byte tail.
-const LIST_HEAD_BYTES: u64 = 49;
+/// 8-byte expiry + 1-byte tag + 1-byte enc + 16-byte instance + 8-byte len + 8-byte head + 8-byte tail.
+const LIST_HEAD_BYTES: u64 = 50;
 const LIST_CHUNK_MAX_ITEMS: usize = 64;
 const LIST_CHUNK_MAX_BYTES: usize = 16 * 1024;
 const LIST_HEAD_BASE: u64 = 1_u64 << 63;
@@ -120,7 +120,7 @@ fn meta_key(raw: &[u8]) -> Vec<u8> {
 fn list_head_value(expiry: u64, instance: u128, len: u64, head: u64, tail: u64) -> Vec<u8> {
   let mut out = Vec::with_capacity(LIST_HEAD_BYTES as usize);
   out.extend_from_slice(&expiry.to_le_bytes());
-  out.push(2);
+  out.extend_from_slice(&[2, 0]);
   out.extend_from_slice(&instance.to_le_bytes());
   out.extend_from_slice(&len.to_le_bytes());
   out.extend_from_slice(&head.to_le_bytes());
@@ -592,18 +592,18 @@ fn snapshot_incremental_and_reclaim_share_chunk_layout() -> TestResult {
       .await?;
     let visible = current.checkpoint().ok_or("missing visible checkpoint")?;
 
-    // Retired generation holds old deleted chunks plus the rebuilt list.
+    // Retired generation holds old deleted chunks plus the rebuilt inline list.
     assert!(
       generation_data_keys(&store, org, retired.generation)
         .await?
         .len()
-        >= 5
+        >= 4
     );
     assert_eq!(
       generation_data_keys(&store, org, visible.generation)
         .await?
         .len(),
-      2
+      1
     );
 
     let cfg = ReclaimCfg::default();
@@ -672,8 +672,8 @@ fn fault_injection_and_corrupt_chunks_never_publish_partial_state() -> TestResul
       .get(&meta_key(b"p:tx"), None, None)
       .await?
       .ok_or("missing list header")?;
-    let inst = u128::from_le_bytes(raw[9..25].try_into()?);
-    let tail_chunk = u64::from_le_bytes(raw[41..49].try_into()?);
+    let inst = u128::from_le_bytes(raw[10..26].try_into()?);
+    let tail_chunk = u64::from_le_bytes(raw[42..50].try_into()?);
     raw_op(
       &store,
       list_chunk_key(&meta_key(b"p:tx"), inst, tail_chunk),

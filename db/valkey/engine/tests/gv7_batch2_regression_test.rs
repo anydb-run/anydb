@@ -14,7 +14,7 @@ use anydb_valkey_engine::{
   Access, ExpireReclaimCfg, Meter, PipelineOutcome, PipelineState, ReplySink, ScanCursors, Session,
   pubsub::{PubSubHub, PubSubLimits, PubSubScope},
   reclaim_db_expired,
-  tracking::{KeyScope, ResourceScope, TrackingHub, TrackingLimits, parse_tracking},
+  tracking::{KeyScope, ResourceScope, TrackingError, TrackingHub, TrackingLimits, parse_tracking},
   tx::{TxLimits, TxState},
   wire::{ServeCfg, serve},
 };
@@ -463,17 +463,20 @@ fn gv6_112_tracking_rejects_dup_redirect_and_off_extras() {
     0,
   ));
   let handle = hub.register(r, s, &rw_access(b"")).unwrap();
-  assert!(
+  assert!(matches!(
     parse_tracking(&[
       CmdArg::Borrowed(b"ON"),
       CmdArg::Borrowed(b"REDIRECT"),
       CmdArg::Borrowed(b"1"),
       CmdArg::Borrowed(b"REDIRECT"),
       CmdArg::Borrowed(b"2"),
-    ])
-    .is_err()
-  );
-  assert!(parse_tracking(&[CmdArg::Borrowed(b"OFF"), CmdArg::Borrowed(b"BCAST"),]).is_err());
+    ]),
+    Err(TrackingError::Syntax)
+  ));
+  assert!(matches!(
+    parse_tracking(&[CmdArg::Borrowed(b"OFF"), CmdArg::Borrowed(b"BCAST")]),
+    Err(TrackingError::Syntax)
+  ));
   assert_eq!(handle.pending_len(), 0);
 
   let phub = PubSubHub::new(PubSubLimits::default());

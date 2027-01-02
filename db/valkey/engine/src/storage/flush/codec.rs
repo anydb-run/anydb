@@ -14,10 +14,7 @@
 //!   reader leases written by `replica::ReaderBoard`.
 
 use anydb_base::OrgId;
-use anydb_ddl::{
-  SYS_VALKEY_DOMAIN_PREFIX, VALKEY_DB_HEAD_LEN, VALKEY_META_END_TAG, VALKEY_META_TAG,
-  VALKEY_VERSION_END_TAG, VALKEY_VERSION_TAG, ValkeyDbHead, valkey_db_end, valkey_db_head,
-};
+use anydb_ddl::{SYS_VALKEY_DOMAIN_PREFIX, ValkeyDbHead, valkey_db_end, valkey_db_head};
 use anydb_valkey_proto::CmdArg;
 
 use crate::{Access, Failure, Result, storage::SYNTAX};
@@ -34,21 +31,16 @@ pub(super) const FLUSH_GEN_ALLOC_TAG: u8 = b'h';
 ///
 /// Initial primary generations equal `resource.get()` (`1..FLUSH_GEN_BASE`), so
 /// generations allocated in `(FLUSH_GEN_BASE, u64::MAX)` never collide with any
-/// resource's initial data or `b"Ffunctions"` directory in the same org.
+/// resource's initial data in the same org.
 pub(super) const FLUSH_GEN_BASE: u64 = 1_u64 << 63;
 /// Existing worker-core aggregated reader lease tag (`replica::reader`).
 pub(super) const READER_TAG: u8 = b'r';
 /// Exclusive end tag immediately following `READER_TAG`.
 pub(super) const READER_END_TAG: u8 = b's';
 
-/// Expiry index domain tags matching `storage::expire_index::codec` (`b'X'..b'Y'`).
-const EXPIRE_INDEX_TAG: u8 = b'X';
-const EXPIRE_INDEX_END_TAG: u8 = b'Y';
-
 const FLUSH_GEN_VAL_LEN: usize = 8;
 const DB_SLOT_VAL_LEN: usize = 16;
-const FLUSH_TASK_HEAD_LEN: usize = 10;
-const FLUSH_TASK_FLAG_PROTECT_FUNCTIONS: u8 = 1 << 0;
+const FLUSH_TASK_HEAD_LEN: usize = 8;
 const FLUSH_TASK_SUFFIX_LEN: usize = 16;
 const READER_EDGE_LEN: usize = 8;
 
@@ -89,13 +81,9 @@ pub struct FlushTask {
   pub db_id: u64,
   /// Retired physical generation to delete once unpinned.
   pub retired_gen: u64,
-  /// When `true`, deletes only `M..N`, `V..W`, and `X..Y` so `b'F'functions` survives.
-  pub protect_functions: bool,
-  /// Current reclaim sub-range index (`0` for whole-DB; `0..=2` when protecting functions).
-  pub phase: u8,
   /// Cumulative count of keys deleted by completed `delete_range` calls.
   pub deleted: u64,
-  /// Resume lower bound inside the active phase (`empty` starts at the phase lower bound).
+  /// Resume lower bound inside the retired database (`empty` starts at the DB lower bound).
   pub cursor: Vec<u8>,
 }
 
@@ -250,13 +238,6 @@ pub(super) fn decode_db_slot(raw: &[u8]) -> Result<DbSlot> {
 /// Encodes one durable flush reclaim task payload.
 pub(super) fn encode_flush_task(task: &FlushTask) -> Vec<u8> {
   let mut out = Vec::with_capacity(FLUSH_TASK_HEAD_LEN + task.cursor.len());
-  let flags = if task.protect_functions {
-    FLUSH_TASK_FLAG_PROTECT_FUNCTIONS
-  } else {
-    0
-  };
-  out.push(flags);
-  out.push(task.phase);
   out.extend_from_slice(&task.deleted.to_be_bytes());
   out.extend_from_slice(&task.cursor);
   out
@@ -268,16 +249,10 @@ pub(super) fn decode_flush_task(db_id: u64, retired_gen: u64, raw: &[u8]) -> Res
   let (head, cursor) = raw
     .split_first_chunk::<FLUSH_TASK_HEAD_LEN>()
     .ok_or(Failure::Storage)?;
-  let flags = head[0];
-  if flags & !FLUSH_TASK_FLAG_PROTECT_FUNCTIONS != 0 {
-    return Err(Failure::Storage);
-  }
-  let deleted = u64::from_be_bytes(head[2..].try_into().map_err(|_| Failure::Storage)?);
+  let deleted = u64::from_be_bytes(*head);
   Ok(FlushTask {
     db_id,
     retired_gen,
-    protect_functions: flags & FLUSH_TASK_FLAG_PROTECT_FUNCTIONS != 0,
-    phase: head[1],
     deleted,
     cursor: cursor.to_vec(),
   })
@@ -309,38 +284,12 @@ pub(super) fn decode_reader_lease_pins(raw: &[u8]) -> Result<(u64, Vec<u64>)> {
 
 pub(super) type RangeBounds = (Vec<u8>, Vec<u8>);
 
-/// Returns the half-open `[start, end)` data range for one reclaim phase.
-///
-/// When `protect_functions` is `true`, only the metadata (`M..N`), version
-/// (`V..W`), and expiry index (`X..Y`) sub-ranges are returned so the
-/// persistent function directory at `db_head || b"Ffunctions"` stays intact.
-pub(super) fn reclaim_phase_bounds(
-  head: ValkeyDbHead,
-  protect_functions: bool,
-  phase: u8,
-) -> Option<RangeBounds> {
-  if !protect_functions {
-    return (phase == 0).then(|| {
-      (
-        valkey_db_head(head.org_id, head.org_gen, head.space, head.db_id),
-        valkey_db_end(head.org_id, head.org_gen, head.space, head.db_id),
-      )
-    });
-  }
-  let (start_tag, end_tag) = match phase {
-    0 => (VALKEY_META_TAG, VALKEY_META_END_TAG),
-    1 => (VALKEY_VERSION_TAG, VALKEY_VERSION_END_TAG),
-    2 => (EXPIRE_INDEX_TAG, EXPIRE_INDEX_END_TAG),
-    _ => return None,
-  };
-  let encoded = head.encode();
-  let mut start = Vec::with_capacity(VALKEY_DB_HEAD_LEN + 1);
-  start.extend_from_slice(&encoded);
-  start.push(start_tag);
-  let mut end = Vec::with_capacity(VALKEY_DB_HEAD_LEN + 1);
-  end.extend_from_slice(&encoded);
-  end.push(end_tag);
-  Some((start, end))
+/// Returns the half-open `[start, end)` data range for one retired physical database.
+pub(super) fn reclaim_db_bounds(head: ValkeyDbHead) -> RangeBounds {
+  (
+    valkey_db_head(head.org_id, head.org_gen, head.space, head.db_id),
+    valkey_db_end(head.org_id, head.org_gen, head.space, head.db_id),
+  )
 }
 
 /// Advances a paginated KV scan cursor strictly past `last_key` via `last_key || 0x00`.

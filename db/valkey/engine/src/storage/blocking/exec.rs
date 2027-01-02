@@ -19,7 +19,13 @@ use crate::{
   Access, Failure, Result, Session,
   cmd::CmdId,
   session_exec::{RefreshOutcome, WaitRefresh, session_head},
-  storage::{Batch, TAG_ZSET, key, list_move::ListMoveCmd, zset_ops::ZsetOpCmd},
+  storage::{
+    Batch,
+    inline_state::{ListState, ZsetState},
+    key,
+    list_move::ListMoveCmd,
+    zset_ops::ZsetOpCmd,
+  },
 };
 
 /// Error text returned when a waiter is released by `CLIENT UNBLOCK <id> ERROR`.
@@ -64,20 +70,37 @@ async fn try_list_pop<K: KvStore>(
   for arg in keys {
     let raw = arg.as_bytes();
     let k = key(batch.head, raw);
-    let Some(mut head) = batch.load_list_head(&k).await? else {
-      continue;
-    };
-    let mut popped = batch.pop_chunks(&k, &mut head, left, 1).await?;
-    let item = popped.pop().ok_or(Failure::Storage)?;
-    if head.len == 0 {
-      batch.delete_main_key(k, head.expiry)?;
-    } else {
-      batch.put_list_head(k, &head)?;
+    match batch.load_list_state(&k).await? {
+      None => continue,
+      Some(ListState::Inline { expiry, mut items }) => {
+        let item = if left {
+          if items.is_empty() {
+            return Err(Failure::Storage);
+          }
+          items.remove(0)
+        } else {
+          items.pop().ok_or(Failure::Storage)?
+        };
+        batch.save_list_items(k, expiry, items)?;
+        return Ok(Some(Reply::Array(vec![
+          Reply::Bulk(raw.to_vec()),
+          Reply::Bulk(item),
+        ])));
+      }
+      Some(ListState::Outline(mut head)) => {
+        let mut popped = batch.pop_chunks(&k, &mut head, left, 1).await?;
+        let item = popped.pop().ok_or(Failure::Storage)?;
+        if head.len == 0 {
+          batch.delete_main_key(k, head.expiry)?;
+        } else {
+          batch.put_list_head(k, &head)?;
+        }
+        return Ok(Some(Reply::Array(vec![
+          Reply::Bulk(raw.to_vec()),
+          Reply::Bulk(item),
+        ])));
+      }
     }
-    return Ok(Some(Reply::Array(vec![
-      Reply::Bulk(raw.to_vec()),
-      Reply::Bulk(item),
-    ])));
   }
   Ok(None)
 }
@@ -91,10 +114,12 @@ async fn try_zset_pop<K: KvStore>(
   for arg in keys {
     let raw = arg.as_bytes();
     let k = key(batch.head, raw);
-    let Some(head) = batch.load_instance_head(&k, TAG_ZSET).await? else {
-      continue;
+    let empty = match batch.load_zset_state(&k).await? {
+      None => true,
+      Some(ZsetState::Inline { items, .. }) => items.is_empty(),
+      Some(ZsetState::Outline(head)) => head.len == 0,
     };
-    if head.len == 0 {
+    if empty {
       continue;
     }
     let op = if reverse {

@@ -217,7 +217,7 @@ impl RdbVersion {
   /// a subscriber always sees one consistent AUX field.
   #[inline]
   #[must_use]
-  const fn valkey_ver(self) -> &'static [u8] {
+  pub(super) const fn valkey_ver(self) -> &'static [u8] {
     match self {
       Self::V81 => b"9.2.0",
       Self::V10 | Self::V11 | Self::V80 => b"9.0.0",
@@ -303,7 +303,7 @@ impl RdbWriter {
   }
 
   /// Selects the database of the following keys.
-  fn select_db(&mut self, db_id: u64) -> Result<()> {
+  pub(super) fn select_db(&mut self, db_id: u64) -> Result<()> {
     if db_id > MAX_SELECT_DB {
       return Err(Error::Rdb("database id out of range"));
     }
@@ -313,7 +313,7 @@ impl RdbWriter {
   }
 
   /// Writes the key and expiry counts of the selected database.
-  fn resize_db(&mut self, db_size: u64, expires_size: u64) -> Result<()> {
+  pub(super) fn resize_db(&mut self, db_size: u64, expires_size: u64) -> Result<()> {
     if expires_size > db_size {
       return Err(Error::Rdb("expires_size exceeds db_size"));
     }
@@ -630,7 +630,7 @@ impl RdbWriter {
   }
 
   /// Writes a string using canonical integer coding or LZF compression when smaller.
-  fn raw_string(&mut self, value: &[u8]) {
+  pub(super) fn raw_string(&mut self, value: &[u8]) {
     if let Some(int_val) = parse_canonical_i32(value) {
       if let Ok(v) = i8::try_from(int_val) {
         self.emit(&[0xC0, v as u8]);
@@ -657,22 +657,31 @@ impl RdbWriter {
   }
 
   /// Writes one RDB length using the canonical 6/14/32/64-bit encoding.
-  fn encoded_len(&mut self, len: u64) {
+  pub(super) fn encoded_len(&mut self, len: u64) {
     let mut tmp = [0_u8; 9];
     let used = encode_len_into(len, &mut tmp);
     self.emit(&tmp[..used]);
   }
 
   /// Appends one little-endian 64-bit word.
-  fn emit_le_u64(&mut self, value: u64) {
+  pub(super) fn emit_le_u64(&mut self, value: u64) {
     let word = LeU64::new(value);
     self.emit(word.as_bytes());
   }
 
   /// Appends bytes and feeds them into the running checksum.
-  fn emit(&mut self, data: &[u8]) {
+  pub(super) fn emit(&mut self, data: &[u8]) {
     self.buf.extend_from_slice(data);
     self.crc.update(data);
+  }
+
+  /// Appends the trailing `DUMP_VERSION` and running CRC-64 without a second pass.
+  pub(super) fn seal_bare_dump(mut self, dump_version: u16) -> Vec<u8> {
+    self.emit(&dump_version.to_le_bytes());
+    let checksum = LeU64::new(self.crc.digest());
+    self.buf.extend_from_slice(checksum.as_bytes());
+    self.finished = true;
+    self.buf
   }
 }
 
@@ -716,31 +725,4 @@ pub fn write_rdb_len(out: &mut Vec<u8>, len: u64) {
   let mut tmp = [0_u8; 9];
   let used = encode_len_into(len, &mut tmp);
   out.extend_from_slice(&tmp[..used]);
-}
-
-/// Encodes a complete snapshot with one database selection.
-///
-/// # Errors
-///
-/// Forwards a record encoding failure.
-pub fn encode_snapshot(
-  entry_li: &[SnapshotEntry],
-  version: RdbVersion,
-  db_size: u64,
-  expires_size: u64,
-) -> Result<Vec<u8>> {
-  let mut writer = RdbWriter::new(version);
-  writer.aux(b"valkey-ver", version.valkey_ver());
-  writer.aux(b"redis-bits", b"64");
-  let mut current_db = None;
-  for entry in entry_li {
-    if current_db != Some(entry.db_id) {
-      writer.select_db(entry.db_id)?;
-      writer.resize_db(db_size, expires_size)?;
-      current_db = Some(entry.db_id);
-    }
-    writer.entry(entry)?;
-  }
-  writer.finish();
-  Ok(writer.take_chunk())
 }

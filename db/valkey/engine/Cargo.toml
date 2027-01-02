@@ -24,6 +24,7 @@ anydb_usage_worker = { version = "0.1.0", path = "../../../tenant/engine/usage_w
 anydb_valkey_lua = { version = "0.1.1", path = "../lua" }
 anydb_valkey_proto = { version = "0.1.1", path = "../proto" }
 anydb_valkey_repl = { version = "0.1.1", path = "../repl" }
+anyframe = { version = "0.1.0", path = "../../../alg/codec/anyframe" }
 byte_wild.workspace = true
 hio = { workspace = true, default-features = false, features = ["tcp"] }
 hio_buf = { version = "0.2.4", path = "../../../hio/core/buf" }

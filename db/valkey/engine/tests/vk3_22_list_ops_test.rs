@@ -99,7 +99,7 @@ async fn count_list_chunks(store: &MemKvStore, raw_key: &[u8]) -> Result<usize, 
     txn.rollback().await?;
     return Ok(0);
   };
-  let instance: [u8; 16] = head_raw[9..25].try_into()?;
+  let instance: [u8; 16] = head_raw[10..26].try_into()?;
   let mut prefix = meta_key(raw_key);
   prefix.push(LIST_SUBKEY_TAG);
   prefix.extend_from_slice(&instance);

@@ -5,14 +5,18 @@ use anydb_valkey_lua::ScriptReply as Reply;
 use anydb_valkey_proto::CmdArg;
 
 use super::{
-  Batch, Failure, INSTANCE_ID_LEN, Result, SYNTAX, TAG_LIST, WRONGTYPE, collection::ListCmd,
-  expire_index::IndexTarget, instance_subkey, number, pack_tag, split,
+  Batch, Failure, INSTANCE_ID_LEN, Result, SYNTAX, TAG_LIST,
+  collection::ListCmd,
+  expire_index::IndexTarget,
+  inline_pack::{ENC_OUTLINE, try_encode_inline_list},
+  inline_state::ListState,
+  instance_subkey, number, pack_tag,
 };
 
 /// Domain byte separating list chunk subkeys from ordinary user keys.
 pub(super) const LIST_SUBKEY_TAG: u8 = b'L';
-/// Fixed list header body: 16-byte instance id plus length, head, and tail chunk indices.
-const LIST_HEAD_LEN: usize = INSTANCE_ID_LEN + 24;
+/// Fixed list header body: 1-byte encoding tag, 16-byte instance id, plus length, head, and tail chunk indices.
+pub(super) const LIST_HEAD_LEN: usize = 1 + INSTANCE_ID_LEN + 24;
 /// Start both ends in the middle of `u64` space so left and right growth never shift indices.
 const LIST_HEAD_BASE: u64 = 1_u64 << 63;
 /// Maximum elements kept inside one normal list chunk.
@@ -36,10 +40,11 @@ pub(super) type ChunkData = (Vec<Vec<u8>>, usize);
 
 fn encode_list_head(head: &ListHead) -> [u8; LIST_HEAD_LEN] {
   let mut out = [0_u8; LIST_HEAD_LEN];
-  out[..16].copy_from_slice(&head.instance.to_le_bytes());
-  out[16..24].copy_from_slice(&head.len.to_le_bytes());
-  out[24..32].copy_from_slice(&head.head_chunk.to_le_bytes());
-  out[32..40].copy_from_slice(&head.tail_chunk.to_le_bytes());
+  out[0] = ENC_OUTLINE;
+  out[1..17].copy_from_slice(&head.instance.to_le_bytes());
+  out[17..25].copy_from_slice(&head.len.to_le_bytes());
+  out[25..33].copy_from_slice(&head.head_chunk.to_le_bytes());
+  out[33..41].copy_from_slice(&head.tail_chunk.to_le_bytes());
   out
 }
 
@@ -50,11 +55,11 @@ fn take_chunk_bytes<const N: usize>(raw: &[u8], at: &mut usize) -> Result<[u8; N
   slice.try_into().map_err(|_| Failure::Storage)
 }
 
-fn decode_list_head(expiry: u64, body: &[u8]) -> Result<ListHead> {
-  if body.len() != LIST_HEAD_LEN {
+pub(super) fn decode_list_head(expiry: u64, body: &[u8]) -> Result<ListHead> {
+  if body.len() != LIST_HEAD_LEN || body.first().copied() != Some(ENC_OUTLINE) {
     return Err(Failure::Storage);
   }
-  let mut at = 0_usize;
+  let mut at = 1_usize;
   let instance = u128::from_le_bytes(take_chunk_bytes::<16>(body, &mut at)?);
   let len = u64::from_le_bytes(take_chunk_bytes::<8>(body, &mut at)?);
   let head_chunk = u64::from_le_bytes(take_chunk_bytes::<8>(body, &mut at)?);
@@ -183,70 +188,121 @@ impl<'a, K: KvStore> Batch<'a, K> {
     k: Vec<u8>,
     args: &[CmdArg<'_>],
   ) -> Result<Reply> {
-    let head = self.load_list_head(&k).await?;
+    let state = self.load_list_state(&k).await?;
     match cmd {
       ListCmd::Lpush | ListCmd::Rpush => {
         if args.len() < 2 {
           return Err(SYNTAX);
         }
         let left = matches!(cmd, ListCmd::Lpush);
-        let (mut head, existing) = match head {
-          Some(head) => {
+        match state {
+          Some(ListState::Inline { expiry, mut items }) => {
+            if left {
+              let mut next = Vec::with_capacity(
+                items
+                  .len()
+                  .checked_add(args.len() - 1)
+                  .ok_or(Failure::Storage)?,
+              );
+              next.extend(args[1..].iter().rev().map(|a| a.as_bytes().to_vec()));
+              next.extend(items);
+              items = next;
+            } else {
+              items.extend(args[1..].iter().map(|a| a.as_bytes().to_vec()));
+            }
+            let new_len = i64::try_from(items.len()).map_err(|_| Failure::Storage)?;
+            self.save_list_items(k, expiry, items)?;
+            Ok(Reply::Integer(new_len))
+          }
+          Some(ListState::Outline(mut head)) => {
             let idx = if left {
               head.head_chunk
             } else {
               head.tail_chunk
             };
-            let chunk = self.load_list_chunk(&k, head.instance, idx).await?;
-            (head, Some(chunk))
+            let existing = self.load_list_chunk(&k, head.instance, idx).await?;
+            let iter = args[1..].iter().map(CmdArg::as_bytes);
+            if left {
+              self.push_chunks_left(&k, &mut head, Some(existing), iter)?;
+            } else {
+              self.push_chunks_right(&k, &mut head, Some(existing), iter)?;
+            }
+            self.put_list_head(k, &head)?;
+            Ok(Reply::Integer(
+              i64::try_from(head.len).map_err(|_| Failure::Storage)?,
+            ))
           }
-          None => (fresh_list_head(0, self.next_instance_id()?), None),
-        };
-        let iter = args[1..].iter().map(CmdArg::as_bytes);
-        if left {
-          self.push_chunks_left(&k, &mut head, existing, iter)?;
-        } else {
-          self.push_chunks_right(&k, &mut head, existing, iter)?;
+          None => {
+            let count = args.len() - 1;
+            let inline = if left {
+              try_encode_inline_list(count, args[1..].iter().rev().map(CmdArg::as_bytes))?
+            } else {
+              try_encode_inline_list(count, args[1..].iter().map(CmdArg::as_bytes))?
+            };
+            if let Some(encoded) = inline {
+              self.put(k, pack_tag(TAG_LIST, &encoded, 0))?;
+              return Ok(Reply::Integer(
+                i64::try_from(count).map_err(|_| Failure::Storage)?,
+              ));
+            }
+            let mut head = fresh_list_head(0, self.next_instance_id()?);
+            let iter = args[1..].iter().map(CmdArg::as_bytes);
+            if left {
+              self.push_chunks_left(&k, &mut head, None, iter)?;
+            } else {
+              self.push_chunks_right(&k, &mut head, None, iter)?;
+            }
+            self.put_list_head(k, &head)?;
+            Ok(Reply::Integer(
+              i64::try_from(head.len).map_err(|_| Failure::Storage)?,
+            ))
+          }
         }
-        self.put_list_head(k, &head)?;
-        Ok(Reply::Integer(
-          i64::try_from(head.len).map_err(|_| Failure::Storage)?,
-        ))
       }
       ListCmd::Lpop | ListCmd::Rpop => {
         self
-          .pop_list(k, head, matches!(cmd, ListCmd::Lpop), args)
+          .pop_list(k, state, matches!(cmd, ListCmd::Lpop), args)
           .await
       }
       ListCmd::Lrange => {
         let start = number::<i64>(args.get(1).ok_or(SYNTAX)?.as_bytes())?;
         let stop = number::<i64>(args.get(2).ok_or(SYNTAX)?.as_bytes())?;
-        let Some(head) = head else {
-          return Ok(Reply::Array(Vec::new()));
-        };
-        let Some((start, stop)) = list_range_bounds(head.len, start, stop) else {
-          return Ok(Reply::Array(Vec::new()));
-        };
-        self.lrange_list(&k, &head, start, stop).await
+        match state {
+          None => Ok(Reply::Array(Vec::new())),
+          Some(ListState::Inline { items, .. }) => {
+            let Some((start, stop)) = list_range_bounds(items.len() as u64, start, stop) else {
+              return Ok(Reply::Array(Vec::new()));
+            };
+            let lo = usize::try_from(start).map_err(|_| Failure::Storage)?;
+            let hi = usize::try_from(stop).map_err(|_| Failure::Storage)?;
+            Ok(Reply::Array(
+              items
+                .into_iter()
+                .skip(lo)
+                .take(hi - lo + 1)
+                .map(Reply::Bulk)
+                .collect(),
+            ))
+          }
+          Some(ListState::Outline(head)) => {
+            let Some((start, stop)) = list_range_bounds(head.len, start, stop) else {
+              return Ok(Reply::Array(Vec::new()));
+            };
+            self.lrange_list(&k, &head, start, stop).await
+          }
+        }
       }
-      ListCmd::Llen => Ok(Reply::Integer(
-        i64::try_from(head.map_or(0, |h| h.len)).map_err(|_| Failure::Storage)?,
-      )),
+      ListCmd::Llen => {
+        let len = match state {
+          None => 0_u64,
+          Some(ListState::Inline { items, .. }) => items.len() as u64,
+          Some(ListState::Outline(head)) => head.len,
+        };
+        Ok(Reply::Integer(
+          i64::try_from(len).map_err(|_| Failure::Storage)?,
+        ))
+      }
     }
-  }
-
-  pub(super) async fn load_list_head(&self, k: &[u8]) -> Result<Option<ListHead>> {
-    let Some(raw) = self.txn.get(k, None).await? else {
-      return Ok(None);
-    };
-    let (expiry, tag, body) = split(&raw)?;
-    if expiry != 0 && expiry <= self.now {
-      return Ok(None);
-    }
-    if tag != TAG_LIST {
-      return Err(WRONGTYPE);
-    }
-    decode_list_head(expiry, body).map(Some)
   }
 
   pub(super) fn put_list_head(&mut self, k: Vec<u8>, head: &ListHead) -> Result<()> {
@@ -398,7 +454,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
   async fn pop_list(
     &mut self,
     k: Vec<u8>,
-    head: Option<ListHead>,
+    state: Option<ListState>,
     left: bool,
     args: &[CmdArg<'_>],
   ) -> Result<Reply> {
@@ -407,34 +463,66 @@ impl<'a, K: KvStore> Batch<'a, K> {
     }
     if args.len() == 2 {
       let count = number::<u64>(args[1].as_bytes())?;
-      let Some(mut head) = head else {
+      let Some(state) = state else {
         return Ok(Reply::NullArray);
       };
       if count == 0 {
         return Ok(Reply::Array(Vec::new()));
       }
-      let want = count.min(head.len);
-      let popped = self.pop_chunks(&k, &mut head, left, want).await?;
-      if head.len == 0 {
-        self.delete_expire_index(&k, head.expiry)?;
-        self.delete(k)?;
-      } else {
-        self.put_list_head(k, &head)?;
-      }
-      return Ok(Reply::Array(popped.into_iter().map(Reply::Bulk).collect()));
+      return match state {
+        ListState::Inline { expiry, mut items } => {
+          let take =
+            usize::try_from(count.min(items.len() as u64)).map_err(|_| Failure::Storage)?;
+          let popped: Vec<Reply> = if left {
+            items.drain(..take).map(Reply::Bulk).collect()
+          } else {
+            let split_at = items.len() - take;
+            items.drain(split_at..).rev().map(Reply::Bulk).collect()
+          };
+          self.save_list_items(k, expiry, items)?;
+          Ok(Reply::Array(popped))
+        }
+        ListState::Outline(mut head) => {
+          let want = count.min(head.len);
+          let popped = self.pop_chunks(&k, &mut head, left, want).await?;
+          if head.len == 0 {
+            self.delete_expire_index(&k, head.expiry)?;
+            self.delete(k)?;
+          } else {
+            self.put_list_head(k, &head)?;
+          }
+          Ok(Reply::Array(popped.into_iter().map(Reply::Bulk).collect()))
+        }
+      };
     }
-    let Some(mut head) = head else {
+    let Some(state) = state else {
       return Ok(Reply::NullBulk);
     };
-    let mut popped = self.pop_chunks(&k, &mut head, left, 1).await?;
-    let item = popped.pop().ok_or(Failure::Storage)?;
-    if head.len == 0 {
-      self.delete_expire_index(&k, head.expiry)?;
-      self.delete(k)?;
-    } else {
-      self.put_list_head(k, &head)?;
+    match state {
+      ListState::Inline { expiry, mut items } => {
+        let item = if left {
+          if items.is_empty() {
+            return Err(Failure::Storage);
+          }
+          items.remove(0)
+        } else {
+          items.pop().ok_or(Failure::Storage)?
+        };
+        self.save_list_items(k, expiry, items)?;
+        Ok(Reply::Bulk(item))
+      }
+      ListState::Outline(mut head) => {
+        let mut popped = self.pop_chunks(&k, &mut head, left, 1).await?;
+        let item = popped.pop().ok_or(Failure::Storage)?;
+        if head.len == 0 {
+          self.delete_expire_index(&k, head.expiry)?;
+          self.delete(k)?;
+        } else {
+          self.put_list_head(k, &head)?;
+        }
+        Ok(Reply::Bulk(item))
+      }
     }
-    Ok(Reply::Bulk(item))
   }
 
   pub(super) async fn pop_chunks(
@@ -602,6 +690,11 @@ pub(super) async fn put_list_snapshot<K: KvStore>(
   }
   if item_li.is_empty() {
     return Ok(false);
+  }
+  if let Some(encoded) = try_encode_inline_list(item_li.len(), item_li.iter().map(Vec::as_slice))? {
+    batch.put_expire_index(&k, expiry, IndexTarget::Inline { tag: TAG_LIST })?;
+    batch.put(k, pack_tag(TAG_LIST, &encoded, expiry))?;
+    return Ok(true);
   }
   let mut head = fresh_list_head(expiry, batch.next_instance_id()?);
   batch.push_chunks_right(&k, &mut head, None, item_li.iter().map(Vec::as_slice))?;

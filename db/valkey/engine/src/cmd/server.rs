@@ -26,6 +26,7 @@ use rustix::time::{ClockId, clock_gettime};
 use super::CmdId;
 use crate::{
   Failure, Result, Session,
+  replica::decode_checkpoint_raw,
   storage::{after_key, split},
 };
 
@@ -95,7 +96,6 @@ pub(crate) fn total_commands_processed() -> u64 {
 
 const POSITION_TAG: u8 = b'p';
 const STAGING_TAG: u8 = b's';
-const CHECKPOINT_HEAD_LEN: usize = 64;
 const META_KEY_HEADER_LEN: usize = VALKEY_META_PREFIX_LEN + 8;
 const KEYSPACE_SCAN_PAGE: usize = 256;
 const KEYSPACE_SCAN_LIMIT: usize = 65_536;
@@ -254,22 +254,10 @@ fn control_resource_key(org: OrgId, tag: u8, resource: u64) -> Vec<u8> {
   key
 }
 
-fn word_le(raw: &[u8]) -> Result<u64> {
-  let bytes: [u8; 8] = raw.try_into().map_err(|_| Failure::Storage)?;
-  Ok(u64::from_le_bytes(bytes))
-}
-
 fn decode_checkpoint_pos(raw: &[u8]) -> Result<ReplPos> {
   // Discard the trailing endpoint identity so upstream hosts never leak to clients.
-  let (head, _source) = raw
-    .split_first_chunk::<CHECKPOINT_HEAD_LEN>()
-    .ok_or(Failure::Storage)?;
-  let offset = word_le(&head[40..48])?;
-  let generation = word_le(&head[48..56])?;
-  if matches!(generation, 0 | u64::MAX) {
-    return Err(Failure::Storage);
-  }
-  ReplPos::parse(&head[..REPL_ID_LEN], offset).map_err(|_| Failure::Storage)
+  let (ckpt, _source) = decode_checkpoint_raw(raw).map_err(|_| Failure::Storage)?;
+  Ok(ckpt.pos)
 }
 
 async fn load_replica_status<K: KvStore>(

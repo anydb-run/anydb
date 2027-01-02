@@ -237,7 +237,7 @@ fn session(org: u64, resource: u64, version: RespVersion, write: bool, script: b
     generation: resource,
     db: 0,
     access: Access {
-      prefix: b"p:".to_vec(),
+      prefix: Vec::new(),
       read: true,
       write,
       script,

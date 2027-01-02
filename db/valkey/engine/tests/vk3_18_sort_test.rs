@@ -191,9 +191,9 @@ async fn put_expired_string<K: KvStore>(store: &K, raw_key: &[u8], body: &[u8]) 
 }
 
 async fn put_forged_list_header<K: KvStore>(store: &K, raw_key: &[u8], len: u64) -> TestResult {
-  let mut val = Vec::with_capacity(49);
+  let mut val = Vec::with_capacity(50);
   val.extend_from_slice(&0_u64.to_le_bytes());
-  val.push(TAG_LIST);
+  val.extend_from_slice(&[TAG_LIST, 0]);
   val.extend_from_slice(&77_u128.to_le_bytes());
   val.extend_from_slice(&len.to_le_bytes());
   val.extend_from_slice(&LIST_HEAD_BASE.to_le_bytes());
@@ -207,9 +207,9 @@ async fn put_forged_instance_header<K: KvStore>(
   tag: u8,
   len: u64,
 ) -> TestResult {
-  let mut val = Vec::with_capacity(33);
+  let mut val = Vec::with_capacity(34);
   val.extend_from_slice(&0_u64.to_le_bytes());
-  val.push(tag);
+  val.extend_from_slice(&[tag, 0]);
   val.extend_from_slice(&88_u128.to_le_bytes());
   val.extend_from_slice(&len.to_le_bytes());
   put_raw(store, raw_key, val).await
@@ -642,8 +642,8 @@ fn sort_item_output_and_work_byte_bounds() -> TestResult {
       .await?,
       LIMIT_EXCEEDED_ERR
     );
-    // sort_cmd reads the source key and load_list_head reads it once more; zero chunk reads.
-    assert_eq!(stats.metrics().get_cnt, 2);
+    // sort_cmd reads the source key once and passes the body into load_sort_source; zero chunk reads.
+    assert_eq!(stats.metrics().get_cnt, 1);
     assert_eq!(stats.metrics().scan_cnt, 0);
 
     assert_eq!(

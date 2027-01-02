@@ -527,7 +527,7 @@ pub(crate) fn function_failure(err: lua::Error) -> Failure {
 }
 
 pub(crate) fn require_script_write(access: &Access) -> Result<()> {
-  if !access.write {
+  if !access.write || !access.prefix.is_empty() {
     return Err(Failure::Command("NOPERM write access denied"));
   }
   if access.replica {

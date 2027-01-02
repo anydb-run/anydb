@@ -5,10 +5,11 @@ use anydb_valkey_repl::{
   RDB_OPCODE_EXPIRETIME, RDB_OPCODE_EXPIRETIME_MS, RDB_OPCODE_IDLE, RDB_OPCODE_MODULE_AUX,
   RDB_OPCODE_RESIZEDB, RDB_OPCODE_SELECTDB, RDB_OPCODE_SLOT_INFO, RDB_TYPE_HASH_2,
   RDB_TYPE_PATH_HASH, RDB_TYPE_SET, RDB_TYPE_SET_INTSET, RDB_TYPE_SET_LISTPACK,
-  RDB_TYPE_STREAM_LISTPACKS_3, RDB_TYPE_STRING, RDB_TYPE_ZSET_2, RdbVersion, ReplPos,
+  RDB_TYPE_STREAM_LISTPACKS_3, RDB_TYPE_STRING, RDB_TYPE_ZSET_2, RdbVersion, RdbWriter, ReplPos,
   SnapshotEntry, SnapshotValue, StreamConsumer, StreamGroup, StreamId, StreamListpack,
   StreamPending, StreamRecord, ZSetItem, crc64, decode_dump_value, decode_snapshot,
-  decode_stream_listpack, encode_dump_value, encode_snapshot, verify_dump_trailer, write_rdb_len,
+  decode_stream_listpack, encode_dump_value, encode_snapshot, encode_snapshot_stream,
+  verify_dump_trailer, write_rdb_len,
 };
 
 fn rdb_string(raw: &[u8]) -> Vec<u8> {
@@ -441,4 +442,190 @@ fn lzf_rejects_non_shrinking_lengths_and_repl_pos_rejects_uppercase_hex() {
   assert!(matches!(ReplPos::parse(&upper, 0), Err(Error::ReplId)));
   let lower = [b'a'; 40];
   assert!(ReplPos::parse(&lower, 0).is_ok());
+}
+
+#[test]
+fn gv7_45_streaming_snapshot_and_dump_match_single_pass_encoders() {
+  let large = b"stream-payload-".repeat(8000);
+  let entries = vec![
+    SnapshotEntry {
+      db_id: 0,
+      key: b"big".to_vec(),
+      expire_at_ms: Some(4_102_444_800_000),
+      value: SnapshotValue::String(large),
+    },
+    SnapshotEntry {
+      db_id: 0,
+      key: b"list".to_vec(),
+      expire_at_ms: None,
+      value: SnapshotValue::List(vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]),
+    },
+    SnapshotEntry {
+      db_id: 0,
+      key: b"zset".to_vec(),
+      expire_at_ms: None,
+      value: SnapshotValue::ZSet(vec![
+        ZSetItem {
+          member: b"m1".to_vec(),
+          score: 1.25,
+        },
+        ZSetItem {
+          member: b"m2".to_vec(),
+          score: -2.5,
+        },
+      ]),
+    },
+  ];
+  let expected = encode_snapshot(&entries, RdbVersion::V81, 3, 1).unwrap();
+  let mut streamed = Vec::new();
+  let mut chunk_cnt = 0_usize;
+  encode_snapshot_stream(&entries, RdbVersion::V81, 3, 1, 1024, |chunk| {
+    chunk_cnt += 1;
+    streamed.extend_from_slice(&chunk);
+    Ok(())
+  })
+  .unwrap();
+  assert!(chunk_cnt > 1);
+  assert_eq!(streamed, expected);
+
+  // Feed in fragmented slices including an >64KiB buffer shrink transition.
+  let mut parser = anydb_valkey_repl::RdbParser::new();
+  let mut parsed_keys = Vec::new();
+  for chunk in streamed.chunks(37) {
+    parser.feed(chunk).unwrap();
+    while let Some(item) = parser.next_item().unwrap() {
+      if let anydb_valkey_repl::RdbItem::Entry { key, .. } = item {
+        parsed_keys.push(key);
+      }
+    }
+  }
+  assert!(parser.is_finished());
+  assert_eq!(parsed_keys.len(), entries.len());
+  assert_eq!(decode_snapshot(&streamed).unwrap(), entries);
+
+  // Streaming bare DUMP helpers produce identical bytes and CRC-64 to `encode_dump_value`.
+  let mut hw = RdbWriter::new_value(RdbVersion::V81);
+  hw.begin_dump_collection(anydb_valkey_repl::RDB_TYPE_HASH, 2);
+  hw.write_dump_bytes(b"f1");
+  hw.write_dump_bytes(b"v1");
+  hw.write_dump_bytes(b"f2");
+  hw.write_dump_bytes(b"v2");
+  let streamed_hash = hw.finish_dump();
+  let expected_hash = encode_dump_value(&SnapshotValue::Hash(vec![
+    HashField {
+      field: b"f1".to_vec(),
+      value: b"v1".to_vec(),
+      expire_at_ms: None,
+    },
+    HashField {
+      field: b"f2".to_vec(),
+      value: b"v2".to_vec(),
+      expire_at_ms: None,
+    },
+  ]))
+  .unwrap();
+  assert_eq!(streamed_hash, expected_hash);
+
+  let mut zw = RdbWriter::new_value(RdbVersion::V81);
+  zw.begin_dump_collection(RDB_TYPE_ZSET_2, 1);
+  zw.write_dump_zset_item(b"m1", 3.5).unwrap();
+  assert!(zw.write_dump_zset_item(b"bad", f64::NAN).is_err());
+  let streamed_zset = zw.finish_dump();
+  let expected_zset = encode_dump_value(&SnapshotValue::ZSet(vec![ZSetItem {
+    member: b"m1".to_vec(),
+    score: 3.5,
+  }]))
+  .unwrap();
+  assert_eq!(streamed_zset, expected_zset);
+}
+
+#[test]
+fn gv7_44_writer_validation_rejects_invalid_deadlines_db_v10_active_and_dups() {
+  // Hash field deadline == 0 is rejected before encoding.
+  let zero_field_ttl = encode_dump_value(&SnapshotValue::Hash(vec![HashField {
+    field: b"f".to_vec(),
+    value: b"v".to_vec(),
+    expire_at_ms: Some(0),
+  }]));
+  assert!(matches!(zero_field_ttl, Err(Error::Rdb(_))));
+
+  // `select_db > u32::MAX` is rejected by snapshot encoders.
+  let entry_ok = SnapshotEntry {
+    db_id: u64::from(u32::MAX) + 1,
+    key: b"k".to_vec(),
+    expire_at_ms: None,
+    value: SnapshotValue::String(b"v".to_vec()),
+  };
+  assert!(matches!(
+    encode_snapshot(&[entry_ok], RdbVersion::V81, 1, 0),
+    Err(Error::Rdb(_))
+  ));
+
+  // V10 rejects non-zero consumer `active_time_ms`.
+  let v10_stream = SnapshotEntry {
+    db_id: 0,
+    key: b"s".to_vec(),
+    expire_at_ms: None,
+    value: SnapshotValue::Stream(Box::new(StreamRecord {
+      listpack_li: vec![StreamListpack {
+        id: [0; 16],
+        body: Vec::new(),
+      }],
+      length: 0,
+      last_id: StreamId { ms: 0, seq: 0 },
+      first_id: StreamId { ms: 0, seq: 0 },
+      max_deleted_id: StreamId { ms: 0, seq: 0 },
+      entries_added: 0,
+      group_li: vec![StreamGroup {
+        name: b"g".to_vec(),
+        last_id: StreamId { ms: 0, seq: 0 },
+        entries_read: 0,
+        pending_li: Vec::new(),
+        consumer_li: vec![StreamConsumer {
+          name: b"c".to_vec(),
+          seen_time_ms: 1,
+          active_time_ms: 42,
+          pel_id_li: Vec::new(),
+        }],
+      }],
+    })),
+  };
+  assert!(matches!(
+    encode_snapshot(&[v10_stream], RdbVersion::V10, 1, 0),
+    Err(Error::Rdb(_))
+  ));
+
+  // Duplicate hash fields, set members, and zset members are rejected.
+  assert!(matches!(
+    encode_dump_value(&SnapshotValue::Hash(vec![
+      HashField {
+        field: b"dup".to_vec(),
+        value: b"1".to_vec(),
+        expire_at_ms: None,
+      },
+      HashField {
+        field: b"dup".to_vec(),
+        value: b"2".to_vec(),
+        expire_at_ms: None,
+      },
+    ])),
+    Err(Error::Rdb(_))
+  ));
+  assert!(matches!(
+    encode_dump_value(&SnapshotValue::Set(vec![b"dup".to_vec(), b"dup".to_vec()])),
+    Err(Error::Rdb(_))
+  ));
+  assert!(matches!(
+    encode_dump_value(&SnapshotValue::ZSet(vec![
+      ZSetItem {
+        member: b"dup".to_vec(),
+        score: 1.0,
+      },
+      ZSetItem {
+        member: b"dup".to_vec(),
+        score: 2.0,
+      },
+    ])),
+    Err(Error::Rdb(_))
+  ));
 }

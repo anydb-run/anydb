@@ -21,12 +21,16 @@ pub use gc::{
   load_reclaim_progress, reclaim_generation, reclaim_generations,
 };
 mod gc_codec;
-pub use gc_codec::{GenerationInfo, GenerationState, ReclaimBlock, ReclaimProgress};
+pub use gc_codec::{
+  GenerationInfo, GenerationState, ReclaimBlock, ReclaimProgress, encode_lifecycle,
+};
 mod gc_tracker;
 pub use gc_tracker::{GenerationTracker, ReaderGuard, ReaderTracker};
 mod lease;
+pub(crate) use gc_codec::decode_checkpoint_raw;
 use gc_codec::{
-  decode_lifecycle, decode_position_generation, encode_lifecycle, lifecycle_key, progress_key,
+  decode_gen_alloc, decode_lifecycle, decode_position_generation, encode_checkpoint,
+  encode_gen_alloc, lifecycle_key, progress_key,
 };
 pub use lease::{
   LeaseCheck, LeaseToken, lease_key, release_lease, renew_lease, try_acquire_lease,
@@ -136,35 +140,15 @@ async fn clear_staging_if_owned<K: KvStore>(
 }
 
 impl Checkpoint {
-  fn encode(self, source: &str) -> Vec<u8> {
-    [
-      &self.pos.repl_id[..],
-      &self.pos.offset.to_le_bytes(),
-      &self.generation.to_le_bytes(),
-      &self.db.to_le_bytes(),
-      source.as_bytes(),
-    ]
-    .concat()
+  fn encode(self, source: &str) -> Result<Vec<u8>> {
+    encode_checkpoint(self, source)
   }
   fn decode(raw: &[u8], source: &str) -> Result<Option<Self>> {
-    let (raw, stored) = raw.split_first_chunk::<64>().ok_or(Error::Corrupt)?;
-    if stored != source.as_bytes() {
+    let (ckpt, stored) = decode_checkpoint_raw(raw)?;
+    if stored != source {
       return Ok(None);
     }
-    let word = |i: usize| -> Result<u64> {
-      Ok(u64::from_le_bytes(
-        raw[i..i + 8].try_into().map_err(|_| Error::Corrupt)?,
-      ))
-    };
-    let generation = word(48)?;
-    if matches!(generation, 0 | u64::MAX) {
-      return Err(Error::Corrupt);
-    }
-    Ok(Some(Self {
-      pos: ReplPos::parse(&raw[..40], word(40)?)?,
-      generation,
-      db: word(56)?,
-    }))
+    Ok(Some(ckpt))
   }
 
   pub async fn load(store: &impl KvStore, org: OrgId) -> Result<Option<Self>> {
@@ -319,19 +303,19 @@ impl<'a, K: KvStore> Receiver<'a, K> {
       let value = batch.txn.get(&k, None).await.map_err(storage)?;
       let last = match value {
         None => 0,
-        Some(raw) => u64::from_le_bytes(raw.try_into().map_err(|_| Error::Corrupt)?),
+        Some(raw) => decode_gen_alloc(&raw)?,
       };
       let generation = last
         .checked_add(1)
         .filter(|g| *g != u64::MAX)
         .ok_or(Error::Corrupt)?;
       batch
-        .put(k, generation.to_le_bytes().to_vec())
+        .put(k, encode_gen_alloc(generation)?)
         .map_err(storage)?;
       batch
         .put(
           lifecycle_key(self.org, generation),
-          encode_lifecycle(GenerationState::Staging, self.resource),
+          encode_lifecycle(GenerationState::Staging, self.resource)?,
         )
         .map_err(storage)?;
       batch
@@ -504,7 +488,7 @@ impl<'a, K: KvStore> Receiver<'a, K> {
             batch
               .put(
                 lifecycle_key(self.org, old_generation),
-                encode_lifecycle(GenerationState::Retired, self.resource),
+                encode_lifecycle(GenerationState::Retired, self.resource)?,
               )
               .map_err(storage)?;
           }
@@ -512,7 +496,7 @@ impl<'a, K: KvStore> Receiver<'a, K> {
         batch
           .put(
             lifecycle_key(self.org, state.generation),
-            encode_lifecycle(GenerationState::Visible, self.resource),
+            encode_lifecycle(GenerationState::Visible, self.resource)?,
           )
           .map_err(storage)?;
         // The published generation is complete; no staging marker remains.
@@ -523,7 +507,7 @@ impl<'a, K: KvStore> Receiver<'a, K> {
           )
           .map_err(storage)?;
         state.pos.offset = offset;
-        let encoded = state.encode(&self.source);
+        let encoded = state.encode(&self.source)?;
         batch
           .put(self.position_key.clone(), encoded.clone())
           .map_err(storage)?;

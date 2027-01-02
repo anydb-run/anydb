@@ -27,7 +27,7 @@ fn session(org: u64, resource: u64, user: u64) -> Session {
     generation: resource,
     db: 0,
     access: Access {
-      prefix: b"p:".to_vec(),
+      prefix: Vec::new(),
       read: true,
       write: true,
       script: true,
@@ -81,8 +81,7 @@ fn function_loads_lists_and_calls() -> TestResult {
     let raw = format!(
       "{}FCALL hello 0 bob\r\n\
        FUNCTION LIST\r\n\
-       {}FCALL hello 1 q:key\r\n\
-       FCALL missing 0\r\n",
+       {}FCALL missing 0\r\n",
       load(&code),
       load(&code),
     );
@@ -91,11 +90,16 @@ fn function_loads_lists_and_calls() -> TestResult {
       reply.starts_with("$5\r\ngreet\r\n$6\r\nhi:bob\r\n"),
       "{reply}"
     );
-    assert!(reply.contains("library_name"), "{reply}");
-    assert!(reply.contains("hello"), "{reply}");
+    assert!(
+      reply.contains("library_name") && reply.contains("hello"),
+      "{reply}"
+    );
     assert!(reply.contains("-ERR Library already exists\r\n"), "{reply}");
-    assert!(reply.contains("NOPERM key access denied"), "{reply}");
     assert!(reply.ends_with("-ERR Function not found\r\n"), "{reply}");
+    let mut prefix_limited = session(71, 7101, 2);
+    prefix_limited.access.prefix = b"p:".to_vec();
+    let denied = run(&store, &mut prefix_limited, "FCALL hello 1 q:key\r\n").await?;
+    assert!(denied.contains("NOPERM key access denied"), "{denied}");
     TestResult::Ok(())
   })
 }
@@ -728,17 +732,10 @@ fn function_list_filters_libraries_empty_and_withcode() -> TestResult {
     );
 
     // Wildcard filters select only matching libraries.
-    let wild = run(
-      &store,
-      &mut s,
-      &resp_cmd(&["FUNCTION", "LIST", "LIBRARYNAME", "alpha_*"]),
-    )
-    .await?;
+    let wild = run(&store, &mut s, &resp_cmd(&["FUNCTION", "LIST", "LIBRARYNAME", "alpha_*"])).await?;
     assert!(wild.starts_with("*2\r\n"), "{wild}");
-    assert!(wild.contains(&bulk("alpha_one")), "{wild}");
-    assert!(wild.contains(&bulk("alpha_two")), "{wild}");
-    assert!(!wild.contains(&bulk("beta")), "{wild}");
-    assert!(!wild.contains(&bulk("empty_lib")), "{wild}");
+    assert!(wild.contains(&bulk("alpha_one")) && wild.contains(&bulk("alpha_two")), "{wild}");
+    assert!(!wild.contains(&bulk("beta")) && !wild.contains(&bulk("empty_lib")), "{wild}");
     assert!(!wild.contains("library_code"), "{wild}");
 
     let wild_code = run(
@@ -757,25 +754,18 @@ fn function_list_filters_libraries_empty_and_withcode() -> TestResult {
         bulk(alpha_two),
       )
     );
-
     // Full listing without and with WITHCODE preserves every library and raw source.
     let all_no_code = run(&store, &mut s, &resp_cmd(&["FUNCTION", "LIST"])).await?;
-    assert!(all_no_code.starts_with("*4\r\n"), "{all_no_code}");
-    assert!(!all_no_code.contains("library_code"), "{all_no_code}");
+    assert!(all_no_code.starts_with("*4\r\n") && !all_no_code.contains("library_code"), "{all_no_code}");
     for name in ["alpha_one", "alpha_two", "beta", "empty_lib"] {
       assert!(all_no_code.contains(&bulk(name)), "{all_no_code}");
     }
-
     let all_with_code = run(&store, &mut s, &resp_cmd(&["FUNCTION", "LIST", "WITHCODE"])).await?;
     assert!(all_with_code.starts_with("*4\r\n"), "{all_with_code}");
     assert_eq!(all_with_code.matches("library_code").count(), 4);
     for src in [alpha_one, alpha_two, beta, empty_lib] {
-      assert!(
-        all_with_code.contains(&format!("{}{}", bulk("library_code"), bulk(src))),
-        "{all_with_code}"
-      );
+      assert!(all_with_code.contains(&format!("{}{}", bulk("library_code"), bulk(src))), "{all_with_code}");
     }
-
     TestResult::Ok(())
   })
 }

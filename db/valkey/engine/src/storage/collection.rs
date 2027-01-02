@@ -4,8 +4,11 @@ use anydb_valkey_lua::ScriptReply as Reply;
 use anydb_valkey_proto::CmdArg;
 
 use super::{
-  Batch, Failure, HASH_SUBKEY_TAG, InstanceHead, Result, SYNTAX, TAG_HASH, count_reply,
-  instance_subkey, instance_subkey_prefix, prefix_end,
+  Batch, Failure, HASH_SUBKEY_TAG, Result, SYNTAX, TAG_HASH, WRONGTYPE, count_reply,
+  decode_instance_head_ext,
+  inline_pack::{ENC_INLINE, inline_hash_get},
+  inline_state::HashState,
+  instance_subkey, instance_subkey_prefix, prefix_end, split,
 };
 
 #[derive(Clone, Copy)]
@@ -68,103 +71,119 @@ impl<'a, K: KvStore> Batch<'a, K> {
     }
   }
   async fn hash(&mut self, cmd: HashCmd, k: Vec<u8>, args: &[CmdArg<'_>]) -> Result<Reply> {
-    let head = self.load_instance_head(&k, TAG_HASH).await?;
     match cmd {
       HashCmd::Hset => {
         if args.len() < 3 || !(args.len() - 1).is_multiple_of(2) {
           return Err(SYNTAX);
         }
-        let created = head.is_none();
-        let mut head = match head {
-          Some(head) => head,
-          None => InstanceHead {
-            expiry: 0,
-            instance: self.next_instance_id()?,
-            len: 0,
-            has_field_ttl: false,
-          },
-        };
         let added = self
-          .write_hash_fields(
-            &k,
-            &mut head,
-            args[1..]
-              .as_chunks::<2>()
-              .0
-              .iter()
-              .map(|pair| (pair[0].as_bytes(), pair[1].as_bytes())),
-          )
+          .hash_set_fields(k, args[1..].as_chunks::<2>().0)
           .await?;
-        if created || added > 0 {
-          self.put_instance_head(k, TAG_HASH, &head)?;
-        }
-        count_reply(usize::try_from(added).map_err(|_| Failure::Storage)?)
+        count_reply(added)
       }
       HashCmd::Hget => {
-        let Some(head) = head else {
+        let Some(raw) = self.txn.get(&k, None).await? else {
           return Ok(Reply::NullBulk);
         };
+        let (expiry, tag, body) = split(&raw)?;
+        if expiry != 0 && expiry <= self.now {
+          return Ok(Reply::NullBulk);
+        }
+        if tag != TAG_HASH {
+          return Err(WRONGTYPE);
+        }
         let field = args.get(1).ok_or(SYNTAX)?.as_bytes();
-        let subkey = instance_subkey(&k, HASH_SUBKEY_TAG, head.instance, field);
+        if body.first().copied() == Some(ENC_INLINE) {
+          return Ok(
+            inline_hash_get(body, field)?.map_or(Reply::NullBulk, |v| Reply::Bulk(v.to_vec())),
+          );
+        }
+        let (instance, _, has_field_ttl) = decode_instance_head_ext(body)?;
+        let subkey = instance_subkey(&k, HASH_SUBKEY_TAG, instance, field);
         let Some(val) = self.txn.get(&subkey, None).await? else {
           return Ok(Reply::NullBulk);
         };
-        if head.has_field_ttl
-          && let Some(ts) = self.load_field_expiry(&k, head.instance, field).await?
+        if has_field_ttl
+          && let Some(ts) = self.load_field_expiry(&k, instance, field).await?
           && ts <= self.now
         {
           return Ok(Reply::NullBulk);
         }
         Ok(Reply::Bulk(val))
       }
-      HashCmd::Hdel => {
-        let Some(mut head) = head else {
-          return Ok(Reply::Integer(0));
-        };
-        let mut removed = 0_u64;
-        let mut dirty_head = false;
-        for arg in &args[1..] {
-          let field = arg.as_bytes();
-          let subkey = instance_subkey(&k, HASH_SUBKEY_TAG, head.instance, field);
-          if self.txn.get(&subkey, None).await?.is_some() {
-            let expired = if head.has_field_ttl {
-              match self.load_field_expiry(&k, head.instance, field).await? {
-                Some(ts) => {
-                  self.delete(instance_subkey(
-                    &k,
-                    super::hash_ttl::HASH_TTL_SUBKEY_TAG,
-                    head.instance,
-                    field,
-                  ))?;
-                  ts <= self.now
-                }
-                None => false,
-              }
-            } else {
-              false
-            };
-            self.delete(subkey)?;
-            head.len = head.len.checked_sub(1).ok_or(Failure::Storage)?;
-            dirty_head = true;
-            if !expired {
+      HashCmd::Hdel => match self.load_hash_state(&k).await? {
+        None => Ok(Reply::Integer(0)),
+        Some(HashState::Inline {
+          expiry,
+          mut entries,
+        }) => {
+          let mut removed = 0_usize;
+          for arg in &args[1..] {
+            if let Ok(idx) = entries.binary_search_by(|(f, _)| f.as_slice().cmp(arg.as_bytes())) {
+              entries.remove(idx);
               removed = removed.checked_add(1).ok_or(Failure::Storage)?;
             }
           }
+          if removed > 0 {
+            self.save_hash_entries(k, expiry, entries)?;
+          }
+          count_reply(removed)
         }
-        if !dirty_head {
-          return Ok(Reply::Integer(0));
+        Some(HashState::Outline(mut head)) => {
+          let mut removed = 0_u64;
+          let mut dirty_head = false;
+          for arg in &args[1..] {
+            let field = arg.as_bytes();
+            let subkey = instance_subkey(&k, HASH_SUBKEY_TAG, head.instance, field);
+            if self.txn.get(&subkey, None).await?.is_some() {
+              let expired = if head.has_field_ttl {
+                match self.load_field_expiry(&k, head.instance, field).await? {
+                  Some(ts) => {
+                    self.delete(instance_subkey(
+                      &k,
+                      super::hash_ttl::HASH_TTL_SUBKEY_TAG,
+                      head.instance,
+                      field,
+                    ))?;
+                    ts <= self.now
+                  }
+                  None => false,
+                }
+              } else {
+                false
+              };
+              self.delete(subkey)?;
+              head.len = head.len.checked_sub(1).ok_or(Failure::Storage)?;
+              dirty_head = true;
+              if !expired {
+                removed = removed.checked_add(1).ok_or(Failure::Storage)?;
+              }
+            }
+          }
+          if !dirty_head {
+            return Ok(Reply::Integer(0));
+          }
+          if head.len == 0 {
+            self.delete_expire_index(&k, head.expiry)?;
+            self.delete(k)?;
+          } else {
+            self.put_instance_head(k, TAG_HASH, &head)?;
+          }
+          count_reply(usize::try_from(removed).map_err(|_| Failure::Storage)?)
         }
-        if head.len == 0 {
-          self.delete_expire_index(&k, head.expiry)?;
-          self.delete(k)?;
-        } else {
-          self.put_instance_head(k, TAG_HASH, &head)?;
-        }
-        count_reply(usize::try_from(removed).map_err(|_| Failure::Storage)?)
-      }
+      },
       HashCmd::Hgetall => {
-        let Some(head) = head else {
-          return Ok(Reply::Map(Vec::new()));
+        let head = match self.load_hash_state(&k).await? {
+          None => return Ok(Reply::Map(Vec::new())),
+          Some(HashState::Inline { entries, .. }) => {
+            return Ok(Reply::Map(
+              entries
+                .into_iter()
+                .map(|(f, v)| (Reply::Bulk(f), Reply::Bulk(v)))
+                .collect(),
+            ));
+          }
+          Some(HashState::Outline(head)) => head,
         };
         let prefix = instance_subkey_prefix(&k, HASH_SUBKEY_TAG, head.instance);
         let end = prefix_end(&prefix);
@@ -241,14 +260,17 @@ impl<'a, K: KvStore> Batch<'a, K> {
         Ok(Reply::Map(pairs))
       }
       HashCmd::Hlen => {
-        let Some(head) = head else {
-          return Ok(Reply::Integer(0));
-        };
-        let live = if head.has_field_ttl {
-          let expired = self.count_expired_hash_fields(&k, head.instance).await?;
-          head.len.checked_sub(expired).ok_or(Failure::Storage)?
-        } else {
-          head.len
+        let live = match self.load_hash_state(&k).await? {
+          None => 0_u64,
+          Some(HashState::Inline { entries, .. }) => entries.len() as u64,
+          Some(HashState::Outline(head)) => {
+            if head.has_field_ttl {
+              let expired = self.count_expired_hash_fields(&k, head.instance).await?;
+              head.len.checked_sub(expired).ok_or(Failure::Storage)?
+            } else {
+              head.len
+            }
+          }
         };
         count_reply(usize::try_from(live).map_err(|_| Failure::Storage)?)
       }

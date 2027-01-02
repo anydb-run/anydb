@@ -14,10 +14,9 @@
 //! cleanly if aborted or blocked by active readers; the published empty
 //! generation and durable reclaim task remain active for recovery).
 //!
-//! Note: when reclaiming the initial generation of `db == 0` where
-//! `old_gen == resource`, `protect_functions` limits `delete_range` to `M..N`,
-//! `V..W`, and `X..Y` so the persistent function directory at `b"Ffunctions"`
-//! is preserved.
+//! Persistent function directories live in the control domain (`b'F'`), so
+//! whole-DB range reclamation deletes `[valkey_db_head, valkey_db_end)` in one
+//! single phase without special-casing function keys.
 
 mod codec;
 
@@ -36,7 +35,7 @@ use codec::{
   decode_flush_task, decode_reader_lease_pins, decode_task_identity, encode_db_slot,
   encode_flush_task, flush_gen_alloc_key, flush_task_prefix, flush_task_prefix_end,
   next_available_flush_gen, next_scan_cursor, reader_resource_end, reader_resource_prefix,
-  reclaim_phase_bounds, validate_flush_resource, validate_gen, validate_org,
+  reclaim_db_bounds, validate_flush_resource, validate_gen, validate_org,
 };
 use hio_sync::AbortToken;
 
@@ -228,8 +227,6 @@ pub async fn publish_flush_db<K: KvStore>(
     let task = FlushTask {
       db_id: db,
       retired_gen: old_gen,
-      protect_functions: db == 0 && old_gen == resource,
-      phase: 0,
       deleted: 0,
       cursor: Vec::new(),
     };
@@ -391,14 +388,7 @@ async fn run_reclaim_batch<K: KvStore>(
       VALKEY_SPACE_IDENTITY,
       target.db,
     );
-    let Some((range_start, range_end)) =
-      reclaim_phase_bounds(head, task.protect_functions, task.phase)
-    else {
-      let mut fences = Vec::new();
-      push_unique_fence(store, &mut fences, &task_k)?;
-      txn.delete(task_k)?;
-      return Ok((BatchOutcome::Done { deleted: 0 }, fences));
-    };
+    let (range_start, range_end) = reclaim_db_bounds(head);
     let cursor = if task.cursor.is_empty() {
       range_start.clone()
     } else {
@@ -418,11 +408,8 @@ async fn run_reclaim_batch<K: KvStore>(
     let (removed, done) = if scan_batch.is_empty() {
       match status {
         ScanStatus::Exhausted => {
-          task.phase = task.phase.saturating_add(1);
           task.cursor.clear();
-          let more_phases =
-            reclaim_phase_bounds(head, task.protect_functions, task.phase).is_some();
-          (0, !more_phases)
+          (0, true)
         }
         ScanStatus::More(_) => {
           return Ok((BatchOutcome::EmptyMore, Vec::new()));
@@ -442,10 +429,8 @@ async fn run_reclaim_batch<K: KvStore>(
       let removed = delete_data_range(store, &cursor, &boundary).await?;
       task.deleted = task.deleted.saturating_add(removed);
       if boundary >= range_end || matches!(status, ScanStatus::Exhausted) {
-        task.phase = task.phase.saturating_add(1);
         task.cursor.clear();
-        let more_phases = reclaim_phase_bounds(head, task.protect_functions, task.phase).is_some();
-        (removed, !more_phases)
+        (removed, true)
       } else {
         task.cursor = boundary;
         (removed, false)

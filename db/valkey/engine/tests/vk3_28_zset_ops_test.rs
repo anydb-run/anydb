@@ -27,7 +27,7 @@ mod support;
 use support::{CountingStore, TxnStats};
 
 type TestResult = Result<(), Box<dyn Error>>;
-const HEADER_BYTES: usize = 33;
+const HEADER_BYTES: usize = 34;
 const TAG_ZSET: u8 = 4;
 const ZSET_MEMBER_TAG: u8 = b'z';
 const ZSET_SCORE_TAG: u8 = b'Z';
@@ -147,17 +147,34 @@ async fn assert_bijection<K: KvStore>(store: &K, raw_key: &[u8]) -> TestResult {
   let Some(head_raw) = store.get(&mk, None, None).await? else {
     return Ok(());
   };
-  assert_eq!((head_raw.len(), head_raw[8]), (HEADER_BYTES, TAG_ZSET));
-  let inst = u128::from_le_bytes(head_raw[9..25].try_into()?);
-  let len = u64::from_le_bytes(head_raw[25..33].try_into()?);
+  if head_raw.get(9).copied() == Some(1) {
+    assert!(head_raw[8] == TAG_ZSET && head_raw.len() <= 521);
+    return Ok(());
+  }
+  assert_eq!(
+    (head_raw.len(), head_raw[8], head_raw[9]),
+    (HEADER_BYTES, TAG_ZSET, 0)
+  );
+  let inst = u128::from_le_bytes(head_raw[10..26].try_into()?);
+  let len = u64::from_le_bytes(head_raw[26..34].try_into()?);
   let (mp, sp) = (
     subkey(&mk, ZSET_MEMBER_TAG, inst, &[]),
     subkey(&mk, ZSET_SCORE_TAG, inst, &[]),
   );
-  let r_m = KeyRange::forward(mp.clone(), after_key(&mp), 10_000);
-  let r_s = KeyRange::forward(sp.clone(), after_key(&sp), 10_000);
-  let m_pairs = store.scan(&r_m, None, None).await?;
-  let s_pairs = store.scan(&r_s, None, None).await?;
+  let m_pairs = store
+    .scan(
+      &KeyRange::forward(mp.clone(), after_key(&mp), 10_000),
+      None,
+      None,
+    )
+    .await?;
+  let s_pairs = store
+    .scan(
+      &KeyRange::forward(sp.clone(), after_key(&sp), 10_000),
+      None,
+      None,
+    )
+    .await?;
   assert_eq!((m_pairs.len() as u64, s_pairs.len() as u64), (len, len));
   let mut want = Vec::with_capacity(m_pairs.len());
   for pair in m_pairs {
@@ -195,7 +212,7 @@ async fn seed_zset<K: KvStore>(store: &K, raw_key: &[u8], inst: u128, n: usize) 
   let fence = store.shard_fence(&mk)?;
   let mut head = Vec::with_capacity(HEADER_BYTES);
   head.extend_from_slice(&0_u64.to_le_bytes());
-  head.push(TAG_ZSET);
+  head.extend_from_slice(&[TAG_ZSET, 0]);
   head.extend_from_slice(&inst.to_le_bytes());
   head.extend_from_slice(&(n as u64).to_le_bytes());
   let item = WriteItem {
@@ -590,12 +607,26 @@ fn zscan_pagination_match_noscores_prefix_overlap_and_errors() -> TestResult {
       run(&store, &mut s, "ZSCAN p:missing 0\r\n").await?,
       "*2\r\n$1\r\n0\r\n*0\r\n"
     );
-    let members: [&[u8]; 6] = [b"a", b"a\0", b"a\xff", b"a\xff\0", b"b", b"c"];
-    let add = resp_bytes(&[
+    let extra_members: BulkPairs = (0..27_u8)
+      .map(|i| {
+        (
+          format!("{}", 7 + i).into_bytes(),
+          format!("z{i:02}").into_bytes(),
+        )
+      })
+      .collect();
+    let mut members: Vec<&[u8]> = vec![b"a", b"a\0", b"a\xff", b"a\xff\0", b"b", b"c"];
+    let mut add_args: Vec<&[u8]> = vec![
       b"ZADD", b"p:sc", b"1", b"a", b"2", b"a\0", b"3", b"a\xff", b"4", b"a\xff\0", b"5", b"b",
       b"6", b"c",
-    ]);
-    assert_eq!(run_bytes(&store, &mut s, &add).await?, b":6\r\n");
+    ];
+    for (score, mem) in &extra_members {
+      members.push(mem.as_slice());
+      add_args.push(score.as_slice());
+      add_args.push(mem.as_slice());
+    }
+    let add = resp_bytes(&add_args);
+    assert_eq!(run_bytes(&store, &mut s, &add).await?, b":33\r\n");
 
     // Full scan with tiny pages and COUNT 2 visits every member with score once.
     stats.reset();
@@ -614,7 +645,7 @@ fn zscan_pagination_match_noscores_prefix_overlap_and_errors() -> TestResult {
       }
     }
     assert!(stats.metrics().scan_cnt >= 6, "{:?}", stats.metrics());
-    assert_eq!(seen.len(), 6);
+    assert_eq!(seen.len(), 33);
     let seen_names: HashSet<Vec<u8>> = seen.iter().map(|(m, _)| m.clone()).collect();
     for mem in members {
       assert!(seen_names.contains(mem));
@@ -690,57 +721,18 @@ fn lua_rollback_and_replica_replay_commit_with_checkpoint() -> TestResult {
 
     let org = OrgId::new(32);
     let mut rx = Receiver::open(&store, org).await?;
+    let zi = |m: &[u8], s: f64| ZSetItem { member: m.to_vec(), score: s };
     let snap = vec![
       Action::FullResync(ReplPos::new([b'a'; 40], 200)),
-      Action::Snapshot(SnapshotEntry {
-        db_id: 0,
-        key: b"z".to_vec(),
-        expire_at_ms: None,
-        value: SnapshotValue::ZSet(vec![
-          ZSetItem {
-            member: b"a".to_vec(),
-            score: 1.0,
-          },
-          ZSetItem {
-            member: b"b".to_vec(),
-            score: 2.0,
-          },
-          ZSetItem {
-            member: b"c".to_vec(),
-            score: 3.0,
-          },
-        ]),
-      }),
+      Action::Snapshot(SnapshotEntry { db_id: 0, key: b"z".to_vec(), expire_at_ms: None, value: SnapshotValue::ZSet(vec![zi(b"a", 1.0), zi(b"b", 2.0), zi(b"c", 3.0)]) }),
       Action::Streaming,
     ];
     rx.apply(snap, 200).await?;
-    rx.apply(
-      vec![
-        write_act(210, &[b"ZINCRBY", b"z", b"5", b"a"]),
-        write_act(220, &[b"ZPOPMIN", b"z", b"1"]),
-        write_act(230, &[b"ZMPOP", b"1", b"z", b"MAX", b"COUNT", b"1"]),
-      ],
-      230,
-    )
-    .await?;
+    rx.apply(vec![write_act(210, &[b"ZINCRBY", b"z", b"5", b"a"]), write_act(220, &[b"ZPOPMIN", b"z", b"1"]), write_act(230, &[b"ZMPOP", b"1", b"z", b"MAX", b"COUNT", b"1"])], 230).await?;
     let cp = rx.checkpoint().ok_or("checkpoint")?;
     assert_eq!(cp.pos.offset, 230);
-    let mut r = session(
-      org,
-      cp.generation,
-      Access {
-        prefix: Vec::new(),
-        read: true,
-        write: true,
-        script: false,
-        replica: true,
-      },
-      RespVersion::Resp2,
-    );
-    assert_eq!(
-      run(&store, &mut r, "ZRANGE z 0 -1 WITHSCORES\r\n").await?,
-      "*2\r\n$1\r\nc\r\n$1\r\n3\r\n"
-    );
+    let mut r = session(org, cp.generation, Access { prefix: Vec::new(), read: true, write: true, script: false, replica: true }, RespVersion::Resp2);
+    assert_eq!(run(&store, &mut r, "ZRANGE z 0 -1 WITHSCORES\r\n").await?, "*2\r\n$1\r\nc\r\n$1\r\n3\r\n");
     Ok(())
   })
 }

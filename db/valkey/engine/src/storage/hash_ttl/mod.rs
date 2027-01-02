@@ -22,6 +22,7 @@ use parse::{
 use super::{
   Batch, Failure, HASH_SUBKEY_TAG, InstanceHead, Result, SYNTAX, TAG_HASH,
   expire::{ExpireUnit, ms_to_rounded_secs},
+  inline_state::HashState,
   instance_subkey, instance_subkey_prefix, key, prefix_end,
 };
 
@@ -422,7 +423,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
   async fn exec_hexpire(&mut self, unit: ExpireUnit, args: &[CmdArg<'_>]) -> Result<Reply> {
     let (flags, expiry, fields) = parse_hexpire_args(unit, args, self.now)?;
     let k = key(self.head, args[0].as_bytes());
-    let Some(head) = self.load_instance_head(&k, TAG_HASH).await? else {
+    let Some(head) = self.ensure_hash_outline(&k).await? else {
       return Ok(Reply::Array(vec![Reply::Integer(-2); fields.len()]));
     };
     let mut ctx = HashTtlCtx::new(&k, head, false, fields.len());
@@ -467,8 +468,22 @@ impl<'a, K: KvStore> Batch<'a, K> {
     }
     let fields = parse_fields_exact(args, 1, 1)?;
     let k = key(self.head, args[0].as_bytes());
-    let Some(head) = self.load_instance_head(&k, TAG_HASH).await? else {
-      return Ok(Reply::Array(vec![Reply::Integer(-2); fields.len()]));
+    let head = match self.load_hash_state(&k).await? {
+      None => return Ok(Reply::Array(vec![Reply::Integer(-2); fields.len()])),
+      Some(HashState::Inline { entries, .. }) => {
+        return Ok(Reply::Array(
+          fields
+            .iter()
+            .map(|arg| {
+              let found = entries
+                .binary_search_by(|(f, _)| f.as_slice().cmp(arg.as_bytes()))
+                .is_ok();
+              Reply::Integer(if found { -1 } else { -2 })
+            })
+            .collect(),
+        ));
+      }
+      Some(HashState::Outline(head)) => head,
     };
     if !head.has_field_ttl {
       let mut out = Vec::with_capacity(fields.len());
@@ -505,8 +520,22 @@ impl<'a, K: KvStore> Batch<'a, K> {
     }
     let fields = parse_fields_exact(args, 1, 1)?;
     let k = key(self.head, args[0].as_bytes());
-    let Some(head) = self.load_instance_head(&k, TAG_HASH).await? else {
-      return Ok(Reply::Array(vec![Reply::Integer(-2); fields.len()]));
+    let head = match self.load_hash_state(&k).await? {
+      None => return Ok(Reply::Array(vec![Reply::Integer(-2); fields.len()])),
+      Some(HashState::Inline { entries, .. }) => {
+        return Ok(Reply::Array(
+          fields
+            .iter()
+            .map(|arg| {
+              let found = entries
+                .binary_search_by(|(f, _)| f.as_slice().cmp(arg.as_bytes()))
+                .is_ok();
+              Reply::Integer(if found { -1 } else { -2 })
+            })
+            .collect(),
+        ));
+      }
+      Some(HashState::Outline(head)) => head,
     };
     let mut ctx = HashTtlCtx::new(&k, head, false, fields.len());
     let mut out = Vec::with_capacity(fields.len());
@@ -538,8 +567,29 @@ impl<'a, K: KvStore> Batch<'a, K> {
   async fn exec_hgetex(&mut self, args: &[CmdArg<'_>]) -> Result<Reply> {
     let (action, fields) = parse_hgetex_args(args, self.now)?;
     let k = key(self.head, args[0].as_bytes());
-    let Some(head) = self.load_instance_head(&k, TAG_HASH).await? else {
-      return Ok(Reply::Array(vec![Reply::NullBulk; fields.len()]));
+    let head = if matches!(action, GetExExpiry::At(_)) {
+      let Some(head) = self.ensure_hash_outline(&k).await? else {
+        return Ok(Reply::Array(vec![Reply::NullBulk; fields.len()]));
+      };
+      head
+    } else {
+      match self.load_hash_state(&k).await? {
+        None => return Ok(Reply::Array(vec![Reply::NullBulk; fields.len()])),
+        Some(HashState::Inline { entries, .. }) => {
+          return Ok(Reply::Array(
+            fields
+              .iter()
+              .map(|arg| {
+                match entries.binary_search_by(|(f, _)| f.as_slice().cmp(arg.as_bytes())) {
+                  Ok(idx) => Reply::Bulk(entries[idx].1.clone()),
+                  Err(_missing) => Reply::NullBulk,
+                }
+              })
+              .collect(),
+          ));
+        }
+        Some(HashState::Outline(head)) => head,
+      }
     };
     let mut ctx = HashTtlCtx::new(&k, head, false, fields.len());
     let mut out = Vec::with_capacity(fields.len());
@@ -592,7 +642,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
   async fn exec_hsetex(&mut self, args: &[CmdArg<'_>]) -> Result<Reply> {
     let plan = parse_hsetex_args(args, self.now)?;
     let k = key(self.head, args[0].as_bytes());
-    let mut existing = self.load_instance_head(&k, TAG_HASH).await?;
+    let mut existing = self.ensure_hash_outline(&k).await?;
     if plan.key_cond != KeyCond::None
       && let Some(mut head) = existing
     {

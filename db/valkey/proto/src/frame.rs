@@ -36,8 +36,8 @@ pub const MAX_DEPTH: usize = 32;
 /// preallocating from the claim.
 pub const MAX_AGGREGATE_LEN: usize = 1024 * 1024;
 
-/// Maximum payload length of one bulk, verbatim or blob error string.
-pub const MAX_BULK_LEN: usize = 512 * 1024 * 1024;
+/// Maximum payload length of one bulk, verbatim or blob error string (16 MiB, aligned with `MAX_PENDING`).
+pub const MAX_BULK_LEN: usize = 16 * 1024 * 1024;
 
 /// Element slots preallocated before an aggregate payload actually arrives.
 ///

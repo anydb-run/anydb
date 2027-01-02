@@ -255,7 +255,7 @@ fn hexists_hstrlen_and_hmget_batch_read_semantics() -> TestResult {
     )
     .await?;
     let m1 = stats.metrics();
-    assert_eq!((m1.scan_cnt, m1.get_cnt), (0, 4));
+    assert_eq!((m1.scan_cnt, m1.get_cnt), (0, 1));
 
     stats.reset();
     assert_eq_cmd(
@@ -266,12 +266,12 @@ fn hexists_hstrlen_and_hmget_batch_read_semantics() -> TestResult {
     )
     .await?;
     let m2 = stats.metrics();
-    assert_eq!((m2.scan_cnt, m2.get_cnt), (0, 5));
+    assert_eq!((m2.scan_cnt, m2.get_cnt), (0, 1));
 
     stats.reset();
     assert_eq_cmd(&store, &mut s, "HSTRLEN p:h b\r\n", ":3\r\n").await?;
     let ms = stats.metrics();
-    assert_eq!((ms.scan_cnt, ms.get_cnt), (0, 2));
+    assert_eq!((ms.scan_cnt, ms.get_cnt), (0, 1));
 
     assert_eq_cmd(&store, &mut s, "SET p:s val\r\n", "+OK\r\n").await?;
     for cmd in ["HEXISTS p:s a\r\n", "HSTRLEN p:s a\r\n", "HMGET p:s a\r\n"] {
@@ -339,7 +339,7 @@ fn hmset_hsetnx_and_hgetdel_preserve_ttl_and_handle_duplicates() -> TestResult {
     )
     .await?;
     let md = stats.metrics();
-    assert_eq!((md.scan_cnt, md.get_cnt, md.delete_cnt), (0, 4, 2));
+    assert_eq!((md.scan_cnt, md.get_cnt, md.delete_cnt), (0, 1, 0));
     assert_ne!(run_text(&store, &mut s, "PTTL p:h\r\n").await?, ":-1\r\n");
 
     assert_eq_cmd(
@@ -477,23 +477,26 @@ fn hkeys_hvals_and_hscan_page_prefix_overlapping_fields() -> TestResult {
     let stats = Rc::new(TxnStats::default());
     let store = CountingStore::yielding(Rc::clone(&stats)).with_scan_max_byte(96);
     let mut s = session(b"p:");
-    let seed: FieldPairs<'_> = vec![
+    let extra_fields: Vec<Vec<u8>> = (0..28_u8)
+      .map(|i| format!("z{i:02}").into_bytes())
+      .collect();
+    let mut seed: FieldPairs<'_> = vec![
       (b"a", b"va-000000"),
       (b"a\0", b"va0-00000"),
       (b"a\0\0", b"va00-0000"),
       (b"b", b"vb-000000"),
       (b"c", b"vc-000000"),
     ];
+    seed.extend(extra_fields.iter().map(|f| (f.as_slice(), b"0".as_slice())));
     let mut parts: Vec<&[u8]> = vec![b"HSET", b"p:h"];
     let mut expected_map: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
     for &(field, val) in &seed {
-      parts.push(field);
-      parts.push(val);
+      parts.extend_from_slice(&[field, val]);
       expected_map.insert(field.to_vec(), val.to_vec());
     }
     assert_eq!(
       run_bytes(&store, &mut s, &resp_cmd(&parts)).await?,
-      b":5\r\n"
+      b":33\r\n"
     );
 
     stats.reset();
@@ -516,7 +519,7 @@ fn hkeys_hvals_and_hscan_page_prefix_overlapping_fields() -> TestResult {
 
     let mut cursor = b"0".to_vec();
     let mut collected = HashMap::new();
-    for _ in 0..10 {
+    for _ in 0..40 {
       let raw = run_bytes(
         &store,
         &mut s,
@@ -535,8 +538,8 @@ fn hkeys_hvals_and_hscan_page_prefix_overlapping_fields() -> TestResult {
     }
     assert_eq!(collected, expected_map);
 
-    let match_req = [
-      b"HSCAN".as_slice(),
+    let match_req: [&[u8]; 8] = [
+      b"HSCAN",
       b"p:h",
       b"0",
       b"MATCH",
@@ -549,15 +552,15 @@ fn hkeys_hvals_and_hscan_page_prefix_overlapping_fields() -> TestResult {
     assert_ne!(next, b"0");
     assert!(items.is_empty());
 
-    let noval_req = [
-      b"HSCAN".as_slice(),
+    let noval_req: [&[u8]; 8] = [
+      b"HSCAN",
       b"p:h",
       b"0",
       b"NOVALUES",
       b"MATCH",
       b"a*",
       b"COUNT",
-      b"10",
+      b"100",
     ];
     let (next, items) = parse_scan_reply(&run_bytes(&store, &mut s, &resp_cmd(&noval_req)).await?)?;
     assert_eq!(next, b"0");
@@ -583,7 +586,7 @@ fn hkeys_hvals_and_hscan_page_prefix_overlapping_fields() -> TestResult {
     let raw = store.get(&k, None, None).await?.ok_or("missing head")?;
     let mut orphan = k.clone();
     orphan.push(b'H');
-    orphan.extend_from_slice(&raw[9..25]);
+    orphan.extend_from_slice(&raw[10..26]);
     orphan.extend_from_slice(b"extra");
     raw_put(&store, orphan, b"bad".to_vec()).await?;
     assert_eq_cmd(&store, &mut s, "HKEYS p:h\r\n", "-ERR storage error\r\n").await?;
@@ -644,7 +647,8 @@ fn hrandfield_covers_unique_replacement_resp2_and_resp3() -> TestResult {
 
     stats.reset();
     let uniq_raw = run_bytes(&store, &mut s, b"HRANDFIELD p:h 10\r\n").await?;
-    assert!(stats.metrics().scan_cnt >= 2);
+    assert_eq!(stats.metrics().scan_cnt, 0);
+    assert_eq!(stats.metrics().get_cnt, 1);
     let mut pos = 0;
     let uniq = parse_bulk_array(&uniq_raw, &mut pos)?;
     assert_eq!(pos, uniq_raw.len());
@@ -702,14 +706,15 @@ fn replica_replay_and_lua_rollback_keep_hash_consistent() -> TestResult {
       100,
     )
     .await?;
+    let w = write_action;
     rx.apply(
       vec![
-        write_action(110, &[b"HMSET", b"h", b"a", b"1", b"b", b"2"]),
-        write_action(120, &[b"HSETNX", b"h", b"b", b"9"]),
-        write_action(130, &[b"HSETNX", b"h", b"c", b"3"]),
-        write_action(140, &[b"HINCRBY", b"h", b"a", b"4"]),
-        write_action(150, &[b"HINCRBYFLOAT", b"h", b"f", b"1.25"]),
-        write_action(160, &[b"HGETDEL", b"h", b"FIELDS", b"1", b"b"]),
+        w(110, &[b"HMSET", b"h", b"a", b"1", b"b", b"2"]),
+        w(120, &[b"HSETNX", b"h", b"b", b"9"]),
+        w(130, &[b"HSETNX", b"h", b"c", b"3"]),
+        w(140, &[b"HINCRBY", b"h", b"a", b"4"]),
+        w(150, &[b"HINCRBYFLOAT", b"h", b"f", b"1.25"]),
+        w(160, &[b"HGETDEL", b"h", b"FIELDS", b"1", b"b"]),
       ],
       160,
     )
@@ -718,13 +723,11 @@ fn replica_replay_and_lua_rollback_keep_hash_consistent() -> TestResult {
     assert_eq!(cp.pos.offset, 160);
     assert_eq!(Checkpoint::load(&store, org).await?, Some(cp));
     let mut reader = replica_session(org, cp.generation);
-    assert_eq_cmd(
-      &store,
-      &mut reader,
-      "HMGET h a b c f\r\nHLEN h\r\n",
-      "*4\r\n$1\r\n5\r\n$-1\r\n$1\r\n3\r\n$4\r\n1.25\r\n:3\r\n",
-    )
-    .await?;
+    let r_rep = run_text(&store, &mut reader, "HMGET h a b c f\r\nHLEN h\r\n").await?;
+    assert_eq!(
+      r_rep,
+      "*4\r\n$1\r\n5\r\n$-1\r\n$1\r\n3\r\n$4\r\n1.25\r\n:3\r\n"
+    );
 
     let local = MemKvStore::new();
     let mut s = session(b"p:");
@@ -739,13 +742,8 @@ fn replica_replay_and_lua_rollback_keep_hash_consistent() -> TestResult {
     )
     .await?;
     assert_eq!(err, format!("-ERR lua error value: Str({:?})\r\n", b"boom"));
-    assert_eq_cmd(
-      &local,
-      &mut s,
-      "HMGET p:r a b c\r\nHLEN p:r\r\n",
-      "*3\r\n$1\r\n1\r\n$1\r\n2\r\n$-1\r\n:2\r\n",
-    )
-    .await?;
+    let l_rep = run_text(&local, &mut s, "HMGET p:r a b c\r\nHLEN p:r\r\n").await?;
+    assert_eq!(l_rep, "*3\r\n$1\r\n1\r\n$1\r\n2\r\n$-1\r\n:2\r\n");
     TestResult::Ok(())
   })
 }

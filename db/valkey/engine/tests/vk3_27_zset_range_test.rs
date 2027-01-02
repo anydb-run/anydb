@@ -22,7 +22,7 @@ mod support;
 use support::{CountingStore, TxnStats};
 
 type TestResult = Result<(), Box<dyn Error>>;
-const HEADER_BYTES: u64 = 33;
+const HEADER_BYTES: u64 = 34;
 const TAG_ZSET: u8 = 4;
 const ZSET_MEMBER_TAG: u8 = b'z';
 const ZSET_SCORE_TAG: u8 = b'Z';
@@ -120,6 +120,7 @@ fn zset_head(expiry: u64, instance: u128, len: u64) -> Vec<u8> {
   let mut out = Vec::with_capacity(HEADER_BYTES as usize);
   out.extend_from_slice(&expiry.to_le_bytes());
   out.push(TAG_ZSET);
+  out.push(0);
   out.extend_from_slice(&instance.to_le_bytes());
   out.extend_from_slice(&len.to_le_bytes());
   out
@@ -181,12 +182,17 @@ async fn assert_bijection<K: KvStore>(store: &K, raw_key: &[u8]) -> TestResult {
   let Some(head_raw) = store.get(&mk, None, None).await? else {
     return Ok(());
   };
+  if head_raw.get(9).copied() == Some(1) {
+    assert_eq!(head_raw[8], TAG_ZSET);
+    assert!(head_raw.len() <= 9 + 512);
+    return Ok(());
+  }
   assert_eq!(
-    (head_raw.len(), head_raw[8]),
-    (HEADER_BYTES as usize, TAG_ZSET)
+    (head_raw.len(), head_raw[8], head_raw[9]),
+    (HEADER_BYTES as usize, TAG_ZSET, 0)
   );
-  let inst = u128::from_le_bytes(head_raw[9..25].try_into()?);
-  let len = u64::from_le_bytes(head_raw[25..33].try_into()?);
+  let inst = u128::from_le_bytes(head_raw[10..26].try_into()?);
+  let len = u64::from_le_bytes(head_raw[26..34].try_into()?);
   let mp = subkey(&mk, ZSET_MEMBER_TAG, inst, &[]);
   let sp = subkey(&mk, ZSET_SCORE_TAG, inst, &[]);
   let m_pairs = store
@@ -304,22 +310,40 @@ fn lex_range_count_prefix_overlap_and_mixed_score_fallback() -> TestResult {
     let stats = Rc::new(TxnStats::default());
     let store = CountingStore::yielding(Rc::clone(&stats)).with_scan_max_byte(128);
     let mut s = default_session();
-    let ordered: [&[u8]; 7] = [b"", b"a", b"a\0", b"a\xff", b"a\xff\0", b"\xff", b"\xff\0"];
-    let add = resp_bytes(&[
+    let extras: Vec<Vec<u8>> = (0..26_u8)
+      .map(|i| vec![b'\xff', b'\xff', b'0' + (i / 10), b'0' + (i % 10)])
+      .collect();
+    let mut ordered_owned: Vec<Vec<u8>> = vec![
+      b"".to_vec(),
+      b"a".to_vec(),
+      b"a\0".to_vec(),
+      b"a\xff".to_vec(),
+      b"a\xff\0".to_vec(),
+      b"\xff".to_vec(),
+      b"\xff\0".to_vec(),
+    ];
+    ordered_owned.extend(extras.iter().cloned());
+    let ordered_refs: Vec<&[u8]> = ordered_owned.iter().map(Vec::as_slice).collect();
+    let mut add_args: Vec<&[u8]> = vec![
       b"ZADD", b"p:lx", b"0", b"a\xff\0", b"0", b"a", b"0", b"\xff\0", b"0", b"", b"0", b"a\0",
       b"0", b"\xff", b"0", b"a\xff",
-    ]);
-    assert_eq!(run_bytes(&store, &mut s, &add).await?, b":7\r\n");
+    ];
+    for extra in &extras {
+      add_args.push(b"0");
+      add_args.push(extra.as_slice());
+    }
+    let add = resp_bytes(&add_args);
+    assert_eq!(run_bytes(&store, &mut s, &add).await?, b":33\r\n");
 
     stats.reset();
     let got_all = run_bytes(&store, &mut s, b"ZRANGE p:lx - + BYLEX\r\n").await?;
     assert!(stats.metrics().scan_cnt >= 7, "{:?}", stats.metrics());
-    assert_eq!(got_all, resp_bytes(&ordered));
+    assert_eq!(got_all, resp_bytes(&ordered_refs));
 
-    let mut rev = ordered;
-    rev.reverse();
+    let mut rev_refs = ordered_refs;
+    rev_refs.reverse();
     let got_rev = run_bytes(&store, &mut s, b"ZRANGE p:lx + - BYLEX REV\r\n").await?;
-    assert_eq!(got_rev, resp_bytes(&rev));
+    assert_eq!(got_rev, resp_bytes(&rev_refs));
 
     let exact_a = resp_bytes(&[b"ZRANGEBYLEX", b"p:lx", b"[a", b"[a"]);
     assert_eq!(

@@ -253,6 +253,7 @@ fn repeated_hot_key_traffic_needs_no_metering_io() -> TestResult {
     );
     assert!(rows.iter().all(|(_, d)| d.lua_cpu_ns == 0));
     out.clear();
+    s.access.prefix.clear();
     let raw = b"SCRIPT LOAD \"return 1\"\r\nSCRIPT FLUSH\r\n";
     s.pipeline(&kv, &meter, raw, &mut out, &abort.token())
       .await?;

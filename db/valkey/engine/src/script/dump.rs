@@ -4,7 +4,7 @@ use core::time::Duration;
 use std::time::Instant;
 
 use anydb_base::{DatabaseId, Error as BaseError, OrgId, TimeoutBudget};
-use anydb_ddl::{VALKEY_SPACE_IDENTITY, ValkeyDbHead};
+use anydb_ddl::{SYS_VALKEY_DOMAIN_PREFIX, VALKEY_SPACE_IDENTITY, ValkeyDbHead};
 use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_valkey_lua::{
   self as lua, CompiledLibrary, FunctionRegistry, LuaVm, ScriptReply as Reply,
@@ -14,6 +14,7 @@ use anydb_valkey_repl::{
   DEFAULT_RDB_STRING_BYTES, RDB_OPCODE_FUNCTION2, read_rdb_string_exact, seal_dump,
   verify_dump_trailer, write_rdb_len,
 };
+use anyframe::{FrameSpec, INCOMPAT_CANONICAL_STRICT, decode_frame, encode_frame};
 use hio_sync::AbortToken;
 use ihash::{HashSet, HashSetExt};
 
@@ -23,10 +24,11 @@ use crate::{
   storage::{Batch, SYNTAX},
 };
 
-/// Reserved tag of the per-resource persistent function directory.
+/// Reserved control-plane tag of the per-resource persistent function directory.
 const FUNCTION_DIRECTORY_TAG: u8 = b'F';
-const FUNCTION_DIRECTORY_NAME: &[u8] = b"functions";
-const FUNCTION_DIRECTORY_MAGIC: &[u8; 4] = b"VFD1";
+const FUNCTION_DIRECTORY_MAGIC: [u8; 4] = *b"VFD1";
+const FUNCTION_DIRECTORY_VER: u16 = 1;
+const MAX_FUNCTION_DIRECTORY_BYTES: usize = 64 * 1024 * 1024;
 const FUNCTION_SYNC_RETRY_LIMIT: usize = 4;
 
 /// Upstream Valkey error for a corrupt, truncated or incompatible dump payload.
@@ -81,10 +83,12 @@ fn function_head(org: OrgId, resource: DatabaseId) -> ValkeyDbHead {
   ValkeyDbHead::new(org, resource.get(), VALKEY_SPACE_IDENTITY, 0)
 }
 
-fn function_directory_key(head: ValkeyDbHead) -> Vec<u8> {
-  let mut key = head.encode().to_vec();
+fn function_directory_key(org: OrgId, resource: DatabaseId) -> Vec<u8> {
+  let mut key = Vec::with_capacity(SYS_VALKEY_DOMAIN_PREFIX.len() + 8 + 1 + 8);
+  key.extend_from_slice(SYS_VALKEY_DOMAIN_PREFIX);
+  key.extend_from_slice(&org.get().to_be_bytes());
   key.push(FUNCTION_DIRECTORY_TAG);
-  key.extend_from_slice(FUNCTION_DIRECTORY_NAME);
+  key.extend_from_slice(&resource.get().to_be_bytes());
   key
 }
 
@@ -126,36 +130,47 @@ fn take_bytes<'a>(raw: &'a [u8], at: &mut usize) -> Result<&'a [u8]> {
 }
 
 fn encode_function_directory(dir: &FunctionDirectory) -> Result<Vec<u8>> {
-  let mut out = Vec::new();
-  out.extend_from_slice(FUNCTION_DIRECTORY_MAGIC);
-  out.extend_from_slice(&dir.version.to_le_bytes());
-  put_u32(&mut out, dir.lib_li.len())?;
+  let mut body = Vec::new();
+  body.extend_from_slice(&dir.version.to_le_bytes());
+  put_u32(&mut body, dir.lib_li.len())?;
   for lib in &dir.lib_li {
-    out.extend_from_slice(&lib.version.to_le_bytes());
-    put_bytes(&mut out, &lib.name)?;
-    put_bytes(&mut out, &lib.src)?;
+    body.extend_from_slice(&lib.version.to_le_bytes());
+    put_bytes(&mut body, &lib.name)?;
+    put_bytes(&mut body, &lib.src)?;
   }
-  Ok(out)
+  let spec = FrameSpec {
+    incompat_flags: INCOMPAT_CANONICAL_STRICT,
+    ..FrameSpec::raw(FUNCTION_DIRECTORY_MAGIC, FUNCTION_DIRECTORY_VER)
+  };
+  encode_frame(spec, &body).map_err(|_| Failure::Storage)
 }
 
 fn decode_function_directory(raw: Option<&[u8]>) -> Result<FunctionDirectory> {
   let Some(raw) = raw else {
     return Ok(FunctionDirectory::default());
   };
-  if raw.len() < 12 || !raw.starts_with(FUNCTION_DIRECTORY_MAGIC.as_slice()) {
+  let frame = decode_frame(
+    raw,
+    Some(FUNCTION_DIRECTORY_MAGIC),
+    INCOMPAT_CANONICAL_STRICT,
+    MAX_FUNCTION_DIRECTORY_BYTES,
+  )
+  .map_err(|_| Failure::Storage)?;
+  if frame.hdr.format_ver != FUNCTION_DIRECTORY_VER {
     return Err(Failure::Storage);
   }
-  let mut at = 4;
-  let version = u64::from_le_bytes(take_array(raw, &mut at)?);
-  let cnt = take_u32(raw, &mut at)? as usize;
-  if cnt > raw.len().saturating_sub(at) / 16 {
+  let payload = frame.payload;
+  let mut at = 0;
+  let version = u64::from_le_bytes(take_array(payload, &mut at)?);
+  let cnt = take_u32(payload, &mut at)? as usize;
+  if cnt > payload.len().saturating_sub(at) / 16 {
     return Err(Failure::Storage);
   }
   let mut lib_li = Vec::with_capacity(cnt.min(64));
   for _ in 0..cnt {
-    let lib_version = u64::from_le_bytes(take_array(raw, &mut at)?);
-    let name = take_bytes(raw, &mut at)?.to_vec();
-    let src = take_bytes(raw, &mut at)?.to_vec();
+    let lib_version = u64::from_le_bytes(take_array(payload, &mut at)?);
+    let name = take_bytes(payload, &mut at)?.to_vec();
+    let src = take_bytes(payload, &mut at)?.to_vec();
     if name.is_empty() {
       return Err(Failure::Storage);
     }
@@ -165,7 +180,7 @@ fn decode_function_directory(raw: Option<&[u8]>) -> Result<FunctionDirectory> {
       src,
     });
   }
-  if at != raw.len() {
+  if at != payload.len() {
     return Err(Failure::Storage);
   }
   Ok(FunctionDirectory { version, lib_li })
@@ -223,7 +238,7 @@ pub(crate) async fn sync_functions<K: KvStore>(
   if !session.scripts.functions_need_sync() {
     return Ok(());
   }
-  let key = function_directory_key(function_head(session.org, session.resource));
+  let key = function_directory_key(session.org, session.resource);
   let reload_seq = session.scripts.function_reload_seq();
   let raw = store.get(&key, None, None).await?;
   let dir = decode_function_directory(raw.as_deref())?;
@@ -334,7 +349,7 @@ pub(crate) async fn persist_function_mutation<K: KvStore>(
   mutation: FunctionMutation,
 ) -> Result<()> {
   let head = function_head(session.org, session.resource);
-  let key = function_directory_key(head);
+  let key = function_directory_key(session.org, session.resource);
   for attempt in 0..FUNCTION_SYNC_RETRY_LIMIT {
     check_function_abort(abort)?;
     sync_functions(store, session, abort).await?;
@@ -477,7 +492,7 @@ pub(crate) async fn function_dump<K: KvStore>(
   }
   check_function_abort(abort)?;
   session.scripts.bind_resource(session.org, session.resource);
-  let key = function_directory_key(function_head(session.org, session.resource));
+  let key = function_directory_key(session.org, session.resource);
   let payload = meter::cpu_time(
     async {
       let raw = store.get(&key, None, None).await?;

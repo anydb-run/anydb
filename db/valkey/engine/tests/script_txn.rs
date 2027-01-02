@@ -115,6 +115,7 @@ fn evalsha_reads_own_write_and_rolls_back_on_error() -> TestResult {
   MockRuntime::new()?.block_on(async {
     let store = MemKvStore::new();
     let mut s = session();
+    s.access.prefix.clear();
     let write_src = "redis.call('SET', KEYS[1], ARGV[1]); return redis.call('GET', KEYS[1])";
     let fail_src = "redis.call('SET', KEYS[1], 'broken'); error('stop')";
     let write_sha = sha1_hex(write_src)?;
@@ -218,6 +219,7 @@ fn read_only_forms_reject_writes_without_persisting() -> TestResult {
   MockRuntime::new()?.block_on(async {
     let store = MemKvStore::new();
     let mut s = session();
+    s.access.prefix.clear();
     let read_src = "return redis.call('GET', KEYS[1])";
     let write_src = "redis.call('SET', KEYS[1], ARGV[1]); return 'done'";
     let write_sha = sha1_hex(write_src)?;

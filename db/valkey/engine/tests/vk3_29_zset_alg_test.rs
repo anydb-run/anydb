@@ -27,7 +27,7 @@ type TestResult = Result<(), Box<dyn Error>>;
 type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
 type PairCase<'a> = (&'a str, &'a [(&'a str, &'a str)]);
 
-const HEADER_BYTES: usize = 33;
+const HEADER_BYTES: usize = 34;
 const TAG_SET: u8 = 3;
 const TAG_ZSET: u8 = 4;
 const ZSET_MEMBER_TAG: u8 = b'z';
@@ -248,11 +248,15 @@ async fn assert_bijection<K: KvStore>(store: &K, raw_key: &[u8], expected_len: u
   let key = meta_key(raw_key);
   let head = store.get(&key, None, None).await?.ok_or("missing head")?;
   let expiry = u64::from_le_bytes(head[0..8].try_into()?);
-  let instance = u128::from_le_bytes(head[9..25].try_into()?);
-  let len = u64::from_le_bytes(head[25..33].try_into()?);
-  assert_eq!(
-    (head.len(), expiry, head[8], len),
-    (HEADER_BYTES, 0, TAG_ZSET, expected_len)
+  if head.get(9).copied() == Some(1) {
+    let cnt = u64::from(head[10] & 0x7f);
+    assert!(expiry == 0 && head[8] == TAG_ZSET && cnt == expected_len && head.len() <= 521);
+    return Ok(());
+  }
+  let instance = u128::from_le_bytes(head[10..26].try_into()?);
+  let len = u64::from_le_bytes(head[26..34].try_into()?);
+  assert!(
+    (head.len(), expiry, head[8], head[9], len) == (HEADER_BYTES, 0, TAG_ZSET, 0, expected_len)
   );
 
   let mp = sub_prefix(&key, ZSET_MEMBER_TAG, instance);
@@ -288,6 +292,7 @@ async fn put_expired_value(store: &MemKvStore, raw_key: &[u8], tag: u8) -> TestR
   val.extend_from_slice(&now_ms().saturating_sub(1000).max(1).to_le_bytes());
   val.push(tag);
   if tag == TAG_SET || tag == TAG_ZSET {
+    val.push(0);
     val.extend_from_slice(&42_u128.to_le_bytes());
     val.extend_from_slice(&2_u64.to_le_bytes());
   } else {
@@ -428,11 +433,11 @@ fn zinter_weights_aggregate_duplicates_sets_and_nan_rules() -> TestResult {
     let setup = "ZADD p:a 1 a 2 b 3 c\r\nZADD p:b 1 b 2 c 3 d\r\nSADD p:s a b c\r\nZADD p:ia inf x inf y -inf z 1 w\r\nZADD p:ib -inf x 5 y -5 z 7 w\r\n";
     run(&store, &mut s, setup).await?;
 
-    // Smallest source is selected as driver (2 head gets + 3 member probes).
+    // Smallest source is selected as driver (2 head gets with inline `p:a` + 3 member probes).
     stats.reset();
     let empty = run_bytes(&store, &mut s, b"ZINTER 2 p:large p:a\r\n").await?;
     assert_eq!(parse_bulk_array(&empty)?, Vec::<Vec<u8>>::new());
-    assert_eq!((stats.metrics().scan_cnt, stats.metrics().get_cnt), (1, 5));
+    assert_eq!((stats.metrics().scan_cnt, stats.metrics().get_cnt), (0, 5));
 
     assert_pairs(
       &store,
@@ -695,8 +700,7 @@ fn paged_scan_embedded_nul_resp3_and_replica_replay() -> TestResult {
 
     stats.reset();
     let inter = run_pairs(&store, &mut s, "ZINTER 2 p:a p:b WITHSCORES\r\n").await?;
-    assert_eq!(inter.len(), 15);
-    assert!(stats.metrics().scan_cnt > 1);
+    assert!(inter.len() == 15 && stats.metrics().scan_cnt > 1);
     assert_cmds(
       &store,
       &mut s,
@@ -709,13 +713,10 @@ fn paged_scan_embedded_nul_resp3_and_replica_replay() -> TestResult {
     .await?;
     assert_bijection(&store, b"p:d", 45).await?;
     assert_bijection(&store, b"p:u", 90).await?;
-
     s.version = RespVersion::Resp3;
     run(&store, &mut s, "ZADD p:r1 1 x 2 y\r\nZADD p:r2 3 y\r\n").await?;
-    assert_eq!(
-      run(&store, &mut s, "ZINTER 2 p:r1 p:r2 WITHSCORES\r\n").await?,
-      "*1\r\n*2\r\n$1\r\ny\r\n,5\r\n"
-    );
+    let r3 = run(&store, &mut s, "ZINTER 2 p:r1 p:r2 WITHSCORES\r\n").await?;
+    assert_eq!(r3, "*1\r\n*2\r\n$1\r\ny\r\n,5\r\n");
 
     let org = OrgId::new(9);
     let mut rx = Receiver::open(&store, org).await?;
@@ -765,7 +766,6 @@ fn paged_scan_embedded_nul_resp3_and_replica_replay() -> TestResult {
       ],
     )
     .await?;
-
     let mut bad = Receiver::open(&store, org).await?;
     assert!(
       bad

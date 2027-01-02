@@ -8,15 +8,16 @@ use anydb_valkey_proto::CmdArg;
 use bounds::{
   ByteRange, LexRange, RangeQuery, RangeSpec, ScoreRange, clamp_rank_bounds, lex_byte_range,
   parse_lex_range, parse_range_query, parse_rank_opts, parse_score_range, prefix_with_ord,
-  score_byte_range,
+  resolve_inline_range_entries, score_byte_range,
 };
 
 use super::{
-  Batch, Failure, InstanceHead, Result, SYNTAX, TAG_ZSET, count_reply, instance_subkey,
-  instance_subkey_prefix, key, number, prefix_end,
+  Batch, Failure, InstanceHead, Result, SYNTAX, TAG_ZSET, count_reply,
+  inline_state::ZsetState,
+  instance_subkey, instance_subkey_prefix, key, number, prefix_end,
   zset::{
-    ZSET_MEMBER_TAG, ZSET_SCORE_TAG, decode_score_val, encode_ord_score, encode_score_val,
-    parse_score_subkey, score_subkey,
+    ZSET_MEMBER_TAG, ZSET_SCORE_TAG, decode_score_val, encode_ord_score, parse_score_subkey,
+    score_subkey,
   },
 };
 use crate::Access;
@@ -425,12 +426,22 @@ impl<'a, K: KvStore> Batch<'a, K> {
   async fn zset_range_read(&self, cmd: ZsetRangeCmd, args: &[CmdArg<'_>]) -> Result<Reply> {
     let query = parse_range_query(cmd, args)?;
     let k = key(self.head, args[0].as_bytes());
-    let Some(head) = self.load_instance_head(&k, TAG_ZSET).await? else {
-      return Ok(if query.xx {
-        Reply::NullArray
-      } else {
-        Reply::Array(Vec::new())
-      });
+    let head = match self.load_zset_state(&k).await? {
+      None => {
+        return Ok(if query.xx {
+          Reply::NullArray
+        } else {
+          Reply::Array(Vec::new())
+        });
+      }
+      Some(ZsetState::Inline { items, .. }) => {
+        if query.has_empty_limit() {
+          return Ok(Reply::Array(Vec::new()));
+        }
+        let items = resolve_inline_range_entries(&items, &query);
+        return Ok(format_range_reply(items, query.withscores));
+      }
+      Some(ZsetState::Outline(head)) => head,
     };
     if query.has_empty_limit() {
       return Ok(Reply::Array(Vec::new()));
@@ -450,35 +461,24 @@ impl<'a, K: KvStore> Batch<'a, K> {
     let query = parse_range_query(ZsetRangeCmd::ZrangeStore, args)?;
     let dst_key = key(self.head, dst_raw);
     let src_key = key(self.head, src_raw);
-    let src_head = self.load_instance_head(&src_key, TAG_ZSET).await?;
+    let src_state = self.load_zset_state(&src_key).await?;
     // Snapshot the source slice before writing `dst` so `dst == src` is safe.
-    let items = match src_head {
-      Some(head) if !query.has_empty_limit() => {
+    let items = match src_state {
+      _ if query.has_empty_limit() => Vec::new(),
+      Some(ZsetState::Inline { items, .. }) => resolve_inline_range_entries(&items, &query),
+      Some(ZsetState::Outline(head)) => {
         resolve_range_entries::<K>(&self.txn, &head, &src_key, &query).await?
       }
-      _ => Vec::new(),
+      None => Vec::new(),
     };
     if items.is_empty() {
       self.delete_existing_main_key(dst_key).await?;
       return Ok(Reply::Integer(0));
     }
+    let count = items.len();
     self.clear_existing_expire_index(&dst_key).await?;
-    let instance = self.next_instance_id()?;
-    let len = u64::try_from(items.len()).map_err(|_| Failure::Storage)?;
-    for (member, score) in &items {
-      let mkey = instance_subkey(&dst_key, ZSET_MEMBER_TAG, instance, member);
-      let skey = score_subkey(&dst_key, instance, *score, member)?;
-      self.put(mkey, encode_score_val(*score).to_vec())?;
-      self.put(skey, Vec::new())?;
-    }
-    let head = InstanceHead {
-      expiry: 0,
-      instance,
-      len,
-      has_field_ttl: false,
-    };
-    self.put_instance_head(dst_key, TAG_ZSET, &head)?;
-    count_reply(items.len())
+    self.save_zset_items(dst_key, 0, items)?;
+    count_reply(count)
   }
 
   async fn zset_count(&self, args: &[CmdArg<'_>]) -> Result<Reply> {
@@ -487,8 +487,16 @@ impl<'a, K: KvStore> Batch<'a, K> {
     };
     let range = parse_score_range(min_arg.as_bytes(), max_arg.as_bytes())?;
     let k = key(self.head, key_arg.as_bytes());
-    let Some(head) = self.load_instance_head(&k, TAG_ZSET).await? else {
-      return Ok(Reply::Integer(0));
+    let head = match self.load_zset_state(&k).await? {
+      None => return Ok(Reply::Integer(0)),
+      Some(ZsetState::Inline { items, .. }) => {
+        if range.is_empty() {
+          return Ok(Reply::Integer(0));
+        }
+        let count = items.iter().filter(|&&(_, s)| range.contains(s)).count();
+        return count_reply(count);
+      }
+      Some(ZsetState::Outline(head)) => head,
     };
     if head.len == 0 {
       return Ok(Reply::Integer(0));
@@ -507,8 +515,16 @@ impl<'a, K: KvStore> Batch<'a, K> {
     };
     let range = parse_lex_range(min_arg.as_bytes(), max_arg.as_bytes())?;
     let k = key(self.head, key_arg.as_bytes());
-    let Some(head) = self.load_instance_head(&k, TAG_ZSET).await? else {
-      return Ok(Reply::Integer(0));
+    let head = match self.load_zset_state(&k).await? {
+      None => return Ok(Reply::Integer(0)),
+      Some(ZsetState::Inline { items, .. }) => {
+        if range.is_empty() {
+          return Ok(Reply::Integer(0));
+        }
+        let count = items.iter().filter(|(m, _)| range.contains(m)).count();
+        return count_reply(count);
+      }
+      Some(ZsetState::Outline(head)) => head,
     };
     let prefix = instance_subkey_prefix(&k, ZSET_SCORE_TAG, head.instance);
     let count = match plan_lex_scan::<K>(&self.txn, &head, &prefix, range).await? {
@@ -528,10 +544,25 @@ impl<'a, K: KvStore> Batch<'a, K> {
   async fn zset_rank(&self, args: &[CmdArg<'_>], rev: bool) -> Result<Reply> {
     let withscore = parse_rank_opts(args)?;
     let k = key(self.head, args[0].as_bytes());
-    let Some(head) = self.load_instance_head(&k, TAG_ZSET).await? else {
-      return Ok(Reply::Null);
-    };
     let member = args[1].as_bytes();
+    let head = match self.load_zset_state(&k).await? {
+      None => return Ok(Reply::Null),
+      Some(ZsetState::Inline { items, .. }) => {
+        let Some(pos) = items.iter().position(|(m, _)| m.as_slice() == member) else {
+          return Ok(Reply::Null);
+        };
+        let rank = if rev { items.len() - 1 - pos } else { pos };
+        let rank_i64 = i64::try_from(rank).map_err(|_| Failure::Storage)?;
+        if withscore {
+          return Ok(Reply::Array(vec![
+            Reply::Integer(rank_i64),
+            Reply::Double(items[pos].1),
+          ]));
+        }
+        return Ok(Reply::Integer(rank_i64));
+      }
+      Some(ZsetState::Outline(head)) => head,
+    };
     let mkey = instance_subkey(&k, ZSET_MEMBER_TAG, head.instance, member);
     let Some(raw) = self.txn.get(&mkey, None).await? else {
       return Ok(Reply::Null);
@@ -584,8 +615,27 @@ impl<'a, K: KvStore> Batch<'a, K> {
       _ => return Err(SYNTAX),
     };
     let k = key(self.head, key_arg.as_bytes());
-    let Some(mut head) = self.load_instance_head(&k, TAG_ZSET).await? else {
-      return Ok(Reply::Integer(0));
+    let mut head = match self.load_zset_state(&k).await? {
+      None => return Ok(Reply::Integer(0)),
+      Some(ZsetState::Inline { expiry, mut items }) => {
+        let query = RangeQuery {
+          spec,
+          rev: false,
+          withscores: false,
+          xx: false,
+          offset: 0,
+          count: -1,
+        };
+        let to_remove = resolve_inline_range_entries(&items, &query);
+        if to_remove.is_empty() {
+          return Ok(Reply::Integer(0));
+        }
+        let removed = to_remove.len();
+        items.retain(|(m, _)| !to_remove.iter().any(|(rm, _)| rm == m));
+        self.save_zset_items(k, expiry, items)?;
+        return count_reply(removed);
+      }
+      Some(ZsetState::Outline(head)) => head,
     };
     let query = RangeQuery {
       spec,

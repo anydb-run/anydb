@@ -37,7 +37,7 @@ fn session(org: u64, resource: u64, user: u64) -> Session {
     generation: resource,
     db: 0,
     access: Access {
-      prefix: b"p:".to_vec(),
+      prefix: Vec::new(),
       read: true,
       write: true,
       script: true,

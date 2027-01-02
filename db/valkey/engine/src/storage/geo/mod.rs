@@ -19,8 +19,9 @@ use parse::{
 };
 
 use super::{
-  Batch, Failure, InstanceHead, Result, SYNTAX, TAG_ZSET, count_reply, instance_subkey,
-  instance_subkey_prefix, key,
+  Batch, Failure, Result, SYNTAX, TAG_ZSET, count_reply,
+  inline_state::ZsetState,
+  instance_subkey, instance_subkey_prefix, key,
   zset::{
     ZSET_MEMBER_TAG, ZSET_SCORE_TAG, batch_get_scores, decode_score_val, dedup_members,
     encode_ord_score, encode_score_val, parse_score_subkey, score_subkey,
@@ -35,6 +36,12 @@ struct GeoMatch {
   hash: u64,
   coord: Coord,
   dist_m: f64,
+}
+
+fn hash_to_score(hash: u64) -> Result<f64> {
+  let hi = u32::try_from(hash >> 32).map_err(|_| Failure::Storage)?;
+  let lo = u32::try_from(hash & u64::from(u32::MAX)).map_err(|_| Failure::Storage)?;
+  Ok(f64::from(hi) * 4_294_967_296.0 + f64::from(lo))
 }
 
 fn score_bound_key(prefix: &[u8], bound_hash: u64) -> Result<Vec<u8>> {
@@ -239,19 +246,33 @@ impl<'a, K: KvStore> Batch<'a, K> {
     let plan = parse_geoadd(args)?;
     access.check(plan.key, true)?;
     let k = key(self.head, plan.key);
-    let head = self.load_instance_head(&k, TAG_ZSET).await?;
-    let initial = if let Some(head) = head {
-      let members = dedup_members(plan.items.iter().map(|&(_, m)| m));
-      batch_get_scores::<K>(&self.txn, &k, head.instance, &members).await?
-    } else {
-      HashMap::new()
+    let state = self.load_zset_state(&k).await?;
+    let initial = match &state {
+      None => HashMap::new(),
+      Some(ZsetState::Inline { items, .. }) => {
+        let mut map = HashMap::with_capacity(plan.items.len());
+        for &(_, member) in &plan.items {
+          if !map.contains_key(member) {
+            let found = items
+              .iter()
+              .find(|(m, _)| m.as_slice() == member)
+              .map(|&(_, s)| s);
+            map.insert(member, found);
+          }
+        }
+        map
+      }
+      Some(ZsetState::Outline(head)) => {
+        let members = dedup_members(plan.items.iter().map(|&(_, m)| m));
+        batch_get_scores::<K>(&self.txn, &k, head.instance, &members).await?
+      }
     };
     let mut working: HashMap<&[u8], f64> = HashMap::new();
     let mut order: Vec<&[u8]> = Vec::new();
     let mut added = 0_i64;
     let mut changed = 0_i64;
     for &(coord, member) in &plan.items {
-      let score = encode_geohash(coord) as f64;
+      let score = hash_to_score(encode_geohash(coord))?;
       let old = working
         .get(member)
         .copied()
@@ -272,51 +293,91 @@ impl<'a, K: KvStore> Batch<'a, K> {
         changed += 1;
       }
     }
-    let created = head.is_none();
-    let mut head = match head {
-      Some(head) => head,
-      None if !order.is_empty() => InstanceHead {
-        expiry: 0,
-        instance: self.next_instance_id()?,
-        len: 0,
-        has_field_ttl: false,
-      },
-      None => return Ok(Reply::Integer(0)),
-    };
-    let mut len_added = 0_u64;
-    for member in order {
-      let next_score = *working.get(member).ok_or(Failure::Storage)?;
-      let old_score = initial.get(member).copied().flatten();
-      if old_score == Some(next_score) {
-        continue;
+    match state {
+      None => {
+        if order.is_empty() {
+          return Ok(Reply::Integer(0));
+        }
+        let mut items = Vec::with_capacity(order.len());
+        for member in order {
+          let next_score = *working.get(member).ok_or(Failure::Storage)?;
+          items.push((member.to_vec(), next_score));
+        }
+        self.save_zset_items(k, 0, items)?;
       }
-      if let Some(prev) = old_score {
-        self.delete(score_subkey(&k, head.instance, prev, member)?)?;
-      } else {
-        head.len = head.len.checked_add(1).ok_or(Failure::Storage)?;
-        len_added = len_added.checked_add(1).ok_or(Failure::Storage)?;
+      Some(ZsetState::Inline { expiry, mut items }) => {
+        if !order.is_empty() {
+          for member in order {
+            let next_score = *working.get(member).ok_or(Failure::Storage)?;
+            if let Some(slot) = items.iter_mut().find(|(m, _)| m.as_slice() == member) {
+              slot.1 = next_score;
+            } else {
+              items.push((member.to_vec(), next_score));
+            }
+          }
+          self.save_zset_items(k, expiry, items)?;
+        }
       }
-      self.put(
-        score_subkey(&k, head.instance, next_score, member)?,
-        Vec::new(),
-      )?;
-      let mkey = instance_subkey(&k, ZSET_MEMBER_TAG, head.instance, member);
-      self.put(mkey, encode_score_val(next_score).to_vec())?;
-    }
-    if created || len_added > 0 {
-      self.put_instance_head(k, TAG_ZSET, &head)?;
+      Some(ZsetState::Outline(mut head)) => {
+        let mut len_added = 0_u64;
+        for member in order {
+          let next_score = *working.get(member).ok_or(Failure::Storage)?;
+          let old_score = initial.get(member).copied().flatten();
+          if old_score == Some(next_score) {
+            continue;
+          }
+          if let Some(prev) = old_score {
+            self.delete(score_subkey(&k, head.instance, prev, member)?)?;
+          } else {
+            head.len = head.len.checked_add(1).ok_or(Failure::Storage)?;
+            len_added = len_added.checked_add(1).ok_or(Failure::Storage)?;
+          }
+          self.put(
+            score_subkey(&k, head.instance, next_score, member)?,
+            Vec::new(),
+          )?;
+          let mkey = instance_subkey(&k, ZSET_MEMBER_TAG, head.instance, member);
+          self.put(mkey, encode_score_val(next_score).to_vec())?;
+        }
+        if len_added > 0 {
+          self.put_instance_head(k, TAG_ZSET, &head)?;
+        }
+      }
     }
     Ok(Reply::Integer(if plan.ch { changed } else { added }))
+  }
+
+  async fn load_geo_scores<'b>(
+    &self,
+    k: &[u8],
+    members: &[&'b [u8]],
+  ) -> Result<Option<HashMap<&'b [u8], Option<f64>>>> {
+    match self.load_zset_state(k).await? {
+      None => Ok(None),
+      Some(ZsetState::Inline { items, .. }) => {
+        let mut map = HashMap::with_capacity(members.len());
+        for &member in members {
+          let found = items
+            .iter()
+            .find(|(m, _)| m.as_slice() == member)
+            .map(|&(_, s)| s);
+          map.insert(member, found);
+        }
+        Ok(Some(map))
+      }
+      Some(ZsetState::Outline(head)) => batch_get_scores::<K>(&self.txn, k, head.instance, members)
+        .await
+        .map(Some),
+    }
   }
 
   async fn geo_dist(&self, access: &Access, args: &[CmdArg<'_>]) -> Result<Reply> {
     let (raw_key, m1, m2, unit) = parse_geodist(args)?;
     access.check(raw_key, false)?;
     let k = key(self.head, raw_key);
-    let Some(head) = self.load_instance_head(&k, TAG_ZSET).await? else {
+    let Some(scores) = self.load_geo_scores(&k, &[m1, m2]).await? else {
       return Ok(Reply::Null);
     };
-    let scores = batch_get_scores::<K>(&self.txn, &k, head.instance, &[m1, m2]).await?;
     let Some(s1) = scores.get(m1).copied().flatten() else {
       return Ok(Reply::Null);
     };
@@ -334,11 +395,10 @@ impl<'a, K: KvStore> Batch<'a, K> {
     access.check(raw_key, false)?;
     let members: Vec<&[u8]> = args[1..].iter().map(CmdArg::as_bytes).collect();
     let k = key(self.head, raw_key);
-    let Some(head) = self.load_instance_head(&k, TAG_ZSET).await? else {
+    let unique = dedup_members(members.iter().copied());
+    let Some(scores) = self.load_geo_scores(&k, &unique).await? else {
       return Ok(Reply::Array(vec![Reply::Null; members.len()]));
     };
-    let unique = dedup_members(members.iter().copied());
-    let scores = batch_get_scores::<K>(&self.txn, &k, head.instance, &unique).await?;
     let mut out = Vec::with_capacity(members.len());
     for member in members {
       let reply = match scores.get(member).copied().flatten() {
@@ -358,11 +418,10 @@ impl<'a, K: KvStore> Batch<'a, K> {
     access.check(raw_key, false)?;
     let members: Vec<&[u8]> = args[1..].iter().map(CmdArg::as_bytes).collect();
     let k = key(self.head, raw_key);
-    let Some(head) = self.load_instance_head(&k, TAG_ZSET).await? else {
+    let unique = dedup_members(members.iter().copied());
+    let Some(scores) = self.load_geo_scores(&k, &unique).await? else {
       return Ok(Reply::Array(vec![Reply::Null; members.len()]));
     };
-    let unique = dedup_members(members.iter().copied());
-    let scores = batch_get_scores::<K>(&self.txn, &k, head.instance, &unique).await?;
     let mut out = Vec::with_capacity(members.len());
     for member in members {
       let reply = match scores.get(member).copied().flatten() {
@@ -379,21 +438,30 @@ impl<'a, K: KvStore> Batch<'a, K> {
 
   async fn resolve_origin(
     &self,
-    head: Option<InstanceHead>,
+    state: Option<&ZsetState>,
     k: &[u8],
     query: &GeoQuery<'_>,
   ) -> Result<Coord> {
     match &query.origin {
       GeoOrigin::LonLat(coord) => Ok(*coord),
       GeoOrigin::Member(member) => {
-        let Some(head) = head else {
+        let Some(state) = state else {
           return Err(MISSING_MEMBER);
         };
-        let subkey = instance_subkey(k, ZSET_MEMBER_TAG, head.instance, member);
-        let Some(raw) = self.txn.get(&subkey, None).await? else {
-          return Err(MISSING_MEMBER);
+        let score = match state {
+          ZsetState::Inline { items, .. } => items
+            .iter()
+            .find(|(m, _)| m.as_slice() == *member)
+            .map(|&(_, s)| s)
+            .ok_or(MISSING_MEMBER)?,
+          ZsetState::Outline(head) => {
+            let subkey = instance_subkey(k, ZSET_MEMBER_TAG, head.instance, member);
+            let Some(raw) = self.txn.get(&subkey, None).await? else {
+              return Err(MISSING_MEMBER);
+            };
+            decode_score_val(&raw)?
+          }
         };
-        let score = decode_score_val(&raw)?;
         Ok(decode_geohash(score_to_hash(score)?))
       }
       GeoOrigin::None => match &query.shape {
@@ -414,27 +482,19 @@ impl<'a, K: KvStore> Batch<'a, K> {
       self.delete_existing_main_key(dest_k).await?;
       return Ok(Reply::Integer(0));
     }
+    let count = matches.len();
     self.clear_existing_expire_index(&dest_k).await?;
-    let instance = self.next_instance_id()?;
+    let mut items = Vec::with_capacity(count);
     for item in matches {
       let score = if store.store_dist {
         unit.meters_to_unit(item.dist_m)
       } else {
-        item.hash as f64
+        hash_to_score(item.hash)?
       };
-      let mkey = instance_subkey(&dest_k, ZSET_MEMBER_TAG, instance, &item.member);
-      let skey = score_subkey(&dest_k, instance, score, &item.member)?;
-      self.put(mkey, encode_score_val(score).to_vec())?;
-      self.put(skey, Vec::new())?;
+      items.push((item.member.clone(), score));
     }
-    let head = InstanceHead {
-      expiry: 0,
-      instance,
-      len: u64::try_from(matches.len()).map_err(|_| Failure::Storage)?,
-      has_field_ttl: false,
-    };
-    self.put_instance_head(dest_k, TAG_ZSET, &head)?;
-    count_reply(matches.len())
+    self.save_zset_items(dest_k, 0, items)?;
+    count_reply(count)
   }
 
   async fn geo_exec_query(&mut self, access: &Access, query: GeoQuery<'_>) -> Result<Reply> {
@@ -443,24 +503,50 @@ impl<'a, K: KvStore> Batch<'a, K> {
       access.check(store.dest, true)?;
     }
     let src_k = key(self.head, query.src);
-    let Some(head) = self.load_instance_head(&src_k, TAG_ZSET).await? else {
+    let Some(state) = self.load_zset_state(&src_k).await? else {
       if let Some(store) = &query.store {
         return self.geo_store_matches(store, &[], query.unit).await;
       }
       return Ok(Reply::Array(Vec::new()));
     };
-    let center = self.resolve_origin(Some(head), &src_k, &query).await?;
-    let mut matches = if head.len > 0 {
-      let prefix = instance_subkey_prefix(&src_k, ZSET_SCORE_TAG, head.instance);
-      let ctx = ScanCtx {
-        prefix: &prefix,
-        center,
-        shape: &query.shape,
-        early_limit: if query.any { query.count } else { None },
-      };
-      collect_matches::<K>(&self.txn, &ctx).await?
-    } else {
-      Vec::new()
+    let center = self.resolve_origin(Some(&state), &src_k, &query).await?;
+    let early_limit = if query.any { query.count } else { None };
+    let mut matches = match state {
+      ZsetState::Inline { items, .. } => {
+        let mut found = Vec::new();
+        for (member, score) in items {
+          let Ok(hash) = score_to_hash(score) else {
+            continue;
+          };
+          let coord = decode_geohash(hash);
+          if let Some(dist_m) = filter_match(center, &query.shape, coord) {
+            found.push(GeoMatch {
+              member,
+              hash,
+              coord,
+              dist_m,
+            });
+            if early_limit.is_some_and(|max_items| found.len() >= max_items) {
+              break;
+            }
+          }
+        }
+        found
+      }
+      ZsetState::Outline(head) => {
+        if head.len > 0 {
+          let prefix = instance_subkey_prefix(&src_k, ZSET_SCORE_TAG, head.instance);
+          let ctx = ScanCtx {
+            prefix: &prefix,
+            center,
+            shape: &query.shape,
+            early_limit,
+          };
+          collect_matches::<K>(&self.txn, &ctx).await?
+        } else {
+          Vec::new()
+        }
+      }
     };
     sort_and_truncate(&mut matches, query.sort, query.count);
     if let Some(store) = &query.store {
