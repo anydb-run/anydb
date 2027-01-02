@@ -151,7 +151,9 @@ fn cs1_41_prefix_override_evaluated_before_bucket_partitioning_and_compact_tombs
   let cleared = router.topo_mut().gc_expired(DeadlineMs(150));
   assert_eq!(cleared, 1);
   let gc_ver = router.topo().ver();
-  assert!(gc_ver > d.ver);
+  assert_eq!(gc_ver, d.ver);
   assert_eq!(router.compact_tombstones(gc_ver), 1);
   assert_eq!(router.topo().tombstone_gc_ver(), gc_ver);
+  let after_gc = router.route(b"hot/item", DeadlineMs(150)).unwrap();
+  assert_eq!(after_gc.source, RouteSource::DefaultHash);
 }

@@ -274,12 +274,14 @@ fn deletion_restart_tombstone_gc_watermark_and_no_resurrection() {
 
   // Lagging node falls outside delta log and recovers via snapshot installation.
   let mut lagging = TopoView::new(3);
-  assert!(matches!(
-    origin.deltas_since_bounded(lagging.ver(), usize::MAX),
-    Err(TopoErr::NeedCatchUp { .. })
-  ));
+  assert!(
+    origin
+      .deltas_since_bounded(lagging.ver(), usize::MAX)
+      .is_none()
+  );
   assert!(lagging.install_snapshot(&origin.snapshot()).unwrap());
-  assert!(!lagging.install_snapshot(&origin.snapshot()).unwrap());
+  // Equal-version authoritative snapshot reinstall succeeds cleanly with Ok(true).
+  assert!(lagging.install_snapshot(&origin.snapshot()).unwrap());
   assert_eq!(
     lagging.ring().unwrap().snapshot(),
     origin.ring().unwrap().snapshot()

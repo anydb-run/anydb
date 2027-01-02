@@ -30,7 +30,7 @@ use hio_rpc::{
 use hio_sync::Notify;
 use memento_hash::NodeId;
 use quepaxa_io::{
-  ConsensusCfg, Envelope, FIRST_STEP, Msg, PersistRecord, Replica, Slot, Snapshot, Summary,
+  ConsensusCfg, Envelope, FIRST_STEP, Msg, PersistRecord, Replica, Slot, Snapshot, Step, Summary,
 };
 use support::make_tmp_dir;
 
@@ -425,13 +425,15 @@ fn cs1_13_cs1_16_cs1_17_dedup_record_reply_and_reconfig_prevalidation() {
       from: NodeId(2),
       to: NodeId(1),
       msg: Msg::RecordReply {
-        req_step: u64::MAX,
+        slot: Slot(0),
+        req_step: Step::MAX,
+        cfg_epoch: 0,
+        req_incarnation: 1,
         summary: Summary {
           step: FIRST_STEP,
-          entries: Vec::new(),
+          first: None,
+          prev_agg: None,
         },
-        ok: true,
-        voted_for_me: true,
       },
     });
     let res: Result<EnvelopeAck, RpcErr> = RpcClient::new(conn.clone())
@@ -455,13 +457,15 @@ fn cs1_13_cs1_16_cs1_17_dedup_record_reply_and_reconfig_prevalidation() {
       from: NodeId(2),
       to: NodeId(1),
       msg: Msg::RecordReply {
+        slot: Slot(0),
         req_step: FIRST_STEP,
+        cfg_epoch: 0,
+        req_incarnation: 1,
         summary: Summary {
           step: FIRST_STEP,
-          entries: Vec::new(),
+          first: None,
+          prev_agg: None,
         },
-        ok: true,
-        voted_for_me: true,
       },
     });
     let ack1: EnvelopeAck = RpcClient::new(conn.clone())

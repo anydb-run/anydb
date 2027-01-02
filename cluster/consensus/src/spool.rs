@@ -463,59 +463,70 @@ impl<D: FsDriver + 'static> SnapSpoolStore for FsSnapSpoolStore<D> {
       (ov, dc)
     };
     err_cnt = err_cnt.saturating_add(dropped_cnt);
-    if was_overflowed && stat_exists(&*self.driver, &self.dir).await.unwrap_or(false) {
-      match self
-        .driver
-        .fs_read_dir(self.dir.as_path().into_path_view())
-        .await
-      {
-        Ok(entries) => {
-          let mut unlinked = false;
-          let mut sweep_failed = false;
-          for entry in entries {
-            if !entry.is_file {
-              continue;
-            }
-            let Some(name) = entry.name_str() else {
-              continue;
-            };
-            if !name.starts_with("snap_") || !name.ends_with(".tmp") {
-              continue;
-            }
-            let orphan = self.dir.join(name);
-            if self.pending_unlinks.borrow().active.contains(&orphan) {
-              continue;
-            }
-            match self
-              .driver
-              .fs_unlink(orphan.as_path().into_path_view())
-              .await
-            {
-              Ok(()) => unlinked = true,
-              Err(err) if err.kind() == ErrorKind::NotFound => {}
-              Err(_) => {
-                err_cnt = err_cnt.saturating_add(1);
-                sweep_failed = true;
-              }
-            }
-          }
-          if unlinked
-            && self
-              .driver
-              .fs_sync_dir(self.dir.as_path().into_path_view())
-              .await
-              .is_err()
-          {
-            err_cnt = err_cnt.saturating_add(1);
-            sweep_failed = true;
-          }
-          if sweep_failed {
-            self.pending_unlinks.borrow_mut().overflowed = true;
-          }
-        }
+    if was_overflowed {
+      let sweep_dir = match stat_exists(&*self.driver, &self.dir).await {
+        Ok(exists) => exists,
         Err(_) => {
           err_cnt = err_cnt.saturating_add(1);
           self.pending_unlinks.borrow_mut().overflowed = true;
+          false
+        }
+      };
+      if sweep_dir {
+        match self
+          .driver
+          .fs_read_dir(self.dir.as_path().into_path_view())
+          .await
+        {
+          Ok(entries) => {
+            let mut unlinked = false;
+            let mut sweep_failed = false;
+            for entry in entries {
+              if !entry.is_file {
+                continue;
+              }
+              let Some(name) = entry.name_str() else {
+                continue;
+              };
+              if !name.starts_with("snap_") || !name.ends_with(".tmp") {
+                continue;
+              }
+              let orphan = self.dir.join(name);
+              if self.pending_unlinks.borrow().active.contains(&orphan) {
+                continue;
+              }
+              match self
+                .driver
+                .fs_unlink(orphan.as_path().into_path_view())
+                .await
+              {
+                Ok(()) => unlinked = true,
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(_) => {
+                  err_cnt = err_cnt.saturating_add(1);
+                  sweep_failed = true;
+                }
+              }
+            }
+            if unlinked
+              && self
+                .driver
+                .fs_sync_dir(self.dir.as_path().into_path_view())
+                .await
+                .is_err()
+            {
+              err_cnt = err_cnt.saturating_add(1);
+              sweep_failed = true;
+            }
+            if sweep_failed {
+              self.pending_unlinks.borrow_mut().overflowed = true;
+            }
+          }
+          Err(err) if err.kind() == ErrorKind::NotFound => {}
+          Err(_) => {
+            err_cnt = err_cnt.saturating_add(1);
+            self.pending_unlinks.borrow_mut().overflowed = true;
+          }
         }
       }
     }

@@ -22,8 +22,8 @@ use super::{
   codec::MAX_LEASE_CMD_BYTES,
   encode_cmd_into,
   host::{
-    COMPACT_TIMEOUT, HostRef, LEASE_PROPOSE_TIMEOUT, MAX_IN_FLIGHT_PROPOSE, TAG_LEASE, TicketSlot,
-    WireJointSnapshot, WitnessLeaseHost, WitnessTopoSink,
+    COMPACT_TIMEOUT, HostRef, LEASE_PROPOSE_TIMEOUT, MAX_IN_FLIGHT_PROPOSE, TAG_LEASE,
+    TicketOutcome, TicketSlot, WireJointSnapshot, WitnessLeaseHost, WitnessTopoSink,
   },
   not_found,
   rpc::{LeaseRpcResp, WireLeaseErr},
@@ -109,7 +109,7 @@ pub(super) enum DrainStatus {
 }
 
 enum WaitStep {
-  Outcome((super::host::TicketOutcome, Option<u64>)),
+  Outcome((TicketOutcome, Option<u64>)),
   NeedDrain,
 }
 

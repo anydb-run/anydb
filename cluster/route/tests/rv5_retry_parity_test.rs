@@ -1,13 +1,13 @@
 //! Parity tests for `RV5_03`: `ClusterRouter::route_with_retry` vs `route_with_retry_async`
 //! share the exact same retry decision state across hint and refresh sequences.
 
+#[path = "common/retry_helper.rs"]
+mod retry_helper;
+
 use std::{
   cell::{Cell, RefCell},
-  future::Future,
   net::{IpAddr, Ipv4Addr, SocketAddr},
-  pin::pin,
   rc::Rc,
-  task::{Context, Poll, Waker},
 };
 
 use anydb_cluster_route::{
@@ -18,16 +18,7 @@ use anydb_cluster_topo::{
 };
 use anydb_spi_cluster::{MemberState, NodeRoleMask};
 use anydb_spi_type::{DeadlineMs, Epoch, Locality, NetClass, NodeId, PlaneMask, ShardId, TopoVer};
-
-fn block_on_ready<F: Future>(fut: F) -> F::Output {
-  let mut pinned = pin!(fut);
-  let mut cx = Context::from_waker(Waker::noop());
-  loop {
-    if let Poll::Ready(val) = pinned.as_mut().poll(&mut cx) {
-      return val;
-    }
-  }
-}
+use retry_helper::{block_on_ready, retry_async, retry_sync};
 
 fn ep(id: u8) -> anydb_spi_type::NodeEndpointSet {
   single_endpoint_set(
@@ -83,48 +74,48 @@ fn rv5_03_sync_and_async_retry_produce_identical_outcomes() {
   let sync_calls = Cell::new(0_u32);
   let sync_seen = RefCell::new(Vec::new());
   let sync_refreshed = Cell::new(0_u32);
-  let sync_out = sync_r
-    .route_with_retry(
-      b"hot-key",
-      DeadlineMs(20),
-      3,
-      |target| {
-        sync_seen
-          .borrow_mut()
-          .push((target.owner, target.shard_epoch));
-        let step = sync_calls.get();
-        sync_calls.set(step + 1);
-        match step {
-          0 => Err(RouteErr::StaleEpoch {
-            shard,
-            expected: Epoch(2),
-            hint_owner: Some(next_owner),
-          }),
-          1 => Err(RouteErr::StaleEpoch {
-            shard,
-            expected: Epoch(3),
-            hint_owner: Some(NodeId(99)), // non-routable triggers authoritative refresh
-          }),
-          _ => Ok(target.owner),
-        }
-      },
-      |_s| {
-        sync_refreshed.set(sync_refreshed.get() + 1);
-        Some(TopoDelta {
-          ver: TopoVer(2),
-          op_li: vec![TopoOp::SetShardOverride {
-            shard,
-            entry: OwnerOverride {
-              owner: final_owner,
-              epoch: Epoch(3),
-              expire_ms: Some(DeadlineMs(1_000)),
-              reason: OverrideReason::Failover,
-            },
-          }],
-        })
-      },
-    )
-    .unwrap();
+  let sync_out = retry_sync(
+    &mut sync_r,
+    b"hot-key",
+    DeadlineMs(20),
+    3,
+    |target| {
+      sync_seen
+        .borrow_mut()
+        .push((target.owner, target.shard_epoch));
+      let step = sync_calls.get();
+      sync_calls.set(step + 1);
+      match step {
+        0 => Err(RouteErr::StaleEpoch {
+          shard,
+          expected: Epoch(2),
+          hint_owner: Some(next_owner),
+        }),
+        1 => Err(RouteErr::StaleEpoch {
+          shard,
+          expected: Epoch(3),
+          hint_owner: Some(NodeId(99)), // non-routable triggers authoritative refresh
+        }),
+        _ => Ok(target.owner),
+      }
+    },
+    |_s| {
+      sync_refreshed.set(sync_refreshed.get() + 1);
+      Some(TopoDelta {
+        ver: TopoVer(2),
+        op_li: vec![TopoOp::SetShardOverride {
+          shard,
+          entry: OwnerOverride {
+            owner: final_owner,
+            epoch: Epoch(3),
+            expire_ms: Some(DeadlineMs(1_000)),
+            reason: OverrideReason::Failover,
+          },
+        }],
+      })
+    },
+  )
+  .unwrap();
 
   let mut async_r = base;
   let async_calls = Rc::new(Cell::new(0_u32));
@@ -134,54 +125,54 @@ fn rv5_03_sync_and_async_retry_produce_identical_outcomes() {
     let ac = Rc::clone(&async_calls);
     let as_ = Rc::clone(&async_seen);
     let ar = Rc::clone(&async_refreshed);
-    async_r
-      .route_with_retry_async(
-        b"hot-key",
-        DeadlineMs(20),
-        3,
-        move |target| {
-          let ac = Rc::clone(&ac);
-          let as_ = Rc::clone(&as_);
-          async move {
-            as_.borrow_mut().push((target.owner, target.shard_epoch));
-            let step = ac.get();
-            ac.set(step + 1);
-            match step {
-              0 => Err(RouteErr::StaleEpoch {
-                shard,
-                expected: Epoch(2),
-                hint_owner: Some(next_owner),
-              }),
-              1 => Err(RouteErr::StaleEpoch {
-                shard,
-                expected: Epoch(3),
-                hint_owner: Some(NodeId(99)),
-              }),
-              _ => Ok(target.owner),
-            }
+    retry_async(
+      &mut async_r,
+      b"hot-key",
+      DeadlineMs(20),
+      3,
+      move |target| {
+        let ac = Rc::clone(&ac);
+        let as_ = Rc::clone(&as_);
+        async move {
+          as_.borrow_mut().push((target.owner, target.shard_epoch));
+          let step = ac.get();
+          ac.set(step + 1);
+          match step {
+            0 => Err(RouteErr::StaleEpoch {
+              shard,
+              expected: Epoch(2),
+              hint_owner: Some(next_owner),
+            }),
+            1 => Err(RouteErr::StaleEpoch {
+              shard,
+              expected: Epoch(3),
+              hint_owner: Some(NodeId(99)),
+            }),
+            _ => Ok(target.owner),
           }
-        },
-        move |_s| {
-          let ar = Rc::clone(&ar);
-          async move {
-            ar.set(ar.get() + 1);
-            Some(TopoDelta {
-              ver: TopoVer(2),
-              op_li: vec![TopoOp::SetShardOverride {
-                shard,
-                entry: OwnerOverride {
-                  owner: final_owner,
-                  epoch: Epoch(3),
-                  expire_ms: Some(DeadlineMs(1_000)),
-                  reason: OverrideReason::Failover,
-                },
-              }],
-            })
-          }
-        },
-      )
-      .await
-      .unwrap()
+        }
+      },
+      move |_s| {
+        let ar = Rc::clone(&ar);
+        async move {
+          ar.set(ar.get() + 1);
+          Some(TopoDelta {
+            ver: TopoVer(2),
+            op_li: vec![TopoOp::SetShardOverride {
+              shard,
+              entry: OwnerOverride {
+                owner: final_owner,
+                epoch: Epoch(3),
+                expire_ms: Some(DeadlineMs(1_000)),
+                reason: OverrideReason::Failover,
+              },
+            }],
+          })
+        }
+      },
+    )
+    .await
+    .unwrap()
   });
 
   assert_eq!(sync_out, final_owner);
@@ -195,38 +186,38 @@ fn rv5_03_sync_and_async_retry_produce_identical_outcomes() {
 
   // Verify stale exhaustion parity when exec keeps failing with no progress.
   let mut sync_fail = make_router();
-  let sync_err = sync_fail
-    .route_with_retry::<(), _, _>(
+  let sync_err = retry_sync::<(), _, _>(
+    &mut sync_fail,
+    b"k",
+    DeadlineMs(20),
+    2,
+    |_| {
+      Err(RouteErr::StaleEpoch {
+        shard: ShardId(0),
+        expected: Epoch(1),
+        hint_owner: None,
+      })
+    },
+    |_| None,
+  )
+  .unwrap_err();
+  let mut async_fail = make_router();
+  let async_err = block_on_ready(async {
+    retry_async::<(), _, _, _, _>(
+      &mut async_fail,
       b"k",
       DeadlineMs(20),
       2,
-      |_| {
+      |_| async {
         Err(RouteErr::StaleEpoch {
           shard: ShardId(0),
           expected: Epoch(1),
           hint_owner: None,
         })
       },
-      |_| None,
+      |_| async { None },
     )
-    .unwrap_err();
-  let mut async_fail = make_router();
-  let async_err = block_on_ready(async {
-    async_fail
-      .route_with_retry_async::<(), _, _, _, _>(
-        b"k",
-        DeadlineMs(20),
-        2,
-        |_| async {
-          Err(RouteErr::StaleEpoch {
-            shard: ShardId(0),
-            expected: Epoch(1),
-            hint_owner: None,
-          })
-        },
-        |_| async { None },
-      )
-      .await
+    .await
   })
   .unwrap_err();
   assert_eq!(format!("{sync_err:?}"), format!("{async_err:?}"));
@@ -313,38 +304,38 @@ fn rv35_05_unrelated_delta_aborts_stale_retry_immediately_sync_and_async() {
   let sync_calls = Cell::new(0_u32);
   let sync_refreshes = Cell::new(0_u32);
   let sync_ver = Cell::new(3_u64);
-  let sync_err = sync_r
-    .route_with_retry::<(), _, _>(
-      &key,
-      DeadlineMs(20),
-      5,
-      |_target| {
-        sync_calls.set(sync_calls.get() + 1);
-        Err(RouteErr::StaleEpoch {
-          shard: target_shard,
-          expected: Epoch(6),
-          hint_owner: None,
-        })
-      },
-      |_shard| {
-        sync_refreshes.set(sync_refreshes.get() + 1);
-        let ver = sync_ver.get();
-        sync_ver.set(ver + 1);
-        Some(TopoDelta {
-          ver: TopoVer(ver),
-          op_li: vec![TopoOp::SetShardOverride {
-            shard: unrelated_shard,
-            entry: OwnerOverride {
-              owner: NodeId(2),
-              epoch: Epoch(ver),
-              expire_ms: None,
-              reason: OverrideReason::Failover,
-            },
-          }],
-        })
-      },
-    )
-    .unwrap_err();
+  let sync_err = retry_sync::<(), _, _>(
+    &mut sync_r,
+    &key,
+    DeadlineMs(20),
+    5,
+    |_target| {
+      sync_calls.set(sync_calls.get() + 1);
+      Err(RouteErr::StaleEpoch {
+        shard: target_shard,
+        expected: Epoch(6),
+        hint_owner: None,
+      })
+    },
+    |_shard| {
+      sync_refreshes.set(sync_refreshes.get() + 1);
+      let ver = sync_ver.get();
+      sync_ver.set(ver + 1);
+      Some(TopoDelta {
+        ver: TopoVer(ver),
+        op_li: vec![TopoOp::SetShardOverride {
+          shard: unrelated_shard,
+          entry: OwnerOverride {
+            owner: NodeId(2),
+            epoch: Epoch(ver),
+            expire_ms: None,
+            reason: OverrideReason::Failover,
+          },
+        }],
+      })
+    },
+  )
+  .unwrap_err();
   assert_eq!(
     sync_err,
     RouteErr::StaleEpoch {
@@ -364,45 +355,45 @@ fn rv35_05_unrelated_delta_aborts_stale_retry_immediately_sync_and_async() {
     let ac = Rc::clone(&async_calls);
     let ar = Rc::clone(&async_refreshes);
     let av = Rc::clone(&async_ver);
-    async_r
-      .route_with_retry_async::<(), _, _, _, _>(
-        &key,
-        DeadlineMs(20),
-        5,
-        move |_target| {
-          let ac = Rc::clone(&ac);
-          async move {
-            ac.set(ac.get() + 1);
-            Err(RouteErr::StaleEpoch {
-              shard: target_shard,
-              expected: Epoch(6),
-              hint_owner: None,
-            })
-          }
-        },
-        move |_shard| {
-          let ar = Rc::clone(&ar);
-          let av = Rc::clone(&av);
-          async move {
-            ar.set(ar.get() + 1);
-            let ver = av.get();
-            av.set(ver + 1);
-            Some(TopoDelta {
-              ver: TopoVer(ver),
-              op_li: vec![TopoOp::SetShardOverride {
-                shard: unrelated_shard,
-                entry: OwnerOverride {
-                  owner: NodeId(2),
-                  epoch: Epoch(ver),
-                  expire_ms: None,
-                  reason: OverrideReason::Failover,
-                },
-              }],
-            })
-          }
-        },
-      )
-      .await
+    retry_async::<(), _, _, _, _>(
+      &mut async_r,
+      &key,
+      DeadlineMs(20),
+      5,
+      move |_target| {
+        let ac = Rc::clone(&ac);
+        async move {
+          ac.set(ac.get() + 1);
+          Err(RouteErr::StaleEpoch {
+            shard: target_shard,
+            expected: Epoch(6),
+            hint_owner: None,
+          })
+        }
+      },
+      move |_shard| {
+        let ar = Rc::clone(&ar);
+        let av = Rc::clone(&av);
+        async move {
+          ar.set(ar.get() + 1);
+          let ver = av.get();
+          av.set(ver + 1);
+          Some(TopoDelta {
+            ver: TopoVer(ver),
+            op_li: vec![TopoOp::SetShardOverride {
+              shard: unrelated_shard,
+              entry: OwnerOverride {
+                owner: NodeId(2),
+                epoch: Epoch(ver),
+                expire_ms: None,
+                reason: OverrideReason::Failover,
+              },
+            }],
+          })
+        }
+      },
+    )
+    .await
   })
   .unwrap_err();
   assert_eq!(async_err, sync_err);
@@ -518,26 +509,26 @@ fn cs3_06_finish_stale_adopts_newly_activated_hint_after_unrelated_refresh() {
   };
 
   let mut seen_targets = Vec::new();
-  let out = router
-    .route_with_retry(
-      key,
-      DeadlineMs(20),
-      3,
-      |target| {
-        seen_targets.push(target);
-        if target.owner == NodeId(1) {
-          Err(RouteErr::StaleEpoch {
-            shard,
-            expected: Epoch(2),
-            hint_owner: Some(NodeId(2)),
-          })
-        } else {
-          Ok(target)
-        }
-      },
-      |_| Some(activate_delta.clone()),
-    )
-    .unwrap();
+  let out = retry_sync(
+    &mut router,
+    key,
+    DeadlineMs(20),
+    3,
+    |target| {
+      seen_targets.push(target);
+      if target.owner == NodeId(1) {
+        Err(RouteErr::StaleEpoch {
+          shard,
+          expected: Epoch(2),
+          hint_owner: Some(NodeId(2)),
+        })
+      } else {
+        Ok(target)
+      }
+    },
+    |_| Some(activate_delta.clone()),
+  )
+  .unwrap();
 
   assert_eq!(out.owner, NodeId(2));
   assert_eq!(out.shard_epoch, Some(Epoch(2)));
@@ -739,7 +730,8 @@ fn gv1_14_route_with_retry_err_async_uses_deterministic_injected_deadline() {
     )
     .unwrap();
 
-  let out = block_on_ready(router.route_with_retry_async(
+  let out = block_on_ready(retry_async(
+    &mut router,
     key,
     DeadlineMs(1_000),
     1,

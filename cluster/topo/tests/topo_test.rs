@@ -418,8 +418,8 @@ fn if140_endpoint_codec_rejects_corrupt_wire_and_matches_update_states() {
   use anydb_spi_cluster::{DriverErr, MemberCmd, TopoMutationSpi, TopoSpi};
 
   let decode_ep = |bytes: &[u8]| -> Result<NodeEndpointSet, TopoErr> {
-    let wire =
-      icode::decode::<Vec<WireEndpoint>>(bytes).map_err(|e| TopoErr::Codec(e.to_string()))?;
+    let wire = icode::decode::<Vec<WireEndpoint>>(bytes)
+      .map_err(|_| TopoErr::Codec("icode decode failed"))?;
     from_wire_endpoint_li(wire)
   };
 
@@ -435,7 +435,7 @@ fn if140_endpoint_codec_rejects_corrupt_wire_and_matches_update_states() {
   let empty_vec_bytes = icode::encode(&Vec::<u8>::new());
   assert!(matches!(
     decode_ep(&empty_vec_bytes),
-    Err(TopoErr::InvalidEndpoint(_))
+    Err(TopoErr::Codec("invalid endpoint set"))
   ));
 
   // 2. Trailing garbage after valid payload rejected by icode::decode.

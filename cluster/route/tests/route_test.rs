@@ -1,6 +1,8 @@
+#[path = "common/retry_helper.rs"]
+mod retry_helper;
+
 use core::{
   cell::RefCell,
-  future::Future,
   pin::pin,
   task::{Context, Poll, Waker},
 };
@@ -10,6 +12,7 @@ use anydb_cluster_route::{ClusterRouter, RouteErr, RouteSource, TransportKind};
 use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoView};
 use anydb_spi_cluster::NodeRoleMask;
 use anydb_spi_type::{DeadlineMs, Epoch, NetClass, NodeEndpointSet, NodeId, PlaneMask, ShardId};
+use retry_helper::{block_on_ready, retry_async, retry_sync};
 
 fn make_topo() -> TopoView {
   let mut topo = TopoView::default();
@@ -143,25 +146,25 @@ fn route_with_retry_hint_and_refresh() {
   };
 
   let mut calls = 0u32;
-  let res = router
-    .route_with_retry(
-      b"k:1",
-      DeadlineMs(10),
-      2,
-      |target| {
-        calls += 1;
-        if target.owner != new_owner {
-          return Err(RouteErr::StaleEpoch {
-            shard,
-            expected: Epoch(50),
-            hint_owner: Some(new_owner),
-          });
-        }
-        Ok(target.owner)
-      },
-      |_| None,
-    )
-    .unwrap();
+  let res = retry_sync(
+    &mut router,
+    b"k:1",
+    DeadlineMs(10),
+    2,
+    |target| {
+      calls += 1;
+      if target.owner != new_owner {
+        return Err(RouteErr::StaleEpoch {
+          shard,
+          expected: Epoch(50),
+          hint_owner: Some(new_owner),
+        });
+      }
+      Ok(target.owner)
+    },
+    |_| None,
+  )
+  .unwrap();
   assert_eq!(res, new_owner);
   assert_eq!(calls, 2);
 
@@ -190,45 +193,45 @@ fn route_with_retry_hint_and_refresh() {
     .unwrap();
 
   let mut refresh_calls = 0u32;
-  let res2 = router
-    .route_with_retry(
-      b"k:1",
-      DeadlineMs(20),
-      2,
-      |target| {
-        if target.owner != target2_owner {
-          return Err(RouteErr::StaleEpoch {
-            shard,
-            expected: Epoch(80),
-            hint_owner: None,
-          });
-        }
-        Ok(target.owner)
-      },
-      |_| {
-        refresh_calls += 1;
-        Some(refresh_delta.clone())
-      },
-    )
-    .unwrap();
+  let res2 = retry_sync(
+    &mut router,
+    b"k:1",
+    DeadlineMs(20),
+    2,
+    |target| {
+      if target.owner != target2_owner {
+        return Err(RouteErr::StaleEpoch {
+          shard,
+          expected: Epoch(80),
+          hint_owner: None,
+        });
+      }
+      Ok(target.owner)
+    },
+    |_| {
+      refresh_calls += 1;
+      Some(refresh_delta.clone())
+    },
+  )
+  .unwrap();
   assert_eq!(res2, target2_owner);
   assert_eq!(refresh_calls, 1);
 
   // Non-stale transport error aborts immediately without retry.
-  let err = router
-    .route_with_retry(
-      b"k:1",
-      DeadlineMs(20),
-      3,
-      |_| {
-        Err::<(), _>(RouteErr::Transport {
-          kind: TransportKind::Other,
-          detail: "boom".into(),
-        })
-      },
-      |_| None,
-    )
-    .unwrap_err();
+  let err = retry_sync(
+    &mut router,
+    b"k:1",
+    DeadlineMs(20),
+    3,
+    |_| {
+      Err::<(), _>(RouteErr::Transport {
+        kind: TransportKind::Other,
+        detail: "boom".into(),
+      })
+    },
+    |_| None,
+  )
+  .unwrap_err();
   assert_eq!(
     err,
     RouteErr::Transport {
@@ -243,7 +246,8 @@ fn route_with_retry_async_polls_cleanly() {
   let mut router = ClusterRouter::new(NodeId(1), 64, make_topo()).unwrap();
   let shard = router.shard_for_key(b"async/key").unwrap();
   let expected_owner = NodeId(3);
-  let fut = pin!(router.route_with_retry_async(
+  let fut = pin!(retry_async(
+    &mut router,
     b"async/key",
     DeadlineMs(100),
     2,
@@ -296,16 +300,6 @@ fn colocation_keys_route_strictly_by_shard_slice() {
   );
 }
 
-fn drive_ready<F: Future>(fut: F) -> F::Output {
-  let mut fut = pin!(fut);
-  let waker = Waker::noop();
-  let mut cx = Context::from_waker(waker);
-  match fut.as_mut().poll(&mut cx) {
-    Poll::Ready(val) => val,
-    Poll::Pending => panic!("future unexpectedly suspended"),
-  }
-}
-
 #[test]
 fn if06_prefix_conflict_stops_without_refresh_and_hints_never_persist() {
   let mut origin = make_topo();
@@ -332,24 +326,24 @@ fn if06_prefix_conflict_stops_without_refresh_and_hints_never_persist() {
 
   // Sync path: A7 responds StaleEpoch(expected=8, hint=A) with no new view -> A7 hit once, bubbles StaleEpoch.
   let mut hits_a7 = 0u32;
-  let err_sync = router
-    .route_with_retry(
-      key,
-      DeadlineMs(100),
-      5,
-      |target| {
-        assert_eq!(target.owner, NodeId(2));
-        assert_eq!(target.shard_epoch, Some(Epoch(7)));
-        hits_a7 += 1;
-        Err::<(), _>(RouteErr::StaleEpoch {
-          shard: pref_shard,
-          expected: Epoch(8),
-          hint_owner: Some(NodeId(2)),
-        })
-      },
-      |_| None,
-    )
-    .unwrap_err();
+  let err_sync = retry_sync(
+    &mut router,
+    key,
+    DeadlineMs(100),
+    5,
+    |target| {
+      assert_eq!(target.owner, NodeId(2));
+      assert_eq!(target.shard_epoch, Some(Epoch(7)));
+      hits_a7 += 1;
+      Err::<(), _>(RouteErr::StaleEpoch {
+        shard: pref_shard,
+        expected: Epoch(8),
+        hint_owner: Some(NodeId(2)),
+      })
+    },
+    |_| None,
+  )
+  .unwrap_err();
   assert_eq!(hits_a7, 1);
   assert!(matches!(
     err_sync,
@@ -367,7 +361,8 @@ fn if06_prefix_conflict_stops_without_refresh_and_hints_never_persist() {
 
   // Async path: A7 responds StaleEpoch with no new view -> A7 hit once, bubbles StaleEpoch.
   let mut async_hits_a7 = 0u32;
-  let err_async = drive_ready(router.route_with_retry_async(
+  let err_async = block_on_ready(retry_async(
+    &mut router,
     key,
     DeadlineMs(100),
     5,
@@ -405,25 +400,25 @@ fn if06_prefix_conflict_stops_without_refresh_and_hints_never_persist() {
     )
     .unwrap();
   let mut seq_sync = Vec::new();
-  let ok_a8 = router
-    .route_with_retry(
-      key,
-      DeadlineMs(100),
-      5,
-      |target| {
-        seq_sync.push((target.owner, target.shard_epoch));
-        if target.shard_epoch == Some(Epoch(7)) {
-          return Err(RouteErr::StaleEpoch {
-            shard: pref_shard,
-            expected: Epoch(8),
-            hint_owner: Some(NodeId(2)),
-          });
-        }
-        Ok((target.owner, target.shard_epoch))
-      },
-      |_| Some(d_a8.clone()),
-    )
-    .unwrap();
+  let ok_a8 = retry_sync(
+    &mut router,
+    key,
+    DeadlineMs(100),
+    5,
+    |target| {
+      seq_sync.push((target.owner, target.shard_epoch));
+      if target.shard_epoch == Some(Epoch(7)) {
+        return Err(RouteErr::StaleEpoch {
+          shard: pref_shard,
+          expected: Epoch(8),
+          hint_owner: Some(NodeId(2)),
+        });
+      }
+      Ok((target.owner, target.shard_epoch))
+    },
+    |_| Some(d_a8.clone()),
+  )
+  .unwrap();
   assert_eq!(ok_a8, (NodeId(2), Some(Epoch(8))));
   assert_eq!(
     seq_sync,
@@ -446,7 +441,8 @@ fn if06_prefix_conflict_stops_without_refresh_and_hints_never_persist() {
     )
     .unwrap();
   let seq_async = RefCell::new(Vec::new());
-  let ok_b9 = drive_ready(router.route_with_retry_async(
+  let ok_b9 = block_on_ready(retry_async(
+    &mut router,
     key,
     DeadlineMs(100),
     5,
@@ -493,25 +489,25 @@ fn if06_default_ring_progress_hint_draining_filter_and_non_persistent() {
 
   // Initial None -> Some(epoch) on DefaultHash (even same owner) is valid progress in-round.
   let mut seen = Vec::new();
-  let got = router
-    .route_with_retry(
-      key,
-      DeadlineMs(100),
-      2,
-      |target| {
-        seen.push((target.owner, target.shard_epoch));
-        if target.shard_epoch.is_none() {
-          return Err(RouteErr::StaleEpoch {
-            shard,
-            expected: Epoch(12),
-            hint_owner: Some(same_owner),
-          });
-        }
-        Ok(target.shard_epoch)
-      },
-      |_| None,
-    )
-    .unwrap();
+  let got = retry_sync(
+    &mut router,
+    key,
+    DeadlineMs(100),
+    2,
+    |target| {
+      seen.push((target.owner, target.shard_epoch));
+      if target.shard_epoch.is_none() {
+        return Err(RouteErr::StaleEpoch {
+          shard,
+          expected: Epoch(12),
+          hint_owner: Some(same_owner),
+        });
+      }
+      Ok(target.shard_epoch)
+    },
+    |_| None,
+  )
+  .unwrap();
   assert_eq!(got, Some(Epoch(12)));
   assert_eq!(
     seen,
@@ -525,24 +521,24 @@ fn if06_default_ring_progress_hint_draining_filter_and_non_persistent() {
 
   // Draining hint node (NodeId(3)) receives 0 requests and stops retrying cleanly.
   let mut drained_hits = 0u32;
-  let err = router
-    .route_with_retry(
-      key,
-      DeadlineMs(100),
-      3,
-      |target| {
-        if target.owner == NodeId(3) {
-          drained_hits += 1;
-        }
-        Err::<(), _>(RouteErr::StaleEpoch {
-          shard,
-          expected: Epoch(15),
-          hint_owner: Some(NodeId(3)),
-        })
-      },
-      |_| None,
-    )
-    .unwrap_err();
+  let err = retry_sync(
+    &mut router,
+    key,
+    DeadlineMs(100),
+    3,
+    |target| {
+      if target.owner == NodeId(3) {
+        drained_hits += 1;
+      }
+      Err::<(), _>(RouteErr::StaleEpoch {
+        shard,
+        expected: Epoch(15),
+        hint_owner: Some(NodeId(3)),
+      })
+    },
+    |_| None,
+  )
+  .unwrap_err();
   assert_eq!(drained_hits, 0);
   assert!(matches!(err, RouteErr::StaleEpoch { .. }));
 }

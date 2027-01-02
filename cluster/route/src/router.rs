@@ -1,11 +1,6 @@
 //! Local routing lookup and override precedence.
 
-use core::{
-  fmt::{self, Display, Formatter},
-  future::{Future, ready},
-  pin::pin,
-  task::{Context, Poll, Waker},
-};
+use core::fmt::{self, Display, Formatter};
 use std::error::Error as StdError;
 
 use anydb_cluster_topo::{
@@ -15,10 +10,7 @@ use anydb_spi_cluster::NodeRoleMask;
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer, colocation_shard_slice};
 use memento_hash::{NodeRing, bucket_in};
 
-use crate::{
-  error::{RouteErr, RouteResult, TransportKind},
-  retry::retry_loop,
-};
+use crate::error::{RouteErr, RouteResult};
 
 /// Outcome error for typed retry loops separating routing [`RouteErr`] from caller errors `E`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -319,55 +311,5 @@ impl ClusterRouter {
       };
     }
     base
-  }
-
-  /// Routes `key` and invokes `exec`; on [`RouteErr::StaleEpoch`], updates routing via round-local
-  /// hints or authoritative topology refresh and stops if routing makes no progress.
-  pub fn route_with_retry<T, F, R>(
-    &mut self,
-    key: &[u8],
-    now_ms: DeadlineMs,
-    max_retry: u32,
-    mut exec: F,
-    mut refresh: R,
-  ) -> RouteResult<T>
-  where
-    F: FnMut(RouteTarget) -> RouteResult<T>,
-    R: FnMut(ShardId) -> Option<TopoDelta>,
-  {
-    let mut fut = pin!(retry_loop(
-      self,
-      key,
-      now_ms,
-      max_retry,
-      |target| ready(exec(target)),
-      |shard| ready(refresh(shard)),
-    ));
-    let mut cx = Context::from_waker(Waker::noop());
-    match fut.as_mut().poll(&mut cx) {
-      Poll::Ready(res) => res,
-      Poll::Pending => Err(RouteErr::Transport {
-        kind: TransportKind::Other,
-        detail: "sync route_with_retry future unexpectedly suspended".into(),
-      }),
-    }
-  }
-
-  /// Asynchronous `!Send` variant of [`Self::route_with_retry`] for `hio` reactors.
-  pub async fn route_with_retry_async<T, F, Fut, R, RFut>(
-    &mut self,
-    key: &[u8],
-    now_ms: DeadlineMs,
-    max_retry: u32,
-    exec: F,
-    refresh: R,
-  ) -> RouteResult<T>
-  where
-    F: FnMut(RouteTarget) -> Fut,
-    Fut: Future<Output = RouteResult<T>>,
-    R: FnMut(ShardId) -> RFut,
-    RFut: Future<Output = Option<TopoDelta>>,
-  {
-    retry_loop(self, key, now_ms, max_retry, exec, refresh).await
   }
 }

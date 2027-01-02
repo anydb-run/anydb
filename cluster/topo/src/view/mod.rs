@@ -164,13 +164,6 @@ impl ShardHintCache {
     self.compact_order();
   }
 
-  pub(crate) fn clear(&mut self) {
-    self.map.clear();
-    self.order.clear();
-    self.seq_by_shard.clear();
-    self.next_seq = 0;
-  }
-
   fn compact_order(&mut self) {
     let cap = self.map.len().saturating_mul(2).max(32);
     if self.order.len() > cap {

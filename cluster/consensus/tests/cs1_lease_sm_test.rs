@@ -22,8 +22,8 @@ use anydb_cluster_consensus::lease_sm::{
   try_encode_snapshot_entries,
 };
 use anydb_mock_cluster::CrashableMemLog;
-use anydb_spi_cluster::{DriverErr, DropReason, Slot as SpiSlot, ValueKey as SpiValueKey};
-use anydb_spi_type::{Epoch, NodeId};
+use anydb_spi_cluster::{DriverErr, Slot as SpiSlot, ValueKey as SpiValueKey};
+use anydb_spi_type::{Epoch, NodeId, ShardId};
 use fixture::{new_mock_runtime, start_single_witness};
 use hio_net::NetCore;
 use hio_rpc::{RpcErr, encode_msg};
@@ -314,17 +314,75 @@ fn cs1_23_apply_snapshot_is_atomic_on_corrupt_tail() {
 
 #[test]
 fn cs1_21_cs1_39_drop_reason_mapping_and_authoritative_renew_seq() {
+  let mut drop_sm = LeaseStateMachine::default();
+  drop_sm
+    .apply_cmd(
+      SpiSlot(0),
+      LeaseCmd::BeginHandoff {
+        shard: 1,
+        owner: 10,
+        expected_epoch: 0,
+        expected_gen: 0,
+        elapsed_ms: 0,
+      },
+      100,
+    )
+    .unwrap()
+    .unwrap();
+  drop_sm
+    .apply_cmd(
+      SpiSlot(1),
+      LeaseCmd::Publish {
+        shard: 1,
+        owner: 10,
+        epoch: 1,
+        ttl_ms: 500,
+      },
+      110,
+    )
+    .unwrap()
+    .unwrap();
   assert_eq!(
-    map_lease_drop_reason(QDropReason::Preempted),
-    DropReason::Preempted
+    map_lease_drop_reason(
+      &drop_sm,
+      Some((ShardId(1), NodeId(10), Epoch(1))),
+      QDropReason::Fenced
+    ),
+    Some(DriverErr::Fenced)
   );
   assert_eq!(
-    map_lease_drop_reason(QDropReason::SnapshotCovered),
-    DropReason::SnapshotCovered
+    map_lease_drop_reason(
+      &drop_sm,
+      Some((ShardId(1), NodeId(10), Epoch(1))),
+      QDropReason::Preempted
+    ),
+    None
   );
+  // Advance fenced epoch to 2 and verify stale epoch drop mapping.
+  drop_sm
+    .apply_cmd(
+      SpiSlot(2),
+      LeaseCmd::BeginHandoff {
+        shard: 1,
+        owner: 20,
+        expected_epoch: 1,
+        expected_gen: 1,
+        elapsed_ms: 600,
+      },
+      800,
+    )
+    .unwrap()
+    .unwrap();
   assert_eq!(
-    map_lease_drop_reason(QDropReason::Fenced),
-    DropReason::Fenced
+    map_lease_drop_reason(
+      &drop_sm,
+      Some((ShardId(1), NodeId(10), Epoch(1))),
+      QDropReason::SnapshotCovered
+    ),
+    Some(DriverErr::StaleEpoch {
+      expected: Epoch(2),
+      actual: Epoch(1),
+    })
   );
 
   let rt = new_mock_runtime();

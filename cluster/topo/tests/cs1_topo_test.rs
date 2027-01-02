@@ -5,8 +5,8 @@ mod topo_fixture;
 
 use anydb_cluster_topo::{
   ApplyOutcome, MAX_DELTA_LOG_BYTES, OverrideReason, OwnerOverride, TopoDelta, TopoErr, TopoOp,
-  TopoSnapshot, TopoView, WireOverride, WirePrefixOverride, WireSnapshotMember, from_wire_locality,
-  map_topo_err, to_wire_endpoint_li, to_wire_locality,
+  TopoSnapshot, TopoView, WireMember, WireOverride, WirePrefixOverride, WireSnapshotMember,
+  from_wire_locality, map_topo_err, to_wire_endpoint_li, to_wire_locality,
 };
 use anydb_spi_cluster::{DriverErr, MemberState, NodeRoleMask};
 use anydb_spi_type::{DeadlineMs, Epoch, Locality, NodeId, ShardId, TopoVer};
@@ -31,7 +31,10 @@ fn cs1_24_install_snapshot_clears_same_ver_and_drops_incompatible_pending() {
   };
   assert!(matches!(
     fork_a.apply_ordered(gap).unwrap(),
-    ApplyOutcome::BufferedGap { pending: 1, .. }
+    ApplyOutcome::BufferedGap {
+      missing_from: TopoVer(3),
+      missing_to: TopoVer(3),
+    }
   ));
 
   let mut fork_b = TopoView::new(8);
@@ -42,21 +45,48 @@ fn cs1_24_install_snapshot_clears_same_ver_and_drops_incompatible_pending() {
   assert!(fork_a.member(NodeId(2)).is_some());
   assert!(fork_a.member(NodeId(1)).is_none());
 
-  // 2. Higher-ver snapshot drops incompatible pending suffix instead of failing snapshot install.
+  // 2. Higher-ver snapshot discards older-fork buffered deltas <= snap.ver and replays
+  // compatible contiguous future deltas via preflight_delta_chain.
   let mut lagging = TopoView::new(8);
   add_active_data(&mut lagging, NodeId(1), 1);
-  let bad_tail = TopoDelta {
+  let old_fork_gap = TopoDelta {
+    ver: TopoVer(4),
+    op_li: vec![TopoOp::SetShardOverride {
+      shard: ShardId(77),
+      entry: OwnerOverride {
+        owner: NodeId(1),
+        epoch: Epoch(1),
+        expire_ms: None,
+        reason: OverrideReason::Failover,
+      },
+    }],
+  };
+  let next_tail = TopoDelta {
     ver: TopoVer(5),
-    op_li: vec![TopoOp::ActivateMember {
-      node_id: NodeId(99),
+    op_li: vec![TopoOp::UpsertMember {
+      id: NodeId(99),
       incarnation: 1,
+      locality: Locality::default(),
+      endpoint_li: ep(NodeId(99)),
+      state: MemberState::Active,
+      roles: NodeRoleMask::DATA,
       ready_roles: NodeRoleMask::DATA,
-      now_ms: DeadlineMs(99),
+      last_seen_ms: DeadlineMs(99),
     }],
   };
   assert!(matches!(
-    lagging.apply_ordered(bad_tail).unwrap(),
-    ApplyOutcome::BufferedGap { pending: 1, .. }
+    lagging.apply_ordered(old_fork_gap).unwrap(),
+    ApplyOutcome::BufferedGap {
+      missing_from: TopoVer(3),
+      missing_to: TopoVer(3),
+    }
+  ));
+  assert!(matches!(
+    lagging.apply_ordered(next_tail).unwrap(),
+    ApplyOutcome::BufferedGap {
+      missing_from: TopoVer(3),
+      missing_to: TopoVer(3),
+    }
   ));
 
   let mut leader = TopoView::new(8);
@@ -66,8 +96,14 @@ fn cs1_24_install_snapshot_clears_same_ver_and_drops_incompatible_pending() {
   assert!(leader_snap.ver > lagging.ver());
   assert_eq!(leader_snap.ver, TopoVer(4));
   assert!(lagging.install_snapshot(&leader_snap).unwrap());
-  assert_eq!(lagging.ver(), TopoVer(4));
+  assert_eq!(lagging.ver(), TopoVer(5));
   assert_eq!(lagging.pending_delta_len(), 0);
+  assert!(
+    lagging
+      .match_shard_override(ShardId(77), DeadlineMs(1))
+      .is_none()
+  );
+  assert!(lagging.member(NodeId(99)).is_some());
 }
 
 #[test]
@@ -97,15 +133,12 @@ fn cs1_26_delta_log_byte_budget_and_deltas_since_bounded() {
     assert!(view.delta_log_bytes() <= MAX_DELTA_LOG_BYTES);
   }
 
-  // Tight byte budget forces NeedCatchUp even when entries exist in delta_log.
-  let err = view.deltas_since_bounded(view.ver().0.saturating_sub(2).into(), 1024);
-  assert!(matches!(err, Err(TopoErr::NeedCatchUp { .. })));
+  // Tight byte budget forces None even when entries exist in delta_log.
+  let capped = view.deltas_since_bounded(TopoVer(view.ver().0.saturating_sub(2)), 1024);
+  assert!(capped.is_none());
 
   // Evicted early versions also require snapshot catch-up.
-  assert!(matches!(
-    view.deltas_since_bounded(start_ver, usize::MAX),
-    Err(TopoErr::NeedCatchUp { .. })
-  ));
+  assert!(view.deltas_since_bounded(start_ver, usize::MAX).is_none());
 }
 
 #[test]
@@ -117,16 +150,19 @@ fn cs1_27_validates_member_state_ready_roles_empty_prefix_and_overlap() {
   // 1. Down member with non-empty ready_roles must be rejected by from_wire.
   let mut bad_member_wire = wire.clone();
   bad_member_wire.member_li.push(WireSnapshotMember {
-    id: 9,
-    incarnation: 1,
-    locality: to_wire_locality(&Locality::default()),
-    endpoint_li: to_wire_endpoint_li(&ep(NodeId(9))),
-    state: MemberState::Down,
-    roles: NodeRoleMask::DATA,
-    ready_roles: NodeRoleMask::DATA,
-    last_seen_ms: 5,
+    member: WireMember {
+      id: 9,
+      incarnation: 1,
+      locality: to_wire_locality(Locality::default()),
+      endpoint_li: to_wire_endpoint_li(&ep(NodeId(9))),
+      state: 3,
+      roles: NodeRoleMask::DATA.raw(),
+      ready_roles: NodeRoleMask::DATA.raw(),
+      last_seen_ms: 5,
+    },
+    ver: 1,
   });
-  let _ = from_wire_locality(&bad_member_wire.member_li[0].locality);
+  let _ = from_wire_locality(bad_member_wire.member_li[0].member.locality);
   assert!(matches!(
     TopoSnapshot::from_wire(bad_member_wire),
     Err(TopoErr::InvalidRole(_))
@@ -141,7 +177,7 @@ fn cs1_27_validates_member_state_ready_roles_empty_prefix_and_overlap() {
       owner: 1,
       epoch: 1,
       expire_ms: None,
-      reason: OverrideReason::HotSplit,
+      reason: 1,
     },
     ver: 1,
   });
@@ -176,7 +212,7 @@ fn cs1_27_validates_member_state_ready_roles_empty_prefix_and_overlap() {
 fn cs1_41_member_down_and_invalid_override_typed_errors() {
   let mut view = TopoView::default();
   add_active_data(&mut view, NodeId(1), 1);
-  let d = view.mark_member_down(NodeId(1), 1, DeadlineMs(5)).unwrap();
+  let d = view.mark_down(NodeId(1), 1, DeadlineMs(5)).unwrap();
   let err = view
     .update_endpoints(NodeId(1), 1, ep(NodeId(2)), d.ver, DeadlineMs(6))
     .unwrap_err();
@@ -201,14 +237,7 @@ fn cs1_41_member_down_and_invalid_override_typed_errors() {
     )
     .unwrap();
   let ov_err = v2
-    .redirect_shard_override_at_ver(
-      ShardId(11),
-      NodeId(99),
-      NodeId(2),
-      Epoch(3),
-      d_ov.ver,
-      DeadlineMs(10),
-    )
+    .redirect_shard_override_at_ver(ShardId(11), NodeId(99), NodeId(2), Epoch(2), d_ov.ver)
     .unwrap_err();
   assert!(matches!(ov_err, TopoErr::InvalidOverride(_)));
   assert!(matches!(map_topo_err(ov_err), DriverErr::InvalidInput(_)));

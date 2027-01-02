@@ -1,7 +1,5 @@
 //! Shared per-request retry state managing attempt limits, `round_hint`, and delta gaps.
 
-use core::future::Future;
-
 use anydb_cluster_topo::{ApplyOutcome, TopoDelta, TopoOp};
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
 
@@ -281,51 +279,6 @@ impl RetryState {
       && router.is_valid_override_hint(err_shard, target.shard_epoch, new_owner, expected)
     {
       self.set_round_hint(err_shard, new_owner, expected);
-    }
-  }
-}
-
-pub(crate) async fn retry_loop<T, F, Fut, R, RFut>(
-  router: &mut ClusterRouter,
-  key: &[u8],
-  now_ms: DeadlineMs,
-  max_retry: u32,
-  mut exec: F,
-  mut refresh: R,
-) -> RouteResult<T>
-where
-  F: FnMut(RouteTarget) -> Fut,
-  Fut: Future<Output = RouteResult<T>>,
-  R: FnMut(ShardId) -> RFut,
-  RFut: Future<Output = Option<TopoDelta>>,
-{
-  let mut state = RetryState::new();
-  let mut sel = RetrySelector::Key(key);
-  loop {
-    let target = state.resolve(router, &mut sel, now_ms)?;
-    match exec(target).await {
-      Ok(val) => return Ok(val),
-      Err(RouteErr::StaleEpoch {
-        shard,
-        expected,
-        hint_owner,
-      }) => {
-        let stale = StaleInfo {
-          target,
-          shard,
-          expected,
-          hint_owner,
-        };
-        let step = state.prepare_stale(router, &mut sel, stale, now_ms, max_retry)?;
-        if step == StaleStep::NeedRefresh {
-          let applied = match refresh(shard).await {
-            Some(d) => state.apply_delta(router, stale.shard, now_ms, d)?,
-            None => false,
-          };
-          state.finish_stale(router, &mut sel, stale, now_ms, applied)?;
-        }
-      }
-      Err(err) => return Err(err),
     }
   }
 }

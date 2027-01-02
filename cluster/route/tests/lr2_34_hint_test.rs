@@ -134,33 +134,63 @@ fn lr2_34_finish_stale_clears_rejected_round_hint_after_refresh() {
   assert_eq!(converged.route_ver, TopoVer(2));
   assert_eq!(converged.source, RouteSource::ShardOverride);
 
-  // Part 2: End-to-end route_with_retry converges instead of returning StaleEpoch.
+  // Part 2: End-to-end RetryState loop converges instead of returning StaleEpoch.
   let mut e2e_router = make_router(Some((shard, NodeId(1), Epoch(5))));
   let mut seen = Vec::new();
-  let out = e2e_router
-    .route_with_retry(
-      key,
-      DeadlineMs(20),
-      4,
-      |target| {
-        seen.push((target.owner, target.shard_epoch, target.source));
-        match target.owner {
-          NodeId(1) => Err(RouteErr::StaleEpoch {
-            shard,
-            expected: Epoch(10),
-            hint_owner: Some(NodeId(2)),
-          }),
-          NodeId(2) => Err(RouteErr::StaleEpoch {
-            shard,
-            expected: Epoch(8),
-            hint_owner: Some(NodeId(3)),
-          }),
-          _ => Ok(target),
+  let mut e2e_state = RetryState::new();
+  let mut e2e_sel = RetrySelector::Key(key);
+  let out = loop {
+    let target = e2e_state
+      .resolve(&e2e_router, &mut e2e_sel, DeadlineMs(20))
+      .unwrap();
+    seen.push((target.owner, target.shard_epoch, target.source));
+    let res = match target.owner {
+      NodeId(1) => Err(RouteErr::StaleEpoch {
+        shard,
+        expected: Epoch(10),
+        hint_owner: Some(NodeId(2)),
+      }),
+      NodeId(2) => Err(RouteErr::StaleEpoch {
+        shard,
+        expected: Epoch(8),
+        hint_owner: Some(NodeId(3)),
+      }),
+      _ => Ok(target),
+    };
+    match res {
+      Ok(val) => break val,
+      Err(RouteErr::StaleEpoch {
+        shard: s,
+        expected,
+        hint_owner,
+      }) => {
+        let stale = StaleInfo {
+          target,
+          shard: s,
+          expected,
+          hint_owner,
+        };
+        if e2e_state
+          .prepare_stale(&e2e_router, &mut e2e_sel, stale, DeadlineMs(20), 4)
+          .unwrap()
+          == StaleStep::NeedRefresh
+        {
+          let applied = e2e_state
+            .apply_delta(
+              &mut e2e_router,
+              stale.shard,
+              DeadlineMs(20),
+              override_delta(TopoVer(2), shard, NodeId(3), Epoch(8)),
+            )
+            .unwrap();
+          e2e_state
+            .finish_stale(&e2e_router, &mut e2e_sel, stale, DeadlineMs(20), applied)
+            .unwrap();
         }
-      },
-      |_| Some(override_delta(TopoVer(2), shard, NodeId(3), Epoch(8))),
-    )
-    .unwrap();
+      }
+      Err(err) => panic!("unexpected error: {err}"),
+    }
+  };
 
   assert_eq!(out.owner, NodeId(3));
   assert_eq!(out.shard_epoch, Some(Epoch(8)));
