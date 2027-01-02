@@ -6,15 +6,14 @@ use std::{error, slice};
 use anydb_plan::{
   Error,
   stats::{
-    AnalyzeColumnResp, AnalyzeResp, Distribution, NDV_EXACT_LIMIT, NdvSketch, TableSample,
-    decode_analyze_resp, try_encode_sample,
+    AnalyzeColumnResp, AnalyzeResp, Distribution, FORMAT_VERSION, MAGIC, NDV_EXACT_LIMIT,
+    NdvSketch, TableSample, decode_analyze_resp, try_encode_sample,
   },
 };
+use anydb_spi_type::{KeyspaceId, RowKeyAad, row_frame_crc32};
 use equi_depth::Histogram;
 use ihash::hash64;
 use sampled_ndv::Sketch;
-
-const FORMAT_VERSION: u8 = 7;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -220,13 +219,42 @@ fn stats_roundtrip_preserves_sample_and_ultra_sketches() -> TestResult {
 }
 
 #[test]
-fn decode_rejects_previous_stats_format_version() -> TestResult {
+fn decode_rejects_previous_stats_format_version_incompat_and_bad_crc() -> TestResult {
   let mut legacy = try_encode_sample(1, 0, &[])?;
-  assert_eq!(legacy[4], FORMAT_VERSION);
-  legacy[4] = FORMAT_VERSION - 1;
+  assert_eq!(&legacy[..4], MAGIC);
+  assert_eq!(u16::from_le_bytes([legacy[4], legacy[5]]), FORMAT_VERSION);
+  legacy[4..6].copy_from_slice(&(FORMAT_VERSION - 1).to_le_bytes());
   assert!(matches!(
     decode_analyze_resp(&legacy),
     Err(Error::InvalidPlan("unsupported SYS_STATS format"))
+  ));
+
+  // Corrupting header CRC fails immediately.
+  let mut bad_hdr = try_encode_sample(1, 0, &[])?;
+  bad_hdr[23] ^= 0x01;
+  assert!(matches!(
+    decode_analyze_resp(&bad_hdr),
+    Err(Error::InvalidPlan("corrupt SYS_STATS header checksum"))
+  ));
+
+  // Valid header CRC with unknown incompat_flags fails closed.
+  let mut bad_incompat = try_encode_sample(1, 0, &[])?;
+  bad_incompat[8..10].copy_from_slice(&1_u16.to_le_bytes());
+  let aad = RowKeyAad::new(KeyspaceId::DEFAULT, b"");
+  let hdr_crc = row_frame_crc32(&bad_incompat[..24], 20, aad).expect("crc");
+  bad_incompat[20..24].copy_from_slice(&hdr_crc.to_le_bytes());
+  assert!(matches!(
+    decode_analyze_resp(&bad_incompat),
+    Err(Error::InvalidPlan("unsupported SYS_STATS incompat flags"))
+  ));
+
+  // Corrupting payload fails body CRC check.
+  let mut bad_body = try_encode_sample(1, 0, &[])?;
+  let last = bad_body.len() - 1;
+  bad_body[last] ^= 0x01;
+  assert!(matches!(
+    decode_analyze_resp(&bad_body),
+    Err(Error::InvalidPlan("corrupt SYS_STATS payload checksum"))
   ));
   Ok(())
 }

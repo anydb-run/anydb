@@ -240,8 +240,8 @@ fn merge_rejects_empty_response_list() {
 #[test]
 fn old_formats_are_rejected() -> TestResult {
   let mut raw = try_encode_sample(1, 0, &[])?;
-  for version in 1..=6 {
-    raw[4] = version;
+  for version in 1_u16..=7 {
+    raw[4..6].copy_from_slice(&version.to_le_bytes());
     assert!(matches!(
       decode_analyze_resp(&raw),
       Err(anydb_plan::Error::InvalidPlan(

@@ -21,9 +21,9 @@ fn spec(index_id: u64) -> KvHnsw {
 
 #[test]
 fn r9k9c_adjacency_codec_has_no_vector_or_delete_flag() -> TestResult {
-  // Flags 0, 1 layer, payload end offset 4 (LE), count 3, absolute node 1, then deltas 2 and 6.
+  // Flags 0, 1 layer, u32 payload end offset 4 (LE), count 3, absolute node 1, then deltas 2 and 6.
   let raw = encode_node_layers(false, &[&[9_u64, 3, 9, 1]])?;
-  assert_eq!(raw, vec![0, 1, 4, 0, 3, 1, 2, 6]);
+  assert_eq!(raw, vec![0, 1, 4, 0, 0, 0, 3, 1, 2, 6]);
   assert_eq!(decode_node_layers(&raw)?.layer_li, vec![vec![1, 3, 9]]);
   let empty = encode_node_layers(false, &[&[]])?;
   assert_eq!(

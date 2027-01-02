@@ -294,7 +294,8 @@ fn distributed_sequence_prefetches_one_batch_per_chunk() -> TestResult {
         call_li.clone(),
       )?
       .with_state(Rc::clone(&state))
-      .with_meta(meta),
+      .with_meta(meta)
+      .with_seq_id(1, 1001),
     ));
     let mut ctx =
       ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
@@ -314,7 +315,8 @@ fn distributed_sequence_prefetches_one_batch_per_chunk() -> TestResult {
     let mut second = PhysExec::<ScopedMemKvStore>::Sequence(Box::new(
       SequenceExec::new(second_input, vec![SqlType::Int8, SqlType::Int8], call_li)?
         .with_state(Rc::clone(&state))
-        .with_meta(meta),
+        .with_meta(meta)
+        .with_seq_id(1, 1001),
     ));
     let mut tail_li = Vec::new();
     while let Some(chunk) = second.next_chunk(&mut ctx).await? {

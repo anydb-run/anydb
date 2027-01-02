@@ -70,12 +70,15 @@ fn version_decode_rejects_empty_body() -> Result<()> {
 }
 
 #[test]
-fn version_decode_skips_a_corrupt_body() -> Result<()> {
+fn version_decode_rejects_a_corrupt_body() -> Result<()> {
   let mut raw = meta().encode(0)?;
   for byte in raw.iter_mut().skip(OBJ_HEADER_LEN + 1) {
     *byte = 0xFF;
   }
-  assert_eq!(TableMeta::decode_version(&raw)?, 7);
+  assert!(matches!(
+    TableMeta::decode_version(&raw),
+    Err(Error::CorruptValue)
+  ));
   Ok(())
 }
 

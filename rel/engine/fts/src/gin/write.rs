@@ -19,8 +19,8 @@ use super::{ShardedGin, scan::DeltaOverlay};
 use crate::{
   KvPair,
   codec::{
-    decode_chunk, decode_delta, decode_doc, decode_vector, doc_len, encode_chunk, encode_delta,
-    encode_doc, encode_vector,
+    decode_chunk, decode_delta, decode_doc, decode_doc_with_gen, decode_vector, doc_len,
+    encode_chunk, encode_delta, encode_doc_with_gen, encode_vector,
   },
   error::{Error, Result},
   key::{CHUNK_BITS, CHUNK_MASK, DELTA_LIVE, GinKeySpace, ScanSpan, past_end, read_u64},
@@ -138,7 +138,7 @@ impl ShardedGin {
     }
     write_li.push((
       self.key.doc_key(doc_id),
-      encode_doc(doc_len(vector), handle),
+      encode_doc_with_gen(doc_len(vector), generation, handle),
     ));
     write_li.push((self.key.doc_vector_key(doc_id), encode_vector(vector)?));
     for lexeme in vector.lexeme_li() {
@@ -216,13 +216,20 @@ impl ShardedGin {
     let key_li = [self.key.doc_key(doc_id), self.key.doc_vector_key(doc_id)];
     let raw_li = batch_get_page(store, &key_li, budget).await?;
     let [doc_key, vector_key] = key_li;
+    // Clamp the tombstone generation to at least the document's insertion
+    // generation so minor cross-source clock skew can never sort a tombstone
+    // before the insert it retires or compact it earlier.
+    let effective_gen = match raw_li.first().and_then(Option::as_deref) {
+      Some(doc_raw) => generation.max(decode_doc_with_gen(doc_raw)?.1),
+      None => generation,
+    };
     // The vector row follows the document row in the batched result order.
     if let Some(raw) = raw_li.get(1).and_then(Option::as_deref) {
       let vector = decode_vector(raw)?;
       for lexeme in vector.lexeme_li() {
         stage_delta(
           self,
-          generation,
+          effective_gen,
           lexeme.text(),
           doc_id,
           -DELTA_LIVE,

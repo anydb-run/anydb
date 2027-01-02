@@ -296,7 +296,7 @@ fn gv7_39_after_queue_rejects_illegal_event_images_and_reserved_flags() {
 
   for bad_flags in [0x11_u8, 0x04_u8, 0x0A_u8, 0x07_u8] {
     let mut tampered = spill.segment_li[0].clone();
-    // TCF1 (4) + codec (1) + count_le (4) = flags byte offset 9.
+    // TCF2 (4) + codec (1) + count_le (4) = flags byte offset 9.
     tampered[9] = bad_flags;
     let body_end = tampered.len() - 4;
     let crc = test_crc32c(&tampered[..body_end]);

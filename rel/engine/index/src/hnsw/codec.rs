@@ -122,7 +122,7 @@ fn encode_layer_into(
 
 /// Encodes tombstone state and all layers of one node into a single flat row.
 ///
-/// Layout: `flags(1B)` + `level_cnt(1B)` + `layer_offsets(L * u16_le)` +
+/// Layout: `flags(1B)` + `level_cnt(1B)` + `layer_offsets(L * u32_le)` +
 /// `delta_varint_neighbors`. Each `layer_offsets[i]` stores the cumulative end
 /// byte offset of layer `i` relative to the start of the neighbor payload.
 pub fn encode_node_layers(tombstone: bool, layer_li: &[&[u64]]) -> Result<Vec<u8>> {
@@ -130,7 +130,7 @@ pub fn encode_node_layers(tombstone: bool, layer_li: &[&[u64]]) -> Result<Vec<u8
   if level_cnt > MAX_LEVEL_CAP + 1 {
     return Err(Error::IdOverflow);
   }
-  let payload_start = 2 + level_cnt * 2;
+  let payload_start = 2 + level_cnt * 4;
   let est_neighbors: usize = layer_li.iter().map(|layer| layer.len()).sum();
   let mut out = Vec::with_capacity(payload_start + est_neighbors * 2);
   out.resize(payload_start, 0);
@@ -139,9 +139,9 @@ pub fn encode_node_layers(tombstone: bool, layer_li: &[&[u64]]) -> Result<Vec<u8
   let mut scratch = SmallVec::new();
   for (idx, layer) in layer_li.iter().enumerate() {
     encode_layer_into(layer, &mut scratch, &mut out)?;
-    let end = u16::try_from(out.len() - payload_start).map_err(|_| Error::IdOverflow)?;
-    let off = 2 + idx * 2;
-    out[off..off + 2].copy_from_slice(&end.to_le_bytes());
+    let end = u32::try_from(out.len() - payload_start).map_err(|_| Error::IdOverflow)?;
+    let off = 2 + idx * 4;
+    out[off..off + 4].copy_from_slice(&end.to_le_bytes());
   }
   Ok(out)
 }
@@ -161,14 +161,20 @@ fn parse_header(raw: &[u8]) -> Result<(bool, usize, usize)> {
   if level_cnt > MAX_LEVEL_CAP + 1 {
     return Err(Error::CorruptEntry("hnsw node level count"));
   }
-  let payload_start = 2 + level_cnt * 2;
+  let payload_start = 2 + level_cnt * 4;
   if raw.len() < payload_start {
     return Err(Error::CorruptEntry("hnsw node layer offsets"));
   }
   let mut prev_end = 0_usize;
   for idx in 0..level_cnt {
-    let off = 2 + idx * 2;
-    let end = usize::from(u16::from_le_bytes([raw[off], raw[off + 1]]));
+    let off = 2 + idx * 4;
+    let end = usize::try_from(u32::from_le_bytes([
+      raw[off],
+      raw[off + 1],
+      raw[off + 2],
+      raw[off + 3],
+    ]))
+    .map_err(|_| Error::CorruptEntry("hnsw node layer offsets"))?;
     if end < prev_end {
       return Err(Error::CorruptEntry("hnsw node layer offset order"));
     }
@@ -221,8 +227,14 @@ pub fn decode_node_layers(raw: &[u8]) -> Result<NodeLayers> {
   let mut layer_li = Vec::with_capacity(level_cnt);
   let mut prev_end = 0_usize;
   for idx in 0..level_cnt {
-    let off = 2 + idx * 2;
-    let end = usize::from(u16::from_le_bytes([raw[off], raw[off + 1]]));
+    let off = 2 + idx * 4;
+    let end = usize::try_from(u32::from_le_bytes([
+      raw[off],
+      raw[off + 1],
+      raw[off + 2],
+      raw[off + 3],
+    ]))
+    .map_err(|_| Error::CorruptEntry("hnsw node layer offsets"))?;
     let slice = &raw[payload_start + prev_end..payload_start + end];
     layer_li.push(decode_layer_slice(slice)?);
     prev_end = end;

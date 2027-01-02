@@ -34,7 +34,6 @@ const MAX_CAS_ROUND: u32 = 64;
 /// Scope `(org_id, db_id)` lives in the KV key and integrity protection lives
 /// in the underlying KV/LSM layer, avoiding duplicate scope or CRC fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct TxIdWatermark {
   /// Strictly increasing count of granted [`TXID_BATCH_SIZE`] batches.
   pub epoch: u64,

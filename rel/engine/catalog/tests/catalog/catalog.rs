@@ -319,10 +319,7 @@ fn invalidation_evicts_only_the_target_table() -> TestResult {
 #[test]
 fn cdc_meta_stream_project_table_event_into_invalidation() -> TestResult {
   let key = obj_key(7, 9, 3, 11);
-  let header = ObjHeader {
-    table_version: 5,
-    catalog_epoch: 12,
-  };
+  let header = ObjHeader::new(5, 12);
   let event = CdcEvent {
     start_ts: HlcTs::new(101, 0),
     commit_ts: HlcTs::new(101, 0),

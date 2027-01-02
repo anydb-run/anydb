@@ -5,7 +5,6 @@ use anydb_base::TimeoutCeiling;
 use super::*;
 
 #[derive(Clone, Copy, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 struct TimeoutCeilingWire {
   statement_ms: u64,
   transaction_ms: u64,
@@ -56,9 +55,7 @@ struct DatabaseWireRef<'a> {
   max_conn: u32,
   is_template: bool,
   allow_connections: bool,
-  #[icode(default)]
   phys_extent_li: &'a [(i64, i64)],
-  #[icode(default)]
   phys_alloc_cursor: i64,
 }
 
@@ -77,9 +74,7 @@ struct DatabaseWireDec {
   max_conn: u32,
   is_template: bool,
   allow_connections: bool,
-  #[icode(default)]
   phys_extent_li: Vec<(i64, i64)>,
-  #[icode(default)]
   phys_alloc_cursor: i64,
 }
 
@@ -92,7 +87,6 @@ struct MetaObjectWireRef<'a> {
   name: &'a str,
   pg_oid: u32,
   version: u64,
-  #[icode(default)]
   payload: &'a [u8],
 }
 
@@ -105,7 +99,6 @@ struct MetaObjectWireDec {
   name: String,
   pg_oid: u32,
   version: u64,
-  #[icode(default)]
   payload: Vec<u8>,
 }
 
@@ -119,7 +112,6 @@ struct SchemaDiffWireRef<'a> {
   old_schema_id: Option<u64>,
   table_id: u64,
   old_table_id: Option<u64>,
-  #[icode(default)]
   payload: &'a [u8],
 }
 
@@ -133,7 +125,6 @@ struct SchemaDiffWireDec {
   old_schema_id: Option<u64>,
   table_id: u64,
   old_table_id: Option<u64>,
-  #[icode(default)]
   payload: Vec<u8>,
 }
 

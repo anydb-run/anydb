@@ -1,6 +1,6 @@
 //! Canonical trigger metadata value layout.
 
-use anydb_base::{ColId, Error as BaseError, TableId};
+use anydb_base::{ColId, TableId};
 use anydb_catalog::Error as CatalogError;
 use anydb_trigger::{Enable, EventSet, Level, Timing, TransitionName, TriggerMeta};
 
@@ -31,7 +31,7 @@ fn trigger() -> TriggerMeta {
 fn trigger_meta_round_trips() {
   let meta = trigger();
   let raw = meta.encode().expect("encode");
-  assert_eq!(&raw[..4], b"TGM2");
+  assert_eq!(&raw[..4], b"TGM3");
   assert_eq!(TriggerMeta::decode(&raw).expect("decode"), meta);
 
   let mut plain = TriggerMeta::new(
@@ -49,6 +49,25 @@ fn trigger_meta_round_trips() {
   );
 }
 
+fn recompute_tgm3_crc(raw: &mut [u8]) {
+  let body_crc = crc32c(&raw[24..]);
+  raw[16..20].copy_from_slice(&body_crc.to_le_bytes());
+  let hdr_crc = crc32c(&raw[..20]);
+  raw[20..24].copy_from_slice(&hdr_crc.to_le_bytes());
+}
+
+fn crc32c(data: &[u8]) -> u32 {
+  let mut crc = !0_u32;
+  for &byte in data {
+    crc ^= u32::from(byte);
+    for _ in 0..8 {
+      let mask = (crc & 1).wrapping_neg();
+      crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+    }
+  }
+  !crc
+}
+
 #[test]
 fn trigger_meta_rejects_bad_input() {
   assert!(matches!(
@@ -57,14 +76,14 @@ fn trigger_meta_rejects_bad_input() {
   ));
   let raw = trigger().encode().expect("encode");
   let mut legacy = raw.clone();
-  legacy[3] = b'1';
+  legacy[3] = b'2';
   assert!(matches!(
     TriggerMeta::decode(&legacy),
     Err(CatalogError::CorruptValue)
   ));
   assert!(matches!(
     TriggerMeta::decode(&raw[..raw.len() - 1]),
-    Err(CatalogError::Wire(BaseError::Codec("wire truncated")))
+    Err(CatalogError::CorruptValue)
   ));
   let mut trailing = raw.clone();
   trailing.push(0);
@@ -72,18 +91,30 @@ fn trigger_meta_rejects_bad_input() {
     TriggerMeta::decode(&trailing),
     Err(CatalogError::CorruptValue)
   ));
+
+  // Bad incompat_flags with recomputed header CRC fails closed.
+  let mut bad_incompat = raw.clone();
+  bad_incompat[8..10].copy_from_slice(&1_u16.to_le_bytes());
+  recompute_tgm3_crc(&mut bad_incompat);
+  assert!(matches!(
+    TriggerMeta::decode(&bad_incompat),
+    Err(CatalogError::CorruptValue)
+  ));
+
   let mut bad_event = raw.clone();
-  // TGM2 (4) + oid (8) + name len (4) + name + timing (1) + level (1) = event_bits offset.
-  bad_event[4 + 8 + 4 + "audit_update".len() + 2] = 0x80;
+  // TGM3 hdr (24) + oid (8) + name len (4) + name + timing (1) + level (1) = event_bits offset.
+  bad_event[24 + 8 + 4 + "audit_update".len() + 2] = 0x80;
+  recompute_tgm3_crc(&mut bad_event);
   assert!(matches!(
     TriggerMeta::decode(&bad_event),
     Err(CatalogError::CorruptValue)
   ));
 
   // GV7_39: oversized col_cnt / arg_cnt bounds fail closed before unbounded decode loops.
-  let col_cnt_off = 4 + 8 + 4 + "audit_update".len() + 4;
+  let col_cnt_off = 24 + 8 + 4 + "audit_update".len() + 4;
   let mut too_many_cols = raw.clone();
   too_many_cols[col_cnt_off..col_cnt_off + 4].copy_from_slice(&1_025_u32.to_le_bytes());
+  recompute_tgm3_crc(&mut too_many_cols);
   assert!(matches!(
     TriggerMeta::decode(&too_many_cols),
     Err(CatalogError::CorruptValue)

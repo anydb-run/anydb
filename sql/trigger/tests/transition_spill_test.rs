@@ -378,30 +378,43 @@ fn transition_buffer_counts_df1_38_byte_size() {
 }
 
 #[test]
-fn sealed_segment_keeps_the_little_endian_row_format() {
-  let row = RowImage::new(vec![
-    OwnedDatum::Int4(0x0102_0304),
-    OwnedDatum::Text(LocalHipStr::from("hi")),
-    OwnedDatum::Null,
-  ]);
-  let mut buffer = TransitionBuffer::new(0);
+fn sealed_segment_uses_tcf2_columnar_layout_and_null_bitmaps() {
+  let rows = vec![
+    RowImage::new(vec![
+      OwnedDatum::Int4(0x0102_0304),
+      OwnedDatum::Text(LocalHipStr::from("hi")),
+      OwnedDatum::Null,
+    ]),
+    RowImage::new(vec![
+      OwnedDatum::Null,
+      OwnedDatum::Text(LocalHipStr::from("ok")),
+      OwnedDatum::Null,
+    ]),
+  ];
+  let budget = rows[0].approx_byte_cnt() + rows[1].approx_byte_cnt();
+  let mut buffer = TransitionBuffer::new(budget);
   let mut spill = TestSpill::default();
-  block_on(Box::pin(buffer.push(&mut spill, row.clone()))).expect("seal the segment");
+  for row in &rows {
+    block_on(Box::pin(buffer.push(&mut spill, row.clone()))).expect("seal the segment");
+  }
   assert_eq!(spill.segment_li.len(), 1);
 
-  // One row, three values: segment count/width are little-endian u32, while
-  // each tagged datum uses `core/base::datum_codec` compact layout (big-endian
-  // fixed fields plus varint length prefixes), wrapped in a CRC32C-protected
-  // `TCF1` frame even when short or incompressible.
+  // Two rows, three columns: TCF2 columnar layout packs null bitmaps (`1 bit/row`),
+  // strips repeated type tags from uniform fixed-width columns (`Int4`), and omits
+  // per-row payloads for all-null columns inside a CRC32C-protected `TCF2` frame.
   let expected_body = [
-    1, 0, 0, 0, // row count
-    3, 0, 0, 0, // value width
-    6, 0x01, 0x02, 0x03, 0x04, // TAG_I32 + i32 BE
-    14, 2, b'h', b'i', // TAG_TEXT + varint length + bytes
-    0,    // TAG_NULL
+    2, 0, 0, 0, // row count
+    1, // SEG_FLAG_COLUMNAR
+    3, 0, 0, 0, // col count
+    // col 0: Int4 (row 0 = 0x01020304, row 1 = NULL) -> bitmap 0b10, COL_MODE_FIXED_TAG(1), TAG_I32(6), 4B LE
+    0x02, 1, 6, 0x04, 0x03, 0x02, 0x01,
+    // col 1: Text ("hi", "ok") -> bitmap 0b00, COL_MODE_TAGGED(2), TAG_TEXT(14)+len+bytes...
+    0x00, 2, 14, 2, b'h', b'i', 14, 2, b'o', b'k',
+    // col 2: all NULL -> bitmap 0b11, COL_MODE_ALL_NULL(0)
+    0x03, 0,
   ];
   let mut expected = Vec::with_capacity(5 + expected_body.len() + 4);
-  expected.extend_from_slice(b"TCF1");
+  expected.extend_from_slice(b"TCF2");
   expected.push(CodecKind::Raw.tag());
   expected.extend_from_slice(&expected_body);
   let sum = crc32c(&expected);
@@ -416,7 +429,7 @@ fn sealed_segment_keeps_the_little_endian_row_format() {
     }
     row_li
   }));
-  assert_eq!(decoded, vec![row]);
+  assert_eq!(decoded, rows);
 }
 
 #[test]
@@ -430,22 +443,21 @@ fn transition_segment_protects_raw_boundary_and_rejects_corruption() {
   ))
   .unwrap();
   assert_eq!(empty_spill.segment_li.len(), 1);
-  assert!(empty_spill.segment_li[0].starts_with(b"TCF1"));
+  assert!(empty_spill.segment_li[0].starts_with(b"TCF2"));
 
   // Magic-prefixed payload and boundary sizes around the 511 / 512 byte raw
-  // frame boundary: the compact segment body spends eleven bytes on the row
-  // count, row width, value tag and two-byte varint length before the payload.
+  // frame boundary.
   for payload_len in [0_usize, 500, 501, 1_024] {
     let mut data = vec![b'T'; payload_len];
     if data.len() >= 4 {
-      data[..4].copy_from_slice(b"TCF1");
+      data[..4].copy_from_slice(b"TCF2");
     }
     let row = RowImage::new(vec![OwnedDatum::Bytea(LocalHipByt::from(data.as_slice()))]);
     let mut buf = TransitionBuffer::new(0);
     let mut spill = TestSpill::default();
     block_on(Box::pin(buf.push(&mut spill, row.clone()))).unwrap();
     let frame = &spill.segment_li[0];
-    assert!(frame.starts_with(b"TCF1"));
+    assert!(frame.starts_with(b"TCF2"));
 
     // Corrupting the payload, magic, tag, or CRC must fail without producing rows.
     for flip_idx in [0, 4, 5, frame.len() / 2, frame.len() - 1] {

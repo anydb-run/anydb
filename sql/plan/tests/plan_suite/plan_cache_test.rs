@@ -4,8 +4,9 @@ use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OrgId, RoleId, TableId};
 use anydb_plan::{
-  PlanCache, PlanId, PlanIr, PlanKey, PlanScope, normalize_sql, normalize_sql_key,
-  plan_cache::plan_ir_heap_bytes, shared_plan_cache,
+  PlanCache, PlanId, PlanIr, PlanKey, PlanScope, SchemaPath, normalize_sql, normalize_sql_key,
+  plan_cache::{guc_bits, plan_ir_heap_bytes},
+  shared_plan_cache,
 };
 use anydb_spi_type::{EngineId, SqlType};
 use anydb_sql_dialect::MariaDbSqlMode;
@@ -64,7 +65,15 @@ fn every_key_component_separates_an_entry() {
       ..base.clone()
     },
     PlanKey {
-      schema_path: "other".to_owned(),
+      schema_path: SchemaPath::Raw("other".to_owned()),
+      ..base.clone()
+    },
+    PlanKey {
+      collation_id: 42,
+      ..base.clone()
+    },
+    PlanKey {
+      guc_bits: guc_bits::STANDARD_CONFORMING_STRINGS,
       ..base.clone()
     },
     PlanKey {

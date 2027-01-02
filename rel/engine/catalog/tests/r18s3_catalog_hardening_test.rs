@@ -449,11 +449,7 @@ fn df1_34_legacy_envelope_descriptors_are_rejected() -> TestResult {
   env.tlv(tlv_critical(1), &[0x55; 512])?;
   let legacy_body = env.finish()?;
 
-  let hdr = ObjHeader {
-    table_version: 4,
-    catalog_epoch: 12,
-  }
-  .encode();
+  let hdr = ObjHeader::new(4, 12).encode();
   let mut legacy_table = Vec::with_capacity(hdr.len() + legacy_body.len());
   legacy_table.extend_from_slice(&hdr);
   legacy_table.extend_from_slice(&legacy_body);

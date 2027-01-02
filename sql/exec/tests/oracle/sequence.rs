@@ -346,7 +346,8 @@ fn distributed_sequence_state_advances_from_the_durable_window() -> TestResult {
         name: String::from("SEQ"),
       }],
     )?
-    .with_state(Rc::clone(&state));
+    .with_state(Rc::clone(&state))
+    .with_seq_id(SCHEMA_ID.get(), 1);
     let mut exec = PhysExec::Sequence(Box::new(exec));
     let mut ctx =
       ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
@@ -564,7 +565,8 @@ async fn distributed_next_value(
     }],
   )?
   .with_state(Rc::clone(state))
-  .with_meta(meta);
+  .with_meta(meta)
+  .with_seq_id(SCHEMA_ID.get(), 1);
   let mut exec = PhysExec::Sequence(Box::new(exec));
   let chunk = exec
     .next_chunk(ctx)
@@ -667,6 +669,78 @@ fn binder_sequence_metadata_reaches_the_executor() -> TestResult {
       });
     }
     assert_eq!(value_li, vec![10, 15, 20, 10]);
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn gv6_06_unbound_distributed_sequence_fails_closed_and_same_name_across_schemas_is_isolated()
+-> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    let (state, _) = distributed_state_pair(&cluster)?;
+    let mut ctx =
+      ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+
+    // Unbound sequence with distributed AutoIdCache fails closed instead of hashing name.
+    let unbound_input = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8],
+      vec![vec![OwnedDatum::Int8(0)]],
+    )));
+    let mut unbound = PhysExec::Sequence(Box::new(
+      SequenceExec::new(
+        unbound_input,
+        vec![SqlType::Int8, SqlType::Int8],
+        vec![SequenceCall {
+          kind: SequenceCallKind::NextVal,
+          name: String::from("UNBOUND_SEQ"),
+        }],
+      )?
+      .with_state(Rc::clone(&state)),
+    ));
+    let err = unbound
+      .next_chunk(&mut ctx)
+      .await
+      .expect_err("unbound distributed sequence must fail closed");
+    assert!(matches!(err, Error::Invalid(_)));
+
+    // Two distinct catalog sequences (even with identical name) are strictly isolated by (schema_id, seq_id).
+    let run_bound = |schema_id: u64, seq_id: u64| {
+      let input = Box::new(PhysExec::Values(ValuesExec::new(
+        vec![SqlType::Int8],
+        vec![vec![OwnedDatum::Int8(0)]],
+      )));
+      SequenceExec::new(
+        input,
+        vec![SqlType::Int8, SqlType::Int8],
+        vec![SequenceCall {
+          kind: SequenceCallKind::NextVal,
+          name: String::from("SHARED_NAME"),
+        }],
+      )
+      .map(|exec| {
+        PhysExec::Sequence(Box::new(
+          exec
+            .with_state(Rc::clone(&state))
+            .with_seq_id(schema_id, seq_id),
+        ))
+      })
+    };
+
+    let mut s1 = run_bound(10, 100)?;
+    let mut s2 = run_bound(20, 100)?;
+    let c1 = s1.next_chunk(&mut ctx).await?.ok_or("missing chunk 1")?;
+    let c2 = s2.next_chunk(&mut ctx).await?.ok_or("missing chunk 2")?;
+    assert_eq!(
+      c1.row_iter().next().and_then(|r| r.get(1).cloned()),
+      Some(OwnedDatum::Int8(1))
+    );
+    assert_eq!(
+      c2.row_iter().next().and_then(|r| r.get(1).cloned()),
+      Some(OwnedDatum::Int8(1))
+    );
     Ok::<(), Box<dyn error::Error>>(())
   }))?;
   Ok(())

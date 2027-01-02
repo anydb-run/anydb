@@ -171,6 +171,7 @@ impl<B: KvStore> KvHnswIndex<B> {
     let query =
       Rc::get_mut(&mut self.query).ok_or(Error::InvalidSpec("hnsw query handle already shared"))?;
     query.prefix = prefix;
+    self.pending_bind.reset_seq();
     Ok(self)
   }
 

@@ -104,7 +104,14 @@ fn extension_trailer_round_trips_alongside_fixed_header() -> TestResult {
   let plain = meta.encode(21)?;
   let extended = meta.encode_with_ext(21, &all_ext())?;
   assert!(extended.len() > plain.len());
-  assert_eq!(plain[..OBJ_HEADER_LEN], extended[..OBJ_HEADER_LEN]);
+  let plain_hdr = ObjHeader::decode(&plain)?;
+  let ext_hdr = ObjHeader::decode(&extended)?;
+  assert_eq!(plain_hdr.table_version, ext_hdr.table_version);
+  assert_eq!(plain_hdr.catalog_epoch, ext_hdr.catalog_epoch);
+  assert_eq!(
+    usize::try_from(ext_hdr.payload_len).unwrap_or(0) + OBJ_HEADER_LEN,
+    extended.len()
+  );
   let (decoded, decoded_ext) = TableMeta::decode_with_ext(&extended)?;
   assert_eq!(decoded, meta);
   assert_eq!(decoded_ext, all_ext());

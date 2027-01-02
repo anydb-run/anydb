@@ -5,13 +5,17 @@ use core::mem::size_of;
 use anydb_base::TableId;
 use anydb_spi_type::SqlType;
 
-use super::PlanKey;
+use super::{PlanKey, SchemaPath};
 use crate::ir::{Name, PlanIr, PlanNode, Slot};
 
 /// Approximate heap and inline bytes of one cache key, excluding the value.
 pub(super) fn plan_key_bytes(key: &PlanKey) -> usize {
+  let schema_path_bytes = match &key.schema_path {
+    SchemaPath::Parts(part_li) => part_li.iter().map(|s| s.capacity()).sum::<usize>(),
+    SchemaPath::Raw(raw) => raw.len(),
+  };
   size_of::<PlanKey>()
-    .saturating_add(key.schema_path.len())
+    .saturating_add(schema_path_bytes)
     .saturating_add(key.time_zone.len())
     .saturating_add(key.normalized_sql.len())
     .saturating_add(key.param_type_li.len() * size_of::<SqlType>())

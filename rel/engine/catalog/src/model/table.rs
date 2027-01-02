@@ -1,24 +1,18 @@
 //! Table, column, constraint and lifecycle descriptors.
 
-use core::{mem::size_of, num::NonZeroU32, slice};
+use core::{num::NonZeroU32, slice};
 
 use anydb_base::{
   ColId, DatabaseId, HandleKind, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, TableId, TierPolicy,
 };
 use anydb_spi_type::SqlType;
 use hipstr::LocalHipStr;
-use zerocopy::{
-  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::U64, transmute,
-};
 
 use super::{ext::TableExtList, foreign::ForeignKeyMeta, index::IndexMeta};
 use crate::{
   codec,
   error::{Error, Result},
 };
-
-/// Width of the encoded object header written before a table value.
-pub const OBJ_HEADER_LEN: usize = 16;
 
 /// How a generated column is materialized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, strum::FromRepr)]
@@ -663,47 +657,5 @@ impl TableMeta {
   /// rather than a silently dropped epoch.
   pub fn decode_with_ext_epoch(raw: &[u8]) -> Result<(Self, TableExtList, u64)> {
     codec::decode_table_meta_ext_epoch(raw)
-  }
-}
-
-/// Fixed 16-byte prefix of a stored table value.
-///
-/// Keeping the version and epoch first lets the CDC invalidation path decode
-/// an event without materializing the whole metadata row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ObjHeader {
-  /// Table schema version.
-  pub table_version: u64,
-  /// Org catalog epoch at publication time.
-  pub catalog_epoch: u64,
-}
-
-/// Fixed big-endian wire layout of [`ObjHeader`].
-#[repr(C)]
-#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
-struct ObjHeaderWire {
-  table_version: U64,
-  catalog_epoch: U64,
-}
-
-const _: [(); OBJ_HEADER_LEN] = [(); size_of::<ObjHeaderWire>()];
-
-impl ObjHeader {
-  /// Encodes the fixed header.
-  #[inline]
-  pub fn encode(&self) -> [u8; OBJ_HEADER_LEN] {
-    transmute!(ObjHeaderWire {
-      table_version: U64::new(self.table_version),
-      catalog_epoch: U64::new(self.catalog_epoch),
-    })
-  }
-
-  /// Decodes the fixed header from the start of `raw`.
-  pub fn decode(raw: &[u8]) -> Result<Self> {
-    let (wire, _) = ObjHeaderWire::ref_from_prefix(raw).map_err(|_| Error::CorruptValue)?;
-    Ok(Self {
-      table_version: wire.table_version.get(),
-      catalog_epoch: wire.catalog_epoch.get(),
-    })
   }
 }

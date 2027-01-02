@@ -8,7 +8,7 @@
 
 use anydb_base::{ColId, Datum};
 use anydb_index::{IndexKeyBuf, encode_key_col_into};
-use anydb_spi_type::SqlType;
+use anydb_spi_type::{KeyspaceId, RowKeyAad, SqlType, row_frame_crc32};
 use equi_depth::Histogram;
 use freq_sketch::Sketch as Frequency;
 use icode::Error as IcodeError;
@@ -23,10 +23,14 @@ pub(crate) const FREQ_DEPTH: usize = 4;
 
 type KeyCount = (Vec<u8>, u64);
 
-const MAGIC: &[u8; 4] = b"PST1";
-const FORMAT_VERSION: u8 = 7;
-const BODY_LEN_BYTES: usize = size_of::<u64>();
-const HEADER_LEN: usize = MAGIC.len() + 1 + BODY_LEN_BYTES;
+/// 4-byte magic identifier of `PST2` statistics payloads.
+pub const MAGIC: &[u8; 4] = b"PST2";
+/// Monotonic format version of `PST2` statistics payloads.
+pub const FORMAT_VERSION: u16 = 8;
+/// Fixed 24-byte `AnyFrame`-aligned header width (`magic(4) | ver(2) | compat(2) | incompat(2) | rsv(2) | len(4) | body_crc(4) | hdr_crc(4)`).
+pub const HEADER_LEN: usize = 24;
+const HDR_CRC_POS: usize = 20;
+const STATS_CRC_AAD: RowKeyAad<'static> = RowKeyAad::new(KeyspaceId::DEFAULT, b"");
 
 /// Maximum exact distinct hashes retained before promoting to UltraLogLog.
 pub const NDV_EXACT_LIMIT: usize = 512;
@@ -266,7 +270,8 @@ pub struct AnalyzeResp {
   pub column_li: Vec<AnalyzeColumnResp>,
 }
 
-/// Serialize one table or a borrowed subset of its columns with checked length bounds.
+/// Serialize one table or a borrowed subset of its columns in `PST2` format
+/// with CRC32C header/body integrity and `incompat_flags` gating.
 pub fn try_encode_sample(
   table_id: i64,
   row_cnt: u64,
@@ -279,12 +284,20 @@ pub fn try_encode_sample(
   };
   let body = icode::encode(&payload);
   let body_len =
-    u64::try_from(body.len()).map_err(|_| Error::InvalidPlan("SYS_STATS length overflow"))?;
-  let mut out = Vec::with_capacity(HEADER_LEN.saturating_add(column_li.len().saturating_mul(64)));
-  out.extend_from_slice(MAGIC);
-  out.push(FORMAT_VERSION);
-  out.extend_from_slice(&body_len.to_le_bytes());
+    u32::try_from(body.len()).map_err(|_| Error::InvalidPlan("SYS_STATS length overflow"))?;
+  let mut out = Vec::with_capacity(HEADER_LEN.saturating_add(body.len()));
+  out.resize(HEADER_LEN, 0);
   out.extend_from_slice(&body);
+  let body_crc = row_frame_crc32(&out[HDR_CRC_POS..], 0, STATS_CRC_AAD)
+    .map_err(|_| Error::InvalidPlan("SYS_STATS length overflow"))?;
+  out[..4].copy_from_slice(MAGIC);
+  out[4..6].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+  // compat_flags = 0, incompat_flags = 0, reserved = 0 already zero-filled.
+  out[12..16].copy_from_slice(&body_len.to_le_bytes());
+  out[16..20].copy_from_slice(&body_crc.to_le_bytes());
+  let hdr_crc = row_frame_crc32(&out[..HEADER_LEN], HDR_CRC_POS, STATS_CRC_AAD)
+    .map_err(|_| Error::InvalidPlan("SYS_STATS length overflow"))?;
+  out[HDR_CRC_POS..HEADER_LEN].copy_from_slice(&hdr_crc.to_le_bytes());
   Ok(out)
 }
 
@@ -433,24 +446,28 @@ impl TableSample {
 }
 
 fn decode<const RESTORE: bool>(data: &[u8]) -> Result<AnalyzeResp> {
-  if data.len() < HEADER_LEN
-    || !data.starts_with(MAGIC.as_slice())
-    || data.get(MAGIC.len()) != Some(&FORMAT_VERSION)
-  {
-    if data.len() >= MAGIC.len()
-      && data.starts_with(MAGIC.as_slice())
-      && data.get(MAGIC.len()) == Some(&FORMAT_VERSION)
-    {
-      return Err(Error::InvalidPlan("truncated SYS_STATS payload"));
-    }
+  if !data.starts_with(MAGIC.as_slice()) {
     return Err(Error::InvalidPlan("unsupported SYS_STATS format"));
   }
-  let body_start = MAGIC.len() + 1;
-  let body_len_raw: [u8; BODY_LEN_BYTES] = data
-    .get(body_start..HEADER_LEN)
-    .and_then(|raw| raw.try_into().ok())
+  let hdr = data
+    .get(..HEADER_LEN)
     .ok_or(Error::InvalidPlan("truncated SYS_STATS payload"))?;
-  let body_len = usize::try_from(u64::from_le_bytes(body_len_raw))
+  let ver = u16::from_le_bytes([hdr[4], hdr[5]]);
+  if ver != FORMAT_VERSION {
+    return Err(Error::InvalidPlan("unsupported SYS_STATS format"));
+  }
+  let stored_hdr_crc = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+  let actual_hdr_crc = row_frame_crc32(hdr, HDR_CRC_POS, STATS_CRC_AAD)
+    .map_err(|_| Error::InvalidPlan("invalid SYS_STATS format"))?;
+  if actual_hdr_crc != stored_hdr_crc {
+    return Err(Error::InvalidPlan("corrupt SYS_STATS header checksum"));
+  }
+  let incompat_flags = u16::from_le_bytes([hdr[8], hdr[9]]);
+  let reserved = u16::from_le_bytes([hdr[10], hdr[11]]);
+  if incompat_flags != 0 || reserved != 0 {
+    return Err(Error::InvalidPlan("unsupported SYS_STATS incompat flags"));
+  }
+  let body_len = usize::try_from(u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]))
     .map_err(|_| Error::InvalidPlan("SYS_STATS length overflow"))?;
   let body_end = HEADER_LEN
     .checked_add(body_len)
@@ -461,11 +478,17 @@ fn decode<const RESTORE: bool>(data: &[u8]) -> Result<AnalyzeResp> {
   if data.len() > body_end {
     return Err(Error::InvalidPlan("trailing SYS_STATS bytes"));
   }
+  let stored_body_crc = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+  let actual_body_crc = row_frame_crc32(&data[HDR_CRC_POS..], 0, STATS_CRC_AAD)
+    .map_err(|_| Error::InvalidPlan("SYS_STATS length overflow"))?;
+  if actual_body_crc != stored_body_crc {
+    return Err(Error::InvalidPlan("corrupt SYS_STATS payload checksum"));
+  }
   let StatsWire {
     table_id,
     row_cnt,
     column_li: columns,
-  } = icode::decode(&data[HEADER_LEN..body_end]).map_err(decode_icode_err)?;
+  } = icode::decode_exact(&data[HEADER_LEN..body_end]).map_err(decode_icode_err)?;
   let mut column_li = Vec::with_capacity(columns.len());
   for col in columns {
     let ColumnWire {

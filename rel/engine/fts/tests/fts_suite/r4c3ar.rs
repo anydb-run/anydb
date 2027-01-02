@@ -350,3 +350,64 @@ fn wide_prefix_scan_streams_one_lexeme_run_at_a_time() -> Result<(), TestError> 
     Ok(())
   })
 }
+
+#[test]
+fn gv7_09_delete_with_earlier_timestamp_never_resurrects_doc() -> Result<(), TestError> {
+  run(async || {
+    let cluster = MockKvCluster::new();
+    let gin = ShardedGin::new(GinConfig::new(5008, IndexId::new(78)))?;
+    let alloc = allocator(&cluster)?;
+    let insert_ms = generation_start(1);
+    let delete_ms = insert_ms - 1;
+    let doc_id = {
+      let mut txn = begin(&cluster).await?;
+      let doc_id = gin
+        .insert_text(
+          &mut KvGinStore::new(&mut txn),
+          &alloc,
+          write_at(insert_ms, TimeoutBudget::empty()),
+          &handle(42),
+          "foo bar",
+        )
+        .await?;
+      txn.commit().await?;
+      doc_id
+    };
+    {
+      let mut txn = begin(&cluster).await?;
+      let deleted = gin
+        .delete_at(
+          &mut KvGinStore::new(&mut txn),
+          &handle(42),
+          delete_ms,
+          TimeoutBudget::empty(),
+        )
+        .await?;
+      assert_eq!(deleted, Some(doc_id));
+      txn.commit().await?;
+    }
+    // Both before compaction and across staged compaction boundaries, querying
+    // "foo" must return empty rather than resurrecting the doc and failing with
+    // `CorruptRow("document row")`.
+    let mut txn = begin(&cluster).await?;
+    assert!(
+      search(&gin, &mut txn, &TsQuery::lexeme("foo"))
+        .await?
+        .is_empty()
+    );
+    let mut store = KvGinStore::new(&mut txn);
+    let _ = gin
+      .compact_at(&mut store, 1, u32::MAX, None, TimeoutBudget::empty())
+      .await?;
+    let _ = gin
+      .compact_at(&mut store, 2, u32::MAX, None, TimeoutBudget::empty())
+      .await?;
+    drop(store);
+    assert!(
+      search(&gin, &mut txn, &TsQuery::lexeme("foo"))
+        .await?
+        .is_empty()
+    );
+    Ok(())
+  })
+}

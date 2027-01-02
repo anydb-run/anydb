@@ -48,8 +48,8 @@ pub use ir_binder::{
   },
 };
 pub use plan_cache::{
-  NormalizedSql, PlanCache, PlanKey, PlanKeyRef, PlanScope, PlanScopeRef, SharedPlanCache,
-  normalize_sql, normalize_sql_key, shared_plan_cache,
+  NormalizedSql, PlanCache, PlanKey, PlanKeyRef, PlanScope, PlanScopeRef, SchemaPath,
+  SchemaPathRef, SharedPlanCache, guc_bits, normalize_sql, normalize_sql_key, shared_plan_cache,
 };
 pub use rls::{
   PolicyRequest, PolicySelection, PolicySet, PolicyState, SecurityMode, evaluate_policy,

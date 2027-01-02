@@ -32,19 +32,32 @@ fn spec(index_id: u64) -> KvHnsw {
 
 #[test]
 fn decode_node_layers_rejects_non_canonical_varint_and_duplicate_delta() -> TestResult {
-  // Flags 0, 1 layer, offset 3, count 1, value 0 encoded redundantly as [0x80, 0x00].
-  let redundant_varint = [0_u8, 1, 3, 0, 1, 0x80, 0x00];
+  // Flags 0, 1 layer, u32 offset 3, count 1, value 0 encoded redundantly as [0x80, 0x00].
+  let redundant_varint = [0_u8, 1, 3, 0, 0, 0, 1, 0x80, 0x00];
   let err = decode_node_layers(&redundant_varint).expect_err("redundant varint must fail");
   assert!(matches!(err, Error::CorruptEntry("hnsw row varint")));
 
-  // Flags 0, 1 layer, offset 3, count 2, first node 5, second delta 0 (duplicate neighbor).
-  let duplicate_neighbor = [0_u8, 1, 3, 0, 2, 5, 0];
+  // Flags 0, 1 layer, u32 offset 3, count 2, first node 5, second delta 0 (duplicate neighbor).
+  let duplicate_neighbor = [0_u8, 1, 3, 0, 0, 0, 2, 5, 0];
   let err = decode_node_layers(&duplicate_neighbor).expect_err("delta == 0 must fail");
   assert!(matches!(err, Error::CorruptEntry(_)));
 
   // Valid round-trip remains unaffected.
   let raw = encode_node_layers(false, &[&[1, 5, 9]])?;
   assert_eq!(decode_node_layers(&raw)?.layer_li, vec![vec![1, 5, 9]]);
+  Ok(())
+}
+
+#[test]
+fn gv7_29_encode_node_layers_supports_over_64kb_dispersed_neighbors() -> TestResult {
+  // 8,192 dispersed u64 neighbors (~73 KiB delta-varint) exceeded the former u16 layer_offsets cap.
+  let dispersed: Vec<u64> = (1_u64..=8_192)
+    .map(|i| i.saturating_mul(1_u64 << 50))
+    .collect();
+  let raw = encode_node_layers(false, &[&dispersed])?;
+  assert!(raw.len() > usize::from(u16::MAX));
+  let decoded = decode_node_layers(&raw)?;
+  assert_eq!(decoded.layer_li, vec![dispersed]);
   Ok(())
 }
 

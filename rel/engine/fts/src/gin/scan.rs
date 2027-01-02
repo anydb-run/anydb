@@ -33,11 +33,16 @@ pub(super) struct DeltaOverlay {
 }
 
 impl DeltaOverlay {
-  /// Applies one operation in ascending generation order.
+  /// Applies one operation under the insert-once / tombstone-wins invariant.
+  ///
+  /// Each document allocation uses a fresh monotonic `doc_id`, so a tombstoned
+  /// offset can never be legitimately re-inserted; keeping `dead` sticky prevents
+  /// clock skew across delta buckets from resurrecting a deleted document.
   pub(super) fn record(&mut self, offset: u32, live: bool) {
     if live {
-      self.dead.remove(offset);
-      self.live.insert(offset);
+      if !self.dead.contains(offset) {
+        self.live.insert(offset);
+      }
     } else {
       self.live.remove(offset);
       self.dead.insert(offset);

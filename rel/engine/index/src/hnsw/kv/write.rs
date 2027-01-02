@@ -622,6 +622,11 @@ impl<B: KvStore> KvHnswIndex<B> {
     if config.dim != dim {
       return Err(Error::InvalidVector);
     }
+    if state.top_level > config.max_level {
+      return Err(Error::CorruptEntry(
+        "hnsw state top_level exceeds max_level",
+      ));
+    }
     Ok((config_row.is_none(), config, state, state_raw.is_some()))
   }
 

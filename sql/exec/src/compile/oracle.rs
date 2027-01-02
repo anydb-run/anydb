@@ -67,7 +67,19 @@ where
           )
         })
         .collect();
-    exec = exec.with_meta_li(meta_li);
+    let seq_id_li = sequence
+      .call_li
+      .iter()
+      .enumerate()
+      .map(|(index, _)| {
+        sequence
+          .meta_li
+          .get(index)
+          .and_then(Option::as_ref)
+          .map(|meta| (meta.schema_id.get(), u64::from(meta.pg_oid.get())))
+      })
+      .collect();
+    exec = exec.with_meta_li(meta_li).with_seq_id_li(seq_id_li);
     let exec = match &self.sequence_state {
       Some(state) => exec.with_state(Rc::clone(state)),
       None => exec,

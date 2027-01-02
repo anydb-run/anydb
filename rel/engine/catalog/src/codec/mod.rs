@@ -1,9 +1,9 @@
 //! Self-describing binary codec for catalog metadata built on `zerocopy` + `icode`.
 //!
-//! Table descriptors start with the fixed 16-byte big-endian [`ObjHeader`] so
-//! the CDC invalidation path can decode an epoch without materializing the body.
-//! Every body uses a single canonical `icode` frame with `#[icode(default)]`
-//! trailing evolution fields and zero double-envelope wrapping.
+//! Table descriptors start with the fixed 40-byte little-endian [`ObjHeader`] so
+//! the CDC invalidation path can validate and decode an epoch without
+//! materializing the body. Every body uses a strict `icode::decode_exact` frame
+//! with zero `#[icode(default)]` silent zero-filling.
 
 use anydb_base::{
   ColId, DatabaseId, IndexId, OrgId, OwnedDatum, PhysExtent, RoleId, SchemaId, StorageEpoch,
@@ -39,11 +39,12 @@ pub(crate) use table::{
   encode_table_meta, encode_table_meta_with_ext,
 };
 
-/// Decodes one `icode` payload, mapping frame/limit/budget errors to [`Error::CorruptValue`].
+/// Decodes one `icode` payload strictly, mapping frame/limit/budget/trailing errors
+/// to [`Error::CorruptValue`].
 #[inline]
 pub(crate) fn decode_icode<'a, T: icode::Decode<'a>>(raw: &'a [u8]) -> Result<T> {
   if raw.is_empty() {
     return Err(Error::CorruptValue);
   }
-  icode::decode(raw).map_err(|_| Error::CorruptValue)
+  icode::decode_exact(raw).map_err(|_| Error::CorruptValue)
 }

@@ -17,9 +17,7 @@ struct ColumnWireRef<'a> {
   attgenerated: u8,
   dropped: bool,
   state: u8,
-  #[icode(default)]
   enum_type_oid: Option<u32>,
-  #[icode(default)]
   has_non_finite_numeric: bool,
 }
 
@@ -36,9 +34,7 @@ struct ColumnWireDec {
   attgenerated: u8,
   dropped: bool,
   state: u8,
-  #[icode(default)]
   enum_type_oid: Option<u32>,
-  #[icode(default)]
   has_non_finite_numeric: bool,
 }
 
@@ -51,7 +47,6 @@ struct ConstraintWireRef<'a> {
   convalidated: bool,
   conperiod: bool,
   col_li: Vec<u32>,
-  #[icode(default)]
   expr_raw: Option<&'a [u8]>,
 }
 
@@ -64,7 +59,6 @@ struct ConstraintWireDec {
   convalidated: bool,
   conperiod: bool,
   col_li: Vec<u32>,
-  #[icode(default)]
   expr_raw: Option<Vec<u8>>,
 }
 
@@ -80,9 +74,7 @@ struct ForeignKeyWireRef<'a> {
   on_update: u8,
   match_type: u8,
   deferrable: bool,
-  #[icode(default)]
   initially_deferred: bool,
-  #[icode(default)]
   parent_oid: u32,
 }
 
@@ -98,9 +90,7 @@ struct ForeignKeyWireDec {
   on_update: u8,
   match_type: u8,
   deferrable: bool,
-  #[icode(default)]
   initially_deferred: bool,
-  #[icode(default)]
   parent_oid: u32,
 }
 
@@ -130,7 +120,6 @@ struct IndexWireRef<'a> {
   pred_raw: Option<&'a [u8]>,
   state: u8,
   kind_tag: u8,
-  #[icode(default)]
   kind_raw: &'a [u8],
 }
 
@@ -148,7 +137,6 @@ struct IndexWireDec {
   pred_raw: Option<Vec<u8>>,
   state: u8,
   kind_tag: u8,
-  #[icode(default)]
   kind_raw: Vec<u8>,
 }
 
@@ -158,7 +146,6 @@ struct TierPolicyWire {
   write_policy: u8,
   cold_after_sec: u64,
   cold_watermark_ts: u64,
-  #[icode(default)]
   cold_epoch: u64,
 }
 
@@ -248,13 +235,9 @@ struct TableWireRef<'a> {
   foreign_key_li: Vec<ForeignKeyWireRef<'a>>,
   index_li: Vec<IndexWireRef<'a>>,
   tier_policy: TierPolicyWire,
-  #[icode(default)]
   rls: bool,
-  #[icode(default)]
   force_rls: bool,
-  #[icode(default)]
   owner: u64,
-  #[icode(default)]
   ext_li: Vec<TableExtWireRef<'a>>,
 }
 
@@ -278,13 +261,9 @@ struct TableWireDec {
   foreign_key_li: Vec<ForeignKeyWireDec>,
   index_li: Vec<IndexWireDec>,
   tier_policy: TierPolicyWire,
-  #[icode(default)]
   rls: bool,
-  #[icode(default)]
   force_rls: bool,
-  #[icode(default)]
   owner: u64,
-  #[icode(default)]
   ext_li: Vec<TableExtWireDec>,
 }
 
@@ -587,11 +566,6 @@ fn encode_table_body(
   catalog_epoch: u64,
   ext_li: &TableExtList,
 ) -> Result<Vec<u8>> {
-  let header = ObjHeader {
-    table_version: meta.table_version,
-    catalog_epoch,
-  }
-  .encode();
   let mut column_li = Vec::with_capacity(meta.column_li.len());
   for column in &meta.column_li {
     column_li.push(column_to_wire(column)?);
@@ -631,18 +605,34 @@ fn encode_table_body(
     ext_li: ext_wire_li,
   };
   let body = icode::encode(&wire);
+  let payload_len = u32::try_from(body.len()).map_err(|_| Error::CorruptValue)?;
   let mut out = Vec::with_capacity(OBJ_HEADER_LEN + body.len());
-  out.extend_from_slice(&header);
+  out.resize(OBJ_HEADER_LEN, 0);
   out.extend_from_slice(&body);
+  let payload_crc = ObjHeader::compute_payload_crc(&out)?;
+  let mut header = ObjHeader::new(meta.table_version, catalog_epoch);
+  header.payload_len = payload_len;
+  header.payload_crc = payload_crc;
+  out[..OBJ_HEADER_LEN].copy_from_slice(&header.encode());
   Ok(out)
 }
 
-/// Decodes only the 16-byte `ObjHeader` and returns the published table version.
-pub(crate) fn decode_table_version(raw: &[u8]) -> Result<u64> {
+fn decode_verified_body(raw: &[u8]) -> Result<(ObjHeader, &[u8])> {
   let header = ObjHeader::decode(raw)?;
-  if raw.len() <= OBJ_HEADER_LEN {
+  let body_raw = raw.get(OBJ_HEADER_LEN..).ok_or(Error::CorruptValue)?;
+  if body_raw.is_empty() || body_raw.len() != header.payload_len as usize {
     return Err(Error::CorruptValue);
   }
+  let actual_crc = ObjHeader::compute_payload_crc(raw)?;
+  if actual_crc != header.payload_crc {
+    return Err(Error::CorruptValue);
+  }
+  Ok((header, body_raw))
+}
+
+/// Decodes and validates the versioned [`ObjHeader`] and payload integrity, returning `table_version`.
+pub(crate) fn decode_table_version(raw: &[u8]) -> Result<u64> {
+  let (header, _) = decode_verified_body(raw)?;
   Ok(header.table_version)
 }
 
@@ -664,8 +654,7 @@ pub(crate) fn decode_table_meta_ext_epoch(raw: &[u8]) -> Result<(TableMeta, Tabl
 }
 
 fn decode_table_meta_inner(raw: &[u8]) -> Result<(ObjHeader, TableMeta, TableExtList)> {
-  let header = ObjHeader::decode(raw)?;
-  let body_raw = raw.get(OBJ_HEADER_LEN..).ok_or(Error::CorruptValue)?;
+  let (header, body_raw) = decode_verified_body(raw)?;
   let w: TableWireDec = decode_icode(body_raw)?;
   let replica_identity =
     ReplicaIdentity::from_repr(w.replica_identity).ok_or(Error::CorruptValue)?;

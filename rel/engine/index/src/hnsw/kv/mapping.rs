@@ -35,6 +35,8 @@ use crate::{
 const ALLOC_RETRY_MAX: u32 = 32;
 /// Largest identifier the signed auto-id watermark can represent.
 const NODE_ID_MAX: u64 = i64::MAX as u64;
+/// Number of common-handle node identifiers reserved per `SEQ_TAG` CAS round trip.
+const NODE_SEQ_BATCH: u64 = 256;
 
 /// Handle namespace recorded by every mapping row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -93,9 +95,34 @@ type SeenHandleMap<'a> = HashMap<(u8, &'a [u8]), u64>;
 pub(super) struct PendingBind {
   by_handle: HashMap<(u8, Vec<u8>), u64>,
   by_node: HashMap<u64, (HandleSpace, Vec<u8>)>,
+  /// Half-open locally reserved common-handle node-id window `[seq_cur, seq_end)`.
+  seq_cur: u64,
+  seq_end: u64,
 }
 
 impl PendingBind {
+  /// Resets any locally cached sequence window (for example after changing prefix).
+  pub(super) fn reset_seq(&mut self) {
+    self.seq_cur = 0;
+    self.seq_end = 0;
+  }
+
+  /// Takes the next locally cached common-handle node identifier, if any remain.
+  fn take_seq(&mut self) -> Option<u64> {
+    if self.seq_cur < self.seq_end {
+      let id = self.seq_cur;
+      self.seq_cur += 1;
+      Some(id)
+    } else {
+      None
+    }
+  }
+
+  /// Installs a newly reserved `(seq_cur, seq_end)` window from KV CAS.
+  fn install_seq_window(&mut self, cur: u64, end: u64) {
+    self.seq_cur = cur;
+    self.seq_end = end;
+  }
   /// Records one binding, removing any stale reverse entry it replaces.
   fn insert(&mut self, node: u64, space: HandleSpace, raw: Vec<u8>) {
     let handle_key = (space.code(), raw.clone());
@@ -235,7 +262,7 @@ impl<B: KvStore> KvHnswIndex<B> {
   /// claimed by an integer handle or an in-flight binding is skipped, so no
   /// fixed probe budget can ever be exhausted.
   async fn alloc_common_node(
-    &self,
+    &mut self,
     space: HandleSpace,
     raw: &[u8],
     ts: HlcTs,
@@ -259,8 +286,12 @@ impl<B: KvStore> KvHnswIndex<B> {
     }
   }
 
-  /// Reserves one identifier from the cluster auto-id watermark of this index.
-  async fn alloc_node_seq(&self, budget: TimeoutBudget) -> Result<u64> {
+  /// Reserves identifiers in bounded windows from the index's `SEQ_TAG` watermark,
+  /// eliminating per-insert single-key CAS contention for `CommonHandle` tables.
+  async fn alloc_node_seq(&mut self, budget: TimeoutBudget) -> Result<u64> {
+    if let Some(id) = self.pending_bind.take_seq() {
+      return Ok(id);
+    }
     let key = self.node_seq_key();
     for attempt in 0..ALLOC_RETRY_MAX {
       self.clear_observed();
@@ -288,15 +319,21 @@ impl<B: KvStore> KvHnswIndex<B> {
         let _ = txn.rollback().await;
         return Err(Error::IdOverflow);
       }
-      let candidate = current + 1;
+      let first = current + 1;
+      let batch_end = current.saturating_add(NODE_SEQ_BATCH).min(NODE_ID_MAX);
       let cond = if seen.is_some() {
         WriteCond::IfPresent
       } else {
         WriteCond::IfAbsent
       };
-      let mutation = CatalogMutation::put(&key, &(candidate as i64).to_be_bytes()).with_cond(cond);
+      let mutation = CatalogMutation::put(&key, &(batch_end as i64).to_be_bytes()).with_cond(cond);
       match self.commit_txn_at(txn, vec![mutation], budget).await {
-        Ok(()) => return Ok(candidate),
+        Ok(()) => {
+          self
+            .pending_bind
+            .install_seq_window(first + 1, batch_end + 1);
+          return Ok(first);
+        }
         Err(err)
           if matches!(&err, Error::Kv(kv) if is_cas_conflict(kv))
             && attempt + 1 < ALLOC_RETRY_MAX =>

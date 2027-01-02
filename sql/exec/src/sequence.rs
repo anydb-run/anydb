@@ -11,13 +11,12 @@ use core::{cell::RefCell, fmt, iter::repeat_n};
 use std::rc::Rc;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind};
-use anydb_base::{DatabaseId, OrgId, OwnedDatum};
+use anydb_base::OwnedDatum;
 use anydb_plan::{SequenceCall, SequenceCallKind};
 use anydb_spi_kv::KvStore;
 use anydb_spi_type::SqlType;
 use anydb_sql_dialect::SqlDialect;
 use ihash::HashMap;
-use smallvec::SmallVec;
 
 use crate::{
   chunk::DataChunk,
@@ -66,10 +65,28 @@ struct Cursor {
   exhausted: bool,
 }
 
+/// Deterministic sequence slot key eliminating 64-bit name hash collisions.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum SeqSlotKey {
+  /// Catalog-bound sequence addressed bijectively by `(schema_id, seq_id)`.
+  Bound { schema_id: u64, seq_id: u64 },
+  /// Unbound session-local sequence addressed by its exact folded name.
+  Unbound(Box<str>),
+}
+
+impl SeqSlotKey {
+  fn from_parts(bound: Option<(u64, u64)>, name: &str) -> Self {
+    match bound {
+      Some((schema_id, seq_id)) => Self::Bound { schema_id, seq_id },
+      None => Self::Unbound(Box::from(name)),
+    }
+  }
+}
+
 /// Session sequence allocation and last-value state.
 pub struct SequenceState<B: KvStore> {
-  curr: HashMap<u64, i64>,
-  cursor: HashMap<u64, Cursor>,
+  curr: HashMap<SeqSlotKey, i64>,
+  cursor: HashMap<SeqSlotKey, Cursor>,
   auto_id: Option<Rc<AutoIdCache<B>>>,
 }
 
@@ -113,17 +130,17 @@ impl<B: KvStore> SequenceState<B> {
   }
 
   /// Reads the last value of one sequence.
-  pub fn currval(&self, seq_id: u64, name: &str) -> Result<i64> {
+  fn currval_slot(&self, slot: &SeqSlotKey, name: &str) -> Result<i64> {
     self
       .curr
-      .get(&seq_id)
+      .get(slot)
       .copied()
       .ok_or_else(|| Error::CurrvalBeforeNextval(name.into()))
   }
 
   /// Records one freshly allocated value.
-  pub fn store(&mut self, seq_id: u64, value: i64) {
-    self.curr.insert(seq_id, value);
+  fn store_slot(&mut self, slot: SeqSlotKey, value: i64) {
+    self.curr.insert(slot, value);
   }
 
   /// Number of sequences advanced in this session.
@@ -137,11 +154,11 @@ impl<B: KvStore> SequenceState<B> {
   }
 
   /// Advances one standalone sequence under `meta`.
-  fn nextval(&mut self, seq_id: u64, name: &str, meta: SequenceMeta) -> Result<i64> {
+  fn nextval(&mut self, slot: SeqSlotKey, name: &str, meta: SequenceMeta) -> Result<i64> {
     if meta.increment == 0 {
       return Err(Error::Invalid("sequence increment must not be zero"));
     }
-    let cursor = self.cursor.entry(seq_id).or_insert(Cursor {
+    let cursor = self.cursor.entry(slot.clone()).or_insert(Cursor {
       next: meta.start,
       curr: meta.start,
       exhausted: false,
@@ -158,7 +175,7 @@ impl<B: KvStore> SequenceState<B> {
     let (next, exhausted) = advance(value, meta.increment, meta);
     cursor.next = next;
     cursor.exhausted = exhausted;
-    self.curr.insert(seq_id, value);
+    self.curr.insert(slot, value);
     Ok(value)
   }
 }
@@ -229,6 +246,10 @@ pub struct SequenceExec<B: KvStore> {
   meta: SequenceMeta,
   /// Per-occurrence metadata; index-aligned with `call_li`.
   meta_li: Vec<SequenceMeta>,
+  /// Default catalog `(schema_id, seq_id)` when `seq_id_li` omits an entry.
+  seq_id: Option<(u64, u64)>,
+  /// Per-occurrence catalog `(schema_id, seq_id)`; index-aligned with `call_li`.
+  seq_id_li: Vec<Option<(u64, u64)>>,
   /// Prefetched distributed ticks per `NEXTVAL` occurrence; index-aligned
   /// with `call_li`.
   tick_cache_li: Vec<TickCache>,
@@ -280,6 +301,8 @@ impl<B: KvStore> SequenceExec<B> {
       state: Rc::new(RefCell::new(SequenceState::new())),
       meta: SequenceMeta::default(),
       meta_li: Vec::new(),
+      seq_id: None,
+      seq_id_li: Vec::new(),
       tick_cache_li: Vec::new(),
       done: false,
     })
@@ -303,6 +326,31 @@ impl<B: KvStore> SequenceExec<B> {
   pub fn with_meta_li(mut self, meta_li: Vec<SequenceMeta>) -> Self {
     self.meta_li = meta_li;
     self
+  }
+
+  /// Binds a default `(schema_id, seq_id)` catalog identity for every occurrence.
+  #[must_use]
+  pub const fn with_seq_id(mut self, schema_id: u64, seq_id: u64) -> Self {
+    self.seq_id = Some((schema_id, seq_id));
+    self
+  }
+
+  /// Binds independent `(schema_id, seq_id)` catalog identities per occurrence.
+  #[must_use]
+  pub fn with_seq_id_li(mut self, seq_id_li: Vec<Option<(u64, u64)>>) -> Self {
+    self.seq_id_li = seq_id_li;
+    self
+  }
+
+  /// Resolves the deterministic catalog `(schema_id, seq_id)` for `call_index`.
+  #[inline]
+  fn bound_seq_id(&self, call_index: usize) -> Option<(u64, u64)> {
+    self
+      .seq_id_li
+      .get(call_index)
+      .copied()
+      .flatten()
+      .or(self.seq_id)
   }
 
   /// Restarts the input scan and drops every prefetched batch.
@@ -330,7 +378,18 @@ impl<B: KvStore> SequenceExec<B> {
       .call_li
       .get(call_index)
       .ok_or(Error::Invalid("sequence occurrence is out of range"))?;
-    let key = sequence_key(ctx.org_id, ctx.db_id, &call.name);
+    let Some((schema_id, seq_id)) = self.bound_seq_id(call_index) else {
+      return Err(Error::Invalid(
+        "unbound sequence requires catalog seq_id for distributed allocation",
+      ));
+    };
+    let key = AutoIdKey::domain(
+      AutoIdKind::NamedSeq,
+      ctx.org_id.get(),
+      ctx.db_id.get(),
+      seq_id,
+      schema_id,
+    );
     while self.tick_cache_li.len() <= call_index {
       self.tick_cache_li.push(TickCache::empty());
     }
@@ -396,29 +455,22 @@ impl<B: KvStore> SequenceExec<B> {
       for mut row in chunk.row_iter() {
         for (call_index, call) in self.call_li.iter().enumerate() {
           let meta = self.meta_li.get(call_index).copied().unwrap_or(self.meta);
+          let slot = SeqSlotKey::from_parts(self.bound_seq_id(call_index), &call.name);
           let value = match call.kind {
-            SequenceCallKind::NextVal => {
-              let key = sequence_key(ctx.org_id, ctx.db_id, &call.name);
-              match &distributed {
-                Some(_) => {
-                  let tick = self
-                    .tick_cache_li
-                    .get_mut(call_index)
-                    .and_then(TickCache::take)
-                    .ok_or(Error::Invalid("sequence tick batch is drained"))?;
-                  let value = map_distributed_tick(tick, &call.name, meta)?;
-                  state.borrow_mut().store(key.object_id(), value);
-                  value
-                }
-                None => state
-                  .borrow_mut()
-                  .nextval(key.object_id(), &call.name, meta)?,
+            SequenceCallKind::NextVal => match &distributed {
+              Some(_) => {
+                let tick = self
+                  .tick_cache_li
+                  .get_mut(call_index)
+                  .and_then(TickCache::take)
+                  .ok_or(Error::Invalid("sequence tick batch is drained"))?;
+                let value = map_distributed_tick(tick, &call.name, meta)?;
+                state.borrow_mut().store_slot(slot, value);
+                value
               }
-            }
-            SequenceCallKind::CurrVal => {
-              let key = sequence_key(ctx.org_id, ctx.db_id, &call.name);
-              state.borrow().currval(key.object_id(), &call.name)?
-            }
+              None => state.borrow_mut().nextval(slot, &call.name, meta)?,
+            },
+            SequenceCallKind::CurrVal => state.borrow().currval_slot(&slot, &call.name)?,
           };
           row.push(OwnedDatum::Int8(value));
         }
@@ -444,24 +496,6 @@ impl<B: KvStore> SequenceExec<B> {
     out.extend(repeat_n(SqlType::Int8, call_cnt));
     out
   }
-}
-
-/// Domain salt of the hashed sequence namespace.
-const SEQ_NAME_TAG: &[u8] = b"anydb/sequence\x1f";
-
-/// Stable auto-increment key of one schema-qualified folded sequence name.
-fn sequence_key(org_id: OrgId, db_id: DatabaseId, name: &str) -> AutoIdKey {
-  let mut mixed = SmallVec::<[u8; 96]>::new();
-  mixed.extend_from_slice(SEQ_NAME_TAG);
-  mixed.extend_from_slice(name.as_bytes());
-  let name_hash = ihash::hash64(&mixed);
-  AutoIdKey::domain(
-    AutoIdKind::NamedSeq,
-    org_id.get(),
-    db_id.get(),
-    name_hash,
-    0,
-  )
 }
 
 impl<B: KvStore> ExecutorMeta for SequenceExec<B> {

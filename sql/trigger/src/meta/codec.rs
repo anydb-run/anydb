@@ -1,23 +1,28 @@
+use crc32c_simd::crc32c;
+
 use super::*;
 
-/// Magic header of the canonical [`TriggerMeta`] value layout.
-pub(super) const TRIGGER_META_MAGIC: &[u8; 4] = b"TGM2";
+/// Magic header of the canonical `TGM3` [`TriggerMeta`] value layout.
+pub(super) const TRIGGER_META_MAGIC: &[u8; 4] = b"TGM3";
+/// Monotonic format version of `TGM3` trigger metadata payloads.
+pub(super) const TRIGGER_META_FORMAT_VER: u16 = 3;
+/// Fixed 24-byte `AnyFrame`-aligned header width.
+pub(super) const TRIGGER_META_HDR_LEN: usize = 24;
+const TRIGGER_HDR_CRC_POS: usize = 20;
 /// Maximum update columns accepted for a single trigger definition.
 pub(super) const MAX_TRIGGER_COLS: usize = 1_024;
 /// Maximum static trigger function arguments accepted for a single trigger definition.
 pub(super) const MAX_TRIGGER_ARGS: usize = 256;
 
 impl TriggerMeta {
-  /// Encodes one trigger descriptor into its canonical catalog payload.
-  ///
-  /// The fixed-width head and every variable-length field share one layout, so
-  /// the catalog row and the runtime dispatch set decode through the same code.
+  /// Encodes one trigger descriptor into its canonical `TGM3` catalog payload
+  /// with a 24-byte CRC32C-protected header (`magic | ver | compat | incompat | rsv | len | body_crc | hdr_crc`).
   ///
   /// # Errors
   ///
   /// Returns the catalog wire failure of a value above the length bound.
   pub fn encode(&self) -> anydb_catalog::Result<Vec<u8>> {
-    let mut w = Writer::new(TRIGGER_META_MAGIC);
+    let mut w = Writer::with_capacity(64);
     w.u64(self.oid);
     w.text(self.name.as_str())?;
     w.u8(self.timing as u8);
@@ -57,19 +62,57 @@ impl TriggerMeta {
       }
       None => w.u8(0),
     }
-    Ok(w.buf)
+    let body = w.buf;
+    let body_len = u32::try_from(body.len()).map_err(|_| CatalogError::CorruptValue)?;
+    let body_crc = crc32c(&body);
+    let mut out = Vec::with_capacity(TRIGGER_META_HDR_LEN + body.len());
+    out.resize(TRIGGER_META_HDR_LEN, 0);
+    out[..4].copy_from_slice(TRIGGER_META_MAGIC);
+    out[4..6].copy_from_slice(&TRIGGER_META_FORMAT_VER.to_le_bytes());
+    out[12..16].copy_from_slice(&body_len.to_le_bytes());
+    out[16..20].copy_from_slice(&body_crc.to_le_bytes());
+    let hdr_crc = crc32c(&out[..TRIGGER_HDR_CRC_POS]);
+    out[TRIGGER_HDR_CRC_POS..TRIGGER_META_HDR_LEN].copy_from_slice(&hdr_crc.to_le_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
   }
 
-  /// Decodes one catalog payload written by [`Self::encode`].
+  /// Decodes one `TGM3` catalog payload written by [`Self::encode`].
   ///
   /// # Errors
   ///
-  /// Returns [`CatalogError::CorruptValue`] for a bad header, an invalid enum
-  /// tag, a truncated field or trailing bytes.
+  /// Returns [`CatalogError::CorruptValue`] for a bad header, CRC mismatch,
+  /// unknown `incompat_flags`, invalid enum tag, truncated field, or trailing bytes.
   pub fn decode(raw: &[u8]) -> anydb_catalog::Result<Self> {
-    let Some(body) = raw.strip_prefix(TRIGGER_META_MAGIC.as_slice()) else {
+    if !raw.starts_with(TRIGGER_META_MAGIC.as_slice()) {
       return Err(CatalogError::CorruptValue);
-    };
+    }
+    let hdr = raw
+      .get(..TRIGGER_META_HDR_LEN)
+      .ok_or(CatalogError::CorruptValue)?;
+    let stored_hdr_crc = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+    if crc32c(&hdr[..TRIGGER_HDR_CRC_POS]) != stored_hdr_crc {
+      return Err(CatalogError::CorruptValue);
+    }
+    let ver = u16::from_le_bytes([hdr[4], hdr[5]]);
+    let incompat_flags = u16::from_le_bytes([hdr[8], hdr[9]]);
+    let reserved = u16::from_le_bytes([hdr[10], hdr[11]]);
+    if ver != TRIGGER_META_FORMAT_VER || incompat_flags != 0 || reserved != 0 {
+      return Err(CatalogError::CorruptValue);
+    }
+    let body_len = usize::try_from(u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]))
+      .map_err(|_| CatalogError::CorruptValue)?;
+    let body_end = TRIGGER_META_HDR_LEN
+      .checked_add(body_len)
+      .ok_or(CatalogError::CorruptValue)?;
+    if raw.len() != body_end {
+      return Err(CatalogError::CorruptValue);
+    }
+    let body = &raw[TRIGGER_META_HDR_LEN..body_end];
+    let stored_body_crc = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+    if crc32c(body) != stored_body_crc {
+      return Err(CatalogError::CorruptValue);
+    }
     let mut r = Reader::new(body);
     let oid = r.u64()?;
     let name = r.text()?;

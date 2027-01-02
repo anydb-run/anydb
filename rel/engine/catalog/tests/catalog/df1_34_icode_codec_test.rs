@@ -1,16 +1,17 @@
-//! Regression tests for `DF1_34`: single-pass `icode` catalog encoding,
-//! 100-column wide-table `O(C)` decode with inline enum & non-finite flags,
-//! and bidirectional `#[icode(default)]` tail field evolution.
+//! Regression tests for `DF1_34` and `GV7_07`: single-pass `icode` catalog
+//! encoding, 100-column wide-table `O(C)` decode, versioned CRC32C `ObjHeader`,
+//! and strict rejection of missing/trailing `icode` fields.
 
 use anydb_base::{
   ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, StorageTier, TableId,
   TierPolicy, TierWritePolicy, Tso, encode_datum,
 };
 use anydb_catalog::{
-  ColumnMeta, Error, GeneratedKind, IndexKind, IndexMeta, OBJ_HEADER_LEN, ObjHeader, PgTableExt,
-  ReplicaIdentity, Result, SchemaState, TableExt, TableExtList, TableMeta,
+  ColumnMeta, Error, GeneratedKind, IndexKind, IndexMeta, OBJ_HEADER_FORMAT_VER, OBJ_HEADER_LEN,
+  OBJ_HEADER_MAGIC, ObjHeader, PgTableExt, ReplicaIdentity, Result, SchemaState, TableExt,
+  TableExtList, TableMeta, TxIdWatermark,
 };
-use anydb_spi_type::SqlType;
+use anydb_spi_type::{KeyspaceId, RowKeyAad, SqlType, row_frame_crc32};
 
 #[derive(Clone, Copy, Default, icode::Encode, icode::Decode)]
 struct TierPolicyWire {
@@ -262,15 +263,23 @@ fn df1_34_wide_100_col_table_round_trip_without_tlv_backfill() -> Result<()> {
   Ok(())
 }
 
-#[test]
-fn df1_34_icode_default_bidirectional_evolution() -> Result<()> {
-  let hdr = ObjHeader {
-    table_version: 3,
-    catalog_epoch: 15,
-  }
-  .encode();
+fn wrap_obj_frame(table_version: u64, catalog_epoch: u64, body: &[u8]) -> Result<Vec<u8>> {
+  let mut out = Vec::with_capacity(OBJ_HEADER_LEN + body.len());
+  out.resize(OBJ_HEADER_LEN, 0);
+  out.extend_from_slice(body);
+  let aad = RowKeyAad::new(KeyspaceId::DEFAULT, b"");
+  let payload_crc = row_frame_crc32(&out[36..], 0, aad).map_err(|_| Error::CorruptValue)?;
+  let mut hdr = ObjHeader::new(table_version, catalog_epoch);
+  hdr.payload_len = u32::try_from(body.len()).map_err(|_| Error::CorruptValue)?;
+  hdr.payload_crc = payload_crc;
+  out[..OBJ_HEADER_LEN].copy_from_slice(&hdr.encode());
+  Ok(out)
+}
 
-  // Older wire payload missing `enum_type_oid`, `has_non_finite_numeric`, `rls`, `force_rls`, `owner`, `ext_li`.
+#[test]
+fn gv7_07_rejects_truncated_missing_and_unknown_trailing_fields() -> Result<()> {
+  // Older wire payload missing `enum_type_oid`, `has_non_finite_numeric`, `rls`, `force_rls`, `owner`, `ext_li`
+  // must be rejected strictly instead of silently zero-filling security/semantic flags.
   let prev_wire = TableWirePrev {
     org_id: 1,
     db_id: 2,
@@ -309,17 +318,13 @@ fn df1_34_icode_default_bidirectional_evolution() -> Result<()> {
       cold_epoch: 0,
     },
   };
-  let mut prev_raw = hdr.to_vec();
-  prev_raw.extend_from_slice(&icode::encode(&prev_wire));
-  let (dec_prev, ext_prev, ep_prev) = TableMeta::decode_with_ext_epoch(&prev_raw)?;
-  assert_eq!(ep_prev, 15);
-  assert!(ext_prev.is_empty());
-  assert_eq!(dec_prev.column_li[0].enum_type_oid, None);
-  assert!(!dec_prev.column_li[0].has_non_finite_numeric);
-  assert!(!dec_prev.rls);
-  assert_eq!(dec_prev.owner, RoleId::new(0));
+  let prev_raw = wrap_obj_frame(3, 15, &icode::encode(&prev_wire))?;
+  assert!(matches!(
+    TableMeta::decode_with_ext_epoch(&prev_raw),
+    Err(Error::CorruptValue)
+  ));
 
-  // Newer wire payload carrying trailing `#[icode(default)]` fields unknown to current decoder.
+  // Newer wire payload carrying unknown trailing fields must be rejected strictly.
   let mut default_bytes = Vec::new();
   let _ = encode_datum(OwnedDatum::Int8(7).as_datum(), &mut default_bytes);
   let future_wire = TableWireFuture {
@@ -394,29 +399,55 @@ fn df1_34_icode_default_bidirectional_evolution() -> Result<()> {
     ],
     future_table_note: Some("added table attr"),
   };
-  let mut future_raw = hdr.to_vec();
-  future_raw.extend_from_slice(&icode::encode(&future_wire));
-  let dec_future = TableMeta::decode(&future_raw)?;
-  assert_eq!(dec_future.name.as_str(), "future_tbl");
-  assert_eq!(dec_future.column_li[0].enum_type_oid, Some(60_001));
-  assert!(dec_future.column_li[0].has_non_finite_numeric);
-  assert!(dec_future.rls);
-  assert!(dec_future.force_rls);
-  assert_eq!(dec_future.owner, RoleId::new(9));
+  let future_raw = wrap_obj_frame(3, 15, &icode::encode(&future_wire))?;
+  assert!(matches!(
+    TableMeta::decode(&future_raw),
+    Err(Error::CorruptValue)
+  ));
 
   // The removed unversioned partition tag is rejected instead of consumed.
   let reserved_wire = TableWireFuture {
     ext_li: vec![TableExtWireStub::Reserved],
     ..future_wire
   };
-  let mut reserved_raw = hdr.to_vec();
-  reserved_raw.extend_from_slice(&icode::encode(&reserved_wire));
+  let reserved_raw = wrap_obj_frame(3, 15, &icode::encode(&reserved_wire))?;
   assert!(matches!(
     TableMeta::decode(&reserved_raw),
     Err(Error::CorruptValue)
   ));
   assert!(matches!(
     TableMeta::decode_with_ext(&reserved_raw),
+    Err(Error::CorruptValue)
+  ));
+
+  // Zero-field TxIdWatermark node (empty struct frame [0, 0]) must be rejected.
+  assert!(matches!(
+    TxIdWatermark::decode(&[0, 0]),
+    Err(Error::CorruptValue)
+  ));
+
+  // ObjHeader validates magic, format_ver, incompat_flags, hdr_crc, and payload_crc.
+  let valid_hdr = ObjHeader::new(7, 19);
+  assert_eq!(valid_hdr.format_ver, OBJ_HEADER_FORMAT_VER);
+  let mut bad_magic = valid_hdr.encode();
+  assert_eq!(&bad_magic[..4], &OBJ_HEADER_MAGIC);
+  bad_magic[0] = b'X';
+  assert!(matches!(
+    ObjHeader::decode(&bad_magic),
+    Err(Error::CorruptValue)
+  ));
+
+  let mut bad_incompat = valid_hdr;
+  bad_incompat.incompat_flags = 1;
+  assert!(matches!(
+    ObjHeader::decode(&bad_incompat.encode()),
+    Err(Error::CorruptValue)
+  ));
+
+  let mut bad_ver = valid_hdr;
+  bad_ver.format_ver = OBJ_HEADER_FORMAT_VER + 1;
+  assert!(matches!(
+    ObjHeader::decode(&bad_ver.encode()),
     Err(Error::CorruptValue)
   ));
   Ok(())

@@ -124,14 +124,16 @@ fn cancel_signal_matches_the_big_endian_row_layout() {
 }
 
 #[test]
-fn object_header_and_schema_version_match_the_big_endian_layout() {
-  let header = ObjHeader {
-    table_version: 0x0102,
-    catalog_epoch: 0x0304,
-  };
-  let want = join(&[&0x0102_u64.to_be_bytes(), &0x0304_u64.to_be_bytes()]);
-  assert_eq!(header.encode().as_slice(), want.as_slice());
-  assert_eq!(ObjHeader::decode(&want).expect("object header"), header);
+fn object_header_and_schema_version_match_wire_layout() {
+  let mut header = ObjHeader::new(0x0102, 0x0304);
+  header.payload_len = 128;
+  header.payload_crc = 0x1122_3344;
+  let encoded = header.encode();
+  assert_eq!(ObjHeader::decode(&encoded).expect("object header"), header);
+
+  let mut bad_crc = encoded;
+  bad_crc[39] ^= 0x01;
+  assert!(ObjHeader::decode(&bad_crc).is_err());
 
   let ver = SchemaVer {
     version: 0x0506,

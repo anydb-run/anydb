@@ -48,6 +48,13 @@ impl<B: KvStore> KvHnswQuery<B> {
       Some(raw) => HnswState::decode(&raw)?,
       None => HnswState::default(),
     };
+    if let Some(cfg) = config
+      && state.top_level > cfg.max_level
+    {
+      return Err(Error::CorruptEntry(
+        "hnsw state top_level exceeds max_level",
+      ));
+    }
     if ctx.refresh {
       ctx.cache_epoch = None;
       return Ok((config, state));
