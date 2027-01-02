@@ -285,7 +285,55 @@ async fn gateway_single_pass_sha256_and_direct_large_put_without_mpsc() {
 }
 
 #[hio::test]
-async fn slow_pack_put_crossing_cdc_window_refreshes_stale_write_gate() {
+async fn slow_pack_and_inline_puts_crossing_cdc_window_refresh_stale_write_gate() {
+  async fn run_slow_put(
+    addr: std::net::SocketAddr,
+    host: &str,
+    ak: &str,
+    sk: &[u8],
+    path: &str,
+    payload: &[u8],
+    mutate_fn: impl AsyncFnOnce(),
+  ) -> common::HttpResp {
+    let query = ok_or_fail(
+      presign_sigv4_query(
+        &SigV4SignReq {
+          method: "PUT",
+          host,
+          path,
+          raw_query: "",
+          access_key: ak,
+          secret: sk,
+          region: "us-east-1",
+          body: b"",
+        },
+        900,
+      ),
+      "presign slow put",
+    );
+    let mut stream = ok_or_fail(
+      TcpStream::connect(current_net_core(), addr).await,
+      "connect",
+    );
+    let head = format!(
+      "PUT {path}?{query} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nx-amz-content-sha256: UNSIGNED-PAYLOAD\r\nConnection: close\r\n\r\n",
+      payload.len()
+    );
+    write_all(&mut stream, head.as_bytes()).await;
+
+    let mid = payload.len() / 2;
+    write_all(&mut stream, &payload[..mid]).await;
+
+    // Wait 15ms so preflight auth + quota reservation pass cleanly before flipping the tenant gate,
+    // then wait 65ms so the 50ms CDC freshness window expires before the final bytes arrive.
+    sleep(Duration::from_millis(15)).await;
+    mutate_fn().await;
+    sleep(Duration::from_millis(65)).await;
+
+    write_all(&mut stream, &payload[mid..]).await;
+    read_http_resp(&mut stream, false).await
+  }
+
   let kv = MemKvStore::new();
   let obj = MemObjStore::new();
   let plane = init_plane(kv.clone()).await;
@@ -302,61 +350,30 @@ async fn slow_pack_put_crossing_cdc_window_refreshes_stale_write_gate() {
     200
   );
 
-  // Warm tenant state and wait past the 50ms CDC window on initial GET/HEAD before the slow Pack PUT.
-  let payload = vec![0x4B_u8; 128 * 1024];
-  let query = ok_or_fail(
-    presign_sigv4_query(
-      &SigV4SignReq {
-        method: "PUT",
-        host: &host,
-        path: "/r3p-bkt/slow-pack.bin",
-        raw_query: "",
-        access_key: &ak,
-        secret: &sk,
-        region: "us-east-1",
-        body: b"",
-      },
-      900,
-    ),
-    "presign pack put",
-  );
-  let mut stream = ok_or_fail(
-    TcpStream::connect(current_net_core(), addr).await,
-    "connect",
-  );
-  let head = format!(
-    "PUT /r3p-bkt/slow-pack.bin?{query} HTTP/1.1\r\nHost: {host}\r\nTransfer-Encoding: chunked\r\nx-amz-content-sha256: UNSIGNED-PAYLOAD\r\nConnection: close\r\n\r\n"
-  );
-  write_all(&mut stream, head.as_bytes()).await;
-
-  let first_half = &payload[..64 * 1024];
-  let c1 = format!("{:x}\r\n", first_half.len());
-  write_all(&mut stream, c1.as_bytes()).await;
-  write_all(&mut stream, first_half).await;
-  write_all(&mut stream, b"\r\n").await;
-
-  // Let preflight pass cleanly while quota_exceeded == false, then flip the gate and outlive 50ms.
-  sleep(Duration::from_millis(15)).await;
-  ok_or_fail(
-    plane
-      .mutate_tenant(TenantId::ROOT, tid, |m| m.quota_exceeded = true)
-      .await,
-    "mutate quota_exceeded",
-  );
-  sleep(Duration::from_millis(65)).await;
-
-  let second_half = &payload[64 * 1024..];
-  let c2 = format!("{:x}\r\n", second_half.len());
-  write_all(&mut stream, c2.as_bytes()).await;
-  write_all(&mut stream, second_half).await;
-  write_all(&mut stream, b"\r\n0\r\n\r\n").await;
-
-  let resp = read_http_resp(&mut stream, false).await;
+  // 1. Placement::Pack (Content-Length: 131072 > 16 KiB) hits ingest_and_pack_put -> object.rs gate refresh.
+  let pack_payload = vec![0x4B_u8; 128 * 1024];
+  let pack_resp = run_slow_put(
+    addr,
+    &host,
+    &ak,
+    &sk,
+    "/r3p-bkt/slow-pack.bin",
+    &pack_payload,
+    || async {
+      ok_or_fail(
+        plane
+          .mutate_tenant(TenantId::ROOT, tid, |m| m.quota_exceeded = true)
+          .await,
+        "mutate quota_exceeded",
+      );
+    },
+  )
+  .await;
   assert_s3_err(
-    &resp,
+    &pack_resp,
     507,
     "QuotaExceeded",
-    "slow Pack PUT crossing 50ms CDC window must refresh write gate",
+    "slow Content-Length Pack PUT crossing 50ms CDC window must refresh write gate",
   );
   let blobs = ok_or_fail(
     obj.list_page(&ListPageReq::prefix("", 64)).await,
@@ -366,6 +383,56 @@ async fn slow_pack_put_crossing_cdc_window_refreshes_stale_write_gate() {
     blobs.item_li.len(),
     0,
     "rejected Pack PUT must leave no orphan blobs"
+  );
+  ok_or_fail(
+    plane
+      .mutate_tenant(TenantId::ROOT, tid, |m| m.quota_exceeded = false)
+      .await,
+    "clear quota_exceeded",
+  );
+  assert_eq!(
+    send_signed(ep, "GET", "/r3p-bkt/slow-pack.bin", creds, &[], b"")
+      .await
+      .status,
+    404
+  );
+
+  // 2. Placement::Inline (Content-Length: 8192 <= 16 KiB) crosses 50ms while tenant is suspended.
+  let inline_payload = vec![0x3C_u8; 8 * 1024];
+  let inline_resp = run_slow_put(
+    addr,
+    &host,
+    &ak,
+    &sk,
+    "/r3p-bkt/slow-inline.bin",
+    &inline_payload,
+    || async {
+      ok_or_fail(
+        plane
+          .mutate_tenant(TenantId::ROOT, tid, |m| m.suspended = true)
+          .await,
+        "mutate suspended",
+      );
+    },
+  )
+  .await;
+  assert_s3_err(
+    &inline_resp,
+    403,
+    "AccessDenied",
+    "slow Content-Length Inline PUT crossing 50ms CDC window must reject suspended tenant",
+  );
+  ok_or_fail(
+    plane
+      .mutate_tenant(TenantId::ROOT, tid, |m| m.suspended = false)
+      .await,
+    "clear suspended",
+  );
+  assert_eq!(
+    send_signed(ep, "GET", "/r3p-bkt/slow-inline.bin", creds, &[], b"")
+      .await
+      .status,
+    404
   );
 
   stop.trigger();
