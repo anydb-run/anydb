@@ -36,7 +36,7 @@ fn sy1_11_mvcc_tombstones_propagate_flush_to_l1_to_bottommost_reclaim() -> TestR
         engine
           .put(
             encode_mvcc_key(uk.as_bytes(), live_ts),
-            encode_mvcc_put_owned(payload, u8::try_from(idx % 3).unwrap_or(0)),
+            encode_mvcc_put_owned(payload, u64::from(idx % 3)),
           )
           .await?;
       }
