@@ -13,7 +13,6 @@ mod config;
 mod date_wire;
 mod endpoint;
 mod error;
-mod frame_v1;
 mod fts_wire;
 mod id;
 mod keyspace;
@@ -27,6 +26,10 @@ mod sql_type;
 mod value;
 
 pub use anydb_hash::{FixedHash, Hash16, Hash32, HashError};
+pub use anyframe::{
+  ANYFRAME_HDR_LEN as ANYFRAME_V1_HDR_LEN,
+  INCOMPAT_CANONICAL_STRICT as ANYFRAME_V1_INCOMPAT_CANONICAL_STRICT,
+};
 pub use bit::{BitRef, OwnedBit, bit_cmp, encode_bit_wire};
 pub use character::CharacterWidth;
 pub use codec::RowCodec;
@@ -42,10 +45,6 @@ pub use endpoint::{
   MAX_NODE_ENDPOINTS, NetClass, NodeEndpoint, NodeEndpointSet, PlaneMask, offset_peer_addr,
 };
 pub use error::{TypeErr, TypeResult};
-pub use frame_v1::{
-  ANYFRAME_V1_HDR_LEN, ANYFRAME_V1_INCOMPAT_CANONICAL_STRICT, ANYFRAME_V1_INCOMPAT_KNOWN_MASK,
-  FrameV1Error, decode_anyframe_v1, encode_anyframe_v1,
-};
 pub use fts_wire::{OwnedTsQuery, OwnedTsVector, TsQueryRef, TsVectorRef};
 pub use id::{
   ColId, CommitTs, CredentialId, DatabaseId, DeadlineMs, EngineId, EngineMask, Epoch, HlcTs,
@@ -73,3 +72,20 @@ pub use value::{
   ArrayRef, CompactI128, CompactU128, Datum, DecimalRef, InetAddr, JsonbRef, OwnedArray,
   OwnedDatum, OwnedDecimal, OwnedJsonb, SqlInterval, UuidBytes, timetz_cmp, timetz_utc,
 };
+
+/// Encodes `payload` inside a canonical raw CRC32C `AnyFrame v1` envelope.
+pub fn encode_anyframe_v1(
+  magic: [u8; 4],
+  format_ver: u16,
+  incompat_flags: u16,
+  payload: &[u8],
+) -> Result<Vec<u8>, anyframe::Error> {
+  if (incompat_flags & !anyframe::INCOMPAT_CANONICAL_STRICT) != 0 {
+    return Err(anyframe::Error::UnknownIncompatFlags(
+      incompat_flags & !anyframe::INCOMPAT_CANONICAL_STRICT,
+    ));
+  }
+  let mut spec = anyframe::FrameSpec::raw(magic, format_ver);
+  spec.incompat_flags = incompat_flags;
+  anyframe::encode_frame(spec, payload)
+}

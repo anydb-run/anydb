@@ -17,6 +17,7 @@ workspace = true
 anydb_spi_cron.workspace = true
 anydb_spi_kv.workspace = true
 anydb_spi_type.workspace = true
+anyframe = { path = "../../alg/codec/anyframe", version = "0.1.0" }
 icode.workspace = true
 ihash.workspace = true
 ordkey.workspace = true

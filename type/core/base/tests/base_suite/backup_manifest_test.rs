@@ -5,9 +5,7 @@ use anydb_base::{
   CAP_KNOWN_MASK, CAP_LOG_SPAN, CAP_MULTI_SHARD, CAP_NON_CONTIGUOUS_PHYS_ID, CatalogWatermark,
   ShardBackupSpan,
 };
-use anydb_spi_type::{
-  ANYFRAME_V1_HDR_LEN, ANYFRAME_V1_INCOMPAT_CANONICAL_STRICT, encode_anyframe_v1,
-};
+use anyframe::{ANYFRAME_HDR_LEN, FrameSpec, INCOMPAT_CANONICAL_STRICT, encode_frame};
 
 fn sample_root() -> BackupRootManifest {
   BackupRootManifest {
@@ -51,7 +49,7 @@ fn backup_root_manifest_roundtrips_anyframe_v1_and_widened_collections()
   root.catalog.preserved_phys_id_li = (1..=65_537_i64).collect();
   let encoded = root.encode()?;
   assert_eq!(&encoded[..4], b"BKRM");
-  assert!(encoded.len() > ANYFRAME_V1_HDR_LEN);
+  assert!(encoded.len() > ANYFRAME_HDR_LEN);
   let decoded = BackupRootManifest::decode(&encoded)?;
   assert_eq!(decoded, root);
 
@@ -126,7 +124,9 @@ fn backup_root_manifest_rejects_out_of_range_and_corrupt_frames() -> Result<(), 
   );
 
   // Unknown frame version wrapped in valid CRC fails with UnsupportedVersion.
-  let future_frame = encode_anyframe_v1(*b"BKRM", 2, ANYFRAME_V1_INCOMPAT_CANONICAL_STRICT, b"")?;
+  let mut future_spec = FrameSpec::raw(*b"BKRM", 2);
+  future_spec.incompat_flags = INCOMPAT_CANONICAL_STRICT;
+  let future_frame = encode_frame(future_spec, b"")?;
   assert_eq!(
     BackupRootManifest::decode(&future_frame),
     Err(BackupManifestError::UnsupportedVersion(2))
@@ -173,12 +173,9 @@ fn backup_root_manifest_rejects_unknown_caps_and_invalid_wal_or_slot_order()
   raw_payload.extend_from_slice(&1_u16.to_be_bytes());
   raw_payload.extend_from_slice(&1_u16.to_be_bytes());
   raw_payload.extend_from_slice(&(CAP_KNOWN_MASK | (1 << 8)).to_be_bytes());
-  let framed_bad_cap = encode_anyframe_v1(
-    *b"BKRM",
-    1,
-    ANYFRAME_V1_INCOMPAT_CANONICAL_STRICT,
-    &raw_payload,
-  )?;
+  let mut bad_cap_spec = FrameSpec::raw(*b"BKRM", 1);
+  bad_cap_spec.incompat_flags = INCOMPAT_CANONICAL_STRICT;
+  let framed_bad_cap = encode_frame(bad_cap_spec, &raw_payload)?;
   assert!(matches!(
     BackupRootManifest::decode(&framed_bad_cap),
     Err(BackupManifestError::Truncated(_))

@@ -7,6 +7,7 @@
 use anydb_base::OwnedDatum;
 use anydb_expr::{BinaryOp, ExprId, ExprNode, UnaryOp};
 use anydb_spi_type::{Hash16, Hash32, OwnedBit, OwnedTsQuery, OwnedTsVector, SqlType};
+use crc32c_simd::crc32c;
 use hipstr::{LocalHipByt, LocalHipStr};
 use smallvec::SmallVec;
 
@@ -32,35 +33,6 @@ const MAX_EXPR_ARGS: usize = 8192;
 const MAX_EXPR_ICODE_LIMIT: usize = 1 << 20;
 /// Tight total allocation budget enforced when decoding serialized index expressions.
 const MAX_EXPR_ALLOC_BYTES: usize = 4 * 1024 * 1024;
-
-const CRC32C_TABLE: [u32; 256] = {
-  let mut table = [0_u32; 256];
-  let mut i = 0_usize;
-  while i < 256 {
-    let mut crc = i as u32;
-    let mut bit = 0;
-    while bit < 8 {
-      crc = if (crc & 1) != 0 {
-        (crc >> 1) ^ 0x82F6_3B78
-      } else {
-        crc >> 1
-      };
-      bit += 1;
-    }
-    table[i] = crc;
-    i += 1;
-  }
-  table
-};
-
-fn crc32c(bytes: &[u8]) -> u32 {
-  let mut crc = !0_u32;
-  for &byte in bytes {
-    let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
-    crc = (crc >> 8) ^ CRC32C_TABLE[idx];
-  }
-  !crc
-}
 
 macro_rules! op_wire {
   ($e:ident: $($v:ident),+) => {

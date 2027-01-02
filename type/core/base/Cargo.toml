@@ -41,6 +41,7 @@ hio_sync.workspace = true
 hio_exec.workspace = true
 ordkey.workspace = true
 anydb_spi_type.workspace = true
+anyframe = { path = "../../../alg/codec/anyframe", version = "0.1.0" }
 
 [dev-dependencies]
 hio = { workspace = true, features = ["mock"] }

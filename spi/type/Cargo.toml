@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 anydb_hash.workspace = true
+anyframe = { path = "../../alg/codec/anyframe", version = "0.1.0" }
 crc32c_simd.workspace = true
 hio_trait.workspace = true
 hlc_clock.workspace = true

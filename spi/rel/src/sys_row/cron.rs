@@ -5,9 +5,9 @@ use anydb_spi_cron::{
   CronAction, CronEngineKind, CronErr, CronJobMeta, CronResult, CronRunRecord, CronRunStatus,
 };
 use anydb_spi_type::{
-  ANYFRAME_V1_INCOMPAT_CANONICAL_STRICT, ColId, ColSchema, Datum, DecodedRow, IndexId, JobId,
-  NodeId, SqlType, TableId, TenantId, decode_anyframe_v1, encode_anyframe_v1,
+  ColId, ColSchema, Datum, DecodedRow, IndexId, JobId, NodeId, SqlType, TableId, TenantId,
 };
+use anyframe::{FrameSpec, INCOMPAT_CANONICAL_STRICT, decode_frame, encode_frame};
 
 use super::{
   col_bool, col_bytes, col_i32, col_i64, col_opt_str, col_str, col_u8, col_u32, col_u64,
@@ -467,13 +467,10 @@ impl CronWireAction {
   /// Encodes this action inside a canonical `AnyFrame v1` envelope.
   pub fn try_encode(&self) -> RelResult<Vec<u8>> {
     let body = icode::encode(self);
-    encode_anyframe_v1(
-      CRON_ACTION_MAGIC,
-      CRON_ACTION_FORMAT_VER,
-      ANYFRAME_V1_INCOMPAT_CANONICAL_STRICT,
-      &body,
-    )
-    .map_err(|err| RelErr::TypeMismatch(format!("cron action frame encode error: {err}").into()))
+    let mut spec = FrameSpec::raw(CRON_ACTION_MAGIC, CRON_ACTION_FORMAT_VER);
+    spec.incompat_flags = INCOMPAT_CANONICAL_STRICT;
+    encode_frame(spec, &body)
+      .map_err(|err| RelErr::TypeMismatch(format!("cron action frame encode error: {err}").into()))
   }
 
   /// Encodes this action with its `AnyFrame v1` envelope into [`CronJobRow::action`] bytes.
@@ -487,15 +484,28 @@ impl CronWireAction {
 
   /// Decodes [`CronJobRow::action`] bytes into a [`CronWireAction`], validating the `AnyFrame v1` envelope.
   pub fn decode(raw: &[u8]) -> RelResult<Self> {
-    let body = decode_anyframe_v1(
+    let frame = decode_frame(
       raw,
-      CRON_ACTION_MAGIC,
-      CRON_ACTION_FORMAT_VER,
-      ANYFRAME_V1_INCOMPAT_CANONICAL_STRICT,
+      Some(CRON_ACTION_MAGIC),
+      INCOMPAT_CANONICAL_STRICT,
       CRON_ACTION_MAX_PAYLOAD_LEN,
     )
     .map_err(|err| RelErr::TypeMismatch(format!("invalid cron action frame: {err}").into()))?;
-    icode::decode(body)
+    if frame.hdr.format_ver != CRON_ACTION_FORMAT_VER {
+      return Err(RelErr::TypeMismatch(
+        format!(
+          "invalid cron action frame: unsupported format_ver {}",
+          frame.hdr.format_ver
+        )
+        .into(),
+      ));
+    }
+    if frame.hdr.comp_and_checksum != 0 || frame.hdr.enc_alg != 0 {
+      return Err(RelErr::TypeMismatch(Box::from(
+        "invalid cron action frame: unsupported algorithm flags",
+      )));
+    }
+    icode::decode(frame.payload)
       .map_err(|err| RelErr::TypeMismatch(format!("invalid cron action: {err}").into()))
   }
 }

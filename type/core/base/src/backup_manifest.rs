@@ -14,8 +14,8 @@
 
 use core::{mem::size_of, str};
 
-use anydb_spi_type::{
-  ANYFRAME_V1_INCOMPAT_CANONICAL_STRICT, FrameV1Error, decode_anyframe_v1, encode_anyframe_v1,
+use anyframe::{
+  Error as AnyFrameError, FrameSpec, INCOMPAT_CANONICAL_STRICT, decode_frame, encode_frame,
 };
 use ihash::{HashSet, HashSetExt};
 
@@ -240,25 +240,31 @@ fn validate_invariants(
   Ok(())
 }
 
-fn map_frame_err(err: FrameV1Error) -> BackupManifestError {
+fn map_frame_err(err: AnyFrameError) -> BackupManifestError {
   match err {
-    FrameV1Error::Truncated => BackupManifestError::Truncated("backup root truncated"),
-    FrameV1Error::TrailingBytes => BackupManifestError::TrailingBytes,
-    FrameV1Error::HeaderChecksumMismatch => {
+    AnyFrameError::Truncated => BackupManifestError::Truncated("backup root truncated"),
+    AnyFrameError::TrailingBytes => BackupManifestError::TrailingBytes,
+    AnyFrameError::HeaderChecksumMismatch => {
       BackupManifestError::Truncated("backup root header checksum")
     }
-    FrameV1Error::PayloadChecksumMismatch => {
+    AnyFrameError::PayloadChecksumMismatch => {
       BackupManifestError::Truncated("backup root payload checksum")
     }
-    FrameV1Error::MagicMismatch => BackupManifestError::Truncated("backup root magic"),
-    FrameV1Error::UnsupportedVersion(ver) => BackupManifestError::UnsupportedVersion(ver),
-    FrameV1Error::UnsupportedIncompatFlags(_) => {
+    AnyFrameError::MagicMismatch => BackupManifestError::Truncated("backup root magic"),
+    AnyFrameError::UnknownIncompatFlags(_) => {
       BackupManifestError::Truncated("backup root incompat flags")
     }
-    FrameV1Error::UnsupportedAlg => BackupManifestError::Truncated("backup root algorithm flags"),
-    FrameV1Error::PayloadTooLarge { .. } | FrameV1Error::LengthOverflow => {
-      BackupManifestError::EntryCountOverflow("backup root frame")
+    AnyFrameError::UnsupportedChecksumAlg(_)
+    | AnyFrameError::UnsupportedCompAlg(_)
+    | AnyFrameError::UnsupportedEncAlg(_)
+    | AnyFrameError::InvalidHeader
+    | AnyFrameError::DetachedPayload => {
+      BackupManifestError::Truncated("backup root algorithm flags")
     }
+    AnyFrameError::PayloadTooLarge { .. }
+    | AnyFrameError::LengthOverflow
+    | AnyFrameError::OutputTooSmall => BackupManifestError::EntryCountOverflow("backup root frame"),
+    _ => BackupManifestError::Truncated("backup root frame"),
   }
 }
 
@@ -427,13 +433,9 @@ impl BackupRootManifest {
       &self.catalog.key_ref,
       "backup root key reference",
     )?;
-    encode_anyframe_v1(
-      BACKUP_ROOT_MAGIC,
-      BACKUP_ROOT_FORMAT_VER,
-      ANYFRAME_V1_INCOMPAT_CANONICAL_STRICT,
-      &payload,
-    )
-    .map_err(map_frame_err)
+    let mut spec = FrameSpec::raw(BACKUP_ROOT_MAGIC, BACKUP_ROOT_FORMAT_VER);
+    spec.incompat_flags = INCOMPAT_CANONICAL_STRICT;
+    encode_frame(spec, &payload).map_err(map_frame_err)
   }
 
   /// Decodes and verifies a manifest from its `AnyFrame v1`-enveloped binary layout.
@@ -442,14 +444,24 @@ impl BackupRootManifest {
   /// invalid WAL/LSN invariants, truncated payloads, non-UTF-8 strings, and
   /// trailing bytes are rejected.
   pub fn decode(raw: &[u8]) -> Result<Self, BackupManifestError> {
-    let payload = decode_anyframe_v1(
+    let frame = decode_frame(
       raw,
-      BACKUP_ROOT_MAGIC,
-      BACKUP_ROOT_FORMAT_VER,
-      ANYFRAME_V1_INCOMPAT_CANONICAL_STRICT,
+      Some(BACKUP_ROOT_MAGIC),
+      INCOMPAT_CANONICAL_STRICT,
       BACKUP_ROOT_MAX_PAYLOAD_LEN,
     )
     .map_err(map_frame_err)?;
+    if frame.hdr.format_ver != BACKUP_ROOT_FORMAT_VER {
+      return Err(BackupManifestError::UnsupportedVersion(
+        frame.hdr.format_ver,
+      ));
+    }
+    if frame.hdr.comp_and_checksum != 0 || frame.hdr.enc_alg != 0 {
+      return Err(BackupManifestError::Truncated(
+        "backup root algorithm flags",
+      ));
+    }
+    let payload = frame.payload;
     let mut r = Reader::new(payload);
     let format_ver = next_u16(&mut r, "backup root truncated")?;
     if format_ver != BACKUP_ROOT_FORMAT_VER {

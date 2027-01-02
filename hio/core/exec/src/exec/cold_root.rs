@@ -459,9 +459,5 @@ pub mod __test_exec {
     pub fn escaped(&self) -> u32 {
       self.0.sig.escaped.load(Ordering::Acquire)
     }
-
-    pub fn reclaim_threshold() -> usize {
-      super::ESCAPE_RECLAIM_THRESHOLD as usize
-    }
   }
 }
