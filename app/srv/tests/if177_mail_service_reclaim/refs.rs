@@ -8,7 +8,8 @@ use anydb_mail_core::{
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
-use anydb_rel_sys::OutboxEntry;
+use anydb_rel_sys::{OutboxEntry, OutboxEnvelope};
+use anydb_spi_type::EngineId;
 use anydb_srv::service::spawn_mail_listeners;
 use hio::Runtime;
 
@@ -94,12 +95,28 @@ fn if177_mail_service_defers_delete_until_outbox_and_event_refs_release() {
       rule_id: 1,
       hop_depth: 1,
       attempt: 1,
-      payload: ev_payload.encode(),
+      payload: Vec::new(),
       truncated: false,
       enqueued_ms: 10,
       claim_owner: 0,
       claim_gen: 0,
-    };
+    }
+    .with_envelope(&OutboxEnvelope {
+      runner_tenant_id: tid.get(),
+      engine_id: EngineId::MAIL.get(),
+      source_path: String::from("mail/defer-refs.example"),
+      event_kind: String::from("send"),
+      trace_id: 55,
+      inline_payload: ev_payload.encode().expect("encode event payload"),
+      locator: Vec::new(),
+      target_module: String::from("ops"),
+      target_sub_path: String::from("/"),
+      target_version: None,
+      max_depth: 3,
+      max_attempts: 3,
+      base_backoff_ms: 100,
+      is_alert_rule: false,
+    });
     let ev_key = put_table99_entry(&kv, &ev_entry).await;
     assert!(
       plane
@@ -397,12 +414,28 @@ fn if177_mail_service_background_reclaim_fails_closed_on_corrupt_refs() {
       rule_id: 1,
       hop_depth: 1,
       attempt: 1,
-      payload: b"MLEP\x01\xFF".to_vec(),
+      payload: Vec::new(),
       truncated: false,
       enqueued_ms: 40,
       claim_owner: 0,
       claim_gen: 0,
-    };
+    }
+    .with_envelope(&OutboxEnvelope {
+      runner_tenant_id: tid.get(),
+      engine_id: EngineId::MAIL.get(),
+      source_path: String::from("mail/corrupt-ref.example"),
+      event_kind: String::from("send"),
+      trace_id: 1,
+      inline_payload: b"MLEP\x01\xFF".to_vec(),
+      locator: Vec::new(),
+      target_module: String::from("ops"),
+      target_sub_path: String::from("/"),
+      target_version: None,
+      max_depth: 3,
+      max_attempts: 3,
+      base_backoff_ms: 100,
+      is_alert_rule: false,
+    });
     let bad_event_key = put_table99_entry(&kv, &bad_event).await;
     assert!(
       plane
