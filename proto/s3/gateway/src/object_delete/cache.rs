@@ -8,7 +8,8 @@ use ihash::{HashMap, HashSet};
 use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    VersionListEntry, decode_version_list_parts, format_version_id_for, version_list_object_range,
+    VersionListEntry, decode_cfg_exact, decode_version_list_parts, format_version_id_for,
+    version_list_object_range,
   },
 };
 
@@ -119,7 +120,7 @@ impl BatchVersionCache {
             "corrupt VersionList key",
           ));
         };
-        let entry: VersionListEntry = icode::decode(&pair.val)
+        let entry: VersionListEntry = decode_cfg_exact(&pair.val)
           .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt VersionListEntry"))?;
         cursor.cached.push_back(VersionListRow {
           vlk: pair.key,

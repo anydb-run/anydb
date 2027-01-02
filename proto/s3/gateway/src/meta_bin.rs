@@ -14,6 +14,7 @@ pub use self::manifest::{ManifestPartEntry, PartManifest};
 use crate::{
   checksum::base64_encode,
   error::{S3Error, S3Result},
+  meta::RetentionMode,
   version_id::StoredVersionId,
 };
 
@@ -437,8 +438,8 @@ impl HttpStdHeaders {
 /// Optional S3 Object Lock state omitted (`None`) when unconfigured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Encode, Decode)]
 pub struct ObjectLockMeta {
-  /// Retention mode (`0` = none, `1` = GOVERNANCE, `2` = COMPLIANCE).
-  pub retention_mode: u8,
+  /// Retention mode (`None` / `Governance` / `Compliance`).
+  pub retention_mode: RetentionMode,
   /// Retain-until timestamp in epoch milliseconds.
   pub retain_until_ms: u64,
   /// Legal hold flag (`true` = ON).
@@ -449,7 +450,10 @@ impl ObjectLockMeta {
   /// Returns `None` when retention mode is unset and legal hold is off.
   #[must_use]
   pub const fn into_non_empty(self) -> Option<Self> {
-    if self.retention_mode == 0 && self.retain_until_ms == 0 && !self.legal_hold {
+    if matches!(self.retention_mode, RetentionMode::None)
+      && self.retain_until_ms == 0
+      && !self.legal_hold
+    {
       None
     } else {
       Some(self)
@@ -667,13 +671,13 @@ impl ObjectExtraMeta {
     self.std_hdr().map_or("", |h| h.expires.as_str())
   }
 
-  /// Object Lock retention mode (`0` = none, `1` = GOVERNANCE, `2` = COMPLIANCE).
+  /// Object Lock retention mode (`None` / `Governance` / `Compliance`).
   #[must_use]
-  pub fn retention_mode(&self) -> u8 {
+  pub fn retention_mode(&self) -> RetentionMode {
     self
       .opt_ref()
       .and_then(|o| o.lock)
-      .map_or(0, |l| l.retention_mode)
+      .map_or(RetentionMode::None, |l| l.retention_mode)
   }
 
   /// Object Lock retain-until timestamp in ms (`0` when unset).
@@ -695,7 +699,7 @@ impl ObjectExtraMeta {
   }
 
   /// Updates retention mode and deadline, collapsing empty `opt` back to `None`.
-  pub fn set_retention(&mut self, mode: u8, until_ms: u64) {
+  pub fn set_retention(&mut self, mode: RetentionMode, until_ms: u64) {
     self.mutate_opt(|o| {
       let mut lock = o.lock.unwrap_or_default();
       lock.retention_mode = mode;

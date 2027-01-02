@@ -24,8 +24,8 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
     MultipartPartRecord, S3Store, blob_entry_key, bucket_cfg_key, bucket_cfg_range,
-    bucket_lifecycle_lock_key, cors_route_key, mp_part_bucket_range, mp_part_range,
-    mp_upload_bucket_range, mp_upload_index_bucket_range, push_unique_fence,
+    bucket_lifecycle_lock_key, cors_route_key, decode_cfg_exact, mp_part_bucket_range,
+    mp_part_range, mp_upload_bucket_range, mp_upload_index_bucket_range, push_unique_fence,
     quota_lease_bucket_range, version_list_bucket_range, version_meta_bucket_range,
   },
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
@@ -572,7 +572,7 @@ impl<
         if should_stop() {
           return Ok(false);
         }
-        let Ok(part) = icode::decode::<MultipartPartRecord>(&p.val) else {
+        let Ok(part) = decode_cfg_exact::<MultipartPartRecord>(&p.val) else {
           log::warn!(
             "s3 discarding corrupt multipart part record: key={:?}",
             p.key
@@ -616,7 +616,7 @@ impl<
 
   async fn cleanup_cors_route_raw(&self, raw: &[u8], bucket_id: u64) -> S3Result<()> {
     let kv = self.plane.store();
-    let (tid, bucket_name) = icode::decode::<(u64, String)>(raw)
+    let (tid, bucket_name) = decode_cfg_exact::<(u64, String)>(raw)
       .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt CORS reverse route"))?;
     // The route is keyed by name, which a replacement may already own.
     let key = cors_route_key(&bucket_name, tid);

@@ -7,7 +7,10 @@ use anydb_obj_s3::{
 use anydb_spi_kv::{KeyRange, KvTxn};
 
 use super::target::PackCompactTargetRecord;
-use crate::error::S3Result;
+use crate::{
+  error::{S3ErrCode, S3Error, S3Result},
+  meta::decode_cfg_exact,
+};
 
 pub(super) enum SweepTombstone {
   Tombstoned(PackCompactTargetRecord),
@@ -26,9 +29,9 @@ pub(super) async fn check_target_pack_occupancy<T: KvTxn>(
   target_pack_id: u64,
 ) -> S3Result<TargetPackOccupancy> {
   let cat_key = pack_catalog_key(target_pack_id);
-  if let Some(raw) = txn.get(&cat_key, None).await?
-    && let Ok(cat) = icode::decode::<PackCatalogRecord>(&raw)
-  {
+  if let Some(raw) = txn.get(&cat_key, None).await? {
+    let cat: PackCatalogRecord = decode_cfg_exact(&raw)
+      .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt PackCatalogRecord"))?;
     return Ok(if cat.sealed {
       TargetPackOccupancy::Sealed
     } else {

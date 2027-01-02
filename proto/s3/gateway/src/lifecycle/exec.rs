@@ -18,9 +18,9 @@ use crate::{
   meta::{
     ObjStatDelta, ObjectExtraMeta, ObjectVersionMeta, OrphanBlob, S3Store, StoredVersionId,
     VersionListEntry, WriteIntentRecord, WriteIntentState, WriteIntentTarget,
-    bucket_lifecycle_lock_key, decode_version_list_parts, format_version_id, format_version_id_for,
-    push_unique_fence, version_list_key, version_list_object_range, version_meta_key,
-    write_intent_key,
+    bucket_lifecycle_lock_key, decode_row_exact, decode_version_list_parts, format_version_id,
+    format_version_id_for, push_unique_fence, version_list_key, version_list_object_range,
+    version_meta_key, write_intent_key,
   },
   multipart_copy::coord_from_obj_key,
   object_version::enforce_delete_lock,
@@ -169,7 +169,7 @@ impl<
         }
         return Ok(false);
       };
-      let cur: ObjectCurrentRecord = icode::decode(&cur_raw)
+      let cur: ObjectCurrentRecord = decode_row_exact(&cur_raw)
         .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))?;
       if cur.version_seq != expected_seq {
         if let Err(err) = txn.rollback().await {
@@ -187,7 +187,7 @@ impl<
         ));
       }
       let ex = Some(
-        icode::decode::<ObjectExtraMeta>(&cur.http_meta_raw)
+        decode_row_exact::<ObjectExtraMeta>(&cur.http_meta_raw)
           .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?,
       );
       if enforce_delete_lock(false, ex.as_ref(), eval_now_ms).is_err() {
@@ -341,7 +341,7 @@ impl<
         }
         return Ok(false);
       };
-      let cur: ObjectCurrentRecord = icode::decode(&cur_raw)
+      let cur: ObjectCurrentRecord = decode_row_exact(&cur_raw)
         .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))?;
       if cur.version_seq != expected_seq {
         if let Err(err) = txn.rollback().await {
@@ -359,11 +359,11 @@ impl<
         ));
       }
       let inline_ex = Some(
-        icode::decode::<ObjectExtraMeta>(&cur.http_meta_raw)
+        decode_row_exact::<ObjectExtraMeta>(&cur.http_meta_raw)
           .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?,
       );
       let extra_for_lock = if let Some(vm_raw) = txn.get(&prev_vmk, None).await? {
-        let vm: ObjectVersionMeta = icode::decode(&vm_raw)
+        let vm: ObjectVersionMeta = decode_row_exact(&vm_raw)
           .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionMeta"))?;
         vm.extra
       } else {
@@ -424,7 +424,7 @@ impl<
           && !cur.inline_data.is_empty()
           && let Some(pvraw) = txn.get(&pvk, None).await?
         {
-          let mut prev_ver: ObjectVersionRecord = icode::decode(&pvraw)
+          let mut prev_ver: ObjectVersionRecord = decode_row_exact(&pvraw)
             .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionRecord"))?;
           if prev_ver.inline_data.is_empty() {
             prev_ver.inline_data = cur.inline_data;
@@ -436,7 +436,7 @@ impl<
       } else if versioning == BucketVersioningState::Suspended && prev_is_null {
         let old_vk = object_version_key(bucket_id, key, prev_hlc, prev_logical, expected_seq);
         if let Some(old_vraw) = txn.get(&old_vk, None).await? {
-          let old_ver: ObjectVersionRecord = icode::decode(&old_vraw)
+          let old_ver: ObjectVersionRecord = decode_row_exact(&old_vraw)
             .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionRecord"))?;
           if (old_ver.flags & ObjectVersionRecord::OBJECT_FLAG_IS_TOMBSTONE) == 0 {
             usage_delta = delete_usage_delta(key, old_ver.size_byte);
@@ -595,7 +595,7 @@ impl<
         let _ = txn.rollback().await;
         return Ok(false);
       };
-      let vm: ObjectVersionMeta = icode::decode(&vm_raw)
+      let vm: ObjectVersionMeta = decode_row_exact(&vm_raw)
         .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionMeta"))?;
       if !is_dm && enforce_delete_lock(false, vm.extra.as_ref(), eval_now_ms).is_err() {
         let _ = txn.rollback().await;
@@ -606,14 +606,14 @@ impl<
       let mut stat_delta = ObjStatDelta::default();
       let mut usage_delta = UsageDeltaSummary::default();
       if let Some(vraw) = txn.get(&vk, None).await? {
-        let ver: ObjectVersionRecord = icode::decode(&vraw)
+        let ver: ObjectVersionRecord = decode_row_exact(&vraw)
           .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionRecord"))?;
         let flagged_current =
           ver.is_current || (ver.flags & ObjectVersionRecord::OBJECT_FLAG_IS_CURRENT) != 0;
         let cur_key = object_current_key(bucket_id, key);
         let current_seq = match txn.get(&cur_key, None).await? {
           Some(cur_raw) => {
-            let cur: ObjectCurrentRecord = icode::decode(&cur_raw)
+            let cur: ObjectCurrentRecord = decode_row_exact(&cur_raw)
               .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))?;
             Some(cur.version_seq)
           }

@@ -3,7 +3,9 @@
 use anydb_base::now_ms;
 use anydb_obj_s3::{
   PackCatalogRecord,
-  key::{OBJ_CLEANUP_PENDING, OBJ_PREFIX, pack_catalog_key, pack_obj_ref_pack_range},
+  key::{
+    CLEANUP_KIND_PACK, OBJ_CLEANUP_PENDING, OBJ_PREFIX, pack_catalog_key, pack_obj_ref_pack_range,
+  },
 };
 use anydb_spi_kv::{
   CdcSource, KeyRange, KvErr, KvPair, KvStore, KvTxn, ShardFence, WriteCond, WriteItem, WriteOp,
@@ -17,15 +19,13 @@ use crate::{
   keys::pack_obj_key,
   meta::{
     BLOB_KIND_OBJECT, FenceSet, OrphanBlob, S3Store, ScopedBlobCoord, WriteIntentRecord,
-    WriteIntentState, WriteIntentTarget, push_unique_fence,
+    WriteIntentState, WriteIntentTarget, decode_cfg_exact, push_unique_fence,
   },
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
 
 /// Maximum rows drained from one `PackCatalog` scan page.
 pub(super) const PACK_SCAN_PAGE: usize = 256;
-/// Sub-kind under `OBJ_CLEANUP_PENDING` for persisted retired pack volume intents.
-const CLEANUP_KIND_PACK: u8 = 2;
 /// Cross-node grace window before reclaiming an unseen writer's retired pack volume.
 pub(super) const RETIRED_PACK_GRACE_MS: u64 = 120_000;
 /// Concurrent in-flight physical deletes for retired orphan blobs.
@@ -151,7 +151,7 @@ where
   async fn verify_retired_pack_empty(&self, pack_id: u64) -> S3Result<()> {
     let kv = self.plane.store();
     if let Some(cat_raw) = kv.get(&pack_catalog_key(pack_id), None, None).await? {
-      let cat: PackCatalogRecord = icode::decode(&cat_raw)
+      let cat: PackCatalogRecord = decode_cfg_exact(&cat_raw)
         .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt PackCatalogRecord"))?;
       if cat.live_byte > 0 {
         return Err(S3Error::new(
@@ -182,7 +182,7 @@ where
     let Some(raw) = kv.get(&intent_key, None, None).await? else {
       return Ok(());
     };
-    let rec: WriteIntentRecord = icode::decode(&raw).map_err(|_| {
+    let rec: WriteIntentRecord = decode_cfg_exact(&raw).map_err(|_| {
       S3Error::new(
         S3ErrCode::InternalError,
         "corrupt retired pack intent record",
@@ -295,7 +295,7 @@ where
         .await?;
       let next_cursor = next_scan_cursor(&pairs, PACK_SCAN_PAGE);
       for pair in pairs {
-        let rec = match icode::decode::<WriteIntentRecord>(&pair.val) {
+        let rec = match decode_cfg_exact::<WriteIntentRecord>(&pair.val) {
           Ok(rec) if rec.target == WriteIntentTarget::RetiredBlob => rec,
           Ok(_) => {
             // Preserve mismatched intent keys so unexpected targets stay inspectable.

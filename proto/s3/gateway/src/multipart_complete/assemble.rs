@@ -15,7 +15,7 @@ use hio_exec::join_wave;
 use crate::{
   checksum::{decode_and_check_chunk_header, map_chunk_err},
   error::{S3ErrCode, S3Error, S3Result},
-  meta::{MultipartPartRecord, S3Store, mp_part_key, mp_part_range},
+  meta::{MultipartPartRecord, S3Store, decode_cfg_exact, mp_part_key, mp_part_range},
   multipart::{MAX_PART_NUMBER, etag_matches_str},
   object_stream::put_cond_for_payload,
   ssec_mp::{read_range_checked_with, read_range_checked_with_session},
@@ -156,7 +156,7 @@ impl<
         if req_idx >= req_parts.len() {
           break;
         }
-        let rec: MultipartPartRecord = icode::decode(&pair.val)
+        let rec: MultipartPartRecord = decode_cfg_exact(&pair.val)
           .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartPartRecord"))?;
         let target = &req_parts[req_idx];
         if rec.part_number < target.part_number {

@@ -4,23 +4,25 @@ mod part_quota;
 
 use anydb_base::{MetaUsageDelta, RawUsageDelta};
 use anydb_obj_s3::{ObjectCurrentRecord, key::object_current_key};
-use anydb_spi_kv::{CdcSource, KeyRange, KeyVersion, KvStore, KvTxn, ShardFence, WriteCond};
+use anydb_spi_kv::{CdcSource, KeyVersion, KvStore, KvTxn, ShardFence, WriteCond};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask};
 use anydb_spi_type::TenantId;
 use anydb_tenant::ResourceRecord;
 use hio::srv::{Response, StatusCode};
 use hio_exec::try_join;
-pub(crate) use part_quota::PartQuotaReq;
+pub(crate) use part_quota::{
+  PartQuotaReq, adjust_pending_mp_bytes_in_txn, scan_bucket_logical_usage_at_kv,
+  scan_bucket_quota_usage_at_kv, sum_upload_parts, sum_upload_parts_in_txn,
+};
 
 use crate::{
   auth::{CAP_S3_ADMIN, CAP_S3_READ, check_gate_fresh_synced},
-  bucket_cfg::{BucketVersioningState, CFG_QUOTA, CFG_VERSIONING},
+  bucket_cfg::{BucketVersioningState, CFG_QUOTA},
   error::{S3ErrCode, S3Error, S3Result, retry_s3_kv},
   meta::{
-    S3Store, ScopedBlobCoord, VersionListEntry, WriteIntentRecord, WriteIntentState,
-    bucket_cfg_key, decode_version_list_key, push_unique_fence, version_list_bucket_range,
-    version_list_object_range, write_intent_key,
+    S3Store, ScopedBlobCoord, WriteIntentRecord, WriteIntentState, bucket_cfg_key,
+    decode_cfg_exact, decode_row_exact, push_unique_fence, write_intent_key,
   },
   usage_quota::{
     QuotaReservation, QuotaScopeKey, S3BucketQuotaCfg, S3QuotaLeaseSpi, S3UsageAccumulator,
@@ -79,93 +81,6 @@ pub(crate) enum PutCommitFetchOutcome {
   IntentBlocked,
 }
 
-/// Scans live logical usage for `bucket_id` under one MVCC read transaction snapshot
-/// via lightweight `VersionListEntry` rows (zero `inline_data` read amplification).
-pub(crate) async fn scan_bucket_logical_usage_at_kv<B: KvStore>(
-  kv: &B,
-  bucket_id: u64,
-) -> S3Result<(u64, u64, KeyVersion)> {
-  let snap = kv.begin(None).await?;
-  let snapshot_ts = KeyVersion::new(snap.start_ts());
-  let scan_res: S3Result<(u64, u64)> = async {
-    let versioning = match snap
-      .get(&bucket_cfg_key(bucket_id, CFG_VERSIONING), None)
-      .await?
-    {
-      Some(raw) => icode::decode::<BucketVersioningState>(&raw)
-        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt BucketVersioningState"))?,
-      None => BucketVersioningState::Unversioned,
-    };
-    let mut bytes = 0u64;
-    let mut objs = 0u64;
-    let (mut lower, upper) = version_list_bucket_range(bucket_id);
-    let mut prev_key: Option<String> = None;
-    'scan: while lower < upper {
-      let batch = snap
-        .scan(&KeyRange::forward(lower, upper.clone(), 256), None)
-        .await?;
-      let Some(last) = batch.last() else {
-        break;
-      };
-      let mut skip_floor: Option<Vec<u8>> = None;
-      for pair in &batch {
-        if let Some(floor) = skip_floor.as_ref() {
-          if &pair.key < floor {
-            continue;
-          }
-          skip_floor = None;
-        }
-        let Some((row_bid, key)) = decode_version_list_key(&pair.key) else {
-          continue;
-        };
-        if row_bid != bucket_id {
-          break 'scan;
-        }
-        let entry: VersionListEntry = icode::decode(&pair.val)
-          .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt VersionListEntry"))?;
-        if versioning == BucketVersioningState::Unversioned {
-          if prev_key.as_deref() == Some(key.as_str()) {
-            let skip = version_list_object_range(bucket_id, &key).1;
-            if last.key >= skip {
-              skip_floor = Some(skip);
-              continue;
-            }
-            lower = skip;
-            continue 'scan;
-          }
-          prev_key = Some(key.clone());
-          if !entry.is_delete_marker() {
-            bytes = bytes.saturating_add(entry.size_byte);
-            objs = objs.saturating_add(1);
-          }
-          let skip = version_list_object_range(bucket_id, &key).1;
-          if last.key >= skip {
-            skip_floor = Some(skip);
-          } else {
-            lower = skip;
-            continue 'scan;
-          }
-        } else if !entry.is_delete_marker() {
-          bytes = bytes.saturating_add(entry.size_byte);
-          objs = objs.saturating_add(1);
-        }
-      }
-      if batch.len() < 256 {
-        break;
-      }
-      lower = last.key.clone();
-      lower.push(0);
-    }
-    Ok((bytes, objs))
-  }
-  .await;
-
-  let rb = snap.rollback().await;
-  let (bytes, objs) = scan_res?;
-  rb?;
-  Ok((bytes, objs, snapshot_ts))
-}
-
 impl<
   B: KvStore + CdcSource + Clone + 'static,
   O: ObjStore + ObjStreamStore + Clone + 'static,
@@ -190,7 +105,7 @@ impl<
     let Some(versioned) = self.plane.store().get_versioned(&key, None, None).await? else {
       return Ok(None);
     };
-    let cfg: S3BucketQuotaCfg = icode::decode(&versioned.val)
+    let cfg: S3BucketQuotaCfg = decode_cfg_exact(&versioned.val)
       .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt bucket configuration"))?;
     Ok((cfg.incarnation == incarnation).then_some((cfg, versioned.version)))
   }
@@ -212,7 +127,7 @@ impl<
     else {
       return Ok(None);
     };
-    let cur: ObjectCurrentRecord = icode::decode(&raw)
+    let cur: ObjectCurrentRecord = decode_row_exact(&raw)
       .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))?;
     Ok(Some(cur))
   }
@@ -228,7 +143,7 @@ impl<
     let Some(bytes) = raw else {
       return Ok(false);
     };
-    let Ok(rec) = icode::decode::<WriteIntentRecord>(bytes) else {
+    let Ok(rec) = decode_cfg_exact::<WriteIntentRecord>(bytes) else {
       return Ok(false);
     };
     if rec.state != WriteIntentState::Armed || rec.coord != coord {
@@ -279,7 +194,7 @@ impl<
     }
     let prev_cur = prev_cur_raw
       .map(|raw| {
-        icode::decode::<ObjectCurrentRecord>(&raw)
+        decode_row_exact::<ObjectCurrentRecord>(&raw)
           .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))
       })
       .transpose()?;
@@ -332,12 +247,11 @@ impl<
         continue;
       }
       let guard = self.quota.begin_reconcile(scope_key);
-      let (bytes, objs, snapshot_ts) = self
-        .scan_bucket_logical_usage_at(scope_key.bucket_id)
-        .await?;
+      let (bytes, objs, pending_mp_bytes, snapshot_ts) =
+        scan_bucket_quota_usage_at_kv(self.plane.store(), scope_key.bucket_id).await?;
       self
         .quota
-        .complete_reconcile(guard, snapshot_ts, bytes, objs);
+        .complete_reconcile_with_mp(guard, snapshot_ts, bytes, objs, pending_mp_bytes);
     }
     Ok(())
   }
@@ -367,18 +281,18 @@ impl<
       }
 
       let guard = self.quota.begin_seed(scope_key);
-      let (used_bytes, used_objs, snapshot_ts) = self
-        .scan_bucket_logical_usage_at(scope_key.bucket_id)
-        .await?;
+      let (used_bytes, used_objs, pending_mp_bytes, snapshot_ts) =
+        scan_bucket_quota_usage_at_kv(self.plane.store(), scope_key.bucket_id).await?;
       let fresh_cfg = self
         .load_quota_cfg_versioned(scope_key.bucket_id, scope_key.incarnation)
         .await?;
-      self.quota.complete_seed(
+      self.quota.complete_seed_with_mp(
         guard,
         fresh_cfg.as_ref().map(|(cfg, _)| *cfg),
         snapshot_ts,
         used_bytes,
         used_objs,
+        pending_mp_bytes,
       );
 
       if self.quota.is_seeded(scope_key) {
@@ -410,6 +324,16 @@ impl<
   pub(crate) async fn reserve_object_write_quota(
     &self,
     req: WriteQuotaReq<'_>,
+  ) -> S3Result<Option<QuotaReservation<L>>> {
+    self.reserve_object_write_quota_with_mp(req, 0).await
+  }
+
+  /// Reserves quota for `CompleteMultipartUpload`, crediting `pending_mp_credit`
+  /// bytes already accounted for in `pending_mp_bytes`.
+  pub(crate) async fn reserve_object_write_quota_with_mp(
+    &self,
+    req: WriteQuotaReq<'_>,
+    pending_mp_credit: u64,
   ) -> S3Result<Option<QuotaReservation<L>>> {
     let gate = if let Ok(gate) = self.plane.check_gate_fresh(req.session.tenant_id) {
       gate
@@ -459,7 +383,7 @@ impl<
       return Ok(None);
     };
 
-    let (need_bytes, need_objs) = if req.versioning == BucketVersioningState::Unversioned {
+    let gross_bytes = if req.versioning == BucketVersioningState::Unversioned {
       let prev_size = match req.known_prev {
         Some(Some(cur)) => Some(cur.size_byte),
         Some(None) => None,
@@ -478,6 +402,10 @@ impl<
     } else {
       (req.new_size, 1)
     };
+    let (need_bytes, need_objs) = (
+      gross_bytes.0.saturating_sub(pending_mp_credit),
+      gross_bytes.1,
+    );
 
     if self.quota.sync_cfg_version(scope_key, active_ver) {
       return Err(S3Error::new(
@@ -488,7 +416,14 @@ impl<
     let now_ms = self.quota.lease_spi().now_ms();
     match self
       .quota
-      .reserve_write(scope_key, active_cfg, need_bytes, need_objs, now_ms)
+      .reserve_write_with_mp_credit(
+        scope_key,
+        active_cfg,
+        need_bytes,
+        need_objs,
+        pending_mp_credit,
+        now_ms,
+      )
       .await
     {
       Ok(token) => Ok(Some(token)),
@@ -509,7 +444,14 @@ impl<
         self.ensure_uncertain_reconciled(scope_key).await?;
         self
           .quota
-          .reserve_write(scope_key, recheck_cfg, need_bytes, need_objs, now_ms)
+          .reserve_write_with_mp_credit(
+            scope_key,
+            recheck_cfg,
+            need_bytes,
+            need_objs,
+            pending_mp_credit,
+            now_ms,
+          )
           .await
           .map(Some)
       }

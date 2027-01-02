@@ -1,17 +1,17 @@
 //! Persisted lifecycle sweep cursor enabling resumable cross-round scans.
 
-use anydb_obj_s3::key::{OBJ_BUCKET_CFG, OBJ_PREFIX, bucket_cfg_key, version_list_bucket_range};
+use anydb_obj_s3::key::{
+  OBJ_BUCKET_CFG, OBJ_LIFECYCLE_CURSOR, OBJ_PREFIX, bucket_cfg_key, version_list_bucket_range,
+};
 use anydb_spi_kv::{CdcSource, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use icode::{Decode, Encode};
 
 use crate::{
   error::{S3ErrCode, S3Error, S3Result},
-  meta::{S3Store, push_unique_fence},
+  meta::{S3Store, decode_cfg_exact, push_unique_fence},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
-
-const LIFECYCLE_CURSOR_SUB: u8 = 0x3E;
 
 /// Explicit stage of a bucket lifecycle scan persisted in the cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Encode, Decode)]
@@ -40,7 +40,7 @@ pub(super) struct LifecycleScanCursor {
 }
 
 fn lifecycle_cursor_key() -> Vec<u8> {
-  vec![OBJ_PREFIX, LIFECYCLE_CURSOR_SUB]
+  vec![OBJ_PREFIX, OBJ_LIFECYCLE_CURSOR]
 }
 
 /// Lower bound of the version-list key range for one bucket.
@@ -49,12 +49,15 @@ pub(super) fn version_list_start(bucket_id: u64) -> Vec<u8> {
 }
 
 impl LifecycleScanCursor {
-  /// First bucket-config scan key after the last completed bucket.
-  pub(super) fn bucket_cfg_start(&self) -> Vec<u8> {
+  /// First bucket-config scan key after the last completed bucket, or `None` at `u64::MAX`.
+  pub(super) fn bucket_cfg_start(&self) -> Option<Vec<u8>> {
     if self.last_bucket_id == 0 {
-      vec![OBJ_PREFIX, OBJ_BUCKET_CFG]
+      Some(vec![OBJ_PREFIX, OBJ_BUCKET_CFG])
     } else {
-      bucket_cfg_key(self.last_bucket_id.saturating_add(1), 0)
+      self
+        .last_bucket_id
+        .checked_add(1)
+        .map(|next| bucket_cfg_key(next, 0))
     }
   }
 
@@ -108,12 +111,20 @@ impl<
     let Some(raw) = kv.get(&lifecycle_cursor_key(), None, None).await? else {
       return Ok(LifecycleScanCursor::default());
     };
-    let mut cursor = icode::decode::<LifecycleScanCursor>(&raw)
+    let cursor = decode_cfg_exact::<LifecycleScanCursor>(&raw)
       .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt lifecycle sweep cursor"))?;
-    // Older cursors only carried a version-list resume key, so a non-empty key
-    // without an explicit stage means a paused version scan.
-    if cursor.stage == LifecycleScanStage::Bucket && !cursor.last_version_list_key.is_empty() {
-      cursor.stage = LifecycleScanStage::Version;
+    let valid_stage = match cursor.stage {
+      LifecycleScanStage::Bucket => {
+        cursor.last_upload_key.is_empty() && cursor.last_version_list_key.is_empty()
+      }
+      LifecycleScanStage::Upload => cursor.last_version_list_key.is_empty(),
+      LifecycleScanStage::Version => cursor.last_upload_key.is_empty(),
+    };
+    if !valid_stage {
+      return Err(S3Error::new(
+        S3ErrCode::InternalError,
+        "corrupt lifecycle sweep cursor stage state",
+      ));
     }
     Ok(cursor)
   }

@@ -26,14 +26,17 @@ use crate::{
   meta::{
     BLOB_KIND_OBJECT, BlobEntry, ManifestPartEntry, ObjectExtraMeta, PartManifest, S3Store,
     ScopedBlobCoord, WriteIntentTarget, blob_entry_key, bucket_lifecycle_lock_key,
-    format_etag_bytes, format_upload_id, mp_upload_index_key, mp_upload_key, parse_upload_id,
-    publication_error, push_unique_fence,
+    clamp_u64_to_neg_i64, decode_row_exact, format_etag_bytes, format_upload_id,
+    mp_upload_index_key, mp_upload_key, parse_upload_id, publication_error, push_unique_fence,
   },
   multipart::apply_sse_headers,
   object::validate_object_key,
   object_version::{WriteObjectOutcome, WriteObjectSpec},
-  usage_ops::{WriteQuotaReq, WriteUsageCommit},
-  usage_quota::{QuotaReservation, S3QuotaLeaseSpi, S3UsageSink},
+  usage_ops::{
+    WriteQuotaReq, WriteUsageCommit, adjust_pending_mp_bytes_in_txn, sum_upload_parts,
+    sum_upload_parts_in_txn,
+  },
+  usage_quota::{QuotaReservation, QuotaScopeKey, S3QuotaLeaseSpi, S3UsageSink},
   xml::{parse_complete_multipart_xml, render_complete_multipart},
 };
 
@@ -115,17 +118,24 @@ impl<
     } else {
       None
     };
+    let upload_parts_total = retry_s3_kv(8, || async {
+      sum_upload_parts(self.plane.store(), bucket_id, upload_id).await
+    })
+    .await?;
     let mut quota_guard = retry_s3_kv(8, || async {
       self
-        .reserve_object_write_quota(WriteQuotaReq {
-          session,
-          res: &res,
-          versioning,
-          key,
-          known_prev: Some(known_prev_cur.as_ref().map(|(c, _)| c)),
-          new_size: total_size,
-          prefetched_quota: None,
-        })
+        .reserve_object_write_quota_with_mp(
+          WriteQuotaReq {
+            session,
+            res: &res,
+            versioning,
+            key,
+            known_prev: Some(known_prev_cur.as_ref().map(|(c, _)| c)),
+            new_size: total_size,
+            prefetched_quota: None,
+          },
+          upload_parts_total,
+        )
         .await
     })
     .await?;
@@ -234,7 +244,7 @@ impl<
     let cleanup_key = cleanup_upload_key(bucket_id, upload_id);
     let lock_key = bucket_lifecycle_lock_key(bucket_id);
 
-    let commit_res: S3Result<(WriteObjectOutcome, KeyVersion)> = async {
+    let commit_res: S3Result<(WriteObjectOutcome, KeyVersion, u64)> = async {
       let (placement, inline_data, blob_entry, crc, _intent_guard, manifest_opt) = if use_manifest {
         let mut combined_crc = 0_u32;
         let mut plain_off = 0_u64;
@@ -409,7 +419,7 @@ impl<
         }
         let prev_cur = match txn.get(&cur_key, None).await {
           Ok(Some(raw)) => Some(
-            icode::decode::<ObjectCurrentRecord>(&raw)
+            decode_row_exact::<ObjectCurrentRecord>(&raw)
               .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))?,
           ),
           Ok(None) => None,
@@ -464,6 +474,24 @@ impl<
           }
         };
 
+        let tx_upload_parts = match sum_upload_parts_in_txn(&mut txn, bucket_id, upload_id).await {
+          Ok(bytes) => bytes,
+          Err(err) => {
+            should_retry_after_rollback(txn, err, attempt, 32).await?;
+            continue;
+          }
+        };
+        if tx_upload_parts > 0 {
+          let pending_delta = -(i64::try_from(tx_upload_parts)
+            .map_err(|_| S3Error::new(S3ErrCode::InternalError, "pending bytes exceed i64"))?);
+          if let Err(err) =
+            adjust_pending_mp_bytes_in_txn(kv, &mut txn, &mut fence_li, bucket_id, pending_delta)
+              .await
+          {
+            should_retry_after_rollback(txn, err, attempt, 32).await?;
+            continue;
+          }
+        }
         push_unique_fence(kv, &mut fence_li, &ukey)?;
         push_unique_fence(kv, &mut fence_li, &idx_key)?;
         push_unique_fence(kv, &mut fence_li, &cleanup_key)?;
@@ -474,7 +502,9 @@ impl<
         txn.put(cleanup_key.clone(), Vec::new())?;
 
         match QuotaReservation::publish(&mut quota_guard, txn, &fence_li, outcome.delta).await? {
-          Ok(commit) => return Ok((outcome, KeyVersion::new(commit.commit_ts))),
+          Ok(commit) => {
+            return Ok((outcome, KeyVersion::new(commit.commit_ts), tx_upload_parts));
+          }
           Err(err) if is_retryable_kv_err(&err) && attempt < 31 => {
             jitter_backoff_sleep(attempt).await;
             continue;
@@ -512,9 +542,21 @@ impl<
     .await;
 
     match commit_res {
-      Ok((outcome, commit_ts)) => {
+      Ok((outcome, commit_ts, committed_parts_bytes)) => {
         let had_quota_guard = quota_guard.is_some();
         drop(quota_guard);
+        if !had_quota_guard && committed_parts_bytes > 0 {
+          let pending_delta = clamp_u64_to_neg_i64(committed_parts_bytes);
+          self.quota.apply_mp_pending_commit(
+            QuotaScopeKey {
+              tenant_id: session.tenant_id,
+              bucket_id,
+              incarnation: res.incarnation,
+            },
+            Some(commit_ts),
+            pending_delta,
+          );
+        }
         self.record_write_usage(WriteUsageCommit {
           tenant_id: session.tenant_id,
           res: &res,

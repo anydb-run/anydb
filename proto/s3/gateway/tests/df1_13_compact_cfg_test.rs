@@ -337,8 +337,12 @@ async fn df1_13_compact_bucket_cfgs_and_policy_hash_cache_o1() {
   let enc_xml = br#"<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>"#;
   let enc_cfg = ok_or_fail(parse_encryption_xml(enc_xml), "parse enc");
   assert_eq!(enc_cfg.sse_algorithm, SseAlg::Aes256.tag());
-  assert_eq!(enc_cfg.alg(), SseAlg::Aes256);
-  assert!(render_encryption_xml(&enc_cfg).contains("<SSEAlgorithm>AES256</SSEAlgorithm>"));
+  assert_eq!(enc_cfg.alg().expect("alg"), SseAlg::Aes256);
+  assert!(
+    render_encryption_xml(&enc_cfg)
+      .expect("render encryption xml")
+      .contains("<SSEAlgorithm>AES256</SSEAlgorithm>")
+  );
 
   // 4. BucketPolicyRecord::policy_hash + O(1) policy_cache hit & invalidation.
   assert_eq!(

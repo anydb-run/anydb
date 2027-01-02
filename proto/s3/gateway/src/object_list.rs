@@ -16,9 +16,9 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
     OBJ_VERSION_LIST, ObjectVersionMeta, S3Store, StoredVersionId, VersionListEntry,
-    common_prefix_past_cursor, decode_version_list_parts, format_etag_bytes, intersect_list_bounds,
-    parse_version_id, version_list_bucket_range, version_list_key, version_list_object_range,
-    version_list_prefix_bounds, version_meta_key,
+    common_prefix_past_cursor, decode_cfg_exact, decode_row_exact, decode_version_list_parts,
+    format_etag_bytes, intersect_list_bounds, parse_version_id, version_list_bucket_range,
+    version_list_key, version_list_object_range, version_list_prefix_bounds, version_meta_key,
   },
   policy_eval::CallerSession,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
@@ -298,7 +298,7 @@ impl<
           }
           has_prev_obj = true;
 
-          let entry: VersionListEntry = icode::decode(raw_val)
+          let entry: VersionListEntry = decode_cfg_exact(raw_val)
             .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt VersionListEntry"))?;
           if entry.is_delete_marker() {
             let skip = version_list_object_range(bucket_id, &parts.key).1;
@@ -463,7 +463,7 @@ impl<
           Some("null") => {
             let vm_key = version_meta_key(bucket_id, km, "null");
             if let Some(raw) = kv.get(&vm_key, None, None).await? {
-              let vm: ObjectVersionMeta = icode::decode(&raw).map_err(|_| {
+              let vm: ObjectVersionMeta = decode_row_exact(&raw).map_err(|_| {
                 S3Error::new(
                   S3ErrCode::InvalidArgument,
                   "corrupt version-id-marker target",
@@ -577,7 +577,7 @@ impl<
             break 'outer;
           }
 
-          let entry: VersionListEntry = icode::decode(raw_val)
+          let entry: VersionListEntry = decode_cfg_exact(raw_val)
             .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt VersionListEntry"))?;
 
           if let Some(delim) = delimiter {

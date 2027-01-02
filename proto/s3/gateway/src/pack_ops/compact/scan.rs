@@ -17,7 +17,7 @@ use super::{super::retired::next_scan_cursor, LIVE_BLOB_BATCH_GET};
 use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   keys::{decode_pack_obj_ref_key, pack_obj_ref_pack_range},
-  meta::{ObjStatDelta, S3Store, blob_entry_key, push_unique_fence},
+  meta::{ObjStatDelta, S3Store, blob_entry_key, decode_cfg_exact, push_unique_fence},
   pack::PackBatchState,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
@@ -84,7 +84,7 @@ pub(super) fn decode_pack_ref_hlc(raw: &[u8]) -> Option<(u64, u32)> {
 
 /// Extracts `(pack_id, total_byte, live_byte)` from one `PackCatalog` KV pair.
 pub(super) fn catalog_of(pair: &KvPair) -> S3Result<(u64, u64, u64)> {
-  let rec: PackCatalogRecord = icode::decode(&pair.val)
+  let rec: PackCatalogRecord = decode_cfg_exact(&pair.val)
     .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt PackCatalogRecord"))?;
   Ok((rec.pack_id, rec.total_byte, rec.live_byte))
 }

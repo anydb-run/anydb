@@ -16,7 +16,7 @@ use anydb_obj_s3::{
   key::{object_current_key, object_version_key},
 };
 use anydb_s3_gateway::{
-  checksum::{S3ChecksumAlg, base64_encode},
+  checksum::{S3ChecksumAlg, base64_encode, compute_checksum_b64},
   meta::{
     BLOB_KIND_OBJECT, ChecksumDigest, DEFAULT_BUCKET_NS, ObjectExtraMeta, ObjectVersionMeta,
     ScopedBlobCoord, SseAlg, SseCAlg, StoredVersionId, VersionListEntry, compute_etag_128,
@@ -83,7 +83,7 @@ fn df1_12_sse_c_checksum_version_meta_bytes_reduced_over_45_percent() {
     let ssec_b64 = base64_encode(&ssec_key);
     let ssec_md5_raw = md5(&ssec_key);
     let ssec_md5_b64 = base64_encode(&ssec_md5_raw);
-    let csum_b64 = S3ChecksumAlg::Sha256.compute_b64(&payload);
+    let csum_b64 = compute_checksum_b64(S3ChecksumAlg::Sha256, &payload);
 
     let put_resp = send_signed(
       (addr, &host),

@@ -53,11 +53,17 @@ pub use crate::{
 pub const DEFAULT_BUCKET_NS: &str = "default";
 
 /// Retention lock mode persisted on objects and defaults.
-pub const RETENTION_NONE: u8 = 0;
-/// Governance retention mode (bypassable with header + permission).
-pub const RETENTION_GOVERNANCE: u8 = 1;
-/// Compliance retention mode (immutable until expiry).
-pub const RETENTION_COMPLIANCE: u8 = 2;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Encode, Decode)]
+#[repr(u8)]
+pub enum RetentionMode {
+  /// No object lock retention configured.
+  #[default]
+  None = 0,
+  /// Governance retention mode (bypassable with header + permission).
+  Governance = 1,
+  /// Compliance retention mode (immutable until expiry).
+  Compliance = 2,
+}
 
 /// Active multipart upload metadata row (bucket_id and u64 upload_id live in the KV key).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
@@ -220,12 +226,40 @@ pub struct BucketNotificationBinding {
   pub decl_li: Vec<BucketNotifyDecl>,
 }
 
+/// Per-column element/byte limit for small configuration and metadata rows.
+pub(crate) const S3_CFG_DECODE_LIMIT: usize = 64 * 1024;
+/// Total decoded allocation budget (`256 KiB`) for bucket configuration and small metadata rows.
+pub(crate) const S3_CFG_DECODE_BUDGET: usize = 256 * 1024;
+/// Per-column element/byte limit for object, version, manifest, and compaction metadata rows.
+pub(crate) const S3_META_DECODE_LIMIT: usize = 256 * 1024;
+/// Total decoded allocation budget (`4 MiB`) for object, version, manifest, and compaction metadata rows.
+pub(crate) const S3_META_DECODE_BUDGET: usize = 4 * 1024 * 1024;
+
+#[inline]
+pub(crate) fn decode_cfg_exact<'a, T: Decode<'a>>(raw: &'a [u8]) -> icode::Result<T> {
+  icode::decode_exact_with_budget(raw, S3_CFG_DECODE_LIMIT, S3_CFG_DECODE_BUDGET)
+}
+
+#[inline]
+pub(crate) fn decode_row_exact<'a, T: Decode<'a>>(raw: &'a [u8]) -> icode::Result<T> {
+  icode::decode_exact_with_budget(raw, S3_META_DECODE_LIMIT, S3_META_DECODE_BUDGET)
+}
+
+#[inline]
+pub(crate) fn clamp_u64_to_neg_i64(val: u64) -> i64 {
+  if let Ok(v) = i64::try_from(val) {
+    -v
+  } else {
+    -i64::MAX
+  }
+}
+
 pub(crate) fn internal_err(msg: &'static str) -> S3Error {
   S3Error::new(S3ErrCode::InternalError, msg)
 }
 
 pub(super) fn decode_meta<'a, T: Decode<'a>>(raw: &'a [u8], msg: &'static str) -> S3Result<T> {
-  icode::decode(raw).map_err(|_| internal_err(msg))
+  decode_row_exact(raw).map_err(|_| internal_err(msg))
 }
 
 /// Core S3 metadata and object store coordinator.

@@ -1,19 +1,30 @@
 //! Multipart upload part storage quota preflight and in-flight byte reservation.
 
 use anydb_obj_s3::key::mp_part_range;
-use anydb_spi_kv::{CdcSource, KeyRange, KvStore};
+use anydb_spi_kv::{CdcSource, KeyRange, KeyVersion, KvStore, KvTxn, ShardFence};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_tenant::AuthSession;
 use anydb_tenant::ResourceRecord;
+use icode::{Decode, Encode};
 
 use crate::{
   auth::check_gate_fresh_synced,
-  bucket_cfg::BucketVersioningState,
+  bucket_cfg::{BucketVersioningState, CFG_PENDING_MP_BYTES, CFG_VERSIONING},
   error::{S3ErrCode, S3Error, S3Result},
-  meta::{MultipartPartRecord, S3Store},
+  meta::{
+    MultipartPartRecord, S3Store, VersionListEntry, bucket_cfg_key, decode_cfg_exact,
+    decode_version_list_key, push_unique_fence, version_list_bucket_range,
+    version_list_object_range,
+  },
   pack_ops::next_scan_cursor,
-  usage_quota::{QuotaReservation, QuotaScopeKey, S3QuotaLeaseSpi, S3UsageSink},
+  usage_quota::{QuotaReservation, QuotaScopeKey, S3QuotaLeaseSpi, S3UsageSink, apply_signed},
 };
+
+/// Persisted bucket-level uncommitted multipart part byte counter under `CFG_PENDING_MP_BYTES`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Encode, Decode)]
+pub(crate) struct PendingMpBytesRecord {
+  pub pending_bytes: u64,
+}
 
 /// Quota reservation inputs for `UploadPart` and `UploadPartCopy`.
 pub(crate) struct PartQuotaReq<'a> {
@@ -25,24 +36,227 @@ pub(crate) struct PartQuotaReq<'a> {
   pub new_part_size: u64,
 }
 
-async fn sum_upload_parts_excluding<B: KvStore>(
+pub(crate) async fn read_pending_mp_bytes_in_txn<T: KvTxn>(
+  txn: &mut T,
+  bucket_id: u64,
+) -> S3Result<u64> {
+  let key = bucket_cfg_key(bucket_id, CFG_PENDING_MP_BYTES);
+  let Some(raw) = txn.get(&key, None).await? else {
+    return Ok(0);
+  };
+  let rec: PendingMpBytesRecord = decode_cfg_exact(&raw)
+    .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt PendingMpBytesRecord"))?;
+  Ok(rec.pending_bytes)
+}
+
+/// Scans live logical usage for `bucket_id` under one MVCC read transaction snapshot
+/// via lightweight `VersionListEntry` rows (zero `inline_data` read amplification).
+pub(crate) async fn scan_bucket_logical_usage_at_kv<B: KvStore>(
   kv: &B,
   bucket_id: u64,
+) -> S3Result<(u64, u64, KeyVersion)> {
+  let (bytes, objs, _, snapshot_ts) = scan_bucket_quota_usage_at_kv(kv, bucket_id).await?;
+  Ok((bytes, objs, snapshot_ts))
+}
+
+/// Scans live committed usage and uncommitted multipart bytes under one MVCC snapshot.
+pub(crate) async fn scan_bucket_quota_usage_at_kv<B: KvStore>(
+  kv: &B,
+  bucket_id: u64,
+) -> S3Result<(u64, u64, u64, KeyVersion)> {
+  let mut snap = kv.begin(None).await?;
+  let snapshot_ts = KeyVersion::new(snap.start_ts());
+  let scan_res: S3Result<(u64, u64, u64)> = async {
+    let versioning = match snap
+      .get(&bucket_cfg_key(bucket_id, CFG_VERSIONING), None)
+      .await?
+    {
+      Some(raw) => decode_cfg_exact::<BucketVersioningState>(&raw)
+        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt BucketVersioningState"))?,
+      None => BucketVersioningState::Unversioned,
+    };
+    let pending_mp_bytes = read_pending_mp_bytes_in_txn(&mut snap, bucket_id).await?;
+    let mut bytes = 0u64;
+    let mut objs = 0u64;
+    let (mut lower, upper) = version_list_bucket_range(bucket_id);
+    let mut prev_key: Option<String> = None;
+    'scan: while lower < upper {
+      let batch = snap
+        .scan(&KeyRange::forward(lower, upper.clone(), 256), None)
+        .await?;
+      let Some(last) = batch.last() else {
+        break;
+      };
+      let mut skip_floor: Option<Vec<u8>> = None;
+      for pair in &batch {
+        if let Some(floor) = skip_floor.as_ref() {
+          if &pair.key < floor {
+            continue;
+          }
+          skip_floor = None;
+        }
+        let Some((row_bid, key)) = decode_version_list_key(&pair.key) else {
+          continue;
+        };
+        if row_bid != bucket_id {
+          break 'scan;
+        }
+        let entry: VersionListEntry = decode_cfg_exact(&pair.val)
+          .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt VersionListEntry"))?;
+        if versioning == BucketVersioningState::Unversioned {
+          if prev_key.as_deref() == Some(key.as_str()) {
+            let skip = version_list_object_range(bucket_id, &key).1;
+            if last.key >= skip {
+              skip_floor = Some(skip);
+              continue;
+            }
+            lower = skip;
+            continue 'scan;
+          }
+          prev_key = Some(key.clone());
+          if !entry.is_delete_marker() {
+            bytes = bytes.saturating_add(entry.size_byte);
+            objs = objs.saturating_add(1);
+          }
+          let skip = version_list_object_range(bucket_id, &key).1;
+          if last.key >= skip {
+            skip_floor = Some(skip);
+          } else {
+            lower = skip;
+            continue 'scan;
+          }
+        } else if !entry.is_delete_marker() {
+          bytes = bytes.saturating_add(entry.size_byte);
+          objs = objs.saturating_add(1);
+        }
+      }
+      if batch.len() < 256 {
+        break;
+      }
+      lower = last.key.clone();
+      lower.push(0);
+    }
+    Ok((bytes, objs, pending_mp_bytes))
+  }
+  .await;
+
+  let rb = snap.rollback().await;
+  let (bytes, objs, pending_mp_bytes) = scan_res?;
+  rb?;
+  Ok((bytes, objs, pending_mp_bytes, snapshot_ts))
+}
+
+pub(crate) async fn adjust_pending_mp_bytes_in_txn<B: KvStore>(
+  kv: &B,
+  txn: &mut B::Txn,
+  fence_li: &mut Vec<ShardFence>,
+  bucket_id: u64,
+  delta_bytes: i64,
+) -> S3Result<u64> {
+  let key = bucket_cfg_key(bucket_id, CFG_PENDING_MP_BYTES);
+  let existing = txn.get(&key, None).await?;
+  let cur = match existing.as_deref() {
+    Some(raw) => {
+      let rec: PendingMpBytesRecord = decode_cfg_exact(raw)
+        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt PendingMpBytesRecord"))?;
+      rec.pending_bytes
+    }
+    None => 0,
+  };
+  if delta_bytes == 0 {
+    return Ok(cur);
+  }
+  let next = if delta_bytes > 0 {
+    cur.checked_add(delta_bytes as u64).ok_or_else(|| {
+      S3Error::new(
+        S3ErrCode::QuotaExceeded,
+        "multipart pending bytes exceed u64",
+      )
+    })?
+  } else {
+    apply_signed(cur, delta_bytes)
+  };
+  push_unique_fence(kv, fence_li, &key)?;
+  if next == 0 {
+    if existing.is_some() {
+      txn.delete(key)?;
+    }
+  } else {
+    txn.put(
+      key,
+      icode::encode(&PendingMpBytesRecord {
+        pending_bytes: next,
+      }),
+    )?;
+  }
+  Ok(next)
+}
+
+pub(crate) async fn sum_upload_parts_in_txn<T: KvTxn>(
+  txn: &mut T,
+  bucket_id: u64,
   upload_id: u64,
-  exclude_part_number: u32,
 ) -> S3Result<u64> {
   let (mut cursor, end) = mp_part_range(bucket_id, upload_id);
   let mut total = 0u64;
+  while cursor < end {
+    let pairs = txn
+      .scan(&KeyRange::forward(cursor, end.clone(), 256), None)
+      .await?;
+    let next_cursor = next_scan_cursor(&pairs, 256);
+    for pair in pairs {
+      let part: MultipartPartRecord = decode_cfg_exact(&pair.val)
+        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartPartRecord"))?;
+      total = total.checked_add(part.size_byte).ok_or_else(|| {
+        S3Error::new(
+          S3ErrCode::QuotaExceeded,
+          "multipart upload size exceeds bucket quota",
+        )
+      })?;
+    }
+    let Some(next) = next_cursor else {
+      break;
+    };
+    cursor = next;
+  }
+  Ok(total)
+}
+
+pub(crate) async fn sum_upload_parts<B: KvStore>(
+  kv: &B,
+  bucket_id: u64,
+  upload_id: u64,
+) -> S3Result<u64> {
+  let (prior, existing) = sum_upload_parts_split(kv, bucket_id, upload_id, 0).await?;
+  prior.checked_add(existing).ok_or_else(|| {
+    S3Error::new(
+      S3ErrCode::QuotaExceeded,
+      "multipart upload size exceeds bucket quota",
+    )
+  })
+}
+
+async fn sum_upload_parts_split<B: KvStore>(
+  kv: &B,
+  bucket_id: u64,
+  upload_id: u64,
+  target_part_number: u32,
+) -> S3Result<(u64, u64)> {
+  let (mut cursor, end) = mp_part_range(bucket_id, upload_id);
+  let mut other_total = 0u64;
+  let mut target_size = 0u64;
   while cursor < end {
     let pairs = kv
       .scan(&KeyRange::forward(cursor, end.clone(), 256), None, None)
       .await?;
     let next_cursor = next_scan_cursor(&pairs, 256);
     for pair in pairs {
-      let part: MultipartPartRecord = icode::decode(&pair.val)
+      let part: MultipartPartRecord = decode_cfg_exact(&pair.val)
         .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartPartRecord"))?;
-      if part.part_number != exclude_part_number {
-        total = total.checked_add(part.size_byte).ok_or_else(|| {
+      if part.part_number == target_part_number {
+        target_size = part.size_byte;
+      } else {
+        other_total = other_total.checked_add(part.size_byte).ok_or_else(|| {
           S3Error::new(
             S3ErrCode::QuotaExceeded,
             "multipart upload size exceeds bucket quota",
@@ -55,7 +269,7 @@ async fn sum_upload_parts_excluding<B: KvStore>(
     };
     cursor = next;
   }
-  Ok(total)
+  Ok((other_total, target_size))
 }
 
 impl<
@@ -105,7 +319,7 @@ impl<
       return Ok(None);
     }
 
-    let prior_parts = sum_upload_parts_excluding(
+    let (prior_parts, old_part_size) = sum_upload_parts_split(
       self.plane.store(),
       req.res.resource_id,
       req.upload_id,
@@ -134,7 +348,7 @@ impl<
     } else {
       0
     };
-    let need_bytes = upload_total_after.saturating_sub(prev_size);
+    let delta_part = req.new_part_size.saturating_sub(old_part_size);
 
     if self.quota.sync_cfg_version(scope_key, active_ver) {
       return Err(S3Error::new(
@@ -145,7 +359,7 @@ impl<
     let now_ms = self.quota.lease_spi().now_ms();
     match self
       .quota
-      .reserve_write(scope_key, active_cfg, need_bytes, 0, now_ms)
+      .reserve_part_write(scope_key, active_cfg, delta_part, prev_size, now_ms)
       .await
     {
       Ok(token) => Ok(Some(token)),
@@ -177,7 +391,7 @@ impl<
         self.ensure_uncertain_reconciled(scope_key).await?;
         self
           .quota
-          .reserve_write(scope_key, recheck_cfg, need_bytes, 0, now_ms)
+          .reserve_part_write(scope_key, recheck_cfg, delta_part, prev_size, now_ms)
           .await
           .map(Some)
       }

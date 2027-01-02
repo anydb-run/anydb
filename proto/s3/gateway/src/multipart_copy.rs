@@ -400,7 +400,7 @@ impl<
       Some((start, end)) => end - start + 1,
       None => src_cur.size_byte,
     };
-    let _part_quota_guard = self
+    let part_quota_guard = self
       .reserve_part_write_quota(PartQuotaReq {
         session,
         res: &dst_res,
@@ -523,7 +523,14 @@ impl<
     };
 
     self
-      .commit_part_record(session, &dst_res, upload_id, &part_rec, new_ok)
+      .commit_part_record(
+        session,
+        &dst_res,
+        upload_id,
+        &part_rec,
+        new_ok,
+        part_quota_guard,
+      )
       .await?;
     let xml = render_copy_part_result(now, &etag_str);
     let mut resp = Response::new(StatusCode::OK)

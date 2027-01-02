@@ -10,7 +10,7 @@ use crate::{
   auth::{CAP_S3_READ, QueryParams},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    MultipartPartRecord, S3Store, common_prefix_past_cursor, decode_mp_part_num,
+    MultipartPartRecord, S3Store, common_prefix_past_cursor, decode_cfg_exact, decode_mp_part_num,
     decode_mp_upload_index_key, format_upload_id, intersect_list_bounds, mp_part_key,
     mp_part_range, mp_upload_index_bucket_range, mp_upload_index_key, mp_upload_index_key_end,
     mp_upload_index_prefix_bounds, parse_upload_id,
@@ -97,7 +97,7 @@ impl<
           next_marker = part_li.last().map(|p: &PartXmlEntry| p.part_number);
           break;
         }
-        let rec: MultipartPartRecord = icode::decode(&pair.val)
+        let rec: MultipartPartRecord = decode_cfg_exact(&pair.val)
           .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartPartRecord"))?;
         part_li.push(PartXmlEntry {
           part_number: rec.part_number,

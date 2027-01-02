@@ -16,8 +16,8 @@ use crate::{
   meta::{
     BlobEntry, HttpStdHeaders, ObjectExtraMeta, ObjectLockMeta, ObjectUserAttrs, S3Store,
     ScopedBlobCoord, SseCAlg, SseMeta, WriteIntentRecord, WriteIntentState,
-    bucket_lifecycle_lock_key, format_etag_bytes, publication_error, push_unique_fence,
-    write_intent_key,
+    bucket_lifecycle_lock_key, decode_cfg_exact, decode_row_exact, format_etag_bytes,
+    publication_error, push_unique_fence, write_intent_key,
   },
   multipart_copy::{InflightBlobGuard, ReplacedBlobIntent, put_intent_version},
   object::check_current_write_preconditions,
@@ -135,7 +135,7 @@ impl<
         }
       }
       let prev_dst = match txn.get(&dst_cur_key, None).await {
-        Ok(Some(raw)) => Some(icode::decode::<ObjectCurrentRecord>(&raw).map_err(|_| {
+        Ok(Some(raw)) => Some(decode_row_exact::<ObjectCurrentRecord>(&raw).map_err(|_| {
           S3Error::new(S3ErrCode::InternalError, "corrupt dest ObjectCurrentRecord")
         })?),
         Ok(None) => None,
@@ -375,7 +375,7 @@ impl<
     let Some(raw) = txn.get(&key, None).await? else {
       return Ok(false);
     };
-    let Ok(rec) = icode::decode::<WriteIntentRecord>(&raw) else {
+    let Ok(rec) = decode_cfg_exact::<WriteIntentRecord>(&raw) else {
       return Ok(false);
     };
     if rec.state != WriteIntentState::Armed || rec.coord != coord {
@@ -432,7 +432,7 @@ impl<
     let Some(cur) = kv.get_versioned(&key, None, None).await? else {
       return Ok(());
     };
-    let Ok(mut rec) = icode::decode::<WriteIntentRecord>(&cur.val) else {
+    let Ok(mut rec) = decode_cfg_exact::<WriteIntentRecord>(&cur.val) else {
       return Ok(());
     };
     if rec.state != WriteIntentState::Armed || rec.coord != *coord {

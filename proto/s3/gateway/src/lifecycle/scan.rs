@@ -12,7 +12,10 @@ use super::{
 use crate::{
   bucket_cleanup::{consume_page_budget, has_page_budget},
   error::S3Result,
-  meta::{S3Store, VersionListEntry, decode_version_list_parts, version_list_bucket_range},
+  meta::{
+    S3Store, VersionListEntry, decode_cfg_exact, decode_version_list_parts,
+    version_list_bucket_range,
+  },
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
 
@@ -118,7 +121,7 @@ impl<
           continue;
         }
         prev_key = Some(key.clone());
-        let Ok(vlist) = icode::decode::<VersionListEntry>(&pair.val) else {
+        let Ok(vlist) = decode_cfg_exact::<VersionListEntry>(&pair.val) else {
           continue;
         };
         if vlist.is_delete_marker() || !is_current_expired(rules, &key, hlc_ms, eval_now_ms) {
@@ -209,7 +212,7 @@ impl<
         if row_bid != bucket_id {
           continue;
         }
-        let Ok(vlist) = icode::decode::<VersionListEntry>(&pair.val) else {
+        let Ok(vlist) = decode_cfg_exact::<VersionListEntry>(&pair.val) else {
           continue;
         };
         let is_latest = key != prev_key;

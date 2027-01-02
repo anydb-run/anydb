@@ -32,6 +32,7 @@ pub(crate) struct QuotaEntry {
   generation: u64,
   committed_bytes: u64,
   committed_objs: u64,
+  pending_mp_bytes: u64,
   reserved_bytes: u64,
   reserved_objs: u64,
   leased_bytes_avail: u64,
@@ -58,30 +59,56 @@ impl S3BucketQuotaCfg {
 }
 
 impl QuotaEntry {
-  fn check_capacity(&self, cfg: S3BucketQuotaCfg, bytes: u64, objs: u64) -> S3Result<()> {
-    let exceeds = |limit: u64, used: u64, held: u64, extra: u64| {
-      limit != 0 && u128::from(used) + u128::from(held) + u128::from(extra) > u128::from(limit)
-    };
-    if exceeds(
-      cfg.max_logical_bytes,
-      self.committed_bytes,
-      self.reserved_bytes,
-      bytes,
-    ) {
+  fn check_capacity_with_mp(
+    &self,
+    cfg: S3BucketQuotaCfg,
+    bytes: u64,
+    objs: u64,
+    pending_mp_credit: u64,
+  ) -> S3Result<()> {
+    let effective_pending = self
+      .pending_mp_bytes
+      .saturating_add(self.reserved_bytes)
+      .saturating_sub(pending_mp_credit);
+    if cfg.max_logical_bytes != 0
+      && u128::from(self.committed_bytes) + u128::from(effective_pending) + u128::from(bytes)
+        > u128::from(cfg.max_logical_bytes)
+    {
       return Err(S3Error::new(
         S3ErrCode::QuotaExceeded,
         "bucket logical byte quota exceeded",
       ));
     }
-    if exceeds(
-      cfg.max_object_count,
-      self.committed_objs,
-      self.reserved_objs,
-      objs,
-    ) {
+    if cfg.max_object_count != 0
+      && u128::from(self.committed_objs) + u128::from(self.reserved_objs) + u128::from(objs)
+        > u128::from(cfg.max_object_count)
+    {
       return Err(S3Error::new(
         S3ErrCode::QuotaExceeded,
         "bucket object count quota exceeded",
+      ));
+    }
+    Ok(())
+  }
+
+  fn check_part_capacity(
+    &self,
+    cfg: S3BucketQuotaCfg,
+    delta_part: u64,
+    overwrite_prev_size: u64,
+  ) -> S3Result<()> {
+    let pending_after = self
+      .pending_mp_bytes
+      .saturating_add(self.reserved_bytes)
+      .saturating_add(delta_part)
+      .saturating_sub(overwrite_prev_size);
+    if cfg.max_logical_bytes != 0
+      && u128::from(self.committed_bytes) + u128::from(pending_after)
+        > u128::from(cfg.max_logical_bytes)
+    {
+      return Err(S3Error::new(
+        S3ErrCode::QuotaExceeded,
+        "bucket logical byte quota exceeded",
       ));
     }
     Ok(())
@@ -126,7 +153,9 @@ struct ReconcileInflight {
   bound_dirty: bool,
   bound_bytes: u64,
   bound_objs: u64,
+  bound_pending_mp_bytes: u64,
   commits: Vec<(Option<KeyVersion>, i64, i64)>,
+  pending_mp_commits: Vec<(Option<KeyVersion>, i64)>,
   notify: Rc<Notify>,
 }
 
@@ -140,11 +169,12 @@ pub(crate) struct LedgerState {
 }
 
 impl LedgerState {
-  pub(crate) fn install(
+  pub(crate) fn install_with_mp(
     &mut self,
     key: QuotaScopeKey,
     committed_bytes: u64,
     committed_objs: u64,
+    pending_mp_bytes: u64,
     seed_snapshot_ts: KeyVersion,
   ) {
     self.last_generation += 1;
@@ -155,6 +185,7 @@ impl LedgerState {
         generation,
         committed_bytes,
         committed_objs,
+        pending_mp_bytes,
         reserved_bytes: 0,
         reserved_objs: 0,
         leased_bytes_avail: 0,
@@ -274,7 +305,24 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
     scanned_bytes: u64,
     scanned_objs: u64,
   ) {
-    self.reconcile_from_scan(guard, snapshot_ts, scanned_bytes, scanned_objs);
+    self.reconcile_from_scan(guard, snapshot_ts, scanned_bytes, scanned_objs, 0);
+  }
+
+  pub(crate) fn complete_reconcile_with_mp(
+    &self,
+    guard: ReconcileGuard<L>,
+    snapshot_ts: KeyVersion,
+    scanned_bytes: u64,
+    scanned_objs: u64,
+    scanned_pending_mp: u64,
+  ) {
+    self.reconcile_from_scan(
+      guard,
+      snapshot_ts,
+      scanned_bytes,
+      scanned_objs,
+      scanned_pending_mp,
+    );
   }
 
   fn reconcile_from_scan(
@@ -283,6 +331,7 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
     snapshot_ts: KeyVersion,
     scanned_bytes: u64,
     scanned_objs: u64,
+    scanned_pending_mp: u64,
   ) {
     guard.done = true;
     let notify = {
@@ -300,9 +349,16 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
           .fold((0i64, 0i64), |(acc_b, acc_o), &(_, b, o)| {
             (acc_b.saturating_add(b), acc_o.saturating_add(o))
           });
+        let dpending = inflight
+          .pending_mp_commits
+          .iter()
+          .filter(|(ts, _)| ts.is_none_or(|ts| ts > snapshot_ts))
+          .fold(0i64, |acc, &(_, d)| acc.saturating_add(d));
         entry.committed_bytes =
           apply_signed(scanned_bytes, db).saturating_add(inflight.bound_bytes);
         entry.committed_objs = apply_signed(scanned_objs, dobj).saturating_add(inflight.bound_objs);
+        entry.pending_mp_bytes = apply_signed(scanned_pending_mp, dpending)
+          .saturating_add(inflight.bound_pending_mp_bytes);
         entry.seed_snapshot_ts = snapshot_ts;
         entry.uncertain = inflight.bound_dirty;
       }
@@ -334,6 +390,19 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
     if let Some(entry) = st.entries.get_mut(&key) {
       entry.committed_bytes = entry.committed_bytes.saturating_add(upper_bytes);
       entry.committed_objs = entry.committed_objs.saturating_add(upper_objs);
+      entry.uncertain = true;
+    }
+  }
+
+  /// Charges an undetermined multipart part commit to a newer superseding entry conservatively.
+  pub(crate) fn note_stale_part_undetermined(&self, key: QuotaScopeKey, upper_bytes: u64) {
+    let mut st = self.state.borrow_mut();
+    if let Some(inflight) = st.reconciling.get_mut(&key) {
+      inflight.bound_dirty = true;
+      inflight.bound_pending_mp_bytes = inflight.bound_pending_mp_bytes.saturating_add(upper_bytes);
+    }
+    if let Some(entry) = st.entries.get_mut(&key) {
+      entry.pending_mp_bytes = entry.pending_mp_bytes.saturating_add(upper_bytes);
       entry.uncertain = true;
     }
   }
@@ -431,6 +500,33 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
     {
       entry.committed_bytes = apply_signed(entry.committed_bytes, delta_bytes);
       entry.committed_objs = apply_signed(entry.committed_objs, delta_objs);
+    }
+  }
+
+  /// Applies a committed pending multipart byte delta (`UploadPart` / `Complete` / `Abort` / `GC`).
+  pub(crate) fn apply_mp_pending_commit(
+    &self,
+    key: QuotaScopeKey,
+    commit_ts: Option<KeyVersion>,
+    delta_bytes: i64,
+  ) {
+    if delta_bytes == 0 {
+      return;
+    }
+    let mut st = self.state.borrow_mut();
+    if let Some(inflight) = st.seeding.get_mut(&key) {
+      if let Some(ts) = commit_ts {
+        inflight.pending_mp_commits.push((ts, delta_bytes));
+      }
+      return;
+    }
+    if let Some(inflight) = st.reconciling.get_mut(&key) {
+      inflight.pending_mp_commits.push((commit_ts, delta_bytes));
+    }
+    if let Some(entry) = st.entries.get_mut(&key)
+      && commit_ts.is_none_or(|ts| ts > entry.seed_snapshot_ts)
+    {
+      entry.pending_mp_bytes = apply_signed(entry.pending_mp_bytes, delta_bytes);
     }
   }
 }

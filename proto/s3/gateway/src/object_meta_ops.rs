@@ -14,9 +14,9 @@ use crate::{
   epoch_alloc::{begin_locked_txn, jitter_backoff_sleep, should_retry_after_rollback},
   error::{S3ErrCode, S3Error, S3Result, is_retryable_kv_err},
   meta::{
-    ObjectActionsReq, ObjectExtraMeta, ObjectVersionMeta, RETENTION_COMPLIANCE,
-    RETENTION_GOVERNANCE, RETENTION_NONE, S3Store, StoredVersionId, bucket_lifecycle_lock_key,
-    format_etag_bytes, push_unique_fence, version_meta_key,
+    ObjectActionsReq, ObjectExtraMeta, ObjectVersionMeta, RetentionMode, S3Store, StoredVersionId,
+    bucket_lifecycle_lock_key, decode_row_exact, format_etag_bytes, push_unique_fence,
+    version_meta_key,
   },
   object::validate_object_key,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
@@ -118,7 +118,7 @@ impl<
       let step_res: S3Result<(ObjectExtraMeta, Option<String>)> = async {
         let cur_opt = match txn.get(&cur_key, None).await? {
           Some(raw) => Some(
-            icode::decode::<ObjectCurrentRecord>(&raw)
+            decode_row_exact::<ObjectCurrentRecord>(&raw)
               .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))?,
           ),
           None => None,
@@ -145,7 +145,7 @@ impl<
                 "ObjectCurrentRecord missing inline ObjectExtraMeta flag",
               ));
             }
-            let ex: ObjectExtraMeta = icode::decode(&cur.http_meta_raw)
+            let ex: ObjectExtraMeta = decode_row_exact(&cur.http_meta_raw)
               .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?;
             let vid = ex
               .stored_version(cur.updated_ms, cur.version_seq)
@@ -157,7 +157,7 @@ impl<
 
         let vm_key = version_meta_key(bucket_id, key, &stored_vid);
         if let Some(raw_vm) = txn.get(&vm_key, None).await? {
-          let mut vm: ObjectVersionMeta = icode::decode(&raw_vm)
+          let mut vm: ObjectVersionMeta = decode_row_exact(&raw_vm)
             .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionMeta"))?;
           if let Some(vid) = version_id
             && vm.stored_version().format_http().as_deref() != Some(vid)
@@ -201,7 +201,7 @@ impl<
           }
           let mut extra = match cur_inline_ex {
             Some(ex) => ex,
-            None => icode::decode(&cur.http_meta_raw)
+            None => decode_row_exact(&cur.http_meta_raw)
               .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?,
           };
           if extra.stored_version(cur.updated_ms, cur.version_seq) != StoredVersionId::Unversioned {
@@ -404,16 +404,10 @@ impl<
     let target = self
       .resolve_target_version(res.resource_id, key, query.get("versionId"))
       .await?;
-    if target.extra.retention_mode() == RETENTION_NONE {
-      return Err(S3Error::new(
-        S3ErrCode::ObjectLockConfigurationNotFoundError,
-        "object does not have a retention configuration",
-      ));
-    }
     let xml = render_retention_xml(
       target.extra.retention_mode(),
       target.extra.retain_until_ms(),
-    );
+    )?;
     Ok(
       Response::new(StatusCode::OK)
         .header("content-type", "application/xml")
@@ -463,24 +457,25 @@ impl<
       .mutate_object_extra_in_txn(session, &res, key, query.get("versionId"), |extra| {
         let ex_mode = extra.retention_mode();
         let ex_until = extra.retain_until_ms();
-        if ex_until > now {
-          if ex_mode == RETENTION_COMPLIANCE
-            && (new_mode != RETENTION_COMPLIANCE || new_until < ex_until)
-          {
-            return Err(S3Error::new(
-              S3ErrCode::AccessDenied,
-              "cannot reduce COMPLIANCE retention period",
-            ));
+        match ex_mode {
+          RetentionMode::None => {}
+          RetentionMode::Compliance if ex_until > now => {
+            if new_mode != RetentionMode::Compliance || new_until < ex_until {
+              return Err(S3Error::new(
+                S3ErrCode::AccessDenied,
+                "cannot reduce COMPLIANCE retention period",
+              ));
+            }
           }
-          if ex_mode == RETENTION_GOVERNANCE
-            && !bypass
-            && (new_mode != ex_mode || new_until < ex_until)
-          {
-            return Err(S3Error::new(
-              S3ErrCode::AccessDenied,
-              "x-amz-bypass-governance-retention required to shorten GOVERNANCE retention",
-            ));
+          RetentionMode::Governance if ex_until > now => {
+            if !bypass && (new_mode != RetentionMode::Governance || new_until < ex_until) {
+              return Err(S3Error::new(
+                S3ErrCode::AccessDenied,
+                "x-amz-bypass-governance-retention required to shorten GOVERNANCE retention",
+              ));
+            }
           }
+          RetentionMode::Compliance | RetentionMode::Governance => {}
         }
         extra.set_retention(new_mode, new_until);
         Ok(())

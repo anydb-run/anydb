@@ -21,9 +21,9 @@ use crate::{
   epoch_alloc::{begin_locked_txn, jitter_backoff_sleep, should_retry_after_rollback},
   error::{S3ErrCode, S3Error, S3Result, is_retryable_kv_err, retry_s3_kv},
   meta::{
-    HttpStdHeaders, ObjectExtraMeta, ObjectLockMeta, ObjectUserAttrs, RETENTION_COMPLIANCE,
-    RETENTION_NONE, S3Store, SseAlg, SseCAlg, SseMeta, bucket_lifecycle_lock_key,
-    etag_header_matches, format_etag_bytes, publication_error, write_intent_key,
+    HttpStdHeaders, ObjectExtraMeta, ObjectLockMeta, ObjectUserAttrs, RetentionMode, S3Store,
+    SseAlg, SseCAlg, SseMeta, bucket_lifecycle_lock_key, etag_header_matches, format_etag_bytes,
+    publication_error, write_intent_key,
   },
   multipart::apply_sse_headers,
   object_stream::{IngestStreamReq, StreamBlobTarget, StreamQuotaCtx, put_cond_for_payload},
@@ -645,12 +645,12 @@ pub(crate) fn apply_object_headers(
       ex.sse.sse_c_alg(),
       ex.sse.sse_c_key_md5(),
     );
-    if ex.retention_mode() != RETENTION_NONE {
-      let m = if ex.retention_mode() == RETENTION_COMPLIANCE {
-        "COMPLIANCE"
-      } else {
-        "GOVERNANCE"
-      };
+    let lock_mode_hdr = match ex.retention_mode() {
+      RetentionMode::None => None,
+      RetentionMode::Governance => Some("GOVERNANCE"),
+      RetentionMode::Compliance => Some("COMPLIANCE"),
+    };
+    if let Some(m) = lock_mode_hdr {
       resp = resp.header("x-amz-object-lock-mode", m).header(
         "x-amz-object-lock-retain-until-date",
         format_iso8601_ms(ex.retain_until_ms()),

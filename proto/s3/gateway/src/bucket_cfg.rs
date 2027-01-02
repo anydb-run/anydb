@@ -11,11 +11,12 @@ use icode::{Decode, Encode};
 
 use crate::{
   auth::{CAP_S3_ADMIN, CAP_S3_READ},
+  bucket_cors::cors_method_bit,
   epoch_alloc::jitter_backoff_sleep,
   error::{S3ErrCode, S3Error, S3Result, is_retryable_kv_err, retry_s3_kv},
   meta::{
-    RETENTION_NONE, S3Store, SseAlg, bucket_cfg_key, bucket_lifecycle_lock_key, cors_route_key,
-    push_unique_fence,
+    RetentionMode, S3Store, SseAlg, bucket_cfg_key, bucket_lifecycle_lock_key, cors_route_key,
+    decode_cfg_exact, push_unique_fence,
   },
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml_config::{
@@ -37,8 +38,18 @@ pub(crate) const CFG_OBJECT_LOCK: u8 = 8;
 pub(crate) const CFG_QUOTA: u8 = 9;
 pub(crate) const CFG_CORS_ROUTE: u8 = 10;
 pub(crate) const CFG_NOTIFICATION: u8 = 11;
+pub(crate) const CFG_PENDING_MP_BYTES: u8 = 12;
 
 const CFG_CONFLICT_RETRIES: u8 = 31;
+
+#[inline]
+fn xml_ok(xml: String) -> S3Result<Response> {
+  Ok(
+    Response::new(StatusCode::OK)
+      .header("content-type", "application/xml")
+      .body(xml.into_bytes()),
+  )
+}
 
 /// Bucket versioning state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Encode, Decode)]
@@ -52,8 +63,6 @@ pub enum BucketVersioningState {
   /// Versioning is suspended (`"Suspended"`, assigns `"null"`).
   Suspended = 2,
 }
-
-use crate::bucket_cors::cors_method_bit;
 
 /// One CORS rule inside `CORSConfiguration`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
@@ -168,13 +177,15 @@ pub struct BucketEncryptionConfig {
 }
 
 impl BucketEncryptionConfig {
-  /// Decodes the compact `u8` tag into [`SseAlg`].
-  #[must_use]
-  pub const fn alg(&self) -> SseAlg {
+  /// Decodes the compact `u8` tag into [`SseAlg`], failing closed on unknown tags.
+  pub fn alg(&self) -> S3Result<SseAlg> {
     match self.sse_algorithm {
-      1 => SseAlg::Aes256,
-      2 => SseAlg::AwsKms,
-      _ => SseAlg::None,
+      1 => Ok(SseAlg::Aes256),
+      2 => Ok(SseAlg::AwsKms),
+      _ => Err(S3Error::new(
+        S3ErrCode::InternalError,
+        "corrupt bucket encryption algorithm tag",
+      )),
     }
   }
 }
@@ -184,8 +195,8 @@ impl BucketEncryptionConfig {
 pub struct ObjectLockConfig {
   /// Whether Object Lock is enabled for the bucket.
   pub enabled: bool,
-  /// Optional default retention mode (`0`=none, `1`=GOVERNANCE, `2`=COMPLIANCE).
-  pub default_mode: u8,
+  /// Optional default retention mode (`None` / `Governance` / `Compliance`).
+  pub default_mode: RetentionMode,
   /// Optional default retention days.
   pub default_days: Option<u32>,
   /// Optional default retention years.
@@ -224,7 +235,7 @@ impl<
     else {
       return Ok(None);
     };
-    let val = icode::decode::<T>(&raw)
+    let val = decode_cfg_exact::<T>(&raw)
       .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt bucket configuration"))?;
     Ok(Some(val))
   }
@@ -319,7 +330,7 @@ impl<
     let k_lock = bucket_cfg_key(bucket_id, CFG_OBJECT_LOCK);
     let lock_cfg = ObjectLockConfig {
       enabled: true,
-      default_mode: RETENTION_NONE,
+      default_mode: RetentionMode::None,
       default_days: None,
       default_years: None,
     };
@@ -404,12 +415,7 @@ impl<
         CapMask::from_raw(CAP_S3_READ),
       )
       .await?;
-    let xml = render_location_constraint();
-    Ok(
-      Response::new(StatusCode::OK)
-        .header("content-type", "application/xml")
-        .body(xml.into_bytes()),
-    )
+    xml_ok(render_location_constraint())
   }
 
   /// `GET /{bucket}?tagging`
@@ -435,11 +441,7 @@ impl<
         "The TagSet does not exist",
       ));
     };
-    Ok(
-      Response::new(StatusCode::OK)
-        .header("content-type", "application/xml")
-        .body(render_tagging_xml(&rec.tags).into_bytes()),
-    )
+    xml_ok(render_tagging_xml(&rec.tags))
   }
 
   /// `PUT /{bucket}?tagging`
@@ -501,11 +503,7 @@ impl<
       )
       .await?;
     let state = self.load_versioning_state(res.resource_id).await?;
-    Ok(
-      Response::new(StatusCode::OK)
-        .header("content-type", "application/xml")
-        .body(render_versioning_xml(state).into_bytes()),
-    )
+    xml_ok(render_versioning_xml(state))
   }
 
   /// `PUT /{bucket}?versioning`
@@ -529,7 +527,7 @@ impl<
         if next == BucketVersioningState::Suspended
           && let Some(raw) = lock_raw
         {
-          let lock: ObjectLockConfig = icode::decode(raw)
+          let lock: ObjectLockConfig = decode_cfg_exact(raw)
             .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt bucket configuration"))?;
           if lock.enabled {
             return Err(S3Error::new(
@@ -639,11 +637,7 @@ impl<
         "The server side encryption configuration was not found",
       ));
     };
-    Ok(
-      Response::new(StatusCode::OK)
-        .header("content-type", "application/xml")
-        .body(render_encryption_xml(&cfg).into_bytes()),
-    )
+    xml_ok(render_encryption_xml(&cfg)?)
   }
 
   /// `PUT /{bucket}?encryption`
@@ -663,11 +657,12 @@ impl<
       .await?;
     let cfg = parse_encryption_xml(body)?;
     // Persist default AES256 bucket encryption configuration; object writes still fail closed when unconfigured.
-    if cfg.alg() != SseAlg::Aes256 {
+    let alg = cfg.alg()?;
+    if alg != SseAlg::Aes256 {
       self
         .sse_provider
         .borrow()
-        .ensure_supported(cfg.alg(), &cfg.kms_key_id)?;
+        .ensure_supported(alg, &cfg.kms_key_id)?;
     }
     self
       .write_bucket_cfg(session, &res, CFG_ENCRYPTION, || Some(icode::encode(&cfg)))
@@ -715,11 +710,7 @@ impl<
         "Object Lock configuration does not exist for this bucket",
       ));
     };
-    Ok(
-      Response::new(StatusCode::OK)
-        .header("content-type", "application/xml")
-        .body(render_object_lock_xml(&cfg).into_bytes()),
-    )
+    xml_ok(render_object_lock_xml(&cfg))
   }
 
   /// `PUT /{bucket}?object-lock`
@@ -741,7 +732,7 @@ impl<
     self
       .write_guarded_bucket_cfg(session, &res, CFG_OBJECT_LOCK, CFG_VERSIONING, |ver_raw| {
         let ver = match ver_raw {
-          Some(raw) => icode::decode::<BucketVersioningState>(raw)
+          Some(raw) => decode_cfg_exact::<BucketVersioningState>(raw)
             .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt bucket configuration"))?,
           None => BucketVersioningState::Unversioned,
         };

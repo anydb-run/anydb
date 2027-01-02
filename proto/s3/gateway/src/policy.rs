@@ -11,7 +11,7 @@ use crate::{
   auth::{CAP_S3_ADMIN, CAP_S3_READ},
   bucket_cfg::{BucketPolicyRecord, CFG_PAB, CFG_POLICY, PublicAccessBlockConfig},
   error::{S3ErrCode, S3Error, S3Result},
-  meta::S3Store,
+  meta::{S3Store, decode_cfg_exact},
   policy_eval::compile_bucket_policy,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
   xml_config::{
@@ -88,7 +88,7 @@ impl<
     self
       .write_guarded_bucket_cfg(session, &res, CFG_POLICY, CFG_PAB, |pab_raw| {
         if is_public && let Some(raw) = pab_raw {
-          let pab: PublicAccessBlockConfig = icode::decode(raw)
+          let pab: PublicAccessBlockConfig = decode_cfg_exact(raw)
             .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt bucket configuration"))?;
           if pab.block_public_policy {
             return Err(S3Error::new(

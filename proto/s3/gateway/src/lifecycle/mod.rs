@@ -11,7 +11,7 @@ use anydb_obj_s3::key::{
   mp_upload_bucket_range, mp_upload_index_key, mp_upload_key,
 };
 use anydb_rel_sys::{GlobalRouteRow, GlobalRouteRowKey};
-use anydb_spi_kv::{CdcSource, KeyRange, KvErr, KvStore, KvTxn};
+use anydb_spi_kv::{CdcSource, KeyRange, KeyVersion, KvErr, KvStore, KvTxn};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
 use anydb_spi_type::{DatabaseId, SchemaId, TenantId};
@@ -22,9 +22,13 @@ use crate::{
   auth::now_ms,
   bucket_cfg::{BucketVersioningState, CFG_LIFECYCLE, LifecycleConfig, LifecycleRule},
   bucket_cleanup::{consume_page_budget, has_page_budget},
-  error::S3Result,
-  meta::{MultipartUploadRecord, S3Store, push_unique_fence},
-  usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
+  error::{S3ErrCode, S3Error, S3Result},
+  meta::{
+    MultipartUploadRecord, S3Store, clamp_u64_to_neg_i64, decode_cfg_exact, decode_row_exact,
+    push_unique_fence,
+  },
+  usage_ops::{adjust_pending_mp_bytes_in_txn, sum_upload_parts_in_txn},
+  usage_quota::{QuotaScopeKey, S3QuotaLeaseSpi, S3UsageSink},
 };
 
 const MS_PER_DAY: u64 = 86_400_000;
@@ -59,6 +63,7 @@ struct UnversionedExpireReq<'a, SFn> {
 
 struct MultipartExpireReq<'a, SFn> {
   bucket_id: u64,
+  owner: Option<&'a (TenantId, ResourceRecord)>,
   rules: &'a [&'a LifecycleRule],
   eval_now_ms: u64,
   should_stop: &'a SFn,
@@ -193,7 +198,7 @@ impl<
         .is_some();
       if let Some(raw) = cfg_raw
         && !retired
-        && let Ok(cfg) = icode::decode::<LifecycleConfig>(&raw)
+        && let Ok(cfg) = decode_cfg_exact::<LifecycleConfig>(&raw)
       {
         actions += self
           .apply_bucket_lifecycle(bucket_id, &cfg, &ctx, &mut cursor)
@@ -217,10 +222,7 @@ impl<
 
     let end = vec![OBJ_PREFIX, OBJ_BUCKET_CFG.saturating_add(1)];
     let mut wrapped = false;
-    if cursor.last_bucket_id == u64::MAX {
-      wrapped = true;
-    } else {
-      let mut scan_start = cursor.bucket_cfg_start();
+    if let Some(mut scan_start) = cursor.bucket_cfg_start() {
       while scan_start < end && !should_stop() && has_page_budget(&rem_pages) {
         let pairs = kv
           .scan(
@@ -272,7 +274,7 @@ impl<
             handled_bucket = Some(bucket_id);
             continue;
           }
-          let Ok(cfg) = icode::decode::<LifecycleConfig>(&val) else {
+          let Ok(cfg) = decode_cfg_exact::<LifecycleConfig>(&val) else {
             log::warn!("s3 skipping corrupt lifecycle config for bucket={bucket_id}");
             cursor.finish_bucket(bucket_id);
             handled_bucket = Some(bucket_id);
@@ -317,6 +319,8 @@ impl<
         next_start.push(0);
         scan_start = next_start;
       }
+    } else {
+      wrapped = true;
     }
     let next_cursor = if wrapped {
       LifecycleScanCursor::default()
@@ -423,6 +427,7 @@ impl<
         .expire_multipart_uploads(
           MultipartExpireReq {
             bucket_id,
+            owner: owner.as_ref(),
             rules: &active_rules,
             eval_now_ms,
             should_stop,
@@ -503,6 +508,7 @@ impl<
   ) -> S3Result<usize> {
     let MultipartExpireReq {
       bucket_id,
+      owner,
       rules,
       eval_now_ms,
       should_stop,
@@ -556,14 +562,14 @@ impl<
           continue;
         };
         let upload_id = u64::from_be_bytes(uid_bytes);
-        let Ok(rec) = icode::decode::<MultipartUploadRecord>(&pair.val) else {
+        let Ok(rec) = decode_row_exact::<MultipartUploadRecord>(&pair.val) else {
           continue;
         };
         if !is_multipart_expired(rules, &rec.key, rec.created_ms, eval_now_ms) {
           continue;
         }
         if self
-          .abort_expired_upload_row(bucket_id, upload_id, &rec.key)
+          .abort_expired_upload_row(bucket_id, owner, upload_id, &rec.key)
           .await?
         {
           self
@@ -593,6 +599,7 @@ impl<
   async fn abort_expired_upload_row(
     &self,
     bucket_id: u64,
+    owner: Option<&(TenantId, ResourceRecord)>,
     upload_id: u64,
     obj_key: &str,
   ) -> S3Result<bool> {
@@ -606,7 +613,28 @@ impl<
         let _ = txn.rollback().await;
         return Ok(false);
       }
-      let mut fence_li = Vec::with_capacity(3);
+      let mut fence_li = Vec::with_capacity(4);
+      let upload_parts_bytes = match sum_upload_parts_in_txn(&mut txn, bucket_id, upload_id).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+          if let Err(rb_err) = txn.rollback().await {
+            log::warn!("lifecycle abort upload rollback failed: {rb_err}");
+          }
+          return Err(err);
+        }
+      };
+      if upload_parts_bytes > 0 {
+        let delta = -(i64::try_from(upload_parts_bytes)
+          .map_err(|_| S3Error::new(S3ErrCode::InternalError, "pending bytes exceed i64"))?);
+        if let Err(err) =
+          adjust_pending_mp_bytes_in_txn(kv, &mut txn, &mut fence_li, bucket_id, delta).await
+        {
+          if let Err(rb_err) = txn.rollback().await {
+            log::warn!("lifecycle abort upload rollback failed: {rb_err}");
+          }
+          return Err(err);
+        }
+      }
       push_unique_fence(kv, &mut fence_li, &up_key)?;
       push_unique_fence(kv, &mut fence_li, &idx_key)?;
       push_unique_fence(kv, &mut fence_li, &marker)?;
@@ -616,7 +644,23 @@ impl<
       }
       txn.put(marker.clone(), Vec::new())?;
       match txn.commit(&fence_li, None).await {
-        Ok(_) => return Ok(true),
+        Ok(commit) => {
+          if upload_parts_bytes > 0
+            && let Some((tid, res)) = owner
+          {
+            let delta = clamp_u64_to_neg_i64(upload_parts_bytes);
+            self.quota.apply_mp_pending_commit(
+              QuotaScopeKey {
+                tenant_id: *tid,
+                bucket_id,
+                incarnation: res.incarnation,
+              },
+              Some(KeyVersion::new(commit.commit_ts)),
+              delta,
+            );
+          }
+          return Ok(true);
+        }
         Err(KvErr::Conflict) => continue,
         Err(err) => return Err(err.into()),
       }

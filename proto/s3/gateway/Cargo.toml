@@ -12,6 +12,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+anydb_alg_base.workspace = true
 anydb_base.workspace = true
 anydb_obj_s3.workspace = true
 anydb_rel_sys.workspace = true
@@ -50,3 +51,10 @@ anydb_store.workspace = true
 hio = { workspace = true, features = ["mock", "sync"] }
 hmac.workspace = true
 ordkey.workspace = true
+
+[features]
+test-support = []
+
+[[test]]
+name = "s11_s3_quota_lease_test"
+required-features = ["test-support"]

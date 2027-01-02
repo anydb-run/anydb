@@ -45,10 +45,20 @@ pub const OBJ_QUOTA_LEASE: u8 = 0x3C;
 /// Gateway KV `b'o'` subdomain for packed blob object references
 /// (`(pack_id, blob_id, bucket_id, version_seq, key)`).
 pub const OBJ_PACK_OBJ_REF: u8 = 0x3D;
+/// Gateway KV `b'o'` subdomain for persisted lifecycle scan resume cursor.
+pub const OBJ_LIFECYCLE_CURSOR: u8 = 0x3E;
 
 const BUCKET_LIFECYCLE_LOCK_KIND: u8 = 0xFF;
-const CLEANUP_KIND_UPLOAD: u8 = 0;
-const CLEANUP_KIND_BUCKET: u8 = S3_CLEANUP_KIND_BUCKET;
+/// Sub-kind under [`OBJ_CLEANUP_PENDING`] for aborted/completed upload cleanup markers.
+pub const CLEANUP_KIND_UPLOAD: u8 = 0;
+/// Sub-kind under [`OBJ_CLEANUP_PENDING`] for retired bucket cleanup markers.
+pub const CLEANUP_KIND_BUCKET: u8 = S3_CLEANUP_KIND_BUCKET;
+/// Sub-kind under [`OBJ_CLEANUP_PENDING`] for retired pack volume intents.
+pub const CLEANUP_KIND_PACK: u8 = 2;
+/// Sub-kind under [`OBJ_CLEANUP_PENDING`] for in-flight pack compaction target claims.
+pub const CLEANUP_KIND_PACK_TARGET: u8 = 3;
+/// Sub-kind under [`OBJ_CLEANUP_PENDING`] for aborted packed needle release retry markers.
+pub const CLEANUP_KIND_PACK_REL: u8 = 4;
 
 /// Half-open encoded key bounds `(start, end)`.
 pub type ObjKeyBounds = (Vec<u8>, Vec<u8>);

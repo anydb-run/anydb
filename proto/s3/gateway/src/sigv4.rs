@@ -31,6 +31,7 @@ use crate::{
     denied, encode_s3_access_key_u64, now_ms, now_secs, percent_decode, resolve_s3_auth_credential,
   },
   error::{S3ErrCode, S3Error, S3Result, retry_s3_kv},
+  meta::decode_cfg_exact,
   sigv4_cache::verify_request_cached,
   sigv4_chunked::{AwsChunkedCfg, ReqPayloadStream, StreamingKind},
 };
@@ -638,7 +639,7 @@ pub(crate) fn decode_scoped_cred(
   row_expires_ms: Option<u64>,
 ) -> S3Result<ScopedS3Cred> {
   let wire: ScopedCredWire =
-    icode::decode(verifier).map_err(|_| denied("malformed scoped S3 credential payload"))?;
+    decode_cfg_exact(verifier).map_err(|_| denied("malformed scoped S3 credential payload"))?;
   if wire.magic != SCOPED_WIRE_MAGIC {
     return Err(denied("unknown scoped S3 credential payload magic"));
   }

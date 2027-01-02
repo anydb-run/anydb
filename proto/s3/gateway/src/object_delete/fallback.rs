@@ -17,7 +17,7 @@ use crate::{
   error::S3Result,
   meta::{
     FenceSet, ObjStatDelta, ObjectExtraMeta, ObjectVersionMeta, OrphanBlob, S3Store,
-    StoredVersionId, internal_err, version_list_key, version_meta_key,
+    StoredVersionId, decode_row_exact, internal_err, version_list_key, version_meta_key,
   },
   object_version::enforce_delete_lock,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
@@ -46,11 +46,13 @@ impl<
     let Some(vm_raw) = vals.first().and_then(Option::as_deref) else {
       return Ok(None);
     };
-    let vm: ObjectVersionMeta = icode::decode(vm_raw).map_err(|_| dec_vm_err())?;
-    let ver = match vals.get(1).and_then(Option::as_deref) {
-      Some(vraw) => icode::decode(vraw).map_err(|_| dec_ver_err())?,
-      None => ObjectVersionRecord::default(),
+    let vm: ObjectVersionMeta = decode_row_exact(vm_raw).map_err(|_| dec_vm_err())?;
+    let Some(vraw) = vals.get(1).and_then(Option::as_deref) else {
+      return Err(internal_err(
+        "missing ObjectVersionRecord for promoted version",
+      ));
     };
+    let ver: ObjectVersionRecord = decode_row_exact(vraw).map_err(|_| dec_ver_err())?;
     Ok(Some((ver, vm)))
   }
 
@@ -95,13 +97,14 @@ impl<
     let Some(raw) = txn.get(&cur_key, None).await? else {
       return Ok(DeleteOutcome::default());
     };
-    let cur: ObjectCurrentRecord = icode::decode(&raw).map_err(|_| dec_cur_err())?;
+    let cur: ObjectCurrentRecord = decode_row_exact(&raw).map_err(|_| dec_cur_err())?;
     if (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) == 0 {
       return Err(internal_err(
         "ObjectCurrentRecord missing inline ObjectExtraMeta flag",
       ));
     }
-    let ex_val = icode::decode::<ObjectExtraMeta>(&cur.http_meta_raw).map_err(|_| dec_ex_err())?;
+    let ex_val =
+      decode_row_exact::<ObjectExtraMeta>(&cur.http_meta_raw).map_err(|_| dec_ex_err())?;
     let ex = Some(ex_val);
     if spec.versioning != BucketVersioningState::Unversioned {
       let is_unv = ex.as_ref().is_some_and(|e| {

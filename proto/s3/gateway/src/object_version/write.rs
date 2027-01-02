@@ -23,8 +23,9 @@ use crate::{
   meta::{
     BlobEntry, ChecksumDigest, GatewayTxnSink, ObjStatDelta, ObjectExtraMeta, ObjectVersionMeta,
     OrphanBlob, S3Store, SseAlg, SseCAlg, SseMeta, StoredVersionId, VersionListEntry,
-    blob_entry_key, bucket_cfg_key, decode_version_list_parts, push_unique_fence,
-    validate_placement_extra_pair, version_list_key, version_list_object_range, version_meta_key,
+    blob_entry_key, bucket_cfg_key, decode_cfg_exact, decode_row_exact, decode_version_list_parts,
+    push_unique_fence, validate_placement_extra_pair, version_list_key, version_list_object_range,
+    version_meta_key,
   },
   multipart::apply_sse_headers,
   object::{build_event_payload, check_current_write_preconditions},
@@ -88,20 +89,20 @@ impl<
       .await?
       .into_iter();
     let ver = match vals.next().flatten() {
-      Some(raw) => icode::decode::<BucketVersioningState>(&raw)
+      Some(raw) => decode_cfg_exact::<BucketVersioningState>(&raw)
         .map_err(|_| internal("corrupt bucket configuration"))?,
       None => BucketVersioningState::Unversioned,
     };
     let lock = match vals.next().flatten() {
       Some(raw) => Some(
-        icode::decode::<ObjectLockConfig>(&raw)
+        decode_cfg_exact::<ObjectLockConfig>(&raw)
           .map_err(|_| internal("corrupt bucket configuration"))?,
       ),
       None => None,
     };
     let enc = match vals.next().flatten() {
       Some(raw) => Some(
-        icode::decode::<BucketEncryptionConfig>(&raw)
+        decode_cfg_exact::<BucketEncryptionConfig>(&raw)
           .map_err(|_| internal("corrupt bucket configuration"))?,
       ),
       None => None,
@@ -181,7 +182,7 @@ impl<
         ));
       };
       let mut vm: ObjectVersionMeta =
-        icode::decode(&vm_ver.val).map_err(|_| internal("corrupt ObjectVersionMeta"))?;
+        decode_row_exact(&vm_ver.val).map_err(|_| internal("corrupt ObjectVersionMeta"))?;
       if vm.stored_version().format_http().as_deref() != Some(vid) {
         return Err(denied("ObjectVersionMeta version identity mismatch"));
       }
@@ -210,12 +211,12 @@ impl<
         ));
       };
       let mut ver: ObjectVersionRecord =
-        icode::decode(&vraw).map_err(|_| internal("corrupt ObjectVersionRecord"))?;
+        decode_row_exact(&vraw).map_err(|_| internal("corrupt ObjectVersionRecord"))?;
       if ver.placement == Placement::Inline && ver.inline_data.is_empty() && ver.size_byte > 0 {
         let cur_key = object_current_key(bucket_id, key);
         if let Some(craw) = kv.get(&cur_key, None, None).await? {
           let cur: ObjectCurrentRecord =
-            icode::decode(&craw).map_err(|_| internal("corrupt ObjectCurrentRecord"))?;
+            decode_row_exact(&craw).map_err(|_| internal("corrupt ObjectCurrentRecord"))?;
           if cur.version_seq == vm.seq {
             ver.inline_data = cur.inline_data;
           }
@@ -334,7 +335,7 @@ impl<
           ));
         }
         Some(
-          icode::decode::<ObjectExtraMeta>(&pc.http_meta_raw)
+          decode_row_exact::<ObjectExtraMeta>(&pc.http_meta_raw)
             .map_err(|_| internal("corrupt ObjectExtraMeta"))?,
         )
       }
@@ -363,7 +364,7 @@ impl<
         if let Some(raw_vm) = raw_vm_opt {
           replaced_prev = true;
           let old_vm: ObjectVersionMeta =
-            icode::decode(&raw_vm).map_err(|_| internal("corrupt ObjectVersionMeta"))?;
+            decode_row_exact(&raw_vm).map_err(|_| internal("corrupt ObjectVersionMeta"))?;
           if !old_vm.is_delete_marker() {
             enforce_delete_lock(false, old_vm.extra.as_ref(), now)?;
           }
@@ -377,7 +378,7 @@ impl<
           push_unique_fence(kv, fence_li, &old_vk)?;
           if let Some(old_vraw) = txn.get(&old_vk, None).await? {
             let old_ver: ObjectVersionRecord =
-              icode::decode(&old_vraw).map_err(|_| internal("corrupt ObjectVersionRecord"))?;
+              decode_row_exact(&old_vraw).map_err(|_| internal("corrupt ObjectVersionRecord"))?;
             if !old_vm.is_delete_marker() {
               let old_b = i64::try_from(old_ver.size_byte).unwrap_or(i64::MAX);
               delta_logical_bytes = new_bytes.saturating_sub(old_b);
@@ -536,7 +537,7 @@ impl<
       {
         // Spill previous current inline payload into its ObjectVersionRecord only on overwrite.
         let mut prev_ver: ObjectVersionRecord =
-          icode::decode(&pvraw).map_err(|_| internal("corrupt ObjectVersionRecord"))?;
+          decode_row_exact(&pvraw).map_err(|_| internal("corrupt ObjectVersionRecord"))?;
         if prev_ver.inline_data.is_empty() {
           prev_ver.inline_data = pc.inline_data.clone();
           prev_ver.is_current = false;
@@ -681,7 +682,7 @@ fn delete_marker_of(pair: Option<&KvPair>) -> S3Result<Option<String>> {
     return Err(internal("corrupt VersionList key"));
   };
   let entry: VersionListEntry =
-    icode::decode(&first.val).map_err(|_| internal("corrupt VersionListEntry"))?;
+    decode_cfg_exact(&first.val).map_err(|_| internal("corrupt VersionListEntry"))?;
   Ok(
     entry
       .is_delete_marker()

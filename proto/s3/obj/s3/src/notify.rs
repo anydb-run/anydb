@@ -621,7 +621,8 @@ impl S3ObjectEventV2 {
 
   /// Decodes a strict v2 event payload, rejecting unknown versions or truncated records.
   pub fn decode_bytes(raw: &[u8]) -> Result<Self> {
-    let ev: Self = icode::decode(raw).map_err(|_| Error::Decode)?;
+    let ev: Self =
+      icode::decode_exact_with_budget(raw, 16 * 1024, 64 * 1024).map_err(|_| Error::Decode)?;
     if ev.version != Self::VERSION_V2 {
       return Err(Error::Decode);
     }

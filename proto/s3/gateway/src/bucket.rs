@@ -32,7 +32,7 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result, retry_s3_kv},
   meta::{
     BucketNotificationBinding, DEFAULT_BUCKET_NS, S3Store, bucket_cfg_key, bucket_cfg_range,
-    bucket_lifecycle_lock_key, mp_part_bucket_range, mp_upload_bucket_range,
+    bucket_lifecycle_lock_key, decode_cfg_exact, mp_part_bucket_range, mp_upload_bucket_range,
     mp_upload_index_bucket_range, notify_route_key, object_version_bucket_range,
     quota_lease_bucket_range, version_list_bucket_range, version_meta_bucket_range,
   },
@@ -539,7 +539,7 @@ impl<
         .await?;
       let owned_ids = match txn.get_raw(&cfg_key).await? {
         Some(raw) => {
-          let binding: BucketNotificationBinding = icode::decode(&raw)
+          let binding: BucketNotificationBinding = decode_cfg_exact(&raw)
             .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt notification binding"))?;
           binding.rule_ids
         }

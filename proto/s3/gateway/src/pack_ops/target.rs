@@ -3,7 +3,10 @@
 use anydb_base::now_ms;
 use anydb_obj_s3::{
   PackCatalogRecord,
-  key::{OBJ_CLEANUP_PENDING, OBJ_PREFIX, pack_catalog_key, pack_obj_ref_pack_range},
+  key::{
+    CLEANUP_KIND_PACK_TARGET, OBJ_CLEANUP_PENDING, OBJ_PREFIX, pack_catalog_key,
+    pack_obj_ref_pack_range,
+  },
 };
 use anydb_spi_kv::{
   CdcSource, KeyRange, KvErr, KvStore, KvTxn, ShardFence, WriteCond, WriteItem, WriteOp,
@@ -20,12 +23,10 @@ use super::{
 use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   keys::pack_obj_key,
-  meta::{S3Store, push_unique_fence},
+  meta::{S3Store, decode_cfg_exact, decode_row_exact, push_unique_fence},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
 
-/// Sub-kind under `OBJ_CLEANUP_PENDING` for in-flight compaction target records.
-const CLEANUP_KIND_PACK_TARGET: u8 = 3;
 /// Renewal interval for an active compaction target ownership claim.
 pub(super) const COMPACT_TARGET_RENEW_MS: u64 = RETIRED_PACK_GRACE_MS / 4;
 
@@ -110,7 +111,7 @@ where
     let Some(raw) = kv.get(&key, None, None).await? else {
       return Ok(None);
     };
-    let rec = icode::decode(&raw).map_err(|_| {
+    let rec = decode_row_exact(&raw).map_err(|_| {
       S3Error::new(
         S3ErrCode::InternalError,
         "corrupt pack compaction target record",
@@ -198,7 +199,7 @@ where
         let _ = txn.rollback().await;
         return Ok(None);
       };
-      let Ok(mut cur) = icode::decode::<PackCompactTargetRecord>(&raw) else {
+      let Ok(mut cur) = decode_row_exact::<PackCompactTargetRecord>(&raw) else {
         let _ = txn.rollback().await;
         return Ok(None);
       };
@@ -240,7 +241,7 @@ where
         let _ = txn.rollback().await;
         return Ok(false);
       };
-      let Ok(mut cur) = icode::decode::<PackCompactTargetRecord>(&raw) else {
+      let Ok(mut cur) = decode_row_exact::<PackCompactTargetRecord>(&raw) else {
         let _ = txn.rollback().await;
         return Ok(false);
       };
@@ -283,7 +284,7 @@ where
         let _ = txn.rollback().await;
         return Ok(false);
       };
-      let Ok(cur) = icode::decode::<PackCompactTargetRecord>(&raw) else {
+      let Ok(cur) = decode_row_exact::<PackCompactTargetRecord>(&raw) else {
         let _ = txn.rollback().await;
         return Ok(false);
       };
@@ -323,7 +324,7 @@ where
         let _ = txn.rollback().await;
         return Ok(None);
       };
-      let Ok(mut cur) = icode::decode::<PackCompactTargetRecord>(&raw) else {
+      let Ok(mut cur) = decode_row_exact::<PackCompactTargetRecord>(&raw) else {
         let _ = txn.rollback().await;
         return Ok(None);
       };
@@ -389,7 +390,7 @@ where
         let _ = txn.rollback().await;
         return Ok(false);
       };
-      let Ok(cur) = icode::decode::<PackCompactTargetRecord>(&raw) else {
+      let Ok(cur) = decode_row_exact::<PackCompactTargetRecord>(&raw) else {
         let _ = txn.rollback().await;
         return Ok(false);
       };
@@ -427,7 +428,7 @@ where
         .await?;
       let next_cursor = next_scan_cursor(&pairs, PACK_SCAN_PAGE);
       for pair in pairs {
-        let rec = match icode::decode::<PackCompactTargetRecord>(&pair.val) {
+        let rec = match decode_row_exact::<PackCompactTargetRecord>(&pair.val) {
           Ok(rec) => rec,
           Err(_) => {
             // Keep the corrupt claim key so the fault stays inspectable instead of
@@ -496,7 +497,7 @@ where
         let _ = txn.rollback().await;
         return Ok(SweepTombstone::Skipped);
       };
-      let Ok(mut cur) = icode::decode::<PackCompactTargetRecord>(&raw) else {
+      let Ok(mut cur) = decode_row_exact::<PackCompactTargetRecord>(&raw) else {
         if let Err(err) = txn.rollback().await {
           log::warn!("compact tombstone corrupt rollback failed: {err}");
         }
@@ -561,7 +562,7 @@ where
         let _ = txn.rollback().await;
         return Ok(false);
       };
-      let Ok(cur) = icode::decode::<PackCompactTargetRecord>(&raw) else {
+      let Ok(cur) = decode_row_exact::<PackCompactTargetRecord>(&raw) else {
         let _ = txn.rollback().await;
         return Ok(false);
       };
@@ -576,7 +577,7 @@ where
         let _ = txn.rollback().await;
         return Ok(false);
       };
-      let Ok(cat) = icode::decode::<PackCatalogRecord>(&cat_raw) else {
+      let Ok(cat) = decode_cfg_exact::<PackCatalogRecord>(&cat_raw) else {
         let _ = txn.rollback().await;
         return Ok(false);
       };
@@ -609,7 +610,7 @@ where
     let cat_key = pack_catalog_key(rec.target_pack_id);
     let cat_raw = kv.get(&cat_key, None, None).await?;
     if let Some(raw) = &cat_raw {
-      let Ok(cat) = icode::decode::<PackCatalogRecord>(raw) else {
+      let Ok(cat) = decode_cfg_exact::<PackCatalogRecord>(raw) else {
         return Ok(false);
       };
       if cat.sealed {
@@ -655,7 +656,7 @@ where
         let _ = txn.rollback().await;
         return Ok(false);
       };
-      let Ok(cur) = icode::decode::<PackCompactTargetRecord>(&raw) else {
+      let Ok(cur) = decode_row_exact::<PackCompactTargetRecord>(&raw) else {
         let _ = txn.rollback().await;
         return Ok(false);
       };
@@ -670,7 +671,7 @@ where
       }
       let cat_raw = txn.get(cat_key, None).await?;
       if let Some(cat_raw) = &cat_raw {
-        let Ok(cat) = icode::decode::<PackCatalogRecord>(cat_raw) else {
+        let Ok(cat) = decode_cfg_exact::<PackCatalogRecord>(cat_raw) else {
           if let Err(err) = txn.rollback().await {
             log::warn!("delete reclaimed tombstone corrupt cat rollback failed: {err}");
           }

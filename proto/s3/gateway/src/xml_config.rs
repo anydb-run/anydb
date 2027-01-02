@@ -16,7 +16,7 @@ use crate::{
   bucket_cors::{cors_method_bit, cors_methods_slice, is_valid_cors_origin_pattern},
   checksum::parse_http_or_iso_secs,
   error::{S3ErrCode, S3Error, S3Result},
-  meta::{RETENTION_COMPLIANCE, RETENTION_GOVERNANCE, RETENTION_NONE, SseAlg},
+  meta::{RetentionMode, SseAlg},
   xml::{
     S3_XMLNS, direct_child_tags, escape_xml, first_tag_text, format_iso8601_ms, iter_tag_blocks,
     parse_xml_root, unescape_xml,
@@ -545,13 +545,13 @@ pub fn parse_encryption_xml(raw: &[u8]) -> S3Result<BucketEncryptionConfig> {
 }
 
 /// Renders `<ServerSideEncryptionConfiguration>` XML.
-#[must_use]
-pub fn render_encryption_xml(cfg: &BucketEncryptionConfig) -> String {
+pub fn render_encryption_xml(cfg: &BucketEncryptionConfig) -> S3Result<String> {
+  let alg = cfg.alg()?;
   let mut out = String::with_capacity(256);
   let _ = write!(
     out,
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ServerSideEncryptionConfiguration xmlns=\"{S3_XMLNS}\"><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>{}</SSEAlgorithm>",
-    escape_xml(cfg.alg().as_header()),
+    escape_xml(alg.as_header()),
   );
   if !cfg.kms_key_id.is_empty() {
     let _ = write!(
@@ -565,7 +565,7 @@ pub fn render_encryption_xml(cfg: &BucketEncryptionConfig) -> String {
     "</ApplyServerSideEncryptionByDefault><BucketKeyEnabled>{}</BucketKeyEnabled></Rule></ServerSideEncryptionConfiguration>",
     cfg.bucket_key_enabled,
   );
-  out
+  Ok(out)
 }
 
 /// Parses `<ObjectLockConfiguration>` XML.
@@ -579,15 +579,15 @@ pub fn parse_object_lock_xml(raw: &[u8]) -> S3Result<ObjectLockConfig> {
   if first_tag_text(text, "ObjectLockEnabled")?.as_deref() != Some("Enabled") {
     return Err(malformed("ObjectLockEnabled must be Enabled"));
   }
-  let mut default_mode = RETENTION_NONE;
+  let mut default_mode = RetentionMode::None;
   let mut default_days = None;
   let mut default_years = None;
   if let Some(rule) = iter_tag_blocks(text, "Rule")?.first()
     && let Some(def) = iter_tag_blocks(rule, "DefaultRetention")?.first()
   {
     default_mode = match first_tag_text(def, "Mode")?.as_deref() {
-      Some("GOVERNANCE") => RETENTION_GOVERNANCE,
-      Some("COMPLIANCE") => RETENTION_COMPLIANCE,
+      Some("GOVERNANCE") => RetentionMode::Governance,
+      Some("COMPLIANCE") => RetentionMode::Compliance,
       _ => return Err(malformed("invalid DefaultRetention Mode")),
     };
     if let Some(d_str) = first_tag_text(def, "Days")? {
@@ -627,12 +627,12 @@ pub fn render_object_lock_xml(cfg: &ObjectLockConfig) -> String {
     out,
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ObjectLockConfiguration xmlns=\"{S3_XMLNS}\"><ObjectLockEnabled>Enabled</ObjectLockEnabled>"
   );
-  if cfg.default_mode != RETENTION_NONE {
-    let mode = if cfg.default_mode == RETENTION_COMPLIANCE {
-      "COMPLIANCE"
-    } else {
-      "GOVERNANCE"
-    };
+  let mode_str = match cfg.default_mode {
+    RetentionMode::None => None,
+    RetentionMode::Governance => Some("GOVERNANCE"),
+    RetentionMode::Compliance => Some("COMPLIANCE"),
+  };
+  if let Some(mode) = mode_str {
     let _ = write!(out, "<Rule><DefaultRetention><Mode>{mode}</Mode>");
     if let Some(d) = cfg.default_days {
       let _ = write!(out, "<Days>{}</Days>", ibuf.format(d));
@@ -647,7 +647,7 @@ pub fn render_object_lock_xml(cfg: &ObjectLockConfig) -> String {
 }
 
 /// Parses `<Retention>` XML into `(mode, retain_until_ms)`.
-pub fn parse_retention_xml(raw: &[u8]) -> S3Result<(u8, u64)> {
+pub fn parse_retention_xml(raw: &[u8]) -> S3Result<(RetentionMode, u64)> {
   let text = parse_xml_root(
     raw,
     "Retention",
@@ -655,8 +655,8 @@ pub fn parse_retention_xml(raw: &[u8]) -> S3Result<(u8, u64)> {
     "Retention XML must be UTF-8",
   )?;
   let mode = match first_tag_text(text, "Mode")?.as_deref() {
-    Some("GOVERNANCE") => RETENTION_GOVERNANCE,
-    Some("COMPLIANCE") => RETENTION_COMPLIANCE,
+    Some("GOVERNANCE") => RetentionMode::Governance,
+    Some("COMPLIANCE") => RetentionMode::Compliance,
     _ => {
       return Err(S3Error::new(
         S3ErrCode::MalformedXml,
@@ -670,18 +670,22 @@ pub fn parse_retention_xml(raw: &[u8]) -> S3Result<(u8, u64)> {
 }
 
 /// Renders `<Retention>` XML.
-#[must_use]
-pub fn render_retention_xml(mode: u8, retain_until_ms: u64) -> String {
-  let mode_str = if mode == RETENTION_COMPLIANCE {
-    "COMPLIANCE"
-  } else {
-    "GOVERNANCE"
+pub fn render_retention_xml(mode: RetentionMode, retain_until_ms: u64) -> S3Result<String> {
+  let mode_str = match mode {
+    RetentionMode::Compliance => "COMPLIANCE",
+    RetentionMode::Governance => "GOVERNANCE",
+    RetentionMode::None => {
+      return Err(S3Error::new(
+        S3ErrCode::ObjectLockConfigurationNotFoundError,
+        "object does not have a retention configuration",
+      ));
+    }
   };
-  format!(
+  Ok(format!(
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
      <Retention xmlns=\"{S3_XMLNS}\"><Mode>{mode_str}</Mode><RetainUntilDate>{}</RetainUntilDate></Retention>",
     format_iso8601_ms(retain_until_ms),
-  )
+  ))
 }
 
 /// Parses `<LegalHold>` XML.

@@ -1,6 +1,8 @@
 //! KV-backed quota credit leases, ledger inflight coordination, and R03 usage row persistence.
 
-use core::{cell::Cell, pin::pin, slice::from_ref};
+#[cfg(feature = "test-support")]
+use core::cell::Cell;
+use core::{pin::pin, slice::from_ref};
 use std::rc::Rc;
 
 pub use anydb_obj_s3::key::OBJ_QUOTA_LEASE;
@@ -21,11 +23,11 @@ use crate::{
   auth::now_ms as wall_now_ms,
   bucket_cfg::CFG_QUOTA,
   error::{S3ErrCode, S3Error, S3Result},
-  meta::{bucket_cfg_key, push_unique_fence},
+  meta::{bucket_cfg_key, decode_cfg_exact, push_unique_fence},
   usage_acc::{
     QuotaLeaseGrant, QuotaScopeKey, S3BucketQuotaCfg, S3QuotaLeaseSpi, S3UsageFlushEntry,
   },
-  usage_ops::scan_bucket_logical_usage_at_kv,
+  usage_ops::scan_bucket_quota_usage_at_kv,
   usage_quota::{S3QuotaLedger, apply_signed},
 };
 
@@ -68,6 +70,7 @@ struct QuotaLeaseRecord {
 pub(crate) struct SeedInflight {
   pub(crate) invalidated: bool,
   pub(crate) commits: Vec<(KeyVersion, i64, i64)>,
+  pub(crate) pending_mp_commits: Vec<(KeyVersion, i64)>,
   pub(crate) notify: Rc<Notify>,
 }
 
@@ -140,11 +143,23 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
   /// Discard scans invalidated by a concurrent policy change.
   pub fn complete_seed(
     &self,
+    guard: SeedGuard<L>,
+    cfg: Option<S3BucketQuotaCfg>,
+    snapshot_ts: KeyVersion,
+    scanned_bytes: u64,
+    scanned_objs: u64,
+  ) {
+    self.complete_seed_with_mp(guard, cfg, snapshot_ts, scanned_bytes, scanned_objs, 0);
+  }
+
+  pub(crate) fn complete_seed_with_mp(
+    &self,
     mut guard: SeedGuard<L>,
     cfg: Option<S3BucketQuotaCfg>,
     snapshot_ts: KeyVersion,
     scanned_bytes: u64,
     scanned_objs: u64,
+    scanned_pending_mp: u64,
   ) {
     guard.done = true;
     let notify = {
@@ -160,9 +175,15 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
           .fold((0i64, 0i64), |(acc_b, acc_o), &(_, b, o)| {
             (acc_b.saturating_add(b), acc_o.saturating_add(o))
           });
+        let dpending = inflight
+          .pending_mp_commits
+          .iter()
+          .filter(|(ts, _)| *ts > snapshot_ts)
+          .fold(0i64, |acc, &(_, d)| acc.saturating_add(d));
         let final_b = apply_signed(scanned_bytes, db);
         let final_o = apply_signed(scanned_objs, dobj);
-        st.install(guard.key, final_b, final_o, snapshot_ts);
+        let final_pending = apply_signed(scanned_pending_mp, dpending);
+        st.install_with_mp(guard.key, final_b, final_o, final_pending, snapshot_ts);
       }
       inflight.notify
     };
@@ -380,6 +401,7 @@ fn decode_rel_row<R: RelRow>(kv_key: &[u8], raw: &[u8]) -> S3Result<R> {
 #[derive(Clone)]
 pub struct KvQuotaLease<B: KvStore + CdcSource + Clone + 'static> {
   kv: B,
+  #[cfg(feature = "test-support")]
   clock: Option<Rc<Cell<u64>>>,
 }
 
@@ -387,10 +409,15 @@ impl<B: KvStore + CdcSource + Clone + 'static> KvQuotaLease<B> {
   /// Creates a coordinator driven by the wall clock.
   #[must_use]
   pub fn new(kv: B) -> Self {
-    Self { kv, clock: None }
+    Self {
+      kv,
+      #[cfg(feature = "test-support")]
+      clock: None,
+    }
   }
 
   /// Creates a coordinator driven by an explicit test clock.
+  #[cfg(feature = "test-support")]
   #[must_use]
   pub fn with_clock(kv: B, clock: Rc<Cell<u64>>) -> Self {
     Self {
@@ -408,7 +435,7 @@ impl<B: KvStore + CdcSource + Clone + 'static> KvQuotaLease<B> {
     let Some(raw) = self.kv.get(&cfg_key, None, None).await? else {
       return Ok(None);
     };
-    let cfg: S3BucketQuotaCfg = icode::decode(&raw)
+    let cfg: S3BucketQuotaCfg = decode_cfg_exact(&raw)
       .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt S3BucketQuotaCfg"))?;
     Ok((cfg.incarnation == key.incarnation).then_some(cfg))
   }
@@ -446,7 +473,7 @@ impl<B: KvStore + CdcSource + Clone + 'static> KvQuotaLease<B> {
       let Some(current) = self.kv.get_versioned(&lease_key, None, None).await? else {
         return Ok(());
       };
-      let mut record: QuotaLeaseRecord = icode::decode(&current.val)
+      let mut record: QuotaLeaseRecord = decode_cfg_exact(&current.val)
         .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt quota lease record"))?;
       let mut changed = false;
       if let Some(grant) = record
@@ -537,7 +564,7 @@ impl<B: KvStore + CdcSource + Clone + 'static> S3QuotaLeaseSpi for KvQuotaLease<
       let fresh = current.is_none();
       let (mut record, cond) = match &current {
         Some(cur) => (
-          icode::decode::<QuotaLeaseRecord>(&cur.val)
+          decode_cfg_exact::<QuotaLeaseRecord>(&cur.val)
             .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt quota lease record"))?,
           WriteCond::IfVersion(cur.version),
         ),
@@ -571,10 +598,11 @@ impl<B: KvStore + CdcSource + Clone + 'static> S3QuotaLeaseSpi for KvQuotaLease<
         let (live_b, live_o) = match cached_live {
           Some(pair) => pair,
           None => {
-            let (live_b, live_o, _) =
-              scan_bucket_logical_usage_at_kv(&self.kv, key.bucket_id).await?;
-            cached_live = Some((live_b, live_o));
-            (live_b, live_o)
+            let (live_b, live_o, pending_mp_b, _) =
+              scan_bucket_quota_usage_at_kv(&self.kv, key.bucket_id).await?;
+            let effective_b = live_b.saturating_add(pending_mp_b);
+            cached_live = Some((effective_b, live_o));
+            (effective_b, live_o)
           }
         };
         record.observed_committed_bytes = live_b;
@@ -672,9 +700,10 @@ impl<B: KvStore + CdcSource + Clone + 'static> S3QuotaLeaseSpi for KvQuotaLease<
   }
 
   fn now_ms(&self) -> u64 {
-    self
-      .clock
-      .as_ref()
-      .map_or_else(wall_now_ms, |clock| clock.get())
+    #[cfg(feature = "test-support")]
+    if let Some(clock) = &self.clock {
+      return clock.get();
+    }
+    wall_now_ms()
   }
 }

@@ -16,7 +16,7 @@ use crate::{
   auth::{CAP_S3_WRITE, denied, now_ms},
   bucket_cfg::BucketVersioningState,
   checksum::{
-    S3ChecksumAlg, SseEnvScope, SseTargetScope, apply_checksum_header, base64_encode,
+    SseEnvScope, SseTargetScope, apply_checksum_header, base64_encode, parse_checksum_alg,
     parse_sse_c_headers, sse_part_aad,
   },
   epoch_alloc::{begin_locked_txn, jitter_backoff_sleep, should_retry_after_rollback},
@@ -25,8 +25,8 @@ use crate::{
     HttpStdHeaders, MultipartPartRecord, MultipartUploadRecord, ObjectExtraMeta, ObjectLockMeta,
     ObjectUserAttrs, OrphanBlob, S3Store, ScopedBlobCoord, SseAlg, SseCAlg, SseMeta,
     WriteIntentRecord, WriteIntentState, WriteIntentTarget, bucket_lifecycle_lock_key,
-    format_etag_bytes, format_upload_id, mp_part_key, mp_upload_index_key, mp_upload_key,
-    parse_upload_id, push_unique_fence, write_intent_key,
+    decode_cfg_exact, decode_row_exact, format_etag_bytes, format_upload_id, mp_part_key,
+    mp_upload_index_key, mp_upload_key, parse_upload_id, push_unique_fence, write_intent_key,
   },
   multipart_complete::CompleteMultipartMaxBytesReq,
   multipart_copy::InflightBlobGuard,
@@ -34,7 +34,8 @@ use crate::{
   object_stream::{IngestStreamReq, IngestedPayload, StreamBlobTarget, StreamQuotaCtx},
   object_version::extract_put_headers,
   sigv4_chunked::ReqPayloadStream,
-  usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
+  usage_ops::adjust_pending_mp_bytes_in_txn,
+  usage_quota::{QuotaReservation, QuotaScopeKey, S3QuotaLeaseSpi, S3UsageSink},
   xml::{parse_complete_multipart_xml, render_create_multipart},
 };
 
@@ -116,7 +117,7 @@ impl<
         "multipart upload does not exist",
       ));
     };
-    let rec: MultipartUploadRecord = icode::decode(&raw.val)
+    let rec: MultipartUploadRecord = decode_row_exact(&raw.val)
       .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartUploadRecord"))?;
     if rec.key != expected_key {
       return Err(S3Error::new(
@@ -135,6 +136,7 @@ impl<
     upload_id: u64,
     part_rec: &MultipartPartRecord,
     new_ok: Option<ObjKey>,
+    mut part_quota_guard: Option<QuotaReservation<L>>,
   ) -> S3Result<()> {
     let bucket_id = res.resource_id;
     let new_coord = part_rec.blob_coord;
@@ -144,7 +146,7 @@ impl<
     let pkey = mp_part_key(bucket_id, upload_id, part_rec.part_number);
     let mut prev_coord: Option<ScopedBlobCoord> = None;
     let mut keep_blob = false;
-    let result: S3Result<Option<ObjKey>> = async {
+    let result: S3Result<(Option<ObjKey>, KeyVersion, i64)> = async {
       for attempt in 0..32_usize {
         let mut txn = match begin_locked_txn(kv, &[lock_key.as_slice(), ukey.as_slice()], &[]).await
         {
@@ -175,9 +177,10 @@ impl<
         };
         let mut fence_li = Vec::new();
         prev_coord = None;
+        let mut prev_size = 0u64;
         let prev_ok = match txn.get(&pkey, None).await {
           Ok(Some(raw)) => {
-            let prev: MultipartPartRecord = match icode::decode(&raw) {
+            let prev: MultipartPartRecord = match decode_cfg_exact(&raw) {
               Ok(p) => p,
               Err(_) => {
                 let _ = txn.rollback().await;
@@ -191,6 +194,7 @@ impl<
               let _ = txn.rollback().await;
               return Err(err);
             }
+            prev_size = prev.size_byte;
             prev_coord = prev.blob_coord;
             match prev.blob_coord.map(ScopedBlobCoord::to_obj_key).transpose() {
               Ok(ok) => ok,
@@ -206,6 +210,18 @@ impl<
             continue;
           }
         };
+        let new_i64 = i64::try_from(part_rec.size_byte)
+          .map_err(|_| S3Error::new(S3ErrCode::QuotaExceeded, "part size exceeds i64"))?;
+        let old_i64 = i64::try_from(prev_size)
+          .map_err(|_| S3Error::new(S3ErrCode::InternalError, "prior part size exceeds i64"))?;
+        let delta_pending = new_i64 - old_i64;
+        if let Err(err) =
+          adjust_pending_mp_bytes_in_txn(kv, &mut txn, &mut fence_li, bucket_id, delta_pending)
+            .await
+        {
+          should_retry_after_rollback(txn, err, attempt, 32).await?;
+          continue;
+        }
         if let Some(coord) = new_coord {
           match self
             .consume_write_intent_in_txn(&mut txn, &mut fence_li, coord)
@@ -228,12 +244,16 @@ impl<
         txn.put_cond(ukey.clone(), raw_up, WriteCond::IfPresent)?;
         txn.put(pkey.clone(), icode::encode(part_rec))?;
         match txn.commit(&fence_li, None).await {
-          Ok(_) => return Ok(prev_ok),
+          Ok(commit) => {
+            return Ok((prev_ok, KeyVersion::new(commit.commit_ts), delta_pending));
+          }
           Err(err) if is_retryable_kv_err(&err) && attempt < 31 => {
             jitter_backoff_sleep(attempt).await;
           }
           Err(KvErr::Undetermined) => {
             keep_blob = true;
+            QuotaReservation::mark_part_publishing(&mut part_quota_guard, delta_pending);
+            drop(part_quota_guard.take());
             let replaced = prev_coord
               .map(|coord| vec![self.replaced_part_intent(coord, pkey.clone())])
               .unwrap_or_default();
@@ -251,7 +271,20 @@ impl<
     }
     .await;
     match result {
-      Ok(prev_ok) => {
+      Ok((prev_ok, commit_ts, delta_pending)) => {
+        if let Some(guard) = part_quota_guard.take() {
+          guard.commit_part(delta_pending, commit_ts, now_ms());
+        } else {
+          self.quota.apply_mp_pending_commit(
+            QuotaScopeKey {
+              tenant_id: session.tenant_id,
+              bucket_id,
+              incarnation: res.incarnation,
+            },
+            Some(commit_ts),
+            delta_pending,
+          );
+        }
         if let Some(key) = prev_ok {
           self
             .delete_orphan_blobs(vec![OrphanBlob::Object(key)])
@@ -365,7 +398,7 @@ impl<
     let now = now_ms();
     let hdrs = extract_put_headers(ctx, lock_cfg.as_ref(), enc_cfg.as_ref(), now)?;
     let checksum_alg = match ctx.header("x-amz-checksum-algorithm") {
-      Some(v) => S3ChecksumAlg::parse(v)? as u8,
+      Some(v) => parse_checksum_alg(v)?.tag(),
       None => 0,
     };
     let (sse_c_alg, sse_c_key_md5) = match &hdrs.sse_c {
@@ -598,7 +631,7 @@ impl<
       blob_coord,
       new_ok,
       _intent_guard,
-      _part_quota_guard,
+      part_quota_guard,
       crc,
       size_byte,
       stored_byte,
@@ -665,7 +698,14 @@ impl<
     };
 
     self
-      .commit_part_record(session, &res, upload_id, &part_rec, new_ok)
+      .commit_part_record(
+        session,
+        &res,
+        upload_id,
+        &part_rec,
+        new_ok,
+        part_quota_guard,
+      )
       .await?;
     let mut resp = Response::new(StatusCode::OK).header("etag", format!("\"{etag_str}\""));
     resp = apply_checksum_header(resp, checksum);

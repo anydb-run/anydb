@@ -42,71 +42,32 @@ pub fn base64_decode(raw: &str) -> Option<Vec<u8>> {
   byte_b64::decode(trimmed.as_bytes()).ok()
 }
 
-/// Supported S3 trailing/object checksum algorithms.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum S3ChecksumAlg {
-  /// IEEE CRC32 (4 bytes).
-  Crc32 = 1,
-  /// Castagnoli CRC32C (4 bytes).
-  Crc32c = 2,
-  /// SHA-1 (20 bytes).
-  Sha1 = 3,
-  /// SHA-256 (32 bytes).
-  Sha256 = 4,
+pub use anydb_alg_base::checksum::ChecksumAlg as S3ChecksumAlg;
+
+/// Parses `x-amz-checksum-algorithm` header text into [`S3ChecksumAlg`].
+pub fn parse_checksum_alg(raw: &str) -> S3Result<S3ChecksumAlg> {
+  S3ChecksumAlg::parse(raw).ok_or_else(|| {
+    S3Error::new(
+      S3ErrCode::InvalidArgument,
+      "unsupported x-amz-checksum-algorithm",
+    )
+  })
 }
 
-impl S3ChecksumAlg {
-  /// Parses `x-amz-checksum-algorithm` header text.
-  pub fn parse(raw: &str) -> S3Result<Self> {
-    match raw.trim().to_ascii_uppercase().as_str() {
-      "CRC32" => Ok(Self::Crc32),
-      "CRC32C" => Ok(Self::Crc32c),
-      "SHA1" => Ok(Self::Sha1),
-      "SHA256" => Ok(Self::Sha256),
-      _ => Err(S3Error::new(
-        S3ErrCode::InvalidArgument,
-        "unsupported x-amz-checksum-algorithm",
-      )),
-    }
-  }
+/// Computes base64-encoded checksum of `data` for `alg`.
+#[must_use]
+pub fn compute_checksum_b64(alg: S3ChecksumAlg, data: &[u8]) -> String {
+  compute_checksum_digest(alg, data).to_base64()
+}
 
-  /// Canonical response header name (`x-amz-checksum-*`).
-  #[must_use]
-  pub const fn header_name(self) -> &'static str {
-    match self {
-      Self::Crc32 => "x-amz-checksum-crc32",
-      Self::Crc32c => "x-amz-checksum-crc32c",
-      Self::Sha1 => "x-amz-checksum-sha1",
-      Self::Sha256 => "x-amz-checksum-sha256",
-    }
-  }
-
-  /// Expected raw digest width in bytes.
-  #[must_use]
-  pub const fn digest_len(self) -> usize {
-    match self {
-      Self::Crc32 | Self::Crc32c => 4,
-      Self::Sha1 => 20,
-      Self::Sha256 => 32,
-    }
-  }
-
-  /// Computes base64-encoded checksum of `data`.
-  #[must_use]
-  pub fn compute_b64(self, data: &[u8]) -> String {
-    self.compute_digest(data).to_base64()
-  }
-
-  /// Computes compact binary checksum digest of `data`.
-  #[must_use]
-  pub fn compute_digest(self, data: &[u8]) -> ChecksumDigest {
-    match self {
-      Self::Crc32 => ChecksumDigest::Crc32(Checksum::crc32(data).value.to_be_bytes()),
-      Self::Crc32c => ChecksumDigest::Crc32c(crc32c(data).to_be_bytes()),
-      Self::Sha1 => ChecksumDigest::Sha1(sha1(data)),
-      Self::Sha256 => ChecksumDigest::Sha256(sha256(data)),
-    }
+/// Computes compact binary checksum digest of `data` for `alg`.
+#[must_use]
+pub fn compute_checksum_digest(alg: S3ChecksumAlg, data: &[u8]) -> ChecksumDigest {
+  match alg {
+    S3ChecksumAlg::Crc32 => ChecksumDigest::Crc32(Checksum::crc32(data).value.to_be_bytes()),
+    S3ChecksumAlg::Crc32c => ChecksumDigest::Crc32c(crc32c(data).to_be_bytes()),
+    S3ChecksumAlg::Sha1 => ChecksumDigest::Sha1(sha1(data)),
+    S3ChecksumAlg::Sha256 => ChecksumDigest::Sha256(sha256(data)),
   }
 }
 

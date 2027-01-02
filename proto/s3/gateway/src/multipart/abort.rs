@@ -1,7 +1,7 @@
 //! S3 `AbortMultipartUpload` handler (`DELETE /{bucket}/{key}?uploadId={id}`).
 
 use anydb_obj_s3::key::cleanup_upload_key;
-use anydb_spi_kv::{CdcSource, KvStore, KvTxn};
+use anydb_spi_kv::{CdcSource, KeyVersion, KvStore, KvTxn};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask};
 use hio::srv::{Response, StatusCode};
@@ -11,11 +11,12 @@ use crate::{
   epoch_alloc::{begin_locked_txn, jitter_backoff_sleep, should_retry_after_rollback},
   error::{S3ErrCode, S3Error, S3Result, is_retryable_kv_err, retry_s3_kv},
   meta::{
-    MultipartUploadRecord, S3Store, bucket_lifecycle_lock_key, mp_upload_index_key, mp_upload_key,
-    parse_upload_id, push_unique_fence,
+    MultipartUploadRecord, S3Store, bucket_lifecycle_lock_key, clamp_u64_to_neg_i64,
+    decode_row_exact, mp_upload_index_key, mp_upload_key, parse_upload_id, push_unique_fence,
   },
   object::validate_object_key,
-  usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
+  usage_ops::{adjust_pending_mp_bytes_in_txn, sum_upload_parts_in_txn},
+  usage_quota::{QuotaScopeKey, S3QuotaLeaseSpi, S3UsageSink},
 };
 
 impl<
@@ -54,7 +55,7 @@ impl<
     let idx_key = mp_upload_index_key(bucket_id, key, upload_id);
 
     let cleanup_key = cleanup_upload_key(bucket_id, upload_id);
-    let mut committed = false;
+    let mut commit_info: Option<(KeyVersion, u64)> = None;
     for attempt in 0..32_usize {
       let mut txn = match begin_locked_txn(kv, &[lock_key.as_slice()], &[ukey.as_slice()]).await {
         Ok(t) => t,
@@ -84,7 +85,7 @@ impl<
           "multipart upload does not exist",
         ));
       };
-      let rec: MultipartUploadRecord = icode::decode(&raw)
+      let rec: MultipartUploadRecord = decode_row_exact(&raw)
         .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartUploadRecord"))?;
       if rec.key != key {
         if let Err(err) = txn.rollback().await {
@@ -96,6 +97,23 @@ impl<
         ));
       }
       let mut fence_li = Vec::new();
+      let upload_parts_bytes = match sum_upload_parts_in_txn(&mut txn, bucket_id, upload_id).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+          should_retry_after_rollback(txn, err, attempt, 32).await?;
+          continue;
+        }
+      };
+      if upload_parts_bytes > 0 {
+        let delta = -(i64::try_from(upload_parts_bytes)
+          .map_err(|_| S3Error::new(S3ErrCode::InternalError, "pending bytes exceed i64"))?);
+        if let Err(err) =
+          adjust_pending_mp_bytes_in_txn(kv, &mut txn, &mut fence_li, bucket_id, delta).await
+        {
+          should_retry_after_rollback(txn, err, attempt, 32).await?;
+          continue;
+        }
+      }
       push_unique_fence(kv, &mut fence_li, &ukey)?;
       push_unique_fence(kv, &mut fence_li, &idx_key)?;
       push_unique_fence(kv, &mut fence_li, &cleanup_key)?;
@@ -103,8 +121,8 @@ impl<
       txn.delete(idx_key.clone())?;
       txn.put(cleanup_key.clone(), Vec::new())?;
       match txn.commit(&fence_li, None).await {
-        Ok(_) => {
-          committed = true;
+        Ok(commit) => {
+          commit_info = Some((KeyVersion::new(commit.commit_ts), upload_parts_bytes));
           break;
         }
         Err(err) if is_retryable_kv_err(&err) && attempt < 31 => {
@@ -113,10 +131,22 @@ impl<
         Err(err) => return Err(err.into()),
       }
     }
-    if !committed {
+    let Some((commit_ts, aborted_bytes)) = commit_info else {
       return Err(S3Error::retryable_unavailable(
         "concurrent abort multipart conflict",
       ));
+    };
+    if aborted_bytes > 0 {
+      let pending_delta = clamp_u64_to_neg_i64(aborted_bytes);
+      self.quota.apply_mp_pending_commit(
+        QuotaScopeKey {
+          tenant_id: session.tenant_id,
+          bucket_id,
+          incarnation: res.incarnation,
+        },
+        Some(commit_ts),
+        pending_delta,
+      );
     }
 
     match self

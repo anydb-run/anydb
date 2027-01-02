@@ -14,7 +14,10 @@ use crate::{
   auth::{now_ms, refresh_tenant_state},
   bucket_cfg::CFG_NOTIFICATION,
   error::{S3ErrCode, S3Error, S3Result},
-  meta::{BucketNotificationBinding, S3Store, bucket_cfg_key, notify_route_key, push_unique_fence},
+  meta::{
+    BucketNotificationBinding, S3Store, bucket_cfg_key, decode_cfg_exact, notify_route_key,
+    push_unique_fence,
+  },
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
 
@@ -33,7 +36,7 @@ impl<
     let Some(raw) = kv.get(&cfg_key, None, None).await? else {
       return Ok(());
     };
-    let binding: BucketNotificationBinding = icode::decode(&raw)
+    let binding: BucketNotificationBinding = decode_cfg_exact(&raw)
       .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt notification binding"))?;
     if !binding.rule_ids.is_empty() {
       let tenant_id = TenantId::new(binding.tenant_id)

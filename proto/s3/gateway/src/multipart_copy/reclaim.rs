@@ -15,7 +15,7 @@ use super::{
 use crate::{
   auth::now_ms,
   error::{S3ErrCode, S3Error, S3Result},
-  meta::{BLOB_KIND_PART, MultipartPartRecord, S3Store},
+  meta::{BLOB_KIND_PART, MultipartPartRecord, S3Store, decode_cfg_exact},
   pack_ops::decode_packed_intent_pair,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
@@ -81,7 +81,7 @@ impl<
     if rec.coord.kind != BLOB_KIND_PART {
       return Ok(true);
     }
-    match icode::decode::<MultipartPartRecord>(&raw) {
+    match decode_cfg_exact::<MultipartPartRecord>(&raw) {
       Ok(part) => Ok(part.blob_coord == Some(rec.coord)),
       Err(_) => Ok(true),
     }
@@ -170,7 +170,7 @@ impl<
       return Ok(false);
     };
     Ok(
-      icode::decode::<WriteIntentRecord>(&raw).map_or(true, |paired| {
+      decode_cfg_exact::<WriteIntentRecord>(&raw).map_or(true, |paired| {
         !matches!(paired.state, WriteIntentState::Revoked)
       }),
     )
@@ -181,7 +181,7 @@ impl<
     let Some(cur) = kv.get_versioned(key, None, None).await? else {
       return Ok(false);
     };
-    let Ok(rec) = icode::decode::<WriteIntentRecord>(&cur.val) else {
+    let Ok(rec) = decode_cfg_exact::<WriteIntentRecord>(&cur.val) else {
       log::warn!("s3 preserving corrupt write intent row");
       return Err(S3Error::new(
         S3ErrCode::InternalError,

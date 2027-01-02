@@ -19,7 +19,7 @@ use wsieve::WSieve;
 use crate::{
   bucket_cfg::{BucketPolicyRecord, CFG_PAB, CFG_POLICY, PublicAccessBlockConfig},
   error::{S3ErrCode, S3Error, S3Result, retry_s3_kv},
-  meta::{LoadedPolicyCtx, S3Store, bucket_cfg_key},
+  meta::{LoadedPolicyCtx, S3Store, bucket_cfg_key, decode_cfg_exact},
   policy_eval::{CompiledPolicy, compile_bucket_policy},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
@@ -209,12 +209,12 @@ impl PolicyCache {
 }
 
 fn decode_policy_record(raw: &[u8]) -> S3Result<BucketPolicyRecord> {
-  icode::decode(raw)
+  decode_cfg_exact(raw)
     .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt bucket configuration"))
 }
 
 fn decode_pab_config(raw: &[u8]) -> S3Result<PublicAccessBlockConfig> {
-  icode::decode(raw)
+  decode_cfg_exact(raw)
     .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt bucket configuration"))
 }
 

@@ -2,7 +2,7 @@
 
 use anydb_obj_s3::{
   BlobRef, ObjectCurrentRecord, PackCatalogRecord,
-  key::{OBJ_CLEANUP_PENDING, OBJ_PREFIX, pack_catalog_key},
+  key::{CLEANUP_KIND_PACK_REL, OBJ_CLEANUP_PENDING, OBJ_PREFIX, pack_catalog_key},
 };
 use anydb_spi_kv::{
   CdcSource, KeyRange, KvErr, KvPair, KvStore, KvTxn, LockMode, LockWaitPolicy, ShardFence,
@@ -17,15 +17,14 @@ use crate::{
   keys::{pack_obj_key, pack_obj_ref_key},
   meta::{
     BlobEntry, FenceSink, ObjStatDelta, ObjectExtraMeta, OrphanBlob, PartManifest, S3Store,
-    blob_entry_key, push_unique_fence,
+    blob_entry_key, decode_cfg_exact, push_unique_fence,
   },
   pack_ops::next_scan_cursor,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
 
-const REL_KIND: u8 = 4;
-const REL_PREFIX: [u8; 3] = [OBJ_PREFIX, OBJ_CLEANUP_PENDING, REL_KIND];
-const REL_END: [u8; 3] = [OBJ_PREFIX, OBJ_CLEANUP_PENDING, REL_KIND + 1];
+const REL_PREFIX: [u8; 3] = [OBJ_PREFIX, OBJ_CLEANUP_PENDING, CLEANUP_KIND_PACK_REL];
+const REL_END: [u8; 3] = [OBJ_PREFIX, OBJ_CLEANUP_PENDING, CLEANUP_KIND_PACK_REL + 1];
 const ABORTED_RELEASE_PAGE: usize = 4096;
 const ABORTED_RELEASE_ATTEMPTS: usize = 8;
 const ABORTED_RELEASE_PAIR_OFF: usize = 3;
@@ -132,7 +131,8 @@ where
     let Some(raw) = txn.get(&bkey, None).await? else {
       return Ok((None, ObjStatDelta::default()));
     };
-    let mut entry: BlobEntry = icode::decode(&raw).map_err(|_| internal("corrupt blob entry"))?;
+    let mut entry: BlobEntry =
+      decode_cfg_exact(&raw).map_err(|_| internal("corrupt blob entry"))?;
     let blob_bytes = signed_bytes(if entry.size_byte > 0 {
       entry.size_byte
     } else {
@@ -165,7 +165,7 @@ where
       return Ok((None, delta));
     };
     let mut cat: PackCatalogRecord =
-      icode::decode(&cat_raw).map_err(|_| internal("corrupt pack catalog"))?;
+      decode_cfg_exact(&cat_raw).map_err(|_| internal("corrupt pack catalog"))?;
     fence_li.push_key(kv, &cat_key)?;
     let released = cat.live_byte.min(bref.len);
     cat.live_byte = cat.live_byte.saturating_sub(bref.len);
@@ -195,7 +195,7 @@ where
       push_unique_fence(kv, fence_li, &bkey)?;
       if let Some(raw) = txn.get(&bkey, None).await? {
         let mut existing: BlobEntry =
-          icode::decode(&raw).map_err(|_| internal("corrupt BlobEntry"))?;
+          decode_cfg_exact(&raw).map_err(|_| internal("corrupt BlobEntry"))?;
         existing.ref_cnt = existing.ref_cnt.saturating_add(1);
         txn.put(bkey, icode::encode(&existing))?;
       } else {
@@ -326,7 +326,7 @@ where
         return Ok(None);
       };
       let cat: PackCatalogRecord =
-        icode::decode(&raw_cat).map_err(|_| internal("corrupt PackCatalogRecord"))?;
+        decode_cfg_exact(&raw_cat).map_err(|_| internal("corrupt PackCatalogRecord"))?;
       if !cat.sealed {
         return Ok(None);
       }
@@ -339,7 +339,7 @@ where
       .await?
       .ok_or_else(|| S3Error::new(S3ErrCode::NoSuchKey, "source blob reference missing"))?;
     let mut entry: BlobEntry =
-      icode::decode(&raw_entry).map_err(|_| internal("corrupt BlobEntry"))?;
+      decode_cfg_exact(&raw_entry).map_err(|_| internal("corrupt BlobEntry"))?;
     let blob_bytes = if entry.size_byte > 0 {
       entry.size_byte
     } else {
@@ -506,7 +506,7 @@ where
           return Ok(persisted_key.map(|_| (fence_li, false, 0)));
         };
         let mut cat: PackCatalogRecord =
-          icode::decode(&raw).map_err(|_| internal("corrupt pack catalog"))?;
+          decode_cfg_exact(&raw).map_err(|_| internal("corrupt pack catalog"))?;
         push_unique_fence(kv, &mut fence_li, &cat_key)?;
         let released = cat.live_byte.min(len);
         cat.live_byte = cat.live_byte.saturating_sub(len);

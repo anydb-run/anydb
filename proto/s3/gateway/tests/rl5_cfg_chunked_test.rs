@@ -17,7 +17,7 @@ use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_s3_gateway::{
   BoundS3Server, S3GatewayCfg, bind_s3_gateway,
-  checksum::{S3ChecksumAlg, base64_encode},
+  checksum::{S3ChecksumAlg, base64_encode, compute_checksum_b64},
   meta::{bucket_cfg_key, bucket_lifecycle_lock_key, push_unique_fence},
   xml::utc_components_from_secs,
   xml_config::parse_public_access_block_xml,
@@ -621,7 +621,7 @@ async fn rl5_02_pab_policy_json_parser_and_rl5_03_chunked_trailers() {
 
   // 2. SignedTrailer: valid request, tampered checksum (400), tampered trailer signature (403).
   let data = b"hello signed trailer";
-  let crc_b64 = S3ChecksumAlg::Crc32c.compute_b64(data);
+  let crc_b64 = compute_checksum_b64(S3ChecksumAlg::Crc32c, data);
   let s_canon = format!(
     "PUT\n/pol-bkt/st.bin\n\nhost:{host}\nx-amz-content-sha256:STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER\nx-amz-date:{amz_date}\nx-amz-decoded-content-length:{}\nx-amz-trailer:x-amz-checksum-crc32c\n\nhost;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length;x-amz-trailer\nSTREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
     data.len()

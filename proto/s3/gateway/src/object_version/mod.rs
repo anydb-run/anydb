@@ -9,7 +9,7 @@ use crate::{
   bucket_cfg::{BucketEncryptionConfig, ObjectLockConfig},
   checksum::{SseCustomerKey, parse_sse_c_headers},
   error::{S3ErrCode, S3Error, S3Result},
-  meta::{ObjectExtraMeta, RETENTION_COMPLIANCE, RETENTION_GOVERNANCE, RETENTION_NONE, SseAlg},
+  meta::{ObjectExtraMeta, RetentionMode, SseAlg},
   xml_config::{parse_retain_until_ms, parse_tagging_header},
 };
 
@@ -51,7 +51,7 @@ pub(crate) struct ExtractedHeaders {
   pub sse_alg: SseAlg,
   pub sse_kms_key_id: String,
   pub sse_c: Option<SseCustomerKey>,
-  pub retention_mode: u8,
+  pub retention_mode: RetentionMode,
   pub retain_until_ms: u64,
   pub legal_hold: bool,
 }
@@ -163,7 +163,7 @@ pub(crate) fn extract_object_attrs<A: AttrSource>(
       "KMS key id requires x-amz-server-side-encryption: aws:kms",
     ));
   } else if let Some(def) = enc_cfg {
-    (def.alg(), def.kms_key_id.clone())
+    (def.alg()?, def.kms_key_id.clone())
   } else {
     (SseAlg::None, String::new())
   };
@@ -181,8 +181,8 @@ pub(crate) fn extract_object_attrs<A: AttrSource>(
   let (retention_mode, retain_until_ms) = match (hdr_mode, hdr_until) {
     (Some(m), Some(dt)) => {
       let mode = match m {
-        "GOVERNANCE" => RETENTION_GOVERNANCE,
-        "COMPLIANCE" => RETENTION_COMPLIANCE,
+        "GOVERNANCE" => RetentionMode::Governance,
+        "COMPLIANCE" => RetentionMode::Compliance,
         _ => return Err(invalid("invalid x-amz-object-lock-mode")),
       };
       let ms = parse_retain_until_ms(dt)?;
@@ -192,7 +192,7 @@ pub(crate) fn extract_object_attrs<A: AttrSource>(
       (mode, ms)
     }
     (None, None) => {
-      if let Some(cfg) = lock_cfg.filter(|c| c.enabled && c.default_mode != RETENTION_NONE) {
+      if let Some(cfg) = lock_cfg.filter(|c| c.enabled && c.default_mode != RetentionMode::None) {
         let days = cfg
           .default_days
           .map(u64::from)
@@ -203,7 +203,7 @@ pub(crate) fn extract_object_attrs<A: AttrSource>(
           now.saturating_add(days.saturating_mul(86_400_000)),
         )
       } else {
-        (RETENTION_NONE, 0)
+        (RetentionMode::None, 0)
       }
     }
     _ => {
@@ -270,12 +270,19 @@ pub(crate) fn enforce_delete_lock(
   if ex.legal_hold() {
     return Err(denied("object is protected by Legal Hold"));
   }
-  if ex.retention_mode() == RETENTION_COMPLIANCE && ex.retain_until_ms() > now {
-    return Err(denied("object is protected by COMPLIANCE retention"));
+  match ex.retention_mode() {
+    RetentionMode::None => Ok(()),
+    RetentionMode::Compliance => {
+      if ex.retain_until_ms() > now {
+        return Err(denied("object is protected by COMPLIANCE retention"));
+      }
+      Ok(())
+    }
+    RetentionMode::Governance => {
+      if ex.retain_until_ms() > now && !bypass_governance {
+        return Err(denied("object is protected by GOVERNANCE retention"));
+      }
+      Ok(())
+    }
   }
-  if ex.retention_mode() == RETENTION_GOVERNANCE && ex.retain_until_ms() > now && !bypass_governance
-  {
-    return Err(denied("object is protected by GOVERNANCE retention"));
-  }
-  Ok(())
 }

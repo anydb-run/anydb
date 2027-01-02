@@ -26,9 +26,9 @@ use anydb_obj_s3::{
 use anydb_s3_gateway::{
   PackSubmitResult, S3ErrCode, S3Store,
   meta::{
-    BLOB_KIND_OBJECT, BlobEntry, DEFAULT_BUCKET_NS, ObjectExtraMeta, ObjectLockMeta,
-    RETENTION_COMPLIANCE, ScopedBlobCoord, StoredVersionId, VersionListEntry, blob_entry_key,
-    compute_etag_bytes, push_unique_fence, version_list_key,
+    BLOB_KIND_OBJECT, BlobEntry, DEFAULT_BUCKET_NS, ObjectExtraMeta, ObjectLockMeta, RetentionMode,
+    ScopedBlobCoord, StoredVersionId, VersionListEntry, blob_entry_key, compute_etag_bytes,
+    push_unique_fence, version_list_key,
   },
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
@@ -469,7 +469,7 @@ async fn unversioned_blind_spots_and_retired_inline_lock_verification() {
       .expect("decode cur");
   let mut lex: ObjectExtraMeta = icode::decode(&lcur.http_meta_raw).expect("decode ex");
   lex.set_lock(ObjectLockMeta {
-    retention_mode: RETENTION_COMPLIANCE,
+    retention_mode: RetentionMode::Compliance,
     retain_until_ms: u64::MAX / 2,
     legal_hold: true,
   });

@@ -27,7 +27,7 @@ use super::{
 use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   keys::{decode_pack_obj_ref_key, pack_obj_key, pack_obj_ref_key, pack_obj_ref_pack_range},
-  meta::{S3Store, push_unique_fence},
+  meta::{S3Store, decode_cfg_exact, decode_row_exact, push_unique_fence},
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
 };
 
@@ -273,7 +273,7 @@ where
     let Some(cat_raw) = kv.get(&cat_key, None, None).await? else {
       return Ok(None);
     };
-    let cat: PackCatalogRecord = icode::decode(&cat_raw)
+    let cat: PackCatalogRecord = decode_cfg_exact(&cat_raw)
       .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt pack catalog"))?;
     if !cat.sealed {
       return Ok(None);
@@ -310,7 +310,7 @@ where
     let existing_new_raw = kv.get(&new_cat_key, None, None).await?;
     let mut any_batch_committed = false;
     if let Some(raw) = &existing_new_raw {
-      let cur_new: PackCatalogRecord = icode::decode(raw)
+      let cur_new: PackCatalogRecord = decode_cfg_exact(raw)
         .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt pack catalog"))?;
       if cur_new.sealed {
         return Ok(None);
@@ -441,7 +441,7 @@ where
           let Some(target_raw) = txn.get(&compact_target_key(old_pack_id), None).await? else {
             return Ok(CompactBatchPrepOutcome::Lost);
           };
-          let Ok(cur_target) = icode::decode::<PackCompactTargetRecord>(&target_raw) else {
+          let Ok(cur_target) = decode_row_exact::<PackCompactTargetRecord>(&target_raw) else {
             return Ok(CompactBatchPrepOutcome::Lost);
           };
           if self.writer_id == 0
@@ -457,7 +457,7 @@ where
             let Some(cur_cat_raw) = txn.get(&cat_key, None).await? else {
               return Ok(CompactBatchPrepOutcome::Abandon);
             };
-            let cur_cat: PackCatalogRecord = icode::decode(&cur_cat_raw)
+            let cur_cat: PackCatalogRecord = decode_cfg_exact(&cur_cat_raw)
               .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt pack catalog"))?;
             if !cur_cat.sealed {
               return Ok(CompactBatchPrepOutcome::Abandon);
@@ -469,7 +469,7 @@ where
                 "target compaction pack catalog disappeared",
               ));
             };
-            let cur_new: PackCatalogRecord = icode::decode(&new_raw)
+            let cur_new: PackCatalogRecord = decode_cfg_exact(&new_raw)
               .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt pack catalog"))?;
             cur_new_cat_opt = Some(cur_new);
           }
@@ -507,7 +507,7 @@ where
             let mut still_live = false;
             let vk = object_version_key(bucket_id, &key, hlc_ms, hlc_logical, version_seq);
             if let Some(vraw) = txn.get(&vk, None).await? {
-              let mut ver: ObjectVersionRecord = icode::decode(&vraw).map_err(|_| {
+              let mut ver: ObjectVersionRecord = decode_row_exact(&vraw).map_err(|_| {
                 S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionRecord")
               })?;
               if let Some(bref) = ver.blob_ref.as_mut()
@@ -525,7 +525,7 @@ where
             }
             let cur_key = object_current_key(bucket_id, &key);
             if let Some(craw) = txn.get(&cur_key, None).await? {
-              let mut cur: ObjectCurrentRecord = icode::decode(&craw).map_err(|_| {
+              let mut cur: ObjectCurrentRecord = decode_row_exact(&craw).map_err(|_| {
                 S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord")
               })?;
               if cur.version_seq == version_seq

@@ -16,8 +16,8 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
     FenceSet, ObjStatDelta, ObjectExtraMeta, ObjectVersionMeta, OrphanBlob, PartManifest, S3Store,
-    WriteIntentRecord, WriteIntentState, WriteIntentTarget, object_version_bucket_range,
-    object_version_range, version_meta_bucket_range, write_intent_key,
+    WriteIntentRecord, WriteIntentState, WriteIntentTarget, decode_row_exact,
+    object_version_bucket_range, object_version_range, version_meta_bucket_range, write_intent_key,
   },
   multipart_copy::coord_from_obj_key,
   object_version::enforce_delete_lock,
@@ -98,7 +98,7 @@ impl<
         last_key = pair.key;
         match kind {
           LockScanKind::ObjectCurrent => {
-            let cur: ObjectCurrentRecord = icode::decode(&pair.val)
+            let cur: ObjectCurrentRecord = decode_row_exact(&pair.val)
               .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))?;
             if (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) == 0 {
               return Err(S3Error::new(
@@ -106,12 +106,12 @@ impl<
                 "ObjectCurrentRecord missing inline ObjectExtraMeta flag",
               ));
             }
-            let ex: ObjectExtraMeta = icode::decode(&cur.http_meta_raw)
+            let ex: ObjectExtraMeta = decode_row_exact(&cur.http_meta_raw)
               .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?;
             enforce_delete_lock(false, Some(&ex), now)?;
           }
           LockScanKind::VersionMeta => {
-            let vm: ObjectVersionMeta = icode::decode(&pair.val)
+            let vm: ObjectVersionMeta = decode_row_exact(&pair.val)
               .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionMeta"))?;
             if !vm.is_delete_marker() {
               enforce_delete_lock(false, vm.extra.as_ref(), now)?;
@@ -272,7 +272,7 @@ impl<
             return Ok(None);
           }
           let (blob_ref, manifest_opt, ctx_key, ctx_seq) = if is_version {
-            let ver: ObjectVersionRecord = icode::decode(&pair.val)
+            let ver: ObjectVersionRecord = decode_row_exact(&pair.val)
               .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionRecord"))?;
             let (key, seq) = match decode_obj_key(&pair.key) {
               Ok(S3MetaKey::ObjectVersion { key, seq, .. }) => (key, seq),
@@ -286,18 +286,18 @@ impl<
             let manifest_opt = (ver.blob_ref.is_none()
               && ver.placement == Placement::Strip
               && !ver.http_meta_raw.is_empty())
-            .then(|| icode::decode::<PartManifest>(&ver.http_meta_raw))
+            .then(|| decode_row_exact::<PartManifest>(&ver.http_meta_raw))
             .transpose()
             .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt PartManifest"))?;
             (ver.blob_ref, manifest_opt, key, seq)
           } else {
-            let cur: ObjectCurrentRecord = icode::decode(&pair.val)
+            let cur: ObjectCurrentRecord = decode_row_exact(&pair.val)
               .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))?;
             let cur_manifest = if (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0
               && cur.blob_ref.is_none()
               && cur.placement == Placement::Strip
             {
-              icode::decode::<ObjectExtraMeta>(&cur.http_meta_raw)
+              decode_row_exact::<ObjectExtraMeta>(&cur.http_meta_raw)
                 .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?
                 .part_manifest()
                 .cloned()

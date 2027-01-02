@@ -6,7 +6,7 @@ use hio::srv::Ctx;
 use sha2::{Digest, Sha256};
 
 use crate::{
-  checksum::{S3ChecksumAlg, base64_decode},
+  checksum::{S3ChecksumAlg, base64_decode, parse_checksum_alg},
   error::{S3ErrCode, S3Error, S3Result},
   meta::ChecksumDigest,
 };
@@ -93,7 +93,7 @@ impl PayloadDigestAcc {
 
     let mut selected: Option<(S3ChecksumAlg, Option<&str>)> = None;
     if let Some(alg_hdr) = ctx.header("x-amz-checksum-algorithm") {
-      let alg = S3ChecksumAlg::parse(alg_hdr)?;
+      let alg = parse_checksum_alg(alg_hdr)?;
       selected = Some((alg, ctx.header(alg.header_name())));
     }
     for alg in [

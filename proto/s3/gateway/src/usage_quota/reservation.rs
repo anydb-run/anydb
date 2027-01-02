@@ -16,6 +16,8 @@ pub(crate) enum Settlement {
   Refund,
   Publishing(i64, i64),
   Committed(i64, i64, u64, Option<KeyVersion>),
+  PartPublishing(i64),
+  PartCommitted(i64, u64, Option<KeyVersion>),
 }
 
 /// RAII guard waking waiting tasks if an uncertain-usage reconciliation aborts or drops.
@@ -42,6 +44,8 @@ pub struct QuotaReservation<L: S3QuotaLeaseSpi + 'static = NoopQuotaLease> {
   pub(super) cfg_version: Option<KeyVersion>,
   pub(super) reserved_bytes: u64,
   pub(super) reserved_objs: u64,
+  pub(super) leased_bytes_spent: u64,
+  pub(super) pending_mp_drop: u64,
   pub(super) bytes_lease_epoch: u64,
   pub(super) bytes_lease_expires_at_ms: u64,
   pub(super) objs_lease_epoch: u64,
@@ -75,7 +79,7 @@ impl<L: S3QuotaLeaseSpi + 'static> QuotaReservation<L> {
         )
       })?;
     if !L::USE_LEASES {
-      entry.check_capacity(self.cfg, 0, 0)
+      entry.check_capacity_with_mp(self.cfg, 0, 0, self.pending_mp_drop)
     } else {
       Ok(())
     }
@@ -109,16 +113,27 @@ impl<L: S3QuotaLeaseSpi + 'static> QuotaReservation<L> {
     // Replace the estimate rather than combining credits from two epochs.
     let bytes = delta.logical_bytes.max(0) as u64;
     let objs = delta.obj_cnt.max(0) as u64;
+    let net_bytes = guard
+      .as_ref()
+      .map_or(bytes, |prev| bytes.saturating_sub(prev.pending_mp_drop));
     if let Some(prev) = guard.as_ref()
-      && (bytes > prev.reserved_bytes || objs > prev.reserved_objs)
+      && (net_bytes > prev.reserved_bytes || objs > prev.reserved_objs)
     {
       let ledger = Rc::clone(&prev.ledger);
       let key = prev.key;
       let policy = prev.cfg;
+      let pending_mp_drop = prev.pending_mp_drop;
       drop(guard.take());
       *guard = Some(
         match ledger
-          .reserve_write(key, policy, bytes, objs, ledger.lease_spi.now_ms())
+          .reserve_write_with_mp_credit(
+            key,
+            policy,
+            net_bytes,
+            objs,
+            pending_mp_drop,
+            ledger.lease_spi.now_ms(),
+          )
           .await
         {
           Ok(token) => token,
@@ -152,7 +167,7 @@ impl<L: S3QuotaLeaseSpi + 'static> QuotaReservation<L> {
       Err(KvErr::Undetermined) if !token.current() => {
         let ledger = Rc::clone(&token.ledger);
         let key = token.key;
-        ledger.note_stale_undetermined(key, bytes, objs);
+        ledger.note_stale_undetermined(key, net_bytes, objs);
         token.settlement = Settlement::Refund;
         *guard = None;
       }
@@ -160,6 +175,32 @@ impl<L: S3QuotaLeaseSpi + 'static> QuotaReservation<L> {
       Err(_) => token.settlement = Settlement::Refund,
     }
     Ok(result)
+  }
+
+  /// Marks a multipart part reservation as undetermined after an ambiguous KV commit.
+  pub(crate) fn mark_part_publishing(guard: &mut Option<Self>, delta_bytes: i64) {
+    let Some(token) = guard.as_mut() else {
+      return;
+    };
+    if !token.current() {
+      let ledger = Rc::clone(&token.ledger);
+      let key = token.key;
+      let upper = delta_bytes.max(0) as u64;
+      ledger.note_stale_part_undetermined(key, upper);
+      token.settlement = Settlement::Refund;
+      *guard = None;
+      return;
+    }
+    token.settlement = Settlement::PartPublishing(delta_bytes);
+  }
+
+  /// Finalizes a multipart part reservation after confirmed KV commit.
+  pub(crate) fn commit_part(mut self, delta_bytes: i64, commit_ts: KeyVersion, now_ms: u64) {
+    if !self.current() {
+      self.settlement = Settlement::Refund;
+      return;
+    }
+    self.settlement = Settlement::PartCommitted(delta_bytes, now_ms, Some(commit_ts));
   }
 
   /// Finalizes a directly held reservation after confirmed commit.

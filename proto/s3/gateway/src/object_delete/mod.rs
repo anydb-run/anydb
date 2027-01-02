@@ -24,8 +24,8 @@ use crate::{
   meta::{
     FenceSet, GatewayTxnSink, ObjStatDelta, ObjectActionsReq, ObjectExtraMeta, ObjectVersionMeta,
     OrphanBlob, PartManifest, S3Store, StoredVersionId, VersionListEntry,
-    bucket_lifecycle_lock_key, eval_auth_decision, format_version_id, format_version_id_for,
-    internal_err, version_list_key, version_meta_key,
+    bucket_lifecycle_lock_key, decode_row_exact, eval_auth_decision, format_version_id,
+    format_version_id_for, internal_err, version_list_key, version_meta_key,
   },
   object::{build_event_payload, validate_object_key},
   object_version::enforce_delete_lock,
@@ -64,7 +64,6 @@ fn usage_del_delta(key: &str, size_byte: u64) -> UsageDeltaSummary {
 fn corrupt(msg: &'static str) -> S3Error {
   S3Error::new(S3ErrCode::InternalError, msg)
 }
-
 fn dec_cur_err() -> S3Error {
   corrupt("corrupt ObjectCurrentRecord")
 }
@@ -158,7 +157,7 @@ impl<
         }
         return Ok(DeleteOutcome::default());
       };
-      let vm: ObjectVersionMeta = icode::decode(&vm_raw).map_err(|_| dec_vm_err())?;
+      let vm: ObjectVersionMeta = decode_row_exact(&vm_raw).map_err(|_| dec_vm_err())?;
       if vm.stored_version().format_http().as_deref() != Some(vid) {
         return Err(S3Error::new(
           S3ErrCode::InternalError,
@@ -179,7 +178,7 @@ impl<
       let mut deleted_size = 0u64;
       let mut stat_delta = ObjStatDelta::default();
       if let Some(vraw) = txn.get(&vk, None).await? {
-        let ver: ObjectVersionRecord = icode::decode(&vraw).map_err(|_| dec_ver_err())?;
+        let ver: ObjectVersionRecord = decode_row_exact(&vraw).map_err(|_| dec_ver_err())?;
         if !vm.is_delete_marker() {
           deleted_size = ver.size_byte;
         }
@@ -248,7 +247,7 @@ impl<
       let null_vm_key = version_meta_key(spec.bucket_id, spec.key, "null");
       if let Some(vm_raw) = txn.get(&null_vm_key, None).await? {
         handled_null_vm = true;
-        let old_vm: ObjectVersionMeta = icode::decode(&vm_raw).map_err(|_| dec_vm_err())?;
+        let old_vm: ObjectVersionMeta = decode_row_exact(&vm_raw).map_err(|_| dec_vm_err())?;
         if !old_vm.is_delete_marker() {
           deleted_null_coords = Some((old_vm.hlc_ms, old_vm.hlc_logical, old_vm.seq));
           enforce_delete_lock(spec.bypass_governance, old_vm.extra.as_ref(), spec.now)?;
@@ -262,7 +261,7 @@ impl<
         );
         fences.push(kv, &old_vk)?;
         if let Some(vraw) = txn.get(&old_vk, None).await? {
-          let old_ver: ObjectVersionRecord = icode::decode(&vraw).map_err(|_| dec_ver_err())?;
+          let old_ver: ObjectVersionRecord = decode_row_exact(&vraw).map_err(|_| dec_ver_err())?;
           if !old_vm.is_delete_marker() {
             delta = usage_del_delta(spec.key, old_ver.size_byte);
           }
@@ -295,14 +294,14 @@ impl<
     }
 
     if let Some(raw) = txn.get(&cur_key, None).await? {
-      let cur: ObjectCurrentRecord = icode::decode(&raw).map_err(|_| dec_cur_err())?;
+      let cur: ObjectCurrentRecord = decode_row_exact(&raw).map_err(|_| dec_cur_err())?;
       if (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) == 0 {
         return Err(internal_err(
           "ObjectCurrentRecord missing inline ObjectExtraMeta flag",
         ));
       }
       let inline_ex =
-        icode::decode::<ObjectExtraMeta>(&cur.http_meta_raw).map_err(|_| dec_ex_err())?;
+        decode_row_exact::<ObjectExtraMeta>(&cur.http_meta_raw).map_err(|_| dec_ex_err())?;
       let cur_hlc = cur_hlc_ms(&cur);
       let pvk = object_version_key(
         spec.bucket_id,
@@ -394,7 +393,8 @@ impl<
         && !cur.inline_data.is_empty()
         && let Some(pvraw) = txn.get(&pvk, None).await?
       {
-        let mut prev_ver: ObjectVersionRecord = icode::decode(&pvraw).map_err(|_| dec_ver_err())?;
+        let mut prev_ver: ObjectVersionRecord =
+          decode_row_exact(&pvraw).map_err(|_| dec_ver_err())?;
         if prev_ver.inline_data.is_empty() {
           prev_ver.inline_data = cur.inline_data;
           prev_ver.is_current = false;
