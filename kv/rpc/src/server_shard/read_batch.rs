@@ -3,7 +3,7 @@
 use anydb_kv_lsm::{LsmEngine, PrefixScanReq};
 use anydb_kv_shard::ReadGuard;
 use anydb_kv_txn::{
-  MVCC_KIND_DATA, MVCC_KIND_INTENT, MVCC_TRAILER_LEN, TxnStatus, decode_intent_record,
+  MVCC_KIND_INTENT, MVCC_TRAILER_LEN, MvccKeyBuf, TxnStatus, decode_intent_record,
   decode_mvcc_ts_only, decode_mvcc_val, participant_status,
 };
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
@@ -24,58 +24,6 @@ use crate::{
   },
   proto_reader::{KvTxnBatchGetLeasedReq, KvTxnBatchGetLeasedResp},
 };
-
-const STACK_MVCC_KEY_CAP: usize = 64;
-
-enum MvccKeyBuf {
-  Stack {
-    len: usize,
-    buf: [u8; STACK_MVCC_KEY_CAP],
-  },
-  Heap(Vec<u8>),
-}
-
-impl MvccKeyBuf {
-  fn with_trailer(user_key: &[u8], trailer_fill: u8) -> Self {
-    let total = user_key.len() + MVCC_TRAILER_LEN;
-    if total <= STACK_MVCC_KEY_CAP {
-      let mut buf = [trailer_fill; STACK_MVCC_KEY_CAP];
-      buf[..user_key.len()].copy_from_slice(user_key);
-      Self::Stack { len: total, buf }
-    } else {
-      let mut out = Vec::with_capacity(total);
-      out.extend_from_slice(user_key);
-      out.resize(total, trailer_fill);
-      Self::Heap(out)
-    }
-  }
-
-  fn user_prefix(user_key: &[u8]) -> Self {
-    Self::with_trailer(user_key, 0x00)
-  }
-
-  fn user_end(user_key: &[u8]) -> Self {
-    Self::with_trailer(user_key, 0xFF)
-  }
-
-  fn set_mvcc_ts(&mut self, ts: HlcTs) {
-    let bytes = match self {
-      Self::Stack { len, buf } => &mut buf[..*len],
-      Self::Heap(vec) => vec.as_mut_slice(),
-    };
-    let ts_off = bytes.len() - MVCC_TRAILER_LEN;
-    bytes[ts_off..ts_off + 8].copy_from_slice(&(!ts.physical_ms).to_be_bytes());
-    bytes[ts_off + 8..ts_off + 12].copy_from_slice(&(!ts.logical).to_be_bytes());
-    bytes[ts_off + 12] = MVCC_KIND_DATA;
-  }
-
-  fn as_slice(&self) -> &[u8] {
-    match self {
-      Self::Stack { len, buf } => &buf[..*len],
-      Self::Heap(vec) => vec.as_slice(),
-    }
-  }
-}
 
 #[inline]
 fn is_intent_key_for(raw: &[u8], key: &[u8]) -> bool {

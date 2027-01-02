@@ -12,7 +12,7 @@ use zerocopy::{
   byteorder::little_endian::{U32, U64},
 };
 
-use crate::participant::{IntentOp, IntentRecord, TxnDecision, TxnRecord};
+use crate::participant::{AsyncCommitSpec, IntentOp, IntentRecord, TxnDecision, TxnRecord};
 
 const INTENT_MAGIC: [u8; 2] = *b"IN";
 const TXN_MAGIC: [u8; 2] = *b"TX";
@@ -25,7 +25,23 @@ const OP_PUT: u8 = 1;
 const OP_DELETE: u8 = 2;
 const FLAG_PK_IN_TXN: u8 = 1 << 2;
 const FLAG_INLINE_VAL: u8 = 1 << 3;
+const FLAG_INTENT_EXT: u8 = 1 << 4;
+const INTENT_OP_FLAGS_KNOWN_MASK: u8 = OP_MASK | FLAG_PK_IN_TXN | FLAG_INLINE_VAL | FLAG_INTENT_EXT;
 const INLINE_SHORT_VAL_MAX: usize = 4;
+
+/// Extensible 2PC intent required bit: `varint u64` `txn_source` is encoded.
+pub const INTENT_INCOMPAT_TXN_SOURCE: u64 = 1 << 0;
+/// Extensible 2PC intent required bit: Async Commit metadata is encoded.
+pub const INTENT_INCOMPAT_ASYNC_COMMIT: u64 = 1 << 1;
+const INTENT_INCOMPAT_KNOWN_MASK: u64 = INTENT_INCOMPAT_TXN_SOURCE | INTENT_INCOMPAT_ASYNC_COMMIT;
+
+const TXN_FLAG_PRIMARY: u8 = 1 << 0;
+const TXN_FLAG_EXT: u8 = 1 << 7;
+const TXN_FLAGS_KNOWN_MASK: u8 = TXN_FLAG_PRIMARY | TXN_FLAG_EXT;
+
+/// Extensible 2PC txn record required bit: Async Commit metadata is encoded.
+pub const TXN_INCOMPAT_ASYNC_COMMIT: u64 = 1 << 0;
+const TXN_INCOMPAT_KNOWN_MASK: u64 = TXN_INCOMPAT_ASYNC_COMMIT;
 
 const DEC_PENDING: u8 = 0;
 const DEC_COMMITTED: u8 = 1;
@@ -124,31 +140,156 @@ pub struct TxnCleanupFloor {
 }
 
 #[inline]
+fn corrupt<T>(msg: &str) -> KvResult<T> {
+  Err(KvErr::Internal(Box::from(msg)))
+}
+
+#[inline]
 fn checked_u32(len: usize, label: &str) -> KvResult<u32> {
   u32::try_from(len).map_err(|_| KvErr::Internal(format!("{label} exceeds u32::MAX").into()))
 }
 
+fn validate_async_commit(
+  spec: &AsyncCommitSpec,
+  start_ts: HlcTs,
+  commit_ts: Option<HlcTs>,
+) -> KvResult<()> {
+  if spec.min_commit_ts <= start_ts {
+    return corrupt("2pc async commit min_commit_ts must exceed start_ts");
+  }
+  if let Some(cts) = commit_ts
+    && cts < spec.min_commit_ts
+  {
+    return corrupt("2pc async commit commit_ts precedes min_commit_ts");
+  }
+  if spec.secondary_key_li.len() > WalRecord::COLUMN_LIMIT {
+    return corrupt("2pc async commit secondary key count exceeds limit");
+  }
+  if spec
+    .secondary_key_li
+    .windows(2)
+    .any(|pair| pair[0] >= pair[1])
+  {
+    return corrupt("2pc async commit secondary_key_li must be strictly sorted and unique");
+  }
+  Ok(())
+}
+
+fn push_async_commit(out: &mut Vec<u8>, spec: &AsyncCommitSpec) -> KvResult<()> {
+  push_var_u64(out, spec.min_commit_ts.physical_ms);
+  push_var_u64(out, u64::from(spec.min_commit_ts.logical));
+  let sec_cnt = checked_u32(spec.secondary_key_li.len(), "async commit secondary count")?;
+  push_var_u64(out, u64::from(sec_cnt));
+  for k in &spec.secondary_key_li {
+    let k_len = checked_u32(k.len(), "async commit secondary key")?;
+    push_var_u64(out, u64::from(k_len));
+    out.extend_from_slice(k);
+  }
+  Ok(())
+}
+
+fn take_var_u64(rem: &mut &[u8], label: &str) -> KvResult<u64> {
+  let (val, used) =
+    decode_var_u64(rem).map_err(|_| KvErr::Internal(format!("corrupt {label}").into()))?;
+  *rem = &rem[used..];
+  Ok(val)
+}
+
+fn decode_sorted_var_keys(rem: &mut &[u8], cnt: usize, label: &str) -> KvResult<Vec<Vec<u8>>> {
+  if cnt > WalRecord::COLUMN_LIMIT {
+    return Err(KvErr::Internal(format!("corrupt {label} count").into()));
+  }
+  let mut keys: Vec<Vec<u8>> = Vec::with_capacity(cnt.min(1024));
+  for _ in 0..cnt {
+    let raw_len = take_var_u64(rem, label)?;
+    let k_len = usize::try_from(raw_len)
+      .map_err(|_| KvErr::Internal(format!("corrupt {label} len overflow").into()))?;
+    let (k_bytes, tail) = rem
+      .split_at_checked(k_len)
+      .ok_or_else(|| KvErr::Internal(format!("corrupt {label} payload").into()))?;
+    if keys.last().is_some_and(|prev| prev.as_slice() >= k_bytes) {
+      return Err(KvErr::Internal(format!("corrupt {label} order").into()));
+    }
+    keys.push(k_bytes.to_vec());
+    *rem = tail;
+  }
+  Ok(keys)
+}
+
+fn decode_async_commit(rem: &mut &[u8], start_ts: HlcTs) -> KvResult<AsyncCommitSpec> {
+  let min_ms = take_var_u64(rem, "2pc async commit min_commit_ms")?;
+  let min_log_raw = take_var_u64(rem, "2pc async commit min_commit_log")?;
+  let min_log = u32::try_from(min_log_raw)
+    .map_err(|_| KvErr::Internal(Box::from("corrupt 2pc async commit min_commit_log")))?;
+  let min_commit_ts = HlcTs::new(min_ms, min_log);
+  if min_commit_ts <= start_ts {
+    return corrupt("corrupt 2pc async commit min_commit_ts order");
+  }
+  let cnt_raw = take_var_u64(rem, "2pc async commit secondary count")?;
+  let cnt = usize::try_from(cnt_raw)
+    .map_err(|_| KvErr::Internal(Box::from("corrupt 2pc async commit secondary count")))?;
+  let secondary_key_li = decode_sorted_var_keys(rem, cnt, "2pc async commit secondary key")?;
+  Ok(AsyncCommitSpec {
+    min_commit_ts,
+    secondary_key_li,
+  })
+}
+
 fn encode_intent_bytes(
   hdr: &IntentWireHdr,
+  ext_bytes: &[u8],
   primary_key: &[u8],
   op_val: &[u8],
 ) -> KvResult<Vec<u8>> {
   let total = INTENT_HDR_LEN
-    .checked_add(primary_key.len())
+    .checked_add(ext_bytes.len())
+    .and_then(|n| n.checked_add(primary_key.len()))
     .and_then(|n| n.checked_add(op_val.len()))
     .ok_or_else(|| KvErr::Internal(Box::from("intent record exceeds usize::MAX")))?;
   let mut out = Vec::with_capacity(total);
   out.extend_from_slice(hdr.as_bytes());
+  out.extend_from_slice(ext_bytes);
   out.extend_from_slice(primary_key);
   out.extend_from_slice(op_val);
   Ok(out)
+}
+
+fn encode_intent_ext(
+  start_ts: HlcTs,
+  txn_source: u64,
+  async_commit: Option<&AsyncCommitSpec>,
+) -> KvResult<(u8, u8, Vec<u8>)> {
+  let low_src = u8::try_from(txn_source);
+  if let Ok(src_u8) = low_src
+    && async_commit.is_none()
+  {
+    return Ok((0, src_u8, Vec::new()));
+  }
+  let mut incompat_flags = 0_u64;
+  if txn_source != 0 {
+    incompat_flags |= INTENT_INCOMPAT_TXN_SOURCE;
+  }
+  if let Some(spec) = async_commit {
+    validate_async_commit(spec, start_ts, None)?;
+    incompat_flags |= INTENT_INCOMPAT_ASYNC_COMMIT;
+  }
+  let mut ext = Vec::new();
+  push_var_u64(&mut ext, incompat_flags);
+  push_var_u64(&mut ext, 0);
+  if txn_source != 0 {
+    push_var_u64(&mut ext, txn_source);
+  }
+  if let Some(spec) = async_commit {
+    push_async_commit(&mut ext, spec)?;
+  }
+  Ok((FLAG_INTENT_EXT, 0, ext))
 }
 
 pub(crate) fn encode_intent_from_write_op(
   txn_id: u64,
   start_ts: HlcTs,
   expire_ms: u64,
-  txn_source: u8,
+  txn_source: u64,
   op: &WriteOp,
 ) -> KvResult<Vec<u8>> {
   let (op_tag, op_val): (u8, &[u8]) = match op {
@@ -156,13 +297,14 @@ pub(crate) fn encode_intent_from_write_op(
     WriteOp::Delete => (OP_DELETE, &[]),
   };
   let val_len = checked_u32(op_val.len(), "intent val")?;
+  let (ext_flag, src_low, ext_bytes) = encode_intent_ext(start_ts, txn_source, None)?;
   if op_tag == OP_PUT && op_val.len() <= INLINE_SHORT_VAL_MAX {
     let mut inline_slot = [0_u8; INLINE_SHORT_VAL_MAX];
     inline_slot[..op_val.len()].copy_from_slice(op_val);
     let hdr = IntentWireHdr {
       magic: INTENT_MAGIC,
-      op_flags: op_tag | FLAG_PK_IN_TXN | FLAG_INLINE_VAL,
-      txn_source,
+      op_flags: op_tag | FLAG_PK_IN_TXN | FLAG_INLINE_VAL | ext_flag,
+      txn_source: src_low,
       start_log: U32::new(start_ts.logical),
       pk_len_or_inline: inline_slot,
       val_len: U32::new(val_len),
@@ -170,12 +312,12 @@ pub(crate) fn encode_intent_from_write_op(
       start_ms: U64::new(start_ts.physical_ms),
       expire_ms: U64::new(expire_ms),
     };
-    return encode_intent_bytes(&hdr, &[], &[]);
+    return encode_intent_bytes(&hdr, &ext_bytes, &[], &[]);
   }
   let hdr = IntentWireHdr {
     magic: INTENT_MAGIC,
-    op_flags: op_tag | FLAG_PK_IN_TXN,
-    txn_source,
+    op_flags: op_tag | FLAG_PK_IN_TXN | ext_flag,
+    txn_source: src_low,
     start_log: U32::new(start_ts.logical),
     pk_len_or_inline: [0_u8; 4],
     val_len: U32::new(val_len),
@@ -183,7 +325,7 @@ pub(crate) fn encode_intent_from_write_op(
     start_ms: U64::new(start_ts.physical_ms),
     expire_ms: U64::new(expire_ms),
   };
-  encode_intent_bytes(&hdr, &[], op_val)
+  encode_intent_bytes(&hdr, &ext_bytes, &[], op_val)
 }
 
 /// Encodes an [`IntentRecord`] into a deterministic fixed-header layout for WAL/LSM storage.
@@ -195,10 +337,12 @@ pub fn encode_intent_record(rec: &IntentRecord) -> KvResult<Vec<u8>> {
   };
   let pk_len = checked_u32(rec.primary_key.len(), "intent primary_key")?;
   let val_len = checked_u32(op_val.len(), "intent val")?;
+  let (ext_flag, src_low, ext_bytes) =
+    encode_intent_ext(rec.start_ts, rec.txn_source, rec.async_commit.as_ref())?;
   let hdr = IntentWireHdr {
     magic: INTENT_MAGIC,
-    op_flags: op_tag,
-    txn_source: rec.txn_source,
+    op_flags: op_tag | ext_flag,
+    txn_source: src_low,
     start_log: U32::new(rec.start_ts.logical),
     pk_len_or_inline: pk_len.to_le_bytes(),
     val_len: U32::new(val_len),
@@ -206,23 +350,64 @@ pub fn encode_intent_record(rec: &IntentRecord) -> KvResult<Vec<u8>> {
     start_ms: U64::new(rec.start_ts.physical_ms),
     expire_ms: U64::new(rec.expire_ms),
   };
-  encode_intent_bytes(&hdr, &rec.primary_key, op_val)
+  encode_intent_bytes(&hdr, &ext_bytes, &rec.primary_key, op_val)
 }
 
-type ParsedIntentRaw<'a> = (&'a IntentWireHdr, &'a [u8], &'a [u8], bool);
+type ParsedIntentRaw<'a> = (
+  &'a IntentWireHdr,
+  &'a [u8],
+  &'a [u8],
+  bool,
+  u64,
+  Option<AsyncCommitSpec>,
+);
 
 fn validate_and_parse_intent_raw(raw: &[u8]) -> KvResult<ParsedIntentRaw<'_>> {
-  let (hdr, rest) = IntentWireHdr::ref_from_prefix(raw)
+  let (hdr, mut rest) = IntentWireHdr::ref_from_prefix(raw)
     .map_err(|_| KvErr::Internal(Box::from("corrupt 2pc intent record")))?;
   if hdr.magic != INTENT_MAGIC {
     return Err(KvErr::Internal(Box::from("corrupt 2pc intent magic")));
   }
+  if (hdr.op_flags & !INTENT_OP_FLAGS_KNOWN_MASK) != 0 {
+    return Err(KvErr::Internal(Box::from("corrupt 2pc intent flags")));
+  }
   let op_tag = hdr.op_flags & OP_MASK;
   let pk_in_txn = (hdr.op_flags & FLAG_PK_IN_TXN) != 0;
   let inline_val = (hdr.op_flags & FLAG_INLINE_VAL) != 0;
-  if (hdr.op_flags & !(OP_MASK | FLAG_PK_IN_TXN | FLAG_INLINE_VAL)) != 0 {
-    return Err(KvErr::Internal(Box::from("corrupt 2pc intent flags")));
-  }
+  let has_ext = (hdr.op_flags & FLAG_INTENT_EXT) != 0;
+  let start_ts = HlcTs::new(hdr.start_ms.get(), hdr.start_log.get());
+  let (txn_source, async_commit) = if has_ext {
+    if hdr.txn_source != 0 {
+      return corrupt("corrupt 2pc intent non-canonical txn_source");
+    }
+    let incompat_flags = take_var_u64(&mut rest, "2pc intent incompat_flags")?;
+    if (incompat_flags & !INTENT_INCOMPAT_KNOWN_MASK) != 0 {
+      return corrupt("unsupported 2pc intent incompat_flags");
+    }
+    let compat_flags = take_var_u64(&mut rest, "2pc intent compat_flags")?;
+    if incompat_flags == 0 && compat_flags == 0 {
+      return corrupt("corrupt 2pc intent empty ext section");
+    }
+    let txn_source = if (incompat_flags & INTENT_INCOMPAT_TXN_SOURCE) != 0 {
+      let src = take_var_u64(&mut rest, "2pc intent txn_source")?;
+      if src == 0
+        || (incompat_flags == INTENT_INCOMPAT_TXN_SOURCE && compat_flags == 0 && src < 256)
+      {
+        return corrupt("corrupt 2pc intent non-canonical txn_source");
+      }
+      src
+    } else {
+      0
+    };
+    let async_commit = if (incompat_flags & INTENT_INCOMPAT_ASYNC_COMMIT) != 0 {
+      Some(decode_async_commit(&mut rest, start_ts)?)
+    } else {
+      None
+    };
+    (txn_source, async_commit)
+  } else {
+    (u64::from(hdr.txn_source), None)
+  };
   let val_len = hdr.val_len.get() as usize;
   let (pk_slice, val_slice): (&[u8], &[u8]) = if inline_val {
     if !pk_in_txn
@@ -257,7 +442,14 @@ fn validate_and_parse_intent_raw(raw: &[u8]) -> KvResult<ParsedIntentRaw<'_>> {
     OP_PUT => {}
     _ => return Err(KvErr::Internal(Box::from("corrupt 2pc intent op"))),
   }
-  Ok((hdr, pk_slice, val_slice, pk_in_txn))
+  Ok((
+    hdr,
+    pk_slice,
+    val_slice,
+    pk_in_txn,
+    txn_source,
+    async_commit,
+  ))
 }
 
 pub(crate) fn decode_intent_start_ts(raw: &[u8]) -> KvResult<HlcTs> {
@@ -266,7 +458,8 @@ pub(crate) fn decode_intent_start_ts(raw: &[u8]) -> KvResult<HlcTs> {
 }
 
 pub(crate) fn decode_intent_record_with_flag(raw: &[u8]) -> KvResult<(IntentRecord, bool)> {
-  let (hdr, pk_slice, val_slice, pk_in_txn) = validate_and_parse_intent_raw(raw)?;
+  let (hdr, pk_slice, val_slice, pk_in_txn, txn_source, async_commit) =
+    validate_and_parse_intent_raw(raw)?;
   let op_tag = hdr.op_flags & OP_MASK;
   let op = match op_tag {
     OP_LOCK_ONLY => IntentOp::LockOnly,
@@ -280,8 +473,9 @@ pub(crate) fn decode_intent_record_with_flag(raw: &[u8]) -> KvResult<(IntentReco
       start_ts: HlcTs::new(hdr.start_ms.get(), hdr.start_log.get()),
       primary_key: pk_slice.to_vec(),
       op,
-      txn_source: hdr.txn_source,
+      txn_source,
       expire_ms: hdr.expire_ms.get(),
+      async_commit,
     },
     pk_in_txn,
   ))
@@ -304,17 +498,32 @@ pub fn encode_txn_record(rec: &TxnRecord) -> KvResult<Vec<u8>> {
       "2pc txn key_li must be strictly sorted and unique",
     )));
   }
-  let (dec_tag, commit_ms, commit_log) = match rec.decision {
-    TxnDecision::Pending => (DEC_PENDING, 0_u64, 0_u32),
+  let (dec_tag, commit_ts_opt, commit_ms, commit_log) = match rec.decision {
+    TxnDecision::Pending => (DEC_PENDING, None, 0_u64, 0_u32),
     TxnDecision::Committed { commit_ts } => {
       if commit_ts <= rec.start_ts {
         return Err(KvErr::Internal(Box::from(
           "2pc committed txn commit_ts must exceed start_ts",
         )));
       }
-      (DEC_COMMITTED, commit_ts.physical_ms, commit_ts.logical)
+      (
+        DEC_COMMITTED,
+        Some(commit_ts),
+        commit_ts.physical_ms,
+        commit_ts.logical,
+      )
     }
-    TxnDecision::Aborted => (DEC_ABORTED, 0, 0),
+    TxnDecision::Aborted => (DEC_ABORTED, None, 0, 0),
+  };
+  let mut ext_bytes = Vec::new();
+  let ext_flag = if let Some(spec) = &rec.async_commit {
+    validate_async_commit(spec, rec.start_ts, commit_ts_opt)?;
+    push_var_u64(&mut ext_bytes, TXN_INCOMPAT_ASYNC_COMMIT);
+    push_var_u64(&mut ext_bytes, 0);
+    push_async_commit(&mut ext_bytes, spec)?;
+    TXN_FLAG_EXT
+  } else {
+    0
   };
   let pk_len = checked_u32(rec.primary_key.len(), "txn primary_key")?;
   let key_cnt = checked_u32(rec.key_li.len(), "txn key_cnt")?;
@@ -323,10 +532,11 @@ pub fn encode_txn_record(rec: &TxnRecord) -> KvResult<Vec<u8>> {
     let k_len = checked_u32(k.len(), "txn key entry")?;
     keys_bytes = keys_bytes.saturating_add(varint_len(u64::from(k_len)) + k.len());
   }
-  let mut out = Vec::with_capacity(TXN_HDR_LEN + rec.primary_key.len() + keys_bytes);
+  let mut out =
+    Vec::with_capacity(TXN_HDR_LEN + ext_bytes.len() + rec.primary_key.len() + keys_bytes);
   let hdr = TxnWireHdr {
     magic: TXN_MAGIC,
-    is_primary: u8::from(rec.is_primary),
+    is_primary: u8::from(rec.is_primary) | ext_flag,
     dec_tag,
     start_log: U32::new(rec.start_ts.logical),
     commit_log: U32::new(commit_log),
@@ -337,6 +547,7 @@ pub fn encode_txn_record(rec: &TxnRecord) -> KvResult<Vec<u8>> {
     commit_ms: U64::new(commit_ms),
   };
   out.extend_from_slice(hdr.as_bytes());
+  out.extend_from_slice(&ext_bytes);
   out.extend_from_slice(&rec.primary_key);
   for k in &rec.key_li {
     push_var_u64(&mut out, k.len() as u64);
@@ -347,16 +558,16 @@ pub fn encode_txn_record(rec: &TxnRecord) -> KvResult<Vec<u8>> {
 
 /// Decodes a [`TxnRecord`] from fixed-header WAL/LSM storage bytes.
 pub fn decode_txn_record(raw: &[u8]) -> KvResult<TxnRecord> {
-  let (hdr, rest) = TxnWireHdr::ref_from_prefix(raw)
+  let (hdr, mut rest) = TxnWireHdr::ref_from_prefix(raw)
     .map_err(|_| KvErr::Internal(Box::from("corrupt 2pc txn record")))?;
   if hdr.magic != TXN_MAGIC {
     return Err(KvErr::Internal(Box::from("corrupt 2pc txn magic")));
   }
-  let is_primary = match hdr.is_primary {
-    0 => false,
-    1 => true,
-    _ => return Err(KvErr::Internal(Box::from("corrupt 2pc txn is_primary"))),
-  };
+  if (hdr.is_primary & !TXN_FLAGS_KNOWN_MASK) != 0 {
+    return Err(KvErr::Internal(Box::from("corrupt 2pc txn is_primary")));
+  }
+  let is_primary = (hdr.is_primary & TXN_FLAG_PRIMARY) != 0;
+  let has_ext = (hdr.is_primary & TXN_FLAG_EXT) != 0;
   let start_ts = HlcTs::new(hdr.start_ms.get(), hdr.start_log.get());
   let commit_ms = hdr.commit_ms.get();
   let commit_log = hdr.commit_log.get();
@@ -384,36 +595,41 @@ pub fn decode_txn_record(raw: &[u8]) -> KvResult<TxnRecord> {
     }
     _ => return Err(KvErr::Internal(Box::from("corrupt 2pc txn decision"))),
   };
+  let async_commit = if has_ext {
+    let incompat_flags = take_var_u64(&mut rest, "2pc txn incompat_flags")?;
+    if (incompat_flags & !TXN_INCOMPAT_KNOWN_MASK) != 0 {
+      return corrupt("unsupported 2pc txn incompat_flags");
+    }
+    let compat_flags = take_var_u64(&mut rest, "2pc txn compat_flags")?;
+    if incompat_flags == 0 && compat_flags == 0 {
+      return corrupt("corrupt 2pc txn empty ext section");
+    }
+    if (incompat_flags & TXN_INCOMPAT_ASYNC_COMMIT) != 0 {
+      let spec = decode_async_commit(&mut rest, start_ts)?;
+      if let TxnDecision::Committed { commit_ts } = decision
+        && commit_ts < spec.min_commit_ts
+      {
+        return corrupt("corrupt 2pc txn commit_ts precedes async min_commit_ts");
+      }
+      Some(spec)
+    } else {
+      None
+    }
+  } else {
+    None
+  };
   let pk_len = hdr.pk_len.get() as usize;
   let (primary_bytes, mut rem) = rest
     .split_at_checked(pk_len)
     .ok_or_else(|| KvErr::Internal(Box::from("corrupt 2pc txn primary_key length")))?;
   let primary_key = primary_bytes.to_vec();
   let key_cnt = hdr.key_cnt.get() as usize;
-  if key_cnt > WalRecord::COLUMN_LIMIT {
-    return Err(KvErr::Internal(Box::from("corrupt 2pc txn key count")));
-  }
   if matches!(decision, TxnDecision::Pending) && key_cnt == 0 {
-    return Err(KvErr::Internal(Box::from("corrupt 2pc pending key_cnt")));
+    return corrupt("corrupt 2pc pending key_cnt");
   }
-  let mut key_li: Vec<Vec<u8>> = Vec::with_capacity(key_cnt.min(1024));
-  for _ in 0..key_cnt {
-    let (raw_len, used) =
-      decode_var_u64(rem).map_err(|_| KvErr::Internal(Box::from("corrupt 2pc txn key len")))?;
-    let k_len = usize::try_from(raw_len)
-      .map_err(|_| KvErr::Internal(Box::from("corrupt 2pc txn key len overflow")))?;
-    let tail_after_len = &rem[used..];
-    let (k_bytes, tail) = tail_after_len
-      .split_at_checked(k_len)
-      .ok_or_else(|| KvErr::Internal(Box::from("corrupt 2pc txn key payload")))?;
-    if key_li.last().is_some_and(|prev| prev.as_slice() >= k_bytes) {
-      return Err(KvErr::Internal(Box::from("corrupt 2pc txn key order")));
-    }
-    key_li.push(k_bytes.to_vec());
-    rem = tail;
-  }
+  let key_li = decode_sorted_var_keys(&mut rem, key_cnt, "2pc txn key")?;
   if !rem.is_empty() {
-    return Err(KvErr::Internal(Box::from("corrupt 2pc txn trailing bytes")));
+    return corrupt("corrupt 2pc txn trailing bytes");
   }
   Ok(TxnRecord {
     txn_id: hdr.txn_id.get(),
@@ -422,6 +638,7 @@ pub fn decode_txn_record(raw: &[u8]) -> KvResult<TxnRecord> {
     is_primary,
     decision,
     key_li,
+    async_commit,
   })
 }
 

@@ -102,7 +102,7 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, 
   ) -> KvResult<CommitRes> {
     check_deadline(deadline)?;
     self.store.verify_fence_li(empty::<usize>(), fence_li)?;
-    let txn_source = u8::try_from(self.txn_source).map_err(|_| KvErr::InvalidRange)?;
+    let txn_source = self.txn_source;
     let buf = mem::take(&mut self.buf);
     if buf.is_empty() {
       self.store.release_txn_locks(self.txn_id);

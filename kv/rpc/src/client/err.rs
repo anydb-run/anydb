@@ -6,7 +6,7 @@ use hio_rpc::{CallBudget, RpcErr};
 
 use crate::{
   proto::{KvRpcErr, decode_err},
-  util::deadline_ms_from_remaining,
+  proto_validate::deadline_ms_from_remaining,
 };
 
 pub(super) type ClientErr = RouteRetryErr<KvRpcErr>;

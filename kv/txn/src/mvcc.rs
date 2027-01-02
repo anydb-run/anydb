@@ -2,6 +2,7 @@
 
 use anydb_spi_kv::WriteOp;
 use hlc_clock::HlcTs;
+use icode::varint::{decode_var_u64, varint_len};
 
 /// Length in bytes of the fixed MVCC suffix (`!physical_ms: u64_be || !logical: u32_be || kind_flags`).
 pub const MVCC_TRAILER_LEN: usize = 13;
@@ -107,6 +108,15 @@ const VAL_TAG_DELETE: u8 = 0;
 const VAL_TAG_PUT: u8 = 1;
 const VAL_TAG_DELETE_SOURCED: u8 = 2;
 const VAL_TAG_PUT_SOURCED: u8 = 3;
+const VAL_FLAG_EXT_TAIL: u8 = 1 << 2;
+const VAL_TAG_DELETE_EXT: u8 = VAL_TAG_DELETE | VAL_FLAG_EXT_TAIL;
+const VAL_TAG_PUT_EXT: u8 = VAL_TAG_PUT | VAL_FLAG_EXT_TAIL;
+const VAL_TAG_KNOWN_MASK: u8 = 0x07;
+const MAX_MVCC_EXT_TAIL_LEN: usize = 32;
+
+/// Extensible MVCC value tail required bit: `varint u64` `txn_source` is encoded.
+pub const MVCC_VAL_INCOMPAT_TXN_SOURCE: u64 = 1 << 0;
+const MVCC_VAL_INCOMPAT_KNOWN_MASK: u64 = MVCC_VAL_INCOMPAT_TXN_SOURCE;
 
 /// Encodes the co-located shard-local intent/lock key at `raw_user_key || [0x00; 12] || 0x00`.
 pub fn encode_intent_key(user_key: &[u8]) -> Vec<u8> {
@@ -295,53 +305,107 @@ pub fn decode_mvcc_ts_only(raw: &[u8]) -> Option<HlcTs> {
   Some(read_ts_trailer(raw, ts_off))
 }
 
+/// Returns the exact encoded MVCC value trailer byte length for `txn_source`.
+#[inline]
+pub(crate) fn mvcc_val_tail_len(txn_source: u64) -> usize {
+  if txn_source == 0 {
+    1
+  } else if u8::try_from(txn_source).is_ok() {
+    2
+  } else {
+    // incompat_flags(1B) + compat_flags(1B) + varint(txn_source) + ext_len(1B) + tag(1B)
+    4 + varint_len(txn_source)
+  }
+}
+
+#[inline]
+fn take_var_u64(src: &mut &[u8]) -> Option<u64> {
+  let Ok((val, used)) = decode_var_u64(src) else {
+    return None;
+  };
+  *src = &src[used..];
+  Some(val)
+}
+
+#[inline]
+fn push_var_u64_counted(out: &mut Vec<u8>, mut val: u64) -> u8 {
+  let mut cnt = 0_u8;
+  loop {
+    let byte = (val & 0x7F).to_le_bytes()[0];
+    val >>= 7;
+    if val == 0 {
+      out.push(byte);
+      return cnt + 1;
+    }
+    out.push(byte | 0x80);
+    cnt += 1;
+  }
+}
+
+#[inline]
+fn append_mvcc_val_tail(out: &mut Vec<u8>, is_put: bool, txn_source: u64) {
+  if txn_source == 0 {
+    out.push(if is_put { VAL_TAG_PUT } else { VAL_TAG_DELETE });
+  } else if let Ok(src_u8) = u8::try_from(txn_source) {
+    out.push(src_u8);
+    out.push(if is_put {
+      VAL_TAG_PUT_SOURCED
+    } else {
+      VAL_TAG_DELETE_SOURCED
+    });
+  } else {
+    let mut ext_len = push_var_u64_counted(out, MVCC_VAL_INCOMPAT_TXN_SOURCE);
+    ext_len += push_var_u64_counted(out, 0);
+    ext_len += push_var_u64_counted(out, txn_source);
+    out.push(ext_len);
+    out.push(if is_put {
+      VAL_TAG_PUT_EXT
+    } else {
+      VAL_TAG_DELETE_EXT
+    });
+  }
+}
+
 /// Encodes an MVCC value tag (`val || 0x01` for Put, `[0x00]` for Delete tombstone).
 pub fn encode_mvcc_val(op: &WriteOp) -> Vec<u8> {
   encode_mvcc_val_with_source(op, 0)
 }
 
 /// Consumes an owned Put payload buffer and appends its compact MVCC trailer tag in place.
-pub fn encode_mvcc_put_owned(mut val: Vec<u8>, txn_source: u8) -> Vec<u8> {
-  if txn_source == 0 {
-    val.push(VAL_TAG_PUT);
-  } else {
-    val.push(txn_source);
-    val.push(VAL_TAG_PUT_SOURCED);
-  }
+pub fn encode_mvcc_put_owned(mut val: Vec<u8>, txn_source: u64) -> Vec<u8> {
+  append_mvcc_val_tail(&mut val, true, txn_source);
   val
 }
 
 /// Consumes an owned [`WriteOp`] without cloning Put value bytes.
-pub fn encode_mvcc_val_owned(op: WriteOp, txn_source: u8) -> Vec<u8> {
-  match (op, txn_source) {
-    (WriteOp::Put(val), src) => encode_mvcc_put_owned(val, src),
-    (WriteOp::Delete, 0) => vec![VAL_TAG_DELETE],
-    (WriteOp::Delete, src) => vec![src, VAL_TAG_DELETE_SOURCED],
+pub fn encode_mvcc_val_owned(op: WriteOp, txn_source: u64) -> Vec<u8> {
+  match op {
+    WriteOp::Put(val) => encode_mvcc_put_owned(val, txn_source),
+    WriteOp::Delete => {
+      let mut out = Vec::with_capacity(mvcc_val_tail_len(txn_source));
+      append_mvcc_val_tail(&mut out, false, txn_source);
+      out
+    }
   }
 }
 
 /// Encodes an MVCC `Put` value slice directly without constructing a temporary [`WriteOp`].
-pub fn encode_mvcc_put_slice(val: &[u8], txn_source: u8) -> Vec<u8> {
-  if txn_source == 0 {
-    let mut out = Vec::with_capacity(val.len() + 1);
-    out.extend_from_slice(val);
-    out.push(VAL_TAG_PUT);
-    out
-  } else {
-    let mut out = Vec::with_capacity(val.len() + 2);
-    out.extend_from_slice(val);
-    out.push(txn_source);
-    out.push(VAL_TAG_PUT_SOURCED);
-    out
-  }
+pub fn encode_mvcc_put_slice(val: &[u8], txn_source: u64) -> Vec<u8> {
+  let mut out = Vec::with_capacity(val.len() + mvcc_val_tail_len(txn_source));
+  out.extend_from_slice(val);
+  append_mvcc_val_tail(&mut out, true, txn_source);
+  out
 }
 
-/// Encodes an MVCC value payload preserving the low-byte `txn_source` anti-loop tag.
-pub fn encode_mvcc_val_with_source(op: &WriteOp, txn_source: u8) -> Vec<u8> {
-  match (op, txn_source) {
-    (WriteOp::Put(val), src) => encode_mvcc_put_slice(val, src),
-    (WriteOp::Delete, 0) => vec![VAL_TAG_DELETE],
-    (WriteOp::Delete, src) => vec![src, VAL_TAG_DELETE_SOURCED],
+/// Encodes an MVCC value payload preserving the `varint u64` `txn_source` anti-loop tag.
+pub fn encode_mvcc_val_with_source(op: &WriteOp, txn_source: u64) -> Vec<u8> {
+  match op {
+    WriteOp::Put(val) => encode_mvcc_put_slice(val, txn_source),
+    WriteOp::Delete => {
+      let mut out = Vec::with_capacity(mvcc_val_tail_len(txn_source));
+      append_mvcc_val_tail(&mut out, false, txn_source);
+      out
+    }
   }
 }
 
@@ -351,19 +415,58 @@ pub fn decode_mvcc_val(raw: &[u8]) -> Option<Option<&[u8]>> {
 }
 
 /// Decoded MVCC value payload `(value_opt, txn_source)`.
-pub type DecodedMvccVal<'a> = (Option<&'a [u8]>, u8);
+pub type DecodedMvccVal<'a> = (Option<&'a [u8]>, u64);
 
-/// Decodes an MVCC value payload along with its committed low-byte `txn_source` tag.
+/// Decodes an MVCC value payload along with its committed `varint u64` `txn_source` tag.
 pub fn decode_mvcc_val_with_source(raw: &[u8]) -> Option<DecodedMvccVal<'_>> {
   let (&tag, head) = raw.split_last()?;
+  if (tag & !VAL_TAG_KNOWN_MASK) != 0 {
+    return None;
+  }
   match tag {
     VAL_TAG_DELETE if head.is_empty() => Some((None, 0)),
     VAL_TAG_PUT => Some((Some(head), 0)),
     // Sourced variants require a non-zero source tag; `src == 0` must use unsourced canonical tags.
-    VAL_TAG_DELETE_SOURCED if head.len() == 1 && head[0] != 0 => Some((None, head[0])),
+    VAL_TAG_DELETE_SOURCED if head.len() == 1 && head[0] != 0 => Some((None, u64::from(head[0]))),
     VAL_TAG_PUT_SOURCED => {
       let (&src, payload) = head.split_last()?;
-      (src != 0).then_some((Some(payload), src))
+      (src != 0).then_some((Some(payload), u64::from(src)))
+    }
+    VAL_TAG_DELETE_EXT | VAL_TAG_PUT_EXT => {
+      let is_put = tag == VAL_TAG_PUT_EXT;
+      let (&ext_len_u8, before_len) = head.split_last()?;
+      let ext_len = usize::from(ext_len_u8);
+      if ext_len == 0 || ext_len > MAX_MVCC_EXT_TAIL_LEN || before_len.len() < ext_len {
+        return None;
+      }
+      let split_at = before_len.len() - ext_len;
+      let (payload, mut ext) = before_len.split_at(split_at);
+      if !is_put && !payload.is_empty() {
+        return None;
+      }
+      let incompat_flags = take_var_u64(&mut ext)?;
+      if (incompat_flags & !MVCC_VAL_INCOMPAT_KNOWN_MASK) != 0 {
+        return None;
+      }
+      let compat_flags = take_var_u64(&mut ext)?;
+      if incompat_flags == 0 && compat_flags == 0 {
+        return None;
+      }
+      let txn_source = if (incompat_flags & MVCC_VAL_INCOMPAT_TXN_SOURCE) != 0 {
+        let src = take_var_u64(&mut ext)?;
+        if src == 0
+          || (incompat_flags == MVCC_VAL_INCOMPAT_TXN_SOURCE && compat_flags == 0 && src < 256)
+        {
+          return None;
+        }
+        src
+      } else {
+        0
+      };
+      if !ext.is_empty() {
+        return None;
+      }
+      Some((is_put.then_some(payload), txn_source))
     }
     _ => None,
   }

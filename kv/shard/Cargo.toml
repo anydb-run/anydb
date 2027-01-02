@@ -24,6 +24,7 @@ anydb_spi_cluster.workspace = true
 anydb_spi_obj.workspace = true
 anydb_spi_type.workspace = true
 bounded_dedup.workspace = true
+crypto_base = { path = "../../alg/hash/crypto_base", version = "0.1.0", features = ["hash"] }
 heavy_keeper.workspace = true
 hio_exec.workspace = true
 hio_sync.workspace = true

@@ -9,6 +9,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
+name = "anydb_alg_base"
+version = "0.1.0"
+dependencies = [
+ "fearless_simd",
+]
+
+[[package]]
 name = "anydb_cache_hybrid"
 version = "0.1.0"
 dependencies = [
@@ -27,6 +34,10 @@ dependencies = [
  "bounded_dedup",
  "crc32c_simd",
  "hio",
+ "hio_buf",
+ "hio_ctrl",
+ "hio_exec",
+ "hio_fs",
  "hio_quic_plain",
  "hio_rpc",
  "hio_sync",
@@ -163,11 +174,13 @@ dependencies = [
  "anydb_spi_obj",
  "anydb_spi_type",
  "bounded_dedup",
+ "crypto_base",
  "heavy_keeper",
  "hio",
  "hio_cache",
  "hio_exec",
  "hio_quic_plain",
+ "hio_sync",
  "hio_trait",
  "ihash",
  "memento_hash",
@@ -309,6 +322,7 @@ name = "anydb_spi_type"
 version = "0.1.0"
 dependencies = [
  "anydb_hash",
+ "crc32c_simd",
  "hio_trait",
  "hlc_clock",
  "thiserror",
@@ -316,14 +330,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyframe"
+version = "0.1.0"
+dependencies = [
+ "crc32c_simd",
+ "zerocopy",
+]
+
+[[package]]
 name = "arena_btree"
 version = "0.1.0"
+dependencies = [
+ "anydb_alg_base",
+]
 
 [[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+
+[[package]]
+name = "block-buffer"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43e7eabd7bc4da18c621ff9b7b3c6709f373bc4894616cdc37a72d4cf98b5e88"
+dependencies = [
+ "hybrid-array",
+]
 
 [[package]]
 name = "borrowed-buf"
@@ -355,6 +389,9 @@ version = "0.1.0"
 [[package]]
 name = "byte_varint"
 version = "0.1.0"
+dependencies = [
+ "anydb_alg_base",
+]
 
 [[package]]
 name = "cfg-if"
@@ -363,19 +400,70 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
-name = "common_prefix"
-version = "0.1.0"
+name = "cmov"
+version = "0.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
+
+[[package]]
+name = "const-oid"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
+
+[[package]]
+name = "cpufeatures"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
 dependencies = [
- "fearless_simd",
+ "libc",
 ]
 
 [[package]]
 name = "crc32c_simd"
 version = "0.1.0"
+dependencies = [
+ "anydb_alg_base",
+]
+
+[[package]]
+name = "crypto-common"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
+dependencies = [
+ "hybrid-array",
+]
 
 [[package]]
 name = "crypto_base"
 version = "0.1.0"
+dependencies = [
+ "hmac",
+ "sha2",
+]
+
+[[package]]
+name = "ctutils"
+version = "0.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
+dependencies = [
+ "cmov",
+]
+
+[[package]]
+name = "digest"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
+dependencies = [
+ "block-buffer",
+ "const-oid",
+ "crypto-common",
+ "ctutils",
+]
 
 [[package]]
 name = "dns_wire"
@@ -388,6 +476,7 @@ dependencies = [
 name = "eliasfano"
 version = "0.1.1"
 dependencies = [
+ "anydb_alg_base",
  "fearless_simd",
 ]
 
@@ -455,12 +544,11 @@ dependencies = [
  "hio_exec",
  "hio_fs",
  "hio_linux",
- "hio_linux_sys",
  "hio_mac",
  "hio_macro",
  "hio_net",
  "hio_req",
- "hio_slab",
+ "hio_sync",
  "hio_trait",
  "hio_udp",
  "hio_win",
@@ -787,7 +875,9 @@ dependencies = [
 name = "hio_sync"
 version = "0.2.2"
 dependencies = [
+ "hio_exec",
  "hio_slab",
+ "hio_trait",
 ]
 
 [[package]]
@@ -833,6 +923,7 @@ name = "hio_win"
 version = "0.2.2"
 dependencies = [
  "hio_buf",
+ "hio_fsblock",
  "hio_queue",
  "hio_slab",
  "hio_trait",
@@ -845,6 +936,24 @@ name = "hlc_clock"
 version = "0.2.0"
 dependencies = [
  "thiserror",
+]
+
+[[package]]
+name = "hmac"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
+dependencies = [
+ "digest",
+]
+
+[[package]]
+name = "hybrid-array"
+version = "0.4.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bddab54b28b8a2c2c8b5c976a5a325b3f166910cf5b0f64f0a415e9317072a89"
+dependencies = [
+ "typenum",
 ]
 
 [[package]]
@@ -974,10 +1083,8 @@ dependencies = [
 name = "prefix_block"
 version = "0.1.1"
 dependencies = [
- "byte_varint",
- "common_prefix",
+ "anydb_alg_base",
  "eliasfano",
- "fearless_simd",
 ]
 
 [[package]]
@@ -993,7 +1100,7 @@ dependencies = [
 name = "quepaxa_io"
 version = "0.2.1"
 dependencies = [
- "crc32c_simd",
+ "anydb_alg_base",
  "crypto_base",
  "ihash",
  "memento_hash",
@@ -1031,6 +1138,17 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "sha2"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
+]
 
 [[package]]
 name = "smallvec"
@@ -1084,6 +1202,8 @@ dependencies = [
 name = "tier_codec"
 version = "0.1.0"
 dependencies = [
+ "anyframe",
+ "crc32c_simd",
  "fearless_simd",
  "fsst_str",
  "lz4_flex",
@@ -1104,6 +1224,12 @@ name = "typeid"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bc7d623258602320d5c55d1bc22793b57daff0ec7efc270ea7d55ce1d5f5471c"
+
+[[package]]
+name = "typenum"
+version = "1.20.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "unicode-ident"

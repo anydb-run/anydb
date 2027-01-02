@@ -369,6 +369,7 @@ async fn cdc_multi_interrupt_resumes_incrementally_with_seeded_intents() -> Resu
     op: IntentOp::Put(b"locked_v".to_vec()),
     txn_source: 0,
     expire_ms: intent_ts.physical_ms + 60_000,
+    async_commit: None,
   })
   .map_err(|e| format!("encode_intent_record: {e:?}"))?;
   let pending_put_seq = eng

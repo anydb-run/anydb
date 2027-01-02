@@ -9,7 +9,9 @@ use hlc_clock::{HlcClock, HlcErr, HlcTs, WallClock};
 use icode::varint::varint_len;
 
 use crate::{
-  mvcc::{MVCC_TRAILER_LEN, encode_intent_key, encode_txn_key, encode_txn_track_key},
+  mvcc::{
+    MVCC_TRAILER_LEN, encode_intent_key, encode_txn_key, encode_txn_track_key, mvcc_val_tail_len,
+  },
   participant_cleanup::read_txn_cleanup_floor,
   participant_codec::{
     TxnTrackRecord, decode_intent_record_with_flag, decode_txn_record, encode_intent_from_write_op,
@@ -33,6 +35,15 @@ pub enum IntentOp {
   Delete,
 }
 
+/// Reserved Async Commit metadata attached to durable 2PC records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsyncCommitSpec {
+  /// Minimum commit timestamp lower bound (`> start_ts`).
+  pub min_commit_ts: HlcTs,
+  /// Strictly sorted secondary keys tracked for Async Commit recovery.
+  pub secondary_key_li: Vec<Vec<u8>>,
+}
+
 /// Durable prewrite lock/intent persisted in the participant shard's LSM/WAL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntentRecord {
@@ -44,10 +55,12 @@ pub struct IntentRecord {
   pub primary_key: Vec<u8>,
   /// Staged mutation or lock-only marker.
   pub op: IntentOp,
-  /// Low-byte CDC anti-loop origin tag.
-  pub txn_source: u8,
+  /// Replication anti-loop origin tag (`0` for local transactions).
+  pub txn_source: u64,
   /// Wall-clock expiration deadline in milliseconds for stale lock cleanup.
   pub expire_ms: u64,
+  /// Optional reserved Async Commit metadata (`None` for classic 2PC).
+  pub async_commit: Option<AsyncCommitSpec>,
 }
 
 /// Authoritative per-shard transaction lifecycle state.
@@ -79,6 +92,8 @@ pub struct TxnRecord {
   pub decision: TxnDecision,
   /// Sorted keys locked/prepared by this transaction on this shard.
   pub key_li: Vec<Vec<u8>>,
+  /// Optional reserved Async Commit metadata (`None` for classic 2PC).
+  pub async_commit: Option<AsyncCommitSpec>,
 }
 
 /// Single key mutation submitted in a 2PC `prepare` request.
@@ -90,8 +105,8 @@ pub struct PrepareItem {
   pub op: WriteOp,
   /// Optional CAS precondition verified under lock before persisting the intent.
   pub cond: WriteCond,
-  /// Low-byte CDC origin tag.
-  pub txn_source: u8,
+  /// Replication anti-loop origin tag (`0` for local transactions).
+  pub txn_source: u64,
   /// Effective conflict-check timestamp (`start_ts` or pessimistic `lock_ts`).
   pub conflict_ts: HlcTs,
 }
@@ -180,11 +195,16 @@ pub(crate) fn validate_wal_entry_bounds(
   };
   for item in item_li {
     let k_len = item.key.len() + MVCC_TRAILER_LEN;
+    let ext_intent_len = if u8::try_from(item.txn_source).is_ok() {
+      0
+    } else {
+      2 + varint_len(item.txn_source)
+    };
     let v_len = match (pk_len, &item.op) {
-      (None, WriteOp::Put(v)) => v.len() + 1 + usize::from(item.txn_source != 0),
-      (None, WriteOp::Delete) => 1 + usize::from(item.txn_source != 0),
-      (Some(_), WriteOp::Put(v)) if v.len() > 4 => WAL_INTENT_HDR_LEN + v.len(),
-      (Some(_), _) => WAL_INTENT_HDR_LEN,
+      (None, WriteOp::Put(v)) => v.len() + mvcc_val_tail_len(item.txn_source),
+      (None, WriteOp::Delete) => mvcc_val_tail_len(item.txn_source),
+      (Some(_), WriteOp::Put(v)) if v.len() > 4 => WAL_INTENT_HDR_LEN + ext_intent_len + v.len(),
+      (Some(_), _) => WAL_INTENT_HDR_LEN + ext_intent_len,
     };
     check(k_len, v_len)?;
   }
@@ -255,13 +275,24 @@ pub(crate) fn check_write_cond(cond: WriteCond, latest: Option<&LatestMvccEntry>
   let live = matches!(latest, Some((_, Some(_))));
   match cond {
     WriteCond::None => Ok(()),
-    WriteCond::IfAbsent if live => Err(KvErr::AlreadyExists),
-    WriteCond::IfPresent if !live => Err(KvErr::KeyNotFound),
+    WriteCond::IfAbsent => {
+      if live {
+        Err(KvErr::AlreadyExists)
+      } else {
+        Ok(())
+      }
+    }
+    WriteCond::IfPresent => {
+      if live {
+        Ok(())
+      } else {
+        Err(KvErr::KeyNotFound)
+      }
+    }
     WriteCond::IfVersion(exp) => match latest {
       Some((ts, Some(_))) if KeyVersion::from_hlc(*ts) == exp => Ok(()),
       _ => Err(KvErr::VersionMismatch),
     },
-    _ => Ok(()),
   }
 }
 
@@ -514,6 +545,7 @@ where
     is_primary: req.is_primary,
     decision: TxnDecision::Pending,
     key_li,
+    async_commit: None,
   };
   wal_op_li.push(WalOp::put(
     encode_txn_key(req.start_ts, req.txn_id),

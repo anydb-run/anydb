@@ -306,7 +306,7 @@ impl KvTxnPrepareItem {
       key: self.key,
       op,
       cond,
-      txn_source: self.txn_source,
+      txn_source: u64::from(self.txn_source),
       conflict_ts: HlcTs::new(self.conflict_ms, self.conflict_log),
     })
   }

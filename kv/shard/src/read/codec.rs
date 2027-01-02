@@ -2,16 +2,19 @@
 
 use anydb_spi_obj::{ObjErr, ObjKey, ObjMeta, ObjStore, PutCond};
 use anydb_spi_type::{Epoch, HlcTs, NodeId, ShardId};
-use ihash::hash64;
+use crypto_base::Sha256Hasher;
 
 use super::ActiveRoster;
 use crate::error::{ReadProtectionKind, ShardErr, ShardResult};
 
 const GUARD_MAGIC: [u8; 4] = *b"ARG3";
-const GUARD_LEN: usize = 56;
+const GUARD_LEN: usize = 84;
 const ROSTER_MAGIC: [u8; 4] = *b"ARRS";
-const ROSTER_HEAD_LEN: usize = 40;
+const ROSTER_HEAD_LEN: usize = 64;
 const ROSTER_MEMBER_LEN: usize = 16;
+pub(super) const ROSTER_DIGEST_LEN: usize = 32;
+pub(super) const ZERO_ROSTER_DIGEST: [u8; ROSTER_DIGEST_LEN] = [0_u8; ROSTER_DIGEST_LEN];
+const ROSTER_DIGEST_DOMAIN: &[u8] = b"ANYDB_ROSTER_V1";
 
 /// Distinct reader-domain member sharing a physical shard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -34,7 +37,10 @@ pub struct CoverageRoster {
 }
 
 impl CoverageRoster {
-  pub(super) fn canonicalize(&self, shard: ShardId) -> ShardResult<(Vec<CoverageMember>, u64)> {
+  pub(super) fn canonicalize(
+    &self,
+    shard: ShardId,
+  ) -> ShardResult<(Vec<CoverageMember>, [u8; ROSTER_DIGEST_LEN])> {
     if self.coverage_ver == 0 {
       return Err(invalid_read_protection(
         shard,
@@ -47,6 +53,8 @@ impl CoverageRoster {
         "coverage roster cannot be empty",
       ));
     }
+    let member_cnt = u32::try_from(self.member_li.len())
+      .map_err(|_| invalid_read_protection(shard, "invalid roster member count"))?;
     let mut sorted = self.member_li.clone();
     sorted.sort_unstable();
     if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
@@ -55,21 +63,31 @@ impl CoverageRoster {
         "duplicate member in coverage roster",
       ));
     }
-    let digest = roster_digest(self.coverage_ver, &sorted);
+    let digest = roster_digest(self.coverage_ver, member_cnt, &sorted);
     Ok((sorted, digest))
   }
 }
 
-/// Stable digest of one coverage version and its sorted member list.
-fn roster_digest(coverage_ver: u64, member_li: &[CoverageMember]) -> u64 {
-  let mut raw = Vec::with_capacity(8 + member_li.len() * ROSTER_MEMBER_LEN);
-  raw.extend_from_slice(&coverage_ver.to_be_bytes());
+/// Cryptographic SHA-256 digest of coverage version, member count, and sorted member list.
+fn roster_digest(
+  coverage_ver: u64,
+  member_cnt: u32,
+  member_li: &[CoverageMember],
+) -> [u8; ROSTER_DIGEST_LEN] {
+  let mut hasher = Sha256Hasher::new();
+  hasher.update(ROSTER_DIGEST_DOMAIN);
+  hasher.update(&coverage_ver.to_be_bytes());
+  hasher.update(&member_cnt.to_be_bytes());
   for member in member_li {
-    raw.extend_from_slice(&member.node_id.0.to_be_bytes());
-    raw.extend_from_slice(&member.core_id.to_be_bytes());
-    raw.extend_from_slice(&member.keyspace_id.to_be_bytes());
+    hasher.update(&member.node_id.0.to_be_bytes());
+    hasher.update(&member.core_id.to_be_bytes());
+    hasher.update(&member.keyspace_id.to_be_bytes());
   }
-  hash64(&raw).max(1)
+  let mut digest = hasher.finalize();
+  if digest == ZERO_ROSTER_DIGEST {
+    digest[ROSTER_DIGEST_LEN - 1] = 1;
+  }
+  digest
 }
 
 /// Authoritative per-member safe-point report for one shard epoch and coverage version.
@@ -197,7 +215,8 @@ pub(super) struct GuardRecord {
   pub(super) floor: HlcTs,
   pub(super) reserved: HlcTs,
   pub(super) coverage_ver: u64,
-  pub(super) roster_digest: u64,
+  pub(super) roster_member_cnt: u32,
+  pub(super) roster_digest: [u8; ROSTER_DIGEST_LEN],
   pub(super) proof_epoch: u64,
 }
 
@@ -205,7 +224,7 @@ pub(super) struct GuardRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RosterRecord {
   pub(super) coverage_ver: u64,
-  pub(super) digest: u64,
+  pub(super) digest: [u8; ROSTER_DIGEST_LEN],
   pub(super) member_li: Vec<CoverageMember>,
 }
 
@@ -261,6 +280,12 @@ fn read_u32_be(shard: ShardId, slice: &[u8], reason: &str) -> ShardResult<u32> {
   Ok(u32::from_be_bytes(bytes))
 }
 
+fn read_digest(shard: ShardId, slice: &[u8], reason: &str) -> ShardResult<[u8; ROSTER_DIGEST_LEN]> {
+  slice
+    .try_into()
+    .map_err(|_| invalid_read_protection(shard, reason))
+}
+
 impl GuardRecord {
   pub(super) fn verify_meta(
     shard: ShardId,
@@ -291,17 +316,19 @@ impl GuardRecord {
     let floor_ms = read_u64_be(shard, &record[20..28], "invalid read floor")?;
     let floor_log = read_u32_be(shard, &record[28..32], "invalid read floor")?;
     let reserved_ms = read_u64_be(shard, &record[32..40], "invalid read ceiling")?;
-    let roster_digest = read_u64_be(shard, &record[40..48], "invalid roster digest")?;
-    let proof_epoch = read_u64_be(shard, &record[48..56], "invalid proof epoch")?;
+    let roster_member_cnt = read_u32_be(shard, &record[40..44], "invalid roster member count")?;
+    let roster_digest = read_digest(shard, &record[44..76], "invalid roster digest")?;
+    let proof_epoch = read_u64_be(shard, &record[76..84], "invalid proof epoch")?;
     let floor = HlcTs::new(floor_ms, floor_log);
     // An uninitialized shard keeps only the optional reservation ceiling.
     if coverage_ver == 0 && floor == HlcTs::ZERO {
-      if roster_digest != 0 || proof_epoch != 0 {
+      if roster_member_cnt != 0 || roster_digest != ZERO_ROSTER_DIGEST || proof_epoch != 0 {
         return Err(invalid_read_protection(shard, "invalid read floor record"));
       }
     } else if coverage_ver == 0
       || floor == HlcTs::ZERO
-      || roster_digest == 0
+      || roster_member_cnt == 0
+      || roster_digest == ZERO_ROSTER_DIGEST
       || proof_epoch == 0
       || proof_epoch > meta_epoch.0
     {
@@ -311,6 +338,7 @@ impl GuardRecord {
       floor,
       reserved: HlcTs::new(reserved_ms, 0),
       coverage_ver,
+      roster_member_cnt,
       roster_digest,
       proof_epoch,
     })
@@ -325,7 +353,8 @@ impl GuardRecord {
     if self.floor > HlcTs::ZERO || self.coverage_ver > 0 {
       if self.floor == HlcTs::ZERO
         || self.coverage_ver == 0
-        || self.roster_digest == 0
+        || self.roster_member_cnt == 0
+        || self.roster_digest == ZERO_ROSTER_DIGEST
         || self.proof_epoch == 0
         || self.proof_epoch > owner_epoch.0
       {
@@ -334,7 +363,10 @@ impl GuardRecord {
           "incomplete read floor proof",
         ));
       }
-    } else if self.roster_digest != 0 || self.proof_epoch != 0 {
+    } else if self.roster_member_cnt != 0
+      || self.roster_digest != ZERO_ROSTER_DIGEST
+      || self.proof_epoch != 0
+    {
       return Err(invalid_read_protection(
         shard,
         "incomplete read floor proof",
@@ -347,8 +379,9 @@ impl GuardRecord {
     buf[20..28].copy_from_slice(&self.floor.physical_ms.to_be_bytes());
     buf[28..32].copy_from_slice(&self.floor.logical.to_be_bytes());
     buf[32..40].copy_from_slice(&self.reserved.physical_ms.to_be_bytes());
-    buf[40..48].copy_from_slice(&self.roster_digest.to_be_bytes());
-    buf[48..56].copy_from_slice(&self.proof_epoch.to_be_bytes());
+    buf[40..44].copy_from_slice(&self.roster_member_cnt.to_be_bytes());
+    buf[44..76].copy_from_slice(&self.roster_digest);
+    buf[76..84].copy_from_slice(&self.proof_epoch.to_be_bytes());
     Ok(GUARD_LEN)
   }
 }
@@ -428,9 +461,11 @@ impl RosterRecord {
       return Err(invalid_read_protection(shard, "read roster epoch mismatch"));
     }
     let coverage_ver = read_u64_be(shard, &record[20..28], "invalid coverage version")?;
-    let member_cnt = read_u32_be(shard, &record[28..32], "invalid roster member count")? as usize;
-    let digest = read_u64_be(shard, &record[32..40], "invalid roster digest")?;
-    if coverage_ver == 0 || digest == 0 || member_cnt == 0 {
+    let count = read_u32_be(shard, &record[28..32], "invalid roster member count")?;
+    let member_cnt = usize::try_from(count)
+      .map_err(|_| invalid_read_protection(shard, "invalid roster member count"))?;
+    let digest = read_digest(shard, &record[32..64], "invalid roster digest")?;
+    if coverage_ver == 0 || digest == ZERO_ROSTER_DIGEST || member_cnt == 0 {
       return Err(invalid_read_protection(shard, "invalid read roster record"));
     }
     let expected_len = member_cnt
@@ -458,7 +493,7 @@ impl RosterRecord {
       }
       member_li.push(member);
     }
-    if roster_digest(coverage_ver, &member_li) != digest {
+    if roster_digest(coverage_ver, count, &member_li) != digest {
       return Err(invalid_read_protection(
         shard,
         "read roster digest mismatch",
@@ -481,10 +516,10 @@ impl RosterRecord {
       ));
     }
     if self.coverage_ver == 0
-      || self.digest == 0
+      || self.digest == ZERO_ROSTER_DIGEST
       || count == 0
       || epoch.0 == 0
-      || roster_digest(self.coverage_ver, &self.member_li) != self.digest
+      || roster_digest(self.coverage_ver, count, &self.member_li) != self.digest
     {
       return Err(invalid_read_protection(shard, "invalid read roster record"));
     }
@@ -494,7 +529,7 @@ impl RosterRecord {
     buf.extend_from_slice(&epoch.0.to_be_bytes());
     buf.extend_from_slice(&self.coverage_ver.to_be_bytes());
     buf.extend_from_slice(&count.to_be_bytes());
-    buf.extend_from_slice(&self.digest.to_be_bytes());
+    buf.extend_from_slice(&self.digest);
     for member in &self.member_li {
       buf.extend_from_slice(&member.node_id.0.to_be_bytes());
       buf.extend_from_slice(&member.core_id.to_be_bytes());
@@ -576,11 +611,15 @@ pub(super) async fn load_inherited_roster(
             "read roster regressed below read guard",
           ));
         }
-        if record.coverage_ver == guard.coverage_ver && record.digest != guard.roster_digest {
-          return Err(invalid_read_protection(
-            shard,
-            "read roster digest differs from read guard",
-          ));
+        if record.coverage_ver == guard.coverage_ver {
+          let member_cnt = u32::try_from(record.member_li.len())
+            .map_err(|_| invalid_read_protection(shard, "invalid roster member count"))?;
+          if member_cnt != guard.roster_member_cnt || record.digest != guard.roster_digest {
+            return Err(invalid_read_protection(
+              shard,
+              "read roster digest differs from read guard",
+            ));
+          }
         }
       }
       Ok((

@@ -148,6 +148,7 @@ async fn rl7_03_shard_txn_scan_isolates_tail_locks_and_checks_first_write_intent
       op: IntentOp::Put(b"mid".to_vec()),
       txn_source: 0,
       expire_ms: now_ms.get() + 60_000,
+      async_commit: None,
     };
     ops.push(WalOp::put(
       encode_intent_key(&k),
@@ -161,6 +162,7 @@ async fn rl7_03_shard_txn_scan_isolates_tail_locks_and_checks_first_write_intent
     op: IntentOp::Put(b"tail".to_vec()),
     txn_source: 0,
     expire_ms: now_ms.get() + 60_000,
+    async_commit: None,
   };
   ops.push(WalOp::put(
     encode_intent_key(b"z_tail"),
@@ -210,6 +212,7 @@ async fn rl7_03_shard_txn_scan_isolates_tail_locks_and_checks_first_write_intent
     op: IntentOp::Put(b"head".to_vec()),
     txn_source: 0,
     expire_ms: now_ms.get() + 60_000,
+    async_commit: None,
   };
   eng
     .put(
@@ -255,6 +258,7 @@ async fn rl7_03_shard_txn_scan_isolates_tail_locks_and_checks_first_write_intent
     op: IntentOp::Put(b"new".to_vec()),
     txn_source: 0,
     expire_ms: now_ms.get() + 60_000,
+    async_commit: None,
   };
   eng
     .put(

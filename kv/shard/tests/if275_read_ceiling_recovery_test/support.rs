@@ -76,6 +76,6 @@ pub(super) fn floor_report(
 
 pub(super) fn ceiling_of(data: &[u8]) -> Result<HlcTs, Box<dyn Error>> {
   assert_eq!(&data[..4], b"ARG3");
-  assert_eq!(data.len(), 56);
+  assert_eq!(data.len(), 84);
   Ok(HlcTs::new(u64::from_be_bytes(data[32..40].try_into()?), 0))
 }

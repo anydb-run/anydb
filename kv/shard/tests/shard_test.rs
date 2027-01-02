@@ -138,8 +138,8 @@ async fn lease_renew_expiry_takeover_fence_and_drain() {
   let first = obj.get(&key).await.unwrap();
   assert_eq!(first.meta.epoch, grant1.epoch);
   assert_eq!(&first.data[..4], b"ARG3");
-  assert_eq!(first.data.len(), 56);
-  assert_eq!(&first.data[12..], &[0; 44]);
+  assert_eq!(first.data.len(), 84);
+  assert_eq!(&first.data[12..], &[0; 72]);
   let old = mgr1
     .admit_read(shard, grant1.epoch, HlcTs::ZERO, 100)
     .unwrap();

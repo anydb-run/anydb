@@ -26,7 +26,7 @@ async fn st1_05_fixed_read_reserves_once_and_cold_owner_inherits_the_ceiling() {
   let guard = |ts| mgr.admit_read(shard, first.epoch, ts, clock.get()).unwrap();
   let initial = obj.get(&key).await.unwrap();
   assert_eq!(&initial.data[..4], b"ARG3");
-  assert_eq!(initial.data.len(), 56);
+  assert_eq!(initial.data.len(), 84);
   mgr.reserve_read(&guard(HlcTs::ZERO)).await.unwrap();
   mgr
     .reserve_read(&guard(HlcTs::new(u64::MAX, u32::MAX)))
@@ -39,7 +39,7 @@ async fn st1_05_fixed_read_reserves_once_and_cold_owner_inherits_the_ceiling() {
   mgr.reserve_read(&fixed).await.unwrap();
   let reserved = obj.get(&key).await.unwrap();
   assert_eq!(&reserved.data[..4], b"ARG3");
-  assert_eq!(reserved.data.len(), 56);
+  assert_eq!(reserved.data.len(), 84);
   assert_eq!(&reserved.data[4..32], &initial.data[4..32]);
   let ceiling = HlcTs::new(
     u64::from_be_bytes(reserved.data[32..40].try_into().unwrap()),
@@ -145,7 +145,7 @@ async fn st1_05_uncertain_window_cannot_be_overwritten_in_the_same_epoch() {
     assert_eq!(obj.guard_fault.get(), None);
     let written = store.get(&key).await.unwrap();
     assert_eq!(&written.data[..4], b"ARG3");
-    assert_eq!(written.data.len(), 56);
+    assert_eq!(written.data.len(), 84);
     assert_eq!(mgr.served_through(shard, grant.epoch).unwrap(), previous);
     assert!(matches!(
       mgr.reserve_read(&guard).await,
@@ -217,7 +217,7 @@ async fn st1_05_malformed_read_ceiling_cannot_be_downgraded_or_replaced() {
     Some(12),
     Some(31),
     Some(40),
-    Some(48),
+    Some(76),
   ] {
     let mut bytes = valid.clone();
     match index {

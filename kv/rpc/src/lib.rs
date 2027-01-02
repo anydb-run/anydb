@@ -16,7 +16,6 @@ mod server_shard;
 #[cfg(feature = "server")]
 mod server_shard_ops;
 mod txn_coord;
-mod util;
 
 pub use client::KvRpcClient;
 pub use proto::{

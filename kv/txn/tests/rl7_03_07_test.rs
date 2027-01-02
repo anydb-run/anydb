@@ -118,6 +118,7 @@ async fn rl7_03_lsm_kv_store_scan_ignores_tail_locks_and_bounds_intent_pages() {
       op: IntentOp::Put(b"locked".to_vec()),
       txn_source: 0,
       expire_ms: now_ms.get() + 60_000,
+      async_commit: None,
     };
     tail_ops.push(anydb_kv_format::WalOp::put(
       encode_intent_key(&key),
@@ -188,6 +189,7 @@ async fn rl7_03_lsm_kv_store_scan_ignores_tail_locks_and_bounds_intent_pages() {
     op: IntentOp::Put(b"first-write".to_vec()),
     txn_source: 0,
     expire_ms: now_ms.get() + 60_000,
+    async_commit: None,
   };
   shard
     .put(

@@ -19,15 +19,16 @@ pub use cdc::{
 };
 pub use mvcc::{
   MVCC_KIND_DATA, MVCC_KIND_INTENT, MVCC_KIND_TXN, MVCC_KIND_TXN_FLOOR, MVCC_KIND_TXN_TRACK,
-  MVCC_TRAILER_LEN, MvccKeyBuf, TXN_FLOOR_KEY, TXN_KEY_PREFIX, TXN_TRACK_PREFIX, decode_intent_key,
-  decode_mvcc_key, decode_mvcc_ts_only, decode_mvcc_val, decode_mvcc_val_with_source,
-  decode_txn_key, decode_txn_track_key, encode_intent_key, encode_mvcc_key, encode_mvcc_put_owned,
-  encode_mvcc_val, encode_mvcc_val_owned, encode_mvcc_val_with_source, encode_txn_key,
-  encode_txn_track_key, encode_user_end, encode_user_prefix, is_meta_key,
+  MVCC_TRAILER_LEN, MVCC_VAL_INCOMPAT_TXN_SOURCE, MvccKeyBuf, TXN_FLOOR_KEY, TXN_KEY_PREFIX,
+  TXN_TRACK_PREFIX, decode_intent_key, decode_mvcc_key, decode_mvcc_ts_only, decode_mvcc_val,
+  decode_mvcc_val_with_source, decode_txn_key, decode_txn_track_key, encode_intent_key,
+  encode_mvcc_key, encode_mvcc_put_owned, encode_mvcc_val, encode_mvcc_val_owned,
+  encode_mvcc_val_with_source, encode_txn_key, encode_txn_track_key, encode_user_end,
+  encode_user_prefix, is_meta_key,
 };
 pub use participant::{
-  IntentOp, IntentReadAction, IntentRecord, PrepareItem, PrepareReq, TxnDecision, TxnRecord,
-  TxnStatus, check_intent_for_read, participant_prepare_tracked_with_gate,
+  AsyncCommitSpec, IntentOp, IntentReadAction, IntentRecord, PrepareItem, PrepareReq, TxnDecision,
+  TxnRecord, TxnStatus, check_intent_for_read, participant_prepare_tracked_with_gate,
   participant_prepare_tracked_with_guard, participant_prepare_with_gate,
 };
 pub use participant_cleanup::{
@@ -36,6 +37,7 @@ pub use participant_cleanup::{
   participant_pending_shards, participant_register_shards_with_gate,
 };
 pub use participant_codec::{
+  INTENT_INCOMPAT_ASYNC_COMMIT, INTENT_INCOMPAT_TXN_SOURCE, TXN_INCOMPAT_ASYNC_COMMIT,
   TxnCleanupFloor, TxnTrackRecord, decode_intent_record, decode_txn_cleanup_floor,
   decode_txn_record, decode_txn_track, encode_intent_record, encode_txn_cleanup_floor,
   encode_txn_record, encode_txn_track,

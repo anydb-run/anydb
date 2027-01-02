@@ -7,10 +7,14 @@
 use std::error::Error;
 
 use anydb_kv_txn::{
-  IntentOp, IntentRecord, TxnCleanupFloor, TxnDecision, TxnRecord, TxnTrackRecord,
-  decode_intent_record, decode_txn_cleanup_floor, decode_txn_record, decode_txn_track,
-  encode_intent_record, encode_txn_cleanup_floor, encode_txn_record, encode_txn_track,
+  AsyncCommitSpec, INTENT_INCOMPAT_ASYNC_COMMIT, INTENT_INCOMPAT_TXN_SOURCE, IntentOp,
+  IntentRecord, MVCC_VAL_INCOMPAT_TXN_SOURCE, TXN_INCOMPAT_ASYNC_COMMIT, TxnCleanupFloor,
+  TxnDecision, TxnRecord, TxnTrackRecord, decode_intent_record, decode_mvcc_val_with_source,
+  decode_txn_cleanup_floor, decode_txn_record, decode_txn_track, encode_intent_record,
+  encode_mvcc_put_owned, encode_mvcc_val_owned, encode_mvcc_val_with_source,
+  encode_txn_cleanup_floor, encode_txn_record, encode_txn_track,
 };
+use anydb_spi_kv::WriteOp;
 use hlc_clock::HlcTs;
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -25,6 +29,7 @@ fn df1_26_intent_header_magic_truncation_and_trailing_rejection() -> TestRes {
       op: IntentOp::LockOnly,
       txn_source: 1,
       expire_ms: 99_999,
+      async_commit: None,
     },
     IntentRecord {
       txn_id: 0xAABB_CCDD_EEFF_0011,
@@ -33,6 +38,7 @@ fn df1_26_intent_header_magic_truncation_and_trailing_rejection() -> TestRes {
       op: IntentOp::Put(b"payload-bytes".to_vec()),
       txn_source: 2,
       expire_ms: 123_456,
+      async_commit: None,
     },
     IntentRecord {
       txn_id: 42,
@@ -41,6 +47,7 @@ fn df1_26_intent_header_magic_truncation_and_trailing_rejection() -> TestRes {
       op: IntentOp::Delete,
       txn_source: 0,
       expire_ms: 500,
+      async_commit: None,
     },
   ];
 
@@ -87,6 +94,7 @@ fn df1_26_txn_header_127_vs_128_varint_boundary_and_bad_tail_rejection() -> Test
       commit_ts: HlcTs::new(10_500, 9),
     },
     key_li: short_keys,
+    async_commit: None,
   };
 
   let raw = encode_txn_record(&rec)?;
@@ -108,6 +116,7 @@ fn df1_26_txn_header_127_vs_128_varint_boundary_and_bad_tail_rejection() -> Test
     is_primary: false,
     decision: TxnDecision::Aborted,
     key_li: vec![k127, k128],
+    async_commit: None,
   };
   let boundary_raw = encode_txn_record(&boundary_rec)?;
   assert_eq!(&boundary_raw[0..2], b"TX");
@@ -192,5 +201,159 @@ fn df1_26_track_floor_headers_and_legacy_layout_rejection() -> TestRes {
   legacy_txn[1] = 1; // old dec_tag at offset 1
   legacy_txn[40..42].copy_from_slice(b"TX");
   assert!(decode_txn_record(&legacy_txn).is_err());
+  Ok(())
+}
+
+#[test]
+fn fd2_36_gv7_12_extensible_bitfields_varint_txn_source_and_async_commit() -> TestRes {
+  // 1. MVCC value tail roundtrips across 0, u8::MAX, 256, and u64::MAX for Put and Delete.
+  for src in [0_u64, 1, 255, 256, 65_535, u64::MAX] {
+    for payload in [Vec::new(), b"hello".to_vec(), vec![0x00, 0x02, 0x04]] {
+      let put_raw = encode_mvcc_put_owned(payload.clone(), src);
+      assert_eq!(
+        decode_mvcc_val_with_source(&put_raw),
+        Some((Some(payload.as_slice()), src))
+      );
+      let put_slice_raw = encode_mvcc_val_with_source(&WriteOp::Put(payload.clone()), src);
+      assert_eq!(put_slice_raw, put_raw);
+    }
+    let del_raw = encode_mvcc_val_owned(WriteOp::Delete, src);
+    assert_eq!(decode_mvcc_val_with_source(&del_raw), Some((None, src)));
+    if src == 0 {
+      assert_eq!(del_raw, vec![0x00]);
+    } else if src <= 255 {
+      assert_eq!(del_raw.len(), 2);
+    }
+  }
+
+  // 2. MVCC value tail rejects non-canonical, unknown incompat bits, unknown tag bits, and bad deletes.
+  assert_eq!(decode_mvcc_val_with_source(&[]), None);
+  assert_eq!(decode_mvcc_val_with_source(&[0x00, 0x02]), None);
+  assert_eq!(decode_mvcc_val_with_source(&[b'a', 0x00, 0x03]), None);
+  assert_eq!(decode_mvcc_val_with_source(&[b'a', 0x00]), None);
+  assert_eq!(decode_mvcc_val_with_source(&[b'a', 0x01, 0x02]), None);
+  assert_eq!(decode_mvcc_val_with_source(&[0x01, 0x06]), None); // SOURCED_1B | EXT forbidden
+  assert_eq!(decode_mvcc_val_with_source(&[0x01, 0x08]), None); // unknown tag bit
+  // Unknown incompat bit (1 << 1) in MVCC ext tail must fail closed.
+  assert_eq!(
+    decode_mvcc_val_with_source(&[b'a', 0x02, 0x00, 2, 0x05]),
+    None
+  );
+  // Empty ext section (incompat=0, compat=0) and non-canonical src=255 in ext tail must fail closed.
+  assert_eq!(
+    decode_mvcc_val_with_source(&[b'a', 0x00, 0x00, 2, 0x05]),
+    None
+  );
+  assert_eq!(
+    decode_mvcc_val_with_source(&[
+      b'a',
+      u8::try_from(MVCC_VAL_INCOMPAT_TXN_SOURCE)?,
+      0x00,
+      0xFF,
+      0x01,
+      4,
+      0x05
+    ]),
+    None
+  );
+  // Delete ext with non-empty payload must fail closed.
+  assert_eq!(
+    decode_mvcc_val_with_source(&[
+      b'x',
+      u8::try_from(MVCC_VAL_INCOMPAT_TXN_SOURCE)?,
+      0x00,
+      0x80,
+      0x02,
+      4,
+      0x04
+    ]),
+    None
+  );
+  // Unknown compat_flags bit with known incompat_flags=0 is forward-compatible.
+  assert_eq!(
+    decode_mvcc_val_with_source(&[b'a', 0x00, 0x01, 2, 0x05]),
+    Some((Some(b"a".as_slice()), 0))
+  );
+
+  // 3. IntentRecord with widened varint u64 txn_source + AsyncCommitSpec reservation.
+  let async_spec = AsyncCommitSpec {
+    min_commit_ts: HlcTs::new(20_000, 5),
+    secondary_key_li: vec![b"sec:a".to_vec(), b"sec:b".to_vec()],
+  };
+  let intent_wide = IntentRecord {
+    txn_id: 901,
+    start_ts: HlcTs::new(19_000, 1),
+    primary_key: b"pk:1".to_vec(),
+    op: IntentOp::Put(b"val".to_vec()),
+    txn_source: u64::MAX,
+    expire_ms: 50_000,
+    async_commit: Some(async_spec.clone()),
+  };
+  let raw_intent = encode_intent_record(&intent_wide)?;
+  assert_eq!(decode_intent_record(&raw_intent)?, intent_wide);
+
+  // Unknown op_flags reserved bit (1 << 5) rejected.
+  let mut bad_intent_flag = raw_intent.clone();
+  bad_intent_flag[2] |= 1 << 5;
+  assert!(decode_intent_record(&bad_intent_flag).is_err());
+
+  // Non-zero txn_source_low byte with FLAG_INTENT_EXT rejected.
+  let mut bad_intent_src = raw_intent.clone();
+  bad_intent_src[3] = 1;
+  assert!(decode_intent_record(&bad_intent_src).is_err());
+
+  // Unknown incompat_flags bit (1 << 2) in intent ext section rejected.
+  let mut bad_intent_incompat = raw_intent.clone();
+  bad_intent_incompat[40] =
+    u8::try_from(INTENT_INCOMPAT_TXN_SOURCE | INTENT_INCOMPAT_ASYNC_COMMIT | (1 << 2))?;
+  assert!(decode_intent_record(&bad_intent_incompat).is_err());
+
+  // Invalid AsyncCommitSpec (min_commit_ts <= start_ts or unsorted secondaries) rejected on encode.
+  let bad_async_ts = IntentRecord {
+    async_commit: Some(AsyncCommitSpec {
+      min_commit_ts: HlcTs::new(19_000, 1),
+      secondary_key_li: vec![b"sec:a".to_vec()],
+    }),
+    ..intent_wide.clone()
+  };
+  assert!(encode_intent_record(&bad_async_ts).is_err());
+  let bad_async_order = IntentRecord {
+    async_commit: Some(AsyncCommitSpec {
+      min_commit_ts: HlcTs::new(20_000, 5),
+      secondary_key_li: vec![b"sec:b".to_vec(), b"sec:a".to_vec()],
+    }),
+    ..intent_wide
+  };
+  assert!(encode_intent_record(&bad_async_order).is_err());
+
+  // 4. TxnRecord with AsyncCommitSpec reservation + negative checks.
+  let txn_async = TxnRecord {
+    txn_id: 902,
+    start_ts: HlcTs::new(19_000, 1),
+    primary_key: b"pk:1".to_vec(),
+    is_primary: true,
+    decision: TxnDecision::Committed {
+      commit_ts: HlcTs::new(20_000, 5),
+    },
+    key_li: vec![b"pk:1".to_vec(), b"sec:a".to_vec()],
+    async_commit: Some(async_spec),
+  };
+  let raw_txn = encode_txn_record(&txn_async)?;
+  assert_eq!(decode_txn_record(&raw_txn)?, txn_async);
+
+  // Unknown incompat_flags bit (1 << 1) in txn ext section rejected.
+  let mut bad_txn_incompat = raw_txn;
+  bad_txn_incompat[44] = u8::try_from(TXN_INCOMPAT_ASYNC_COMMIT | (1 << 1))?;
+  assert!(decode_txn_record(&bad_txn_incompat).is_err());
+
+  // Committed commit_ts < async_commit.min_commit_ts rejected on encode.
+  let bad_txn_commit = TxnRecord {
+    decision: TxnDecision::Committed {
+      commit_ts: HlcTs::new(20_000, 4),
+    },
+    ..txn_async
+  };
+  assert!(encode_txn_record(&bad_txn_commit).is_err());
+
   Ok(())
 }

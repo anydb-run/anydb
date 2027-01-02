@@ -38,9 +38,8 @@ use crate::{
     KvReaderReleaseReq, KvReaderRenewReq, KvTxnBatchGetLeasedReq, KvTxnBatchGetLeasedResp,
     KvTxnGetLeasedReq, KvTxnScanLeasedReq,
   },
-  proto_validate::check_wire_ver,
+  proto_validate::{check_wire_ver, deadline_ms_from_remaining},
   server_idem::dispatch_shielded,
-  util::deadline_ms_from_remaining,
 };
 
 fn unsupported_err<T>(op: &str, shard: ShardId) -> Result<T, KvRpcErr> {

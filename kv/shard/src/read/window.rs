@@ -14,8 +14,8 @@ use ihash::{HashMap, HashMapExt};
 use super::{
   ActiveRoster, CoverageMember, LATEST, MAX_RETIRED_READER, RegisteredReader, ReserveFlight,
   codec::{
-    GuardRecord, MemberSafeReport, invalid_read_protection, load_inherited_roster,
-    publish_guard_record, read_protection_err, storage_err,
+    GuardRecord, MemberSafeReport, ROSTER_DIGEST_LEN, ZERO_ROSTER_DIGEST, invalid_read_protection,
+    load_inherited_roster, publish_guard_record, read_protection_err, storage_err,
   },
   publish::{
     GuardPublishState, GuardReceiptLoss, GuardWritePhase, PublishGuard, RosterPublishState,
@@ -44,12 +44,13 @@ pub(crate) struct ReadWindow {
   pub(super) uncertain_floor_ceiling: Cell<HlcTs>,
   pub(super) in_flight_floor_target: Cell<Option<HlcTs>>,
   pub(super) published_coverage_ver: Cell<u64>,
-  pub(super) published_roster_digest: Cell<u64>,
+  pub(super) published_roster_member_cnt: Cell<u32>,
+  pub(super) published_roster_digest: Cell<[u8; ROSTER_DIGEST_LEN]>,
   pub(super) proof_epoch: Cell<u64>,
   pub(super) proof_expire_ms: Cell<u64>,
   pub(super) roster_version: Cell<u64>,
   pub(super) inherited_coverage_ver: Cell<u64>,
-  pub(super) inherited_roster_digest: Cell<u64>,
+  pub(super) inherited_roster_digest: Cell<[u8; ROSTER_DIGEST_LEN]>,
   pub(super) active_roster: RefCell<Option<ActiveRoster>>,
   pub(super) reader_map: RefCell<HashMap<u64, RegisteredReader>>,
   pub(super) retired_reader_set: RefCell<BoundedDedup<u64>>,
@@ -95,6 +96,7 @@ impl ReadWindow {
       floor: self.floor.get(),
       reserved: self.reserved.get(),
       coverage_ver: self.published_coverage_ver.get(),
+      roster_member_cnt: self.published_roster_member_cnt.get(),
       roster_digest: self.published_roster_digest.get(),
       proof_epoch: self.proof_epoch.get(),
     }
@@ -268,12 +270,13 @@ impl ReadWindow {
       uncertain_floor_ceiling: Cell::new(HlcTs::ZERO),
       in_flight_floor_target: Cell::new(None),
       published_coverage_ver: Cell::new(0),
-      published_roster_digest: Cell::new(0),
+      published_roster_member_cnt: Cell::new(0),
+      published_roster_digest: Cell::new(ZERO_ROSTER_DIGEST),
       proof_epoch: Cell::new(0),
       proof_expire_ms: Cell::new(0),
       roster_version: Cell::new(0),
       inherited_coverage_ver: Cell::new(0),
-      inherited_roster_digest: Cell::new(0),
+      inherited_roster_digest: Cell::new(ZERO_ROSTER_DIGEST),
       active_roster: RefCell::new(None),
       reader_map: RefCell::new(HashMap::new()),
       retired_reader_set: RefCell::new(BoundedDedup::new(MAX_RETIRED_READER)),
@@ -330,6 +333,9 @@ impl ReadWindow {
     // The previous owner's exact usage within its reservation is unknowable.
     window.served.set(state.reserved.max(state.floor));
     window.published_coverage_ver.set(state.coverage_ver);
+    window
+      .published_roster_member_cnt
+      .set(state.roster_member_cnt);
     window.published_roster_digest.set(state.roster_digest);
     window.proof_epoch.set(state.proof_epoch);
     let (inherited_ver, inherited_digest) = match active_roster.as_ref() {

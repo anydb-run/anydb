@@ -92,8 +92,10 @@ pub(super) fn push_wal_records_into_grouped_filtered(
     let Some(decoded_ts) = decode_mvcc_key_into(raw_k, &mut key_buf) else {
       continue;
     };
-    let (val_opt, txn_source) = decode_mvcc_val_with_source(raw_v)
+    let (val_opt, txn_source_u64) = decode_mvcc_val_with_source(raw_v)
       .ok_or_else(|| CdcPollErr::Kv(KvErr::Internal(Box::from("corrupt mvcc val in wal"))))?;
+    let txn_source =
+      u8::try_from(txn_source_u64).map_err(|_| CdcPollErr::Kv(KvErr::InvalidRange))?;
     let (cdc_op, val) = match val_opt {
       Some(v) => (CdcOp::Put, Some(v.to_vec())),
       None => (CdcOp::Delete, None),
@@ -141,8 +143,10 @@ pub(super) fn decode_segment_sorted(
     let Some(commit_ts) = decode_mvcc_key_into(raw_k, &mut key_buf) else {
       continue;
     };
-    let (val_opt, txn_source) = decode_mvcc_val_with_source(raw_v)
+    let (val_opt, txn_source_u64) = decode_mvcc_val_with_source(raw_v)
       .ok_or_else(|| CdcPollErr::Kv(KvErr::Internal(Box::from("corrupt mvcc val in wal"))))?;
+    let txn_source =
+      u8::try_from(txn_source_u64).map_err(|_| CdcPollErr::Kv(KvErr::InvalidRange))?;
     let key_off = to_u32_len(arena.len())?;
     let key_len = to_u32_len(key_buf.len())?;
     arena.extend_from_slice(&key_buf);

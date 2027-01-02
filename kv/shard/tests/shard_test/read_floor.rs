@@ -642,7 +642,7 @@ async fn ul1_24_restart_and_migration_preserve_monotonic_floor_and_fence_stale_o
   assert_eq!(p1.floor, HlcTs::new(120, 0));
   let raw_ep1 = obj.get(&key).await.unwrap();
   assert_eq!(&raw_ep1.data[..4], b"ARG3");
-  assert_eq!(raw_ep1.data.len(), 56);
+  assert_eq!(raw_ep1.data.len(), 84);
 
   // Migrate to Node 2 at Epoch 2 after Node 1 lease expires.
   clock.set(g1.expire_ms.0 + 50);
@@ -743,9 +743,9 @@ async fn ul1_24_restart_and_migration_preserve_monotonic_floor_and_fence_stale_o
     |b| b.truncate(40),
     |b| b[12..20].fill(0),
     |b| b[20..32].fill(0),
-    |b| b[40..48].fill(0),
-    |b| b[48..56].fill(0),
-    |b| b[48..56].copy_from_slice(&u64::MAX.to_be_bytes()),
+    |b| b[40..76].fill(0),
+    |b| b[76..84].fill(0),
+    |b| b[76..84].copy_from_slice(&u64::MAX.to_be_bytes()),
   ];
   for mutate in mutator_li {
     let mut bad = valid.clone();

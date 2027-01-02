@@ -3,7 +3,7 @@
 use core::{cell::RefCell, error::Error, future::Future};
 use std::rc::Rc;
 
-use anydb_kv_format::{CodecKind, WalOp, encode_wal_frame_ref};
+use anydb_kv_format::{CodecKind, FormatErr, WalOp, encode_wal_frame_ref};
 use anydb_kv_lsm::{
   CacheHint, DurabilityMode, LsmCfg, LsmEngine, LsmErr, ScanOpts, SharedWalSegCache, wal_key_str,
 };
@@ -279,6 +279,86 @@ async fn gv7_37_read_wal_segment_validates_before_caching() -> TestResult {
     0,
     "invalid WAL segment must not poison SharedWalSegCache"
   );
+
+  // Truncated tail (< 32B trailing garbage) and non-monotonic cross-frame seq must fail closed.
+  let f1 = encode_wal_frame_ref(1, &[WalOp::put(b"k1".to_vec(), b"v1".to_vec())])?;
+  let mut torn = f1.clone();
+  torn.extend_from_slice(&[0xAA; 12]);
+  let _ = obj.put(&key, &torn, PutCond::default()).await?;
+  let torn_err = eng
+    .read_wal_segment(1, &key)
+    .await
+    .err()
+    .ok_or("expected Truncated error on torn sealed WAL tail")?;
+  assert!(
+    matches!(torn_err, LsmErr::Format(FormatErr::Truncated)),
+    "unexpected torn tail error: {torn_err:?}"
+  );
+
+  let mut non_mono = f1;
+  non_mono.extend_from_slice(&encode_wal_frame_ref(
+    1,
+    &[WalOp::put(b"k2".to_vec(), b"v2".to_vec())],
+  )?);
+  let _ = obj.put(&key, &non_mono, PutCond::default()).await?;
+  let non_mono_err = eng
+    .read_wal_segment(1, &key)
+    .await
+    .err()
+    .ok_or("expected InvalidBlock error on non-monotonic cross-frame WAL seq")?;
+  assert!(
+    matches!(non_mono_err, LsmErr::Format(FormatErr::InvalidBlock(_))),
+    "unexpected non-monotonic error: {non_mono_err:?}"
+  );
+
+  // Empty sealed WAL object must also fail closed without entering SharedWalSegCache.
+  let _ = obj.put(&key, &[], PutCond::default()).await?;
+  let empty_err = eng
+    .read_wal_segment(1, &key)
+    .await
+    .err()
+    .ok_or("expected Truncated error on empty sealed WAL")?;
+  assert!(
+    matches!(empty_err, LsmErr::Format(FormatErr::Truncated)),
+    "unexpected empty sealed WAL error: {empty_err:?}"
+  );
+  assert_eq!(eng.wal_cache_stats().cached_segs, 0);
+
+  // Boundary segment inspection in truncate_wal_before must fail closed on torn sealed WAL.
+  let eng_trunc = LsmEngine::<_, PlatDriver, _>::open_with_cache(
+    LsmCfg::new(38, Epoch(1)),
+    obj.clone(),
+    MockHybridCache::new(MockCacheCfg::default()),
+  )
+  .await?;
+  let _ = eng_trunc.put(b"a".to_vec(), b"1".to_vec()).await?;
+  let _ = eng_trunc.put(b"b".to_vec(), b"2".to_vec()).await?;
+  let _ = eng_trunc.flush_wal().await?;
+  let _ = eng_trunc.put(b"c".to_vec(), b"3".to_vec()).await?;
+  let _ = eng_trunc.flush_wal().await?;
+  let _ = eng_trunc.flush().await?;
+  let seg_key = ObjKey::parse(&wal_key_str(38, 1))?;
+  let orig_seg = obj.get(&seg_key).await?;
+  let mut bad_seg = orig_seg.data.clone();
+  bad_seg.extend_from_slice(&[0x55; 8]);
+  let _ = obj
+    .put(
+      &seg_key,
+      &bad_seg,
+      PutCond::if_version(orig_seg.meta.version).with_fence("shard:38", Epoch(1)),
+    )
+    .await?;
+  let trunc_err = eng_trunc
+    .truncate_wal_before(2)
+    .await
+    .err()
+    .ok_or("expected Truncated error in truncate_wal_before")?;
+  assert!(
+    matches!(trunc_err, LsmErr::Format(FormatErr::Truncated)),
+    "unexpected truncate_wal_before error: {trunc_err:?}"
+  );
+
+  eng_trunc.close().await?;
   eng.close().await?;
   Ok(())
 }

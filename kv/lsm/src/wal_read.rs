@@ -3,7 +3,9 @@
 use core::{cell::RefCell, fmt};
 use std::{collections::BTreeSet, rc::Rc};
 
-use anydb_kv_format::{FormatErr, ShardBackupSpanMeta, WalRecord, decode_wal_stream, join_bounded};
+use anydb_kv_format::{
+  FormatErr, ShardBackupSpanMeta, WalRecord, decode_sealed_wal_strict, join_bounded,
+};
 use anydb_spi_cache::BlockCache;
 use anydb_spi_obj::{
   DeleteCond, ListCursor, ListPageReq, ObjErr, ObjKey, ObjStore, ObjStreamStore,
@@ -463,12 +465,9 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
       }
       Err(e) => return Err(map_obj_err(e)),
     };
-    let recovered = decode_wal_stream(&obj_data.data)?;
-    if recovered.truncated_tail || recovered.record_li.is_empty() {
-      return Err(LsmErr::Format(FormatErr::Truncated));
-    }
-    validate_wal_seq_range(first_seq, &recovered.record_li)?;
-    let last_seq = recovered.record_li.last().map_or(first_seq, |r| r.seq);
+    let record_li = decode_sealed_wal_strict(&obj_data.data)?;
+    validate_wal_seq_range(first_seq, &record_li)?;
+    let last_seq = record_li.last().map_or(first_seq, |r| r.seq);
     Ok(Some(last_seq))
   }
 
@@ -692,14 +691,11 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
       Err(e) => return Err(map_obj_err(e)),
     };
     let byte_len = obj_data.data.len();
-    let recovered = decode_wal_stream(&obj_data.data)?;
-    if recovered.truncated_tail || recovered.record_li.is_empty() {
-      return Err(LsmErr::Format(FormatErr::Truncated));
-    }
+    let record_li = decode_sealed_wal_strict(&obj_data.data)?;
     // Validate sequence continuity and entry bounds before admitting into the shared cache.
-    validate_wal_seq_range(first_seq, &recovered.record_li)?;
-    let last_seq = recovered.record_li.last().map_or(first_seq, |r| r.seq);
-    let record_li: Rc<[WalRecord]> = Rc::from(recovered.record_li);
+    validate_wal_seq_range(first_seq, &record_li)?;
+    let last_seq = record_li.last().map_or(first_seq, |r| r.seq);
+    let record_li: Rc<[WalRecord]> = Rc::from(record_li);
     let seg = CachedWalSeg {
       first_seq,
       last_seq,

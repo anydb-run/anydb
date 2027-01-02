@@ -1,5 +1,9 @@
 //! Request bounds and multi-shard batch validation shared by server and local short-circuit.
 
+use core::time::Duration;
+
+use anydb_spi_type::DeadlineMs;
+
 use crate::proto::{KV_WIRE_VERSION, KvRpcErr, KvTxnMultiBatchGetReq};
 
 /// Maximum keys admitted in a single-shard `BatchGet` or `BatchGetLeased` request.
@@ -61,4 +65,16 @@ pub fn validate_multi_batch_get_req(req: &KvTxnMultiBatchGetReq) -> Result<(), K
     }
   }
   Ok(())
+}
+
+/// Converts a remaining RPC budget duration into a runtime monotonic [`DeadlineMs`].
+pub(crate) fn deadline_ms_from_remaining(rem: Duration) -> Result<DeadlineMs, KvRpcErr> {
+  let now_ms = hio_exec::try_now_ms()
+    .map_err(|_| KvRpcErr::Internal("hio runtime monotonic clock unavailable".into()))?;
+  let delta_ms = rem
+    .as_secs()
+    .saturating_mul(1_000)
+    .saturating_add(u64::from(rem.subsec_millis()))
+    .max(1);
+  Ok(DeadlineMs::new(now_ms.saturating_add(delta_ms)))
 }

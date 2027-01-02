@@ -8,8 +8,8 @@ use ihash::{HashMap, HashMapExt};
 use super::{
   ActiveRoster, InFlightFloorGuard, LATEST, RegisteredReader,
   codec::{
-    CoverageMember, CoverageRoster, GcFloorProof, GuardRecord, MemberSafeReport, ReaderLease,
-    ReaderRegReq, RosterRecord, invalid_read_protection, publish_guard_record,
+    CoverageMember, CoverageRoster, GcFloorProof, GuardRecord, MemberSafeReport, ROSTER_DIGEST_LEN,
+    ReaderLease, ReaderRegReq, RosterRecord, invalid_read_protection, publish_guard_record,
     publish_roster_record,
   },
   publish::{GuardWritePhase, PublishGuard, PublishRoster, RosterWritePhase},
@@ -32,7 +32,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     &self,
     shard: ShardId,
     epoch: Epoch,
-  ) -> ShardResult<Option<(u64, u64)>> {
+  ) -> ShardResult<Option<(u64, [u8; ROSTER_DIGEST_LEN])>> {
     let now_ms = self.try_current_cached_now_ms()?;
     let window = self.window_for(shard, epoch, now_ms)?;
     let inherited_ver = window.inherited_coverage_ver.get();
@@ -43,7 +43,11 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
   }
 
   /// Returns the active coverage roster version and digest for `shard` at `epoch`.
-  pub fn active_coverage(&self, shard: ShardId, epoch: Epoch) -> ShardResult<Option<(u64, u64)>> {
+  pub fn active_coverage(
+    &self,
+    shard: ShardId,
+    epoch: Epoch,
+  ) -> ShardResult<Option<(u64, [u8; ROSTER_DIGEST_LEN])>> {
     let now_ms = self.try_current_cached_now_ms()?;
     let window = self.window_for(shard, epoch, now_ms)?;
     if !window.roster_ready() {
@@ -102,7 +106,10 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     let Some(roster) = roster_borrow.as_ref() else {
       return Ok(None);
     };
+    let member_cnt = u32::try_from(roster.member_li.len())
+      .map_err(|_| window.invalid("invalid roster member count"))?;
     if window.published_coverage_ver.get() != roster.coverage_ver
+      || window.published_roster_member_cnt.get() != member_cnt
       || window.published_roster_digest.get() != roster.digest
     {
       return Ok(None);
@@ -499,7 +506,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     if window.floor_uncertain.get() {
       return Err(window.transient("unconfirmed read guard"));
     }
-    let (roster_digest, expected_len) = {
+    let (roster_member_cnt, roster_digest, expected_len) = {
       let roster_borrow = window.active_roster.borrow();
       let Some(roster) = roster_borrow.as_ref() else {
         return Err(window.transient("missing coverage roster"));
@@ -507,6 +514,8 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
       if roster.coverage_ver != expected_coverage_ver {
         return Err(window.transient("coverage version changed"));
       }
+      let member_cnt = u32::try_from(roster.member_li.len())
+        .map_err(|_| window.invalid("invalid roster member count"))?;
       let mut seen = HashMap::with_capacity(roster.member_li.len());
       for report in report_li {
         if !roster.contains(&report.member) {
@@ -530,7 +539,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
         member_floor = Some(member_floor.map_or(bound, |cur| cur.min(bound)));
         min_expire = min_expire.min(expire_ms);
       }
-      (roster.digest, (member_floor, min_expire))
+      (member_cnt, roster.digest, (member_floor, min_expire))
     };
     let (Some(mut candidate), min_report_expire_ms) = expected_len else {
       return Err(window.invalid("empty coverage proof"));
@@ -554,6 +563,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
 
     let needs_persist = next_floor > prev_floor
       || window.published_coverage_ver.get() != expected_coverage_ver
+      || window.published_roster_member_cnt.get() != roster_member_cnt
       || window.published_roster_digest.get() != roster_digest
       || window.proof_epoch.get() != epoch.0;
 
@@ -571,6 +581,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
         floor: next_floor,
         reserved: window.reserved.get(),
         coverage_ver: expected_coverage_ver,
+        roster_member_cnt,
         roster_digest,
         proof_epoch: epoch.0,
       };
@@ -594,6 +605,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
       window.floor.set(next_floor);
       window.served.set(window.served.get().max(next_floor));
       window.published_coverage_ver.set(expected_coverage_ver);
+      window.published_roster_member_cnt.set(roster_member_cnt);
       window.published_roster_digest.set(roster_digest);
       window.proof_epoch.set(epoch.0);
       window.floor_uncertain.set(false);

@@ -568,16 +568,22 @@ async fn gv6_55_and_gv7_12_store_meter_txn_source_and_delete_range() -> TestResu
   assert_eq!(delta.obj_meta_bytes, 0);
   assert_eq!(delta.write_rows, 2);
 
-  // GV7_12: out-of-range txn_source (> u8::MAX) must fail instead of truncating 256 -> 0.
-  let mut bad_tx = store.begin(None).await?;
-  bad_tx.set_txn_source(256);
-  bad_tx.put(k_a.clone(), b"loop".to_vec())?;
-  let err = bad_tx
-    .commit(&fences, None)
+  // GV7_12: widened varint u64 txn_source preserves values > u8::MAX (e.g. 256) without truncation.
+  let mut wide_tx = store.begin(None).await?;
+  wide_tx.set_txn_source(256);
+  wide_tx.put(k_a.clone(), b"wide-src-val".to_vec())?;
+  let wide_res = wide_tx.commit(&fences, None).await?;
+  assert_eq!(
+    store.get(&k_a, Some(wide_res.commit_ts), None).await?,
+    Some(b"wide-src-val".to_vec())
+  );
+  // SPI CdcEvent.txn_source is still u8, so CDC polling fails closed instead of truncating 256 -> 0.
+  let cdc_err = store
+    .poll_cdc(CdcCursor::ZERO, 16, None)
     .await
     .err()
-    .ok_or("txn_source=256 must be rejected")?;
-  assert_eq!(err, KvErr::InvalidRange);
+    .ok_or("expected InvalidRange")?;
+  assert_eq!(cdc_err, KvErr::InvalidRange);
 
   // GV6_55: multi-page delete_range re-checks `start` shard epoch before every page commit.
   let start_fence = store.shard_fence(b"dz:")?;
@@ -671,55 +677,43 @@ fn gv7_12_gv7_40_cg1_14_codec_and_mvcc_key_buf_invariants() -> TestResult {
     decode_mvcc_val_with_source(&[b'x', 0x01]),
     Some((Some(b"x".as_slice()), 0))
   );
-
   // GV7_40: TxnRecord decision/timestamp/key order invariants.
+  let commit_ts = HlcTs::new(101, 0);
   let base_rec = TxnRecord {
     txn_id: 11,
     start_ts: HlcTs::new(100, 2),
     primary_key: b"a".to_vec(),
     is_primary: true,
-    decision: TxnDecision::Committed {
-      commit_ts: HlcTs::new(101, 0),
-    },
+    decision: TxnDecision::Committed { commit_ts },
     key_li: vec![b"a".to_vec(), b"b".to_vec()],
+    async_commit: None,
   };
   let mut raw_txn = encode_txn_record(&base_rec)?;
   assert_eq!(decode_txn_record(&raw_txn)?, base_rec);
-
-  // Corrupt DEC_COMMITTED to commit_ts == start_ts (offsets: commit_log 8..12, commit_ms 36..44).
   raw_txn[8..12].copy_from_slice(&2_u32.to_le_bytes());
   raw_txn[36..44].copy_from_slice(&100_u64.to_le_bytes());
   assert!(decode_txn_record(&raw_txn).is_err());
-
-  // Corrupt DEC_PENDING with non-zero commit_ms.
-  let pending_rec = TxnRecord {
+  let mut raw_pending = encode_txn_record(&TxnRecord {
     decision: TxnDecision::Pending,
     ..base_rec.clone()
-  };
-  let mut raw_pending = encode_txn_record(&pending_rec)?;
+  })?;
   raw_pending[36..44].copy_from_slice(&1_u64.to_le_bytes());
   assert!(decode_txn_record(&raw_pending).is_err());
-
-  // Unsorted key_li rejected on encode and decode.
-  let unsorted_rec = TxnRecord {
-    key_li: vec![b"b".to_vec(), b"a".to_vec()],
+  let bad_keys = vec![b"b".to_vec(), b"a".to_vec()];
+  let bad_rec = TxnRecord {
+    key_li: bad_keys,
     ..base_rec
   };
-  assert!(encode_txn_record(&unsorted_rec).is_err());
-
-  // Unsorted pending_shard_li rejected on encode and decode.
-  let track_ok = TxnTrackRecord {
+  assert!(encode_txn_record(&bad_rec).is_err());
+  let mut track_raw = encode_txn_track(&TxnTrackRecord {
     txn_id: 1,
     start_ts: HlcTs::new(10, 0),
     min_wal_seq: 1,
     pending_shard_li: vec![1, 2],
-  };
-  let mut track_raw = encode_txn_track(&track_ok)?;
+  })?;
   track_raw[34..42].copy_from_slice(&2_u64.to_le_bytes());
   track_raw[42..50].copy_from_slice(&1_u64.to_le_bytes());
   assert!(decode_txn_track(&track_raw).is_err());
-
-  // Non-inline short Put with FLAG_PK_IN_TXN must be rejected.
   let mut intent_raw = encode_intent_record(&IntentRecord {
     txn_id: 1,
     start_ts: HlcTs::new(10, 0),
@@ -727,21 +721,22 @@ fn gv7_12_gv7_40_cg1_14_codec_and_mvcc_key_buf_invariants() -> TestResult {
     op: IntentOp::Put(b"ab".to_vec()),
     txn_source: 0,
     expire_ms: 99,
+    async_commit: None,
   })?;
-  intent_raw[2] |= 1 << 2; // FLAG_PK_IN_TXN without FLAG_INLINE_VAL
+  intent_raw[2] |= 1 << 2;
   assert!(decode_intent_record(&intent_raw).is_err());
-
   // CG1_14: MvccKeyBuf stack/heap boundary parity.
   let ts = HlcTs::new(500, 3);
-  for key in [vec![b'k'; 51], vec![b'k'; 52]] {
+  for len in [51, 52] {
+    let k = vec![b'k'; len];
     assert_eq!(
-      MvccKeyBuf::user_prefix(&key).as_slice(),
-      encode_user_prefix(&key)
+      MvccKeyBuf::user_prefix(&k).as_slice(),
+      encode_user_prefix(&k)
     );
-    assert_eq!(MvccKeyBuf::user_end(&key).as_slice(), encode_user_end(&key));
+    assert_eq!(MvccKeyBuf::user_end(&k).as_slice(), encode_user_end(&k));
     assert_eq!(
-      MvccKeyBuf::mvcc_key(&key, ts).as_slice(),
-      encode_mvcc_key(&key, ts)
+      MvccKeyBuf::mvcc_key(&k, ts).as_slice(),
+      encode_mvcc_key(&k, ts)
     );
   }
   Ok(())

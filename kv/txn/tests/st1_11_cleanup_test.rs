@@ -142,33 +142,28 @@ async fn st1_11_floor_key_is_disjoint_from_short_user_keys() {
     is_primary: true,
     decision: TxnDecision::Pending,
     key_li: vec![b"\x00\x04".to_vec()],
+    async_commit: None,
   };
-  let track = TxnTrackRecord {
+  let t_bytes = encode_txn_record(&txn_rec).unwrap();
+  let tr_bytes = encode_txn_track(&TxnTrackRecord {
     txn_id: 900,
     start_ts: meta_ts,
     min_wal_seq: 1,
     pending_shard_li: vec![7],
-  };
-  let floor = TxnCleanupFloor {
+  })
+  .unwrap();
+  let fl_bytes = encode_txn_cleanup_floor(&TxnCleanupFloor {
     safe_ts: meta_ts,
     absorbed_seq: 1,
     reclaimed_cnt: 0,
-  };
+  })
+  .unwrap();
   shard
     .write_batch(
       vec![
-        WalOp::put(
-          encode_txn_key(meta_ts, 900),
-          encode_txn_record(&txn_rec).unwrap(),
-        ),
-        WalOp::put(
-          encode_txn_track_key(meta_ts, 900),
-          encode_txn_track(&track).unwrap(),
-        ),
-        WalOp::put(
-          TXN_FLOOR_KEY.to_vec(),
-          encode_txn_cleanup_floor(&floor).unwrap(),
-        ),
+        WalOp::put(encode_txn_key(meta_ts, 900), t_bytes),
+        WalOp::put(encode_txn_track_key(meta_ts, 900), tr_bytes),
+        WalOp::put(TXN_FLOOR_KEY.to_vec(), fl_bytes),
       ],
       Some(DurabilityMode::SyncWal),
     )

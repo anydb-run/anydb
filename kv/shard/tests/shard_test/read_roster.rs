@@ -1,7 +1,7 @@
 //! Coverage roster wire validation, inheritance, version fencing, and absence rules.
 
 use anydb_kv_shard::{CoverageMember, CoverageRoster, MemberSafeReport, ReaderLease, ReaderRegReq};
-use ihash::hash64;
+use crypto_base::Sha256Hasher;
 
 use super::*;
 
@@ -78,22 +78,27 @@ fn roster_bytes(
 ) -> Vec<u8> {
   let mut sorted = member_li.to_vec();
   sorted.sort_unstable();
-  let mut raw = Vec::with_capacity(8 + sorted.len() * 16);
-  raw.extend_from_slice(&coverage_ver.to_be_bytes());
-  for m in &sorted {
-    raw.extend_from_slice(&m.node_id.0.to_be_bytes());
-    raw.extend_from_slice(&m.core_id.to_be_bytes());
-    raw.extend_from_slice(&m.keyspace_id.to_be_bytes());
-  }
-  let digest = hash64(&raw).max(1);
   let count = u32::try_from(sorted.len()).unwrap();
-  let mut out = Vec::with_capacity(40 + sorted.len() * 16);
+  let mut hasher = Sha256Hasher::new();
+  hasher.update(b"ANYDB_ROSTER_V1");
+  hasher.update(&coverage_ver.to_be_bytes());
+  hasher.update(&count.to_be_bytes());
+  for m in &sorted {
+    hasher.update(&m.node_id.0.to_be_bytes());
+    hasher.update(&m.core_id.to_be_bytes());
+    hasher.update(&m.keyspace_id.to_be_bytes());
+  }
+  let mut digest = hasher.finalize();
+  if digest == [0_u8; 32] {
+    digest[31] = 1;
+  }
+  let mut out = Vec::with_capacity(64 + sorted.len() * 16);
   out.extend_from_slice(b"ARRS");
   out.extend_from_slice(&shard.0.to_be_bytes());
   out.extend_from_slice(&epoch.0.to_be_bytes());
   out.extend_from_slice(&coverage_ver.to_be_bytes());
   out.extend_from_slice(&count.to_be_bytes());
-  out.extend_from_slice(&digest.to_be_bytes());
+  out.extend_from_slice(&digest);
   for m in &sorted {
     out.extend_from_slice(&m.node_id.0.to_be_bytes());
     out.extend_from_slice(&m.core_id.to_be_bytes());
@@ -143,10 +148,10 @@ async fn ul1_24_roster_wire_mutations_rejected_on_inherit() {
   type RosterMutation = (&'static str, fn(&mut Vec<u8>, Epoch));
   let mutate_li: [RosterMutation; 14] = [
     ("truncated-header", |b, _| {
-      b.truncate(39);
+      b.truncate(63);
     }),
     ("empty-body", |b, _| {
-      b.truncate(40);
+      b.truncate(64);
     }),
     ("truncated-tail", |b, _| {
       b.pop();
@@ -165,13 +170,13 @@ async fn ul1_24_roster_wire_mutations_rejected_on_inherit() {
     ("length-mismatch", |b, _| {
       b[28..32].copy_from_slice(&1u32.to_be_bytes());
     }),
-    ("digest-zero", |b, _| b[32..40].fill(0)),
+    ("digest-zero", |b, _| b[32..64].fill(0)),
     ("digest-mismatch", |b, _| b[32] ^= 1),
     ("unsorted-members", |b, _| {
-      let first = b[40..56].to_vec();
-      let second = b[56..72].to_vec();
-      b[40..56].copy_from_slice(&second);
-      b[56..72].copy_from_slice(&first);
+      let first = b[64..80].to_vec();
+      let second = b[80..96].to_vec();
+      b[64..80].copy_from_slice(&second);
+      b[80..96].copy_from_slice(&first);
     }),
   ];
   for (label, mutate) in mutate_li {
@@ -615,5 +620,87 @@ async fn ul1_24_missing_roster_rejected_for_persisted_guard() {
   );
   assert!(mgr.lease(shard).is_none());
   assert_eq!(obj.get(&guard_key).await.unwrap(), guard_before);
+  let _ = fs::remove_dir_all(dir);
+}
+
+#[hio::test]
+async fn gv6_08_guard_rejects_roster_member_count_mismatch_on_inherit() {
+  let obj = MemObjStore::new();
+  let clock = Rc::new(Cell::new(100));
+  let (dir, mgr) = make_mgr(
+    "gv6-08-cnt",
+    NodeId(1),
+    obj.clone(),
+    Rc::clone(&clock),
+    HotCfg::default(),
+  )
+  .await;
+  let cluster = MemConsensusCluster::new(&[NodeId(1), NodeId(2), NodeId(3)]);
+  let mut client = ShardLeaseClient::new(
+    Rc::clone(&mgr),
+    AutoPumpDriver {
+      cluster: cluster.clone(),
+      inner: cluster.driver(NodeId(1)).unwrap(),
+    },
+  );
+  let shard = ShardId(2810);
+  let scope = "shard:2810";
+  let guard_key = ObjKey::parse("shard/2810/read.guard").unwrap();
+  let grant = client.acquire(shard).await.unwrap();
+  let epoch = grant.epoch;
+  let m1 = member(1, 0, 1);
+  let m2 = member(2, 0, 2);
+  let now = clock.get();
+  mgr
+    .set_coverage_roster(shard, epoch, roster(1, &[m1, m2]))
+    .await
+    .unwrap();
+  let digest = mgr.active_coverage(shard, epoch).unwrap().unwrap().1;
+  assert_ne!(digest, [0_u8; 32]);
+  mgr
+    .advance_read_floor(
+      shard,
+      epoch,
+      1,
+      &[report(m1, epoch, 1, 50, now), report(m2, epoch, 1, 50, now)],
+    )
+    .await
+    .unwrap();
+
+  let guard_rec = obj.get(&guard_key).await.unwrap();
+  assert_eq!(guard_rec.data.len(), 84);
+  assert_eq!(
+    u32::from_be_bytes(guard_rec.data[40..44].try_into().unwrap()),
+    2
+  );
+  assert_eq!(&guard_rec.data[44..76], &digest);
+
+  // Tampering roster_member_cnt on the guard control frame must fail closed on inheritance.
+  client.revoke(grant).await.unwrap();
+  clock.set(grant.expire_ms.0 + 100);
+  let cur_ep = client
+    .authoritative_view(shard)
+    .unwrap()
+    .unwrap()
+    .fenced_epoch;
+  let mut bad_guard = guard_rec.data.clone();
+  bad_guard[40..44].copy_from_slice(&1_u32.to_be_bytes());
+  let _ = obj
+    .put(
+      &guard_key,
+      &bad_guard,
+      PutCond::if_version(guard_rec.meta.version).with_fence(scope, cur_ep),
+    )
+    .await
+    .unwrap();
+  let err = client.acquire(shard).await.unwrap_err();
+  assert!(matches!(err, DriverErr::Io(_)), "{err:?}");
+  assert!(
+    err
+      .to_string()
+      .contains("read roster digest differs from read guard"),
+    "{err}"
+  );
+  assert!(mgr.lease(shard).is_none());
   let _ = fs::remove_dir_all(dir);
 }

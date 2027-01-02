@@ -17,7 +17,7 @@ pub use self::codec::{
 };
 pub(crate) use self::window::ReadWindow;
 use self::{
-  codec::{GuardRecord, publish_guard_record, read_protection_err},
+  codec::{GuardRecord, ROSTER_DIGEST_LEN, publish_guard_record, read_protection_err},
   publish::{GuardPublishState, GuardWritePhase, PublishGuard},
 };
 use crate::{
@@ -113,7 +113,7 @@ pub enum ReadGuardState {
 #[derive(Debug, Clone)]
 pub(super) struct ActiveRoster {
   pub(super) coverage_ver: u64,
-  pub(super) digest: u64,
+  pub(super) digest: [u8; ROSTER_DIGEST_LEN],
   pub(super) member_li: Vec<CoverageMember>,
 }
 
