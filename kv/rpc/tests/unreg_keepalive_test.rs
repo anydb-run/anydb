@@ -10,8 +10,6 @@ mod dir;
 mod net;
 #[path = "support/roster.rs"]
 mod roster;
-#[path = "support/shard.rs"]
-mod shard;
 
 use core::{cell::Cell, error::Error, future::Future, time::Duration};
 use std::{
@@ -30,7 +28,7 @@ use anydb_kv_rpc::{
 use anydb_kv_shard::{CoverageMember, HotCfg, MemberSafeReport, ShardLeaseClient, ShardMgr};
 use anydb_mock_cluster::MemConsensusCluster;
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_cluster::{LeaseGrant, LeaseSpi, NodeRoleMask};
+use anydb_spi_cluster::{LeaseSpi, NodeRoleMask};
 use anydb_spi_obj::{
   DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore,
   PutCond, PutMatch, RangeSpec, StreamGetReq, StreamPutInit, UnsupportedPinned,
@@ -38,7 +36,7 @@ use anydb_spi_obj::{
 use anydb_spi_type::{DeadlineMs, Epoch, NetClass, NodeId, PlaneMask, ShardId};
 use cluster::{AutoPumpDriver, SharedWallClock};
 use dir::next_test_dir;
-use hio::{JoinHandle, PlatDriver, buf::io_align, current_net_core, spawn_local};
+use hio::{PlatDriver, buf::io_align, current_net_core, spawn_local};
 use hio_cache::RegionCfg;
 use hio_exec::sleep;
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
@@ -46,10 +44,8 @@ use hio_rpc::{CallBudget, RpcClient};
 use hlc_clock::{DEFAULT_MAX_DRIFT_MS, HlcClock, HlcTs};
 use net::loopback;
 use roster::install_test_roster;
-use shard::make_shard_mgr;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-type Store = ShardKvStore<KeepaliveObjStore, PlatDriver, SharedWallClock>;
 type LeaseCli =
   ShardLeaseClient<KeepaliveObjStore, PlatDriver, HybridCache<PlatDriver>, AutoPumpDriver>;
 
@@ -125,65 +121,6 @@ impl ObjStore for KeepaliveObjStore {
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     self.inner.fence_epoch(scope, epoch).await
   }
-}
-
-struct Rig {
-  _dir: TempDir,
-  now: Rc<Cell<u64>>,
-  mgr2: Rc<ShardMgr<KeepaliveObjStore, PlatDriver>>,
-  store2: Store,
-  grant2: LeaseGrant,
-  grant_other: LeaseGrant,
-  srv_task: Option<JoinHandle<()>>,
-}
-
-impl Drop for Rig {
-  fn drop(&mut self) {
-    if let Some(task) = self.srv_task.take() {
-      task.abort();
-    }
-  }
-}
-
-async fn setup_rig(tag: &str) -> TestResult<Rig> {
-  let dir = TempDir(next_test_dir(tag));
-  let now = Rc::new(Cell::new(10_000));
-  let clock = Rc::new(HlcClock::new(SharedWallClock(Rc::clone(&now)), 500)?);
-  let obj = KeepaliveObjStore::default();
-  let cluster = MemConsensusCluster::new(&[NodeId(1), NodeId(2), NodeId(3)]);
-  let drv2 = AutoPumpDriver {
-    cluster: cluster.clone(),
-    inner: cluster
-      .driver(NodeId(2))
-      .ok_or("missing consensus peer 2")?,
-  };
-  let mgr2 = make_shard_mgr(&dir.0, 2, obj, Rc::clone(&now)).await;
-  let mut lc2: LeaseCli = ShardLeaseClient::new(Rc::clone(&mgr2), drv2);
-  let grant2 = lc2.acquire(SHARD).await?;
-  let grant_other = lc2.acquire(ShardId(1)).await?;
-  install_test_roster(&mgr2, SHARD, grant2.epoch, &[1, 2]).await;
-  install_test_roster(&mgr2, ShardId(1), grant_other.epoch, &[1, 2]).await;
-
-  let ep2 = PlainEndpoint::bind(
-    current_net_core(),
-    loopback(),
-    PlainCfg::new(DcidRoute::new(0, 11)).with_mode(PlainMode::Crc32c),
-  )?;
-  let store2: Store = ShardKvStore::with_clock(Rc::clone(&mgr2), clock, Rc::clone(&now));
-  let srv2 = KvRpcServer::new(ep2, store2.clone());
-  let srv_task = spawn_local(async move {
-    let _ = srv2.serve().await;
-  });
-
-  Ok(Rig {
-    _dir: dir,
-    now,
-    mgr2,
-    store2,
-    grant2,
-    grant_other,
-    srv_task: Some(srv_task),
-  })
 }
 
 async fn make_mgr_with_ttl(

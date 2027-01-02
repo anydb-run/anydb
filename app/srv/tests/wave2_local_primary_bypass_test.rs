@@ -174,7 +174,7 @@ struct BypassEnv {
   dir: PathBuf,
   stop: Shutdown,
   mgr1: NodeShardMgr,
-  mgr2: NodeShardMgr,
+  lc1: LeaseCli,
   lc2: LeaseCli,
   grants: [LeaseGrant; 3],
   client: Rc<KvRpcClient<PlatDriver, NodeLocalKv>>,
@@ -274,7 +274,7 @@ impl BypassEnv {
       dir,
       stop,
       mgr1,
-      mgr2,
+      lc1,
       lc2,
       grants,
       client,
@@ -674,8 +674,9 @@ async fn wave2_local_primary_bypass_intent_fallback_drain_and_fail_closed() -> T
     Some(b"intent-resolved-k0".to_vec())
   );
 
-  // Drain local shard A and hand it over to NODE_REMOTE at a higher epoch.
+  // Drain local shard A, revoke its consensus lease, and hand it over to NODE_REMOTE at a higher epoch.
   env.mgr1.drain_shard(LOCAL_SHARD_A).await?;
+  env.lc1.revoke(env.grants[0]).await?;
   let moved_grant = env.lc2.acquire(LOCAL_SHARD_A).await?;
   let new_topo = build_topo(&[moved_grant, env.grants[1], env.grants[2]])?;
   let _ = env.client.install_snapshot(&new_topo.snapshot())?;

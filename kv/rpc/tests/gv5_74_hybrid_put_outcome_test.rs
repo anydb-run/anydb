@@ -30,7 +30,7 @@ fn mk_key(id: u64, len: u32) -> BlockKey {
     obj_id: id,
     block_off: 0,
     block_len: len,
-    kind: BlockKind::Data,
+    block_kind: BlockKind::Data,
   }
 }
 
