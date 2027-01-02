@@ -24,7 +24,7 @@ fn is_present(raw: &[u8], has_null: bool, bitmap_start: usize, idx: usize) -> Op
 }
 
 /// Validates every slot of a fixed-width array buffer at `from_bytes` entry.
-pub(super) fn validate_fixed_elems(
+pub(super) fn validate_fixed_elem_li(
   raw: &[u8],
   ty: SqlType,
   has_null: bool,
@@ -96,7 +96,7 @@ fn validate_fixed_slot(ty: SqlType, slice: &[u8]) -> bool {
 }
 
 /// Validates every slot of a varlen array buffer at `from_bytes` entry.
-pub(super) fn validate_varlen_elems(
+pub(super) fn validate_varlen_elem_li(
   raw: &[u8],
   ty: SqlType,
   has_null: bool,

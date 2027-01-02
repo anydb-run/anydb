@@ -98,10 +98,9 @@ fn try_write_pg_array_elem_with(
     out.extend_from_slice(b"NULL");
     return Ok(());
   }
-  let Some(raw) = array.raw_elem_slice(idx) else {
-    out.extend_from_slice(b"NULL");
-    return Ok(());
-  };
+  let raw = array
+    .raw_elem_slice(idx)
+    .ok_or(Error::InvalidText("corrupt array element"))?;
   let ty = array.elem_type();
   if is_text_like_elem(ty) {
     write_pg_quoted_raw(raw, out);
@@ -110,10 +109,9 @@ fn try_write_pg_array_elem_with(
   if write_fixed_elem_text(ty, raw, out) || write_borrowed_elem_text(ty, raw, out) {
     return Ok(());
   }
-  let Some(owned) = array.get_owned(idx) else {
-    out.extend_from_slice(b"NULL");
-    return Ok(());
-  };
+  let owned = array
+    .get_owned(idx)
+    .ok_or(Error::InvalidText("corrupt array element"))?;
   scratch.clear();
   try_write_owned_elem_text(&owned, scratch)?;
   write_pg_quoted_raw(scratch, out);

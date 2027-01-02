@@ -15,9 +15,12 @@ use super::{
     raw_matches_datum, set_key_of_elem,
   },
   text::{try_write_pg_text, write_pg_text},
-  validate::{validate_fixed_elems, validate_varlen_elems},
+  validate::{validate_fixed_elem_li, validate_varlen_elem_li},
 };
-use crate::datum::{Datum, OwnedDatum};
+use crate::{
+  datum::{Datum, OwnedDatum},
+  error::Error,
+};
 
 /// Zero-copy reader over a flat packed PostgreSQL array buffer.
 #[derive(Debug, Clone, Copy)]
@@ -102,7 +105,7 @@ impl<'a> SqlArrayRef<'a> {
       if raw.len() != end {
         return None;
       }
-      if !validate_fixed_elems(
+      if !validate_fixed_elem_li(
         raw,
         ty,
         has_null,
@@ -148,7 +151,7 @@ impl<'a> SqlArrayRef<'a> {
       if usize::try_from(prev).ok()? != blob_len {
         return None;
       }
-      if !validate_varlen_elems(
+      if !validate_varlen_elem_li(
         raw,
         ty,
         has_null,
@@ -659,8 +662,6 @@ impl<'a> SqlArrayRef<'a> {
     try_write_pg_text(self, out)
   }
 }
-
-use crate::error::Error;
 
 impl PartialEq for SqlArrayRef<'_> {
   fn eq(&self, other: &Self) -> bool {

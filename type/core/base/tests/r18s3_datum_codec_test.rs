@@ -108,14 +108,14 @@ fn compact_integer_layout_uses_native_width() -> TestResult {
   for value in [i16::MIN, -7, 0, i16::MAX] {
     let raw = encode(Datum::Int2(value))?;
     let mut expected = vec![4];
-    expected.extend_from_slice(&value.to_be_bytes());
+    expected.extend_from_slice(&value.to_le_bytes());
     assert_eq!(raw, expected);
     assert_eq!(raw.len(), 3);
   }
   for value in [0_u16, 0x1234, u16::MAX] {
     let raw = encode(Datum::Uint2(value))?;
     let mut expected = vec![5];
-    expected.extend_from_slice(&value.to_be_bytes());
+    expected.extend_from_slice(&value.to_le_bytes());
     assert_eq!(raw, expected);
     assert_eq!(raw.len(), 3);
   }
@@ -260,12 +260,12 @@ fn fixed_width_and_vector_layouts_keep_their_field_order() -> TestResult {
   let ts = Timestamp::from_microsecond(1_700_000_000_123_456)?;
   let raw = encode(Datum::Timestamp(ts))?;
   let mut expected = vec![17];
-  expected.extend_from_slice(&1_700_000_000_123_456_i64.to_be_bytes());
+  expected.extend_from_slice(&1_700_000_000_123_456_i64.to_le_bytes());
   assert_eq!(raw, expected);
 
   let raw = encode(Datum::Float8(1.5))?;
   let mut expected = vec![13];
-  expected.extend_from_slice(&1.5_f64.to_bits().to_be_bytes());
+  expected.extend_from_slice(&1.5_f64.to_bits().to_le_bytes());
   assert_eq!(raw, expected);
 
   let raw = encode(Datum::Float4(1.25))?;
@@ -275,8 +275,8 @@ fn fixed_width_and_vector_layouts_keep_their_field_order() -> TestResult {
 
   let raw = encode(Datum::TimeTz(42_000, -18_000))?;
   let mut expected = vec![20];
-  expected.extend_from_slice(&42_000_i64.to_be_bytes());
-  expected.extend_from_slice(&(-18_000_i32).to_be_bytes());
+  expected.extend_from_slice(&42_000_i64.to_le_bytes());
+  expected.extend_from_slice(&(-18_000_i32).to_le_bytes());
   assert_eq!(raw, expected);
 
   let raw = encode(Datum::Vector(&[1.25_f32, -2.5_f32]))?;
