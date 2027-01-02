@@ -12,7 +12,7 @@ use ordkey::next_key;
 
 use super::{
   BackfillJob, BackfillRange, DdlCall, DdlExecutor,
-  backfill_driver::{BackfillDriver, RangePager, split_backfill_span},
+  backfill_driver::{BackfillDriver, RangePager, probe_snapshot, split_backfill_span},
   is_retryable_write,
 };
 use crate::{
@@ -113,7 +113,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       return Err(Error::InvalidTable("backfill batch must be non-zero"));
     }
     let start_ts = match safe_point {
-      Some(_) => BackfillDriver::probe_snapshot(self, budget).await?.1,
+      Some(_) => probe_snapshot(self, budget).await?.1,
       None => 0,
     };
     let mut driver = BackfillDriver::arm(self, safe_point, start_ts, budget, abort).await?;

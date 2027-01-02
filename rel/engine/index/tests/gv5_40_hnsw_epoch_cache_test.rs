@@ -7,8 +7,7 @@ use anydb_base::{IndexId, TimeoutBudget};
 use anydb_index::{Error, KvHnsw, KvHnswIndex, NodeWrite, VECTOR_TAG, VectorMetric};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use anydb_spi_kv::{
-  KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, ScanStatus, ShardFence, VersionedVal,
-  WriteItem,
+  KeyRange, KvBatch, KvPair, KvResult, KvStore, ScanStatus, ShardFence, VersionedVal, WriteItem,
 };
 use anydb_spi_type::DeadlineMs;
 use hio::MockRuntime;
@@ -121,8 +120,17 @@ impl KvStore for VecReadTracker {
     self.inner.write_batch(fence_li, item_li, deadline).await
   }
 
-  async fn delete_range(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<()> {
-    self.inner.delete_range(range, deadline).await
+  async fn delete_range(
+    &self,
+    fence_li: &[ShardFence],
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<u64> {
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {

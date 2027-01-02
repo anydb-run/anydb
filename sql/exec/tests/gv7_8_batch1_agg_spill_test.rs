@@ -23,7 +23,7 @@ use anydb_spi_type::SqlType;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::{MockRuntime, Runtime};
 
-type TestResult = Result<(), Box<dyn error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
 
 struct TempDir(PathBuf);
 
@@ -298,7 +298,7 @@ fn gv8_13_string_array_jsonb_agg_enforces_incremental_heap_bytes() -> TestResult
       ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
         .with_work_mem(64 * 1024);
     let oom_res = drain(&mut oom_exec, &mut oom_ctx).await;
-    assert!(matches!(oom_res, Err(Error::OutOfMemory { .. })));
+    assert!(matches!(oom_res, Err(Error::WorkMemExceeded)));
 
     // Larger budget comfortably accommodates the tracked state and returns 1 row.
     let mut ok_exec = PhysExec::Aggregate(Box::new(

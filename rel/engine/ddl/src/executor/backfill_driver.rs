@@ -112,6 +112,21 @@ impl RangePager {
   }
 }
 
+/// Probes a single consistent snapshot timestamp before arming a barrier.
+pub(super) async fn probe_snapshot<B: KvStore, W>(
+  exec: &DdlExecutor<B, W>,
+  budget: TimeoutBudget,
+) -> Result<(HlcTs, u64)> {
+  let deadline = budget.effective_deadline_checked()?;
+  let probe = exec.backend().begin(deadline).await?;
+  let read_hlc = probe.start_ts();
+  let read_ts = hlc_to_tso_u64(read_hlc);
+  let rollback = probe.rollback().await;
+  let read_ts = read_ts?;
+  rollback?;
+  Ok((read_hlc, read_ts))
+}
+
 /// Shared execution harness for snapshot-pinned sequential range backfills.
 pub(super) struct BackfillDriver<'a, B: KvStore, W, P: SafePointPlane> {
   exec: &'a DdlExecutor<B, W>,
@@ -123,21 +138,6 @@ pub(super) struct BackfillDriver<'a, B: KvStore, W, P: SafePointPlane> {
 impl<'a, B: KvStore + Clone, W: super::LocalWatermarkSource, P: SafePointPlane>
   BackfillDriver<'a, B, W, P>
 {
-  /// Probes a single consistent snapshot timestamp before arming a barrier.
-  pub(super) async fn probe_snapshot(
-    exec: &DdlExecutor<B, W>,
-    budget: TimeoutBudget,
-  ) -> Result<(HlcTs, u64)> {
-    let deadline = budget.effective_deadline_checked()?;
-    let probe = exec.backend().begin(deadline).await?;
-    let read_hlc = probe.start_ts();
-    let read_ts = hlc_to_tso_u64(read_hlc);
-    let rollback = probe.rollback().await;
-    let read_ts = read_ts?;
-    rollback?;
-    Ok((read_hlc, read_ts))
-  }
-
   /// Arms an optional safe-point barrier at `start_ts`.
   pub(super) async fn arm(
     exec: &'a DdlExecutor<B, W>,

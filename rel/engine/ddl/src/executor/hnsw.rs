@@ -15,7 +15,7 @@ use ordkey::next_key;
 
 use super::{
   CheckpointCadence, DdlExecutor, HnswBuildTarget,
-  backfill_driver::{BackfillDriver, RangePager},
+  backfill_driver::{BackfillDriver, RangePager, probe_snapshot},
   family::FamilyBuild,
   index_build::{BackfillRun, HnswUsageLog},
 };
@@ -62,7 +62,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     } = run;
     // Every page reads the same snapshot timestamp; the optional barrier pins
     // history there until the build finishes.
-    let (read_hlc, read_ts) = BackfillDriver::probe_snapshot(self, budget).await?;
+    let (read_hlc, read_ts) = probe_snapshot(self, budget).await?;
     let col_id = hnsw_key_column(meta, index)?;
     let phys_table_id = target.map_or(meta.phys_table_id, |target| target.phys_table_id);
     let spec = KvHnsw {

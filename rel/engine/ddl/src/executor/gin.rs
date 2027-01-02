@@ -7,7 +7,7 @@ use ordkey::next_key;
 
 use super::{
   DdlExecutor, GinBackfillHost, GinPage, GinRow,
-  backfill_driver::{BackfillDriver, RangePager},
+  backfill_driver::{BackfillDriver, RangePager, probe_snapshot},
   family::FamilyBuild,
   index::cleanup_budget,
   index_build::BackfillRun,
@@ -43,7 +43,7 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
     } = run;
     // Every page reads the same snapshot timestamp; the optional barrier pins
     // history there until the build finishes.
-    let (read_hlc, read_ts) = BackfillDriver::probe_snapshot(self, budget).await?;
+    let (read_hlc, read_ts) = probe_snapshot(self, budget).await?;
     let mut driver = BackfillDriver::arm(self, safe_point, read_ts, budget, abort).await?;
     let mut dirty = false;
     let result = async {

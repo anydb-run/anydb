@@ -119,143 +119,155 @@ fn datum_matches_type(value: &OwnedDatum, ty: SqlType) -> bool {
     other if other.is_array() => return matches!(value, OwnedDatum::Array(_)),
     _ => {}
   }
-  match (value, ty) {
+  matches!(
+    (value, ty),
     (OwnedDatum::Bool(_), SqlType::Bool)
-    | (OwnedDatum::Int1(_), SqlType::Int1)
-    | (OwnedDatum::Int2(_), SqlType::Int2 | SqlType::Year)
-    | (OwnedDatum::Int4(_), SqlType::Int4)
-    | (OwnedDatum::Int8(_), SqlType::Int8)
-    | (OwnedDatum::Uint1(_), SqlType::Uint1)
-    | (OwnedDatum::Uint2(_), SqlType::Uint2)
-    | (
-      OwnedDatum::Uint4(_),
-      SqlType::Uint4
-      | SqlType::Xid
-      | SqlType::Cid
-      | SqlType::Oid
-      | SqlType::Regproc
-      | SqlType::Regprocedure
-      | SqlType::Regoper
-      | SqlType::Regoperator
-      | SqlType::Regclass
-      | SqlType::Regtype
-      | SqlType::Regconfig
-      | SqlType::Regdictionary
-      | SqlType::Regnamespace
-      | SqlType::Regrole
-      | SqlType::Regcollation,
-    )
-    | (OwnedDatum::Uint8(_), SqlType::Uint8 | SqlType::Set64 | SqlType::PgLsn | SqlType::Xid8)
-    | (OwnedDatum::Int128(_), SqlType::Int128)
-    | (OwnedDatum::Uint128(_), SqlType::Uint128)
-    | (OwnedDatum::Float4(_), SqlType::Float4 | SqlType::BinaryFloat)
-    | (OwnedDatum::Float8(_), SqlType::Float8 | SqlType::BinaryDouble)
-    | (
-      OwnedDatum::Oid(_),
-      SqlType::Oid
-      | SqlType::Regproc
-      | SqlType::Regprocedure
-      | SqlType::Regoper
-      | SqlType::Regoperator
-      | SqlType::Regclass
-      | SqlType::Regtype
-      | SqlType::Regconfig
-      | SqlType::Regdictionary
-      | SqlType::Regnamespace
-      | SqlType::Regrole
-      | SqlType::Regcollation,
-    )
-    | (OwnedDatum::Date(_), SqlType::Date)
-    | (OwnedDatum::Time(_), SqlType::Time)
-    | (OwnedDatum::TimeTz(..), SqlType::TimeTz)
-    | (OwnedDatum::Timestamp(_), SqlType::Timestamp | SqlType::TimestampTz)
-    | (OwnedDatum::Interval(_), SqlType::Interval)
-    | (OwnedDatum::Uuid(_), SqlType::Uuid)
-    | (OwnedDatum::Hash16(_), SqlType::Hash16)
-    | (OwnedDatum::Hash32(_), SqlType::Hash32)
-    | (OwnedDatum::Numeric(_), SqlType::Numeric | SqlType::Money)
-    | (OwnedDatum::Jsonb(_), SqlType::Jsonb)
-    | (OwnedDatum::Inet(_), SqlType::Inet | SqlType::Cidr)
-    | (OwnedDatum::MacAddr(_), SqlType::MacAddr)
-    | (OwnedDatum::MacAddr8(_), SqlType::MacAddr8)
-    | (OwnedDatum::Bit(_), SqlType::Bit | SqlType::VarBit)
-    | (OwnedDatum::Vector(_), SqlType::Vector)
-    | (OwnedDatum::TsVector(_), SqlType::TsVector)
-    | (OwnedDatum::TsQuery(_), SqlType::TsQuery)
-    | (
-      OwnedDatum::Text(_),
-      SqlType::Text
-      | SqlType::Char
-      | SqlType::Name
-      | SqlType::Varchar
-      | SqlType::Bpchar
-      | SqlType::Clob
-      | SqlType::Citext
-      | SqlType::Hstore
-      | SqlType::Cstring
-      | SqlType::Unknown
-      | SqlType::Json
-      | SqlType::Xml
-      | SqlType::Tid
-      | SqlType::Point
-      | SqlType::Lseg
-      | SqlType::Path
-      | SqlType::Box
-      | SqlType::Polygon
-      | SqlType::Line
-      | SqlType::Circle
-      | SqlType::AclItem
-      | SqlType::Int4Range
-      | SqlType::NumRange
-      | SqlType::TsRange
-      | SqlType::TsTzRange
-      | SqlType::DateRange
-      | SqlType::Int8Range
-      | SqlType::Int4MultiRange
-      | SqlType::NumMultiRange
-      | SqlType::TsMultiRange
-      | SqlType::TsTzMultiRange
-      | SqlType::DateMultiRange
-      | SqlType::Int8MultiRange
-      | SqlType::Jsonpath
-      | SqlType::Money
-      | SqlType::Record
-      | SqlType::Bit
-      | SqlType::VarBit
-      | SqlType::MacAddr
-      | SqlType::MacAddr8
-      | SqlType::TsVector
-      | SqlType::TsQuery
-      | SqlType::Hash16
-      | SqlType::Hash32
-      | SqlType::RefCursor
-      | SqlType::PgNodeTree
-      | SqlType::PgDdlCommand
-      | SqlType::TxidSnapshot
-      | SqlType::PgSnapshot
-      | SqlType::GtsVector
-      | SqlType::PgNdistinct
-      | SqlType::PgDependency
-      | SqlType::PgMcvList
-      | SqlType::PgBrinBloomSummary
-      | SqlType::PgBrinMinmaxMultiSummary,
-    )
-    | (
-      OwnedDatum::Bytea(_),
-      SqlType::Bytea
-      | SqlType::Raw
-      | SqlType::Blob
-      | SqlType::Money
-      | SqlType::Record
-      | SqlType::Bit
-      | SqlType::VarBit
-      | SqlType::MacAddr
-      | SqlType::MacAddr8
-      | SqlType::TsVector
-      | SqlType::TsQuery
-      | SqlType::Hash16
-      | SqlType::Hash32,
-    ) => true,
-    _ => false,
-  }
+      | (OwnedDatum::Int1(_), SqlType::Int1)
+      | (OwnedDatum::Int2(_), SqlType::Int2 | SqlType::Year)
+      | (OwnedDatum::Int4(_), SqlType::Int4)
+      | (OwnedDatum::Int8(_), SqlType::Int8)
+      | (OwnedDatum::Uint1(_), SqlType::Uint1)
+      | (OwnedDatum::Uint2(_), SqlType::Uint2)
+      | (
+        OwnedDatum::Uint4(_),
+        SqlType::Uint4
+          | SqlType::Xid
+          | SqlType::Cid
+          | SqlType::Oid
+          | SqlType::Regproc
+          | SqlType::Regprocedure
+          | SqlType::Regoper
+          | SqlType::Regoperator
+          | SqlType::Regclass
+          | SqlType::Regtype
+          | SqlType::Regconfig
+          | SqlType::Regdictionary
+          | SqlType::Regnamespace
+          | SqlType::Regrole
+          | SqlType::Regcollation,
+      )
+      | (
+        OwnedDatum::Uint8(_),
+        SqlType::Uint8 | SqlType::Set64 | SqlType::PgLsn | SqlType::Xid8
+      )
+      | (OwnedDatum::Int128(_), SqlType::Int128)
+      | (OwnedDatum::Uint128(_), SqlType::Uint128)
+      | (
+        OwnedDatum::Float4(_),
+        SqlType::Float4 | SqlType::BinaryFloat
+      )
+      | (
+        OwnedDatum::Float8(_),
+        SqlType::Float8 | SqlType::BinaryDouble
+      )
+      | (
+        OwnedDatum::Oid(_),
+        SqlType::Oid
+          | SqlType::Regproc
+          | SqlType::Regprocedure
+          | SqlType::Regoper
+          | SqlType::Regoperator
+          | SqlType::Regclass
+          | SqlType::Regtype
+          | SqlType::Regconfig
+          | SqlType::Regdictionary
+          | SqlType::Regnamespace
+          | SqlType::Regrole
+          | SqlType::Regcollation,
+      )
+      | (OwnedDatum::Date(_), SqlType::Date)
+      | (OwnedDatum::Time(_), SqlType::Time)
+      | (OwnedDatum::TimeTz(..), SqlType::TimeTz)
+      | (
+        OwnedDatum::Timestamp(_),
+        SqlType::Timestamp | SqlType::TimestampTz
+      )
+      | (OwnedDatum::Interval(_), SqlType::Interval)
+      | (OwnedDatum::Uuid(_), SqlType::Uuid)
+      | (OwnedDatum::Hash16(_), SqlType::Hash16)
+      | (OwnedDatum::Hash32(_), SqlType::Hash32)
+      | (OwnedDatum::Numeric(_), SqlType::Numeric | SqlType::Money)
+      | (OwnedDatum::Jsonb(_), SqlType::Jsonb)
+      | (OwnedDatum::Inet(_), SqlType::Inet | SqlType::Cidr)
+      | (OwnedDatum::MacAddr(_), SqlType::MacAddr)
+      | (OwnedDatum::MacAddr8(_), SqlType::MacAddr8)
+      | (OwnedDatum::Bit(_), SqlType::Bit | SqlType::VarBit)
+      | (OwnedDatum::Vector(_), SqlType::Vector)
+      | (OwnedDatum::TsVector(_), SqlType::TsVector)
+      | (OwnedDatum::TsQuery(_), SqlType::TsQuery)
+      | (
+        OwnedDatum::Text(_),
+        SqlType::Text
+          | SqlType::Char
+          | SqlType::Name
+          | SqlType::Varchar
+          | SqlType::Bpchar
+          | SqlType::Clob
+          | SqlType::Citext
+          | SqlType::Hstore
+          | SqlType::Cstring
+          | SqlType::Unknown
+          | SqlType::Json
+          | SqlType::Xml
+          | SqlType::Tid
+          | SqlType::Point
+          | SqlType::Lseg
+          | SqlType::Path
+          | SqlType::Box
+          | SqlType::Polygon
+          | SqlType::Line
+          | SqlType::Circle
+          | SqlType::AclItem
+          | SqlType::Int4Range
+          | SqlType::NumRange
+          | SqlType::TsRange
+          | SqlType::TsTzRange
+          | SqlType::DateRange
+          | SqlType::Int8Range
+          | SqlType::Int4MultiRange
+          | SqlType::NumMultiRange
+          | SqlType::TsMultiRange
+          | SqlType::TsTzMultiRange
+          | SqlType::DateMultiRange
+          | SqlType::Int8MultiRange
+          | SqlType::Jsonpath
+          | SqlType::Money
+          | SqlType::Record
+          | SqlType::Bit
+          | SqlType::VarBit
+          | SqlType::MacAddr
+          | SqlType::MacAddr8
+          | SqlType::TsVector
+          | SqlType::TsQuery
+          | SqlType::Hash16
+          | SqlType::Hash32
+          | SqlType::RefCursor
+          | SqlType::PgNodeTree
+          | SqlType::PgDdlCommand
+          | SqlType::TxidSnapshot
+          | SqlType::PgSnapshot
+          | SqlType::GtsVector
+          | SqlType::PgNdistinct
+          | SqlType::PgDependency
+          | SqlType::PgMcvList
+          | SqlType::PgBrinBloomSummary
+          | SqlType::PgBrinMinmaxMultiSummary,
+      )
+      | (
+        OwnedDatum::Bytea(_),
+        SqlType::Bytea
+          | SqlType::Raw
+          | SqlType::Blob
+          | SqlType::Money
+          | SqlType::Record
+          | SqlType::Bit
+          | SqlType::VarBit
+          | SqlType::MacAddr
+          | SqlType::MacAddr8
+          | SqlType::TsVector
+          | SqlType::TsQuery
+          | SqlType::Hash16
+          | SqlType::Hash32,
+      )
+  )
 }
