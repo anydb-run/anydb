@@ -6,7 +6,7 @@ mod common;
 #[path = "common/gw_base.rs"]
 mod gw;
 
-use core::time::Duration;
+use core::{net::SocketAddr, time::Duration};
 
 use anydb_base::crypto::md5;
 use anydb_mock_kv::MemKvStore;
@@ -287,7 +287,7 @@ async fn gateway_single_pass_sha256_and_direct_large_put_without_mpsc() {
 #[hio::test]
 async fn slow_pack_and_inline_puts_crossing_cdc_window_refresh_stale_write_gate() {
   async fn run_slow_put(
-    addr: std::net::SocketAddr,
+    addr: SocketAddr,
     host: &str,
     ak: &str,
     sk: &[u8],
@@ -350,90 +350,89 @@ async fn slow_pack_and_inline_puts_crossing_cdc_window_refresh_stale_write_gate(
     200
   );
 
-  // 1. Placement::Pack (Content-Length: 131072 > 16 KiB) hits ingest_and_pack_put -> object.rs gate refresh.
-  let pack_payload = vec![0x4B_u8; 128 * 1024];
-  let pack_resp = run_slow_put(
-    addr,
-    &host,
-    &ak,
-    &sk,
-    "/r3p-bkt/slow-pack.bin",
-    &pack_payload,
-    || async {
-      ok_or_fail(
-        plane
-          .mutate_tenant(TenantId::ROOT, tid, |m| m.quota_exceeded = true)
-          .await,
-        "mutate quota_exceeded",
-      );
-    },
-  )
-  .await;
-  assert_s3_err(
-    &pack_resp,
-    507,
-    "QuotaExceeded",
-    "slow Content-Length Pack PUT crossing 50ms CDC window must refresh write gate",
-  );
-  let blobs = ok_or_fail(
-    obj.list_page(&ListPageReq::prefix("", 64)).await,
-    "list obj",
-  );
-  assert_eq!(
-    blobs.item_li.len(),
-    0,
-    "rejected Pack PUT must leave no orphan blobs"
-  );
-  ok_or_fail(
-    plane
-      .mutate_tenant(TenantId::ROOT, tid, |m| m.quota_exceeded = false)
-      .await,
-    "clear quota_exceeded",
-  );
-  assert_eq!(
-    send_signed(ep, "GET", "/r3p-bkt/slow-pack.bin", creds, &[], b"")
-      .await
-      .status,
-    404
-  );
+  // 2x2 matrix across (Placement::Pack, Placement::Inline) x (quota_exceeded -> 507, suspended -> 403).
+  let cases: [(&str, usize, bool, u16, &str); 4] = [
+    (
+      "/r3p-bkt/slow-pack-quota.bin",
+      128 * 1024,
+      true,
+      507,
+      "QuotaExceeded",
+    ),
+    (
+      "/r3p-bkt/slow-pack-susp.bin",
+      128 * 1024,
+      false,
+      403,
+      "AccessDenied",
+    ),
+    (
+      "/r3p-bkt/slow-inline-quota.bin",
+      8 * 1024,
+      true,
+      507,
+      "QuotaExceeded",
+    ),
+    (
+      "/r3p-bkt/slow-inline-susp.bin",
+      8 * 1024,
+      false,
+      403,
+      "AccessDenied",
+    ),
+  ];
 
-  // 2. Placement::Inline (Content-Length: 8192 <= 16 KiB) crosses 50ms while tenant is suspended.
-  let inline_payload = vec![0x3C_u8; 8 * 1024];
-  let inline_resp = run_slow_put(
-    addr,
-    &host,
-    &ak,
-    &sk,
-    "/r3p-bkt/slow-inline.bin",
-    &inline_payload,
-    || async {
+  for (path, size, is_quota, expect_status, expect_code) in cases {
+    let payload = vec![0x4B_u8; size];
+    let resp = run_slow_put(addr, &host, &ak, &sk, path, &payload, || async {
       ok_or_fail(
         plane
-          .mutate_tenant(TenantId::ROOT, tid, |m| m.suspended = true)
+          .mutate_tenant(TenantId::ROOT, tid, |m| {
+            if is_quota {
+              m.quota_exceeded = true;
+            } else {
+              m.suspended = true;
+            }
+          })
           .await,
-        "mutate suspended",
+        "mutate tenant gate",
       );
-    },
-  )
-  .await;
-  assert_s3_err(
-    &inline_resp,
-    403,
-    "AccessDenied",
-    "slow Content-Length Inline PUT crossing 50ms CDC window must reject suspended tenant",
-  );
-  ok_or_fail(
-    plane
-      .mutate_tenant(TenantId::ROOT, tid, |m| m.suspended = false)
-      .await,
-    "clear suspended",
-  );
-  assert_eq!(
-    send_signed(ep, "GET", "/r3p-bkt/slow-inline.bin", creds, &[], b"")
-      .await
-      .status,
-    404
-  );
+    })
+    .await;
+    assert_s3_err(
+      &resp,
+      expect_status,
+      expect_code,
+      "slow Content-Length PUT crossing 50ms CDC window must refresh write gate",
+    );
+    let blobs = ok_or_fail(
+      obj.list_page(&ListPageReq::prefix("", 64)).await,
+      "list obj",
+    );
+    assert_eq!(
+      blobs.item_li.len(),
+      0,
+      "rejected slow PUT ({path}) must leave no orphan blobs"
+    );
+    ok_or_fail(
+      plane
+        .mutate_tenant(TenantId::ROOT, tid, |m| {
+          m.quota_exceeded = false;
+          m.suspended = false;
+        })
+        .await,
+      "reset tenant gate",
+    );
+    // Let the 50ms CDC freshness window expire so subsequent GET/PUT re-syncs the cleared gate.
+    sleep(Duration::from_millis(60)).await;
+    let get_resp = send_signed(ep, "GET", path, creds, &[], b"").await;
+    assert_eq!(
+      get_resp.status,
+      404,
+      "rejected slow PUT ({path}) must not commit metadata: {}",
+      get_resp.body_str()
+    );
+  }
 
   stop.trigger();
   let _ = srv.await;
