@@ -468,7 +468,7 @@
       "src_files": 12,
       "src_lines": 1592,
       "is_micro_crate": false,
-      "prod_callers_count": 15,
+      "prod_callers_count": 16,
       "dev_callers_count": 0,
       "forbidden_alternatives": [
         "custom crc32c/ieee implementation",
@@ -696,7 +696,7 @@
       "src_files": 3,
       "src_lines": 591,
       "is_micro_crate": false,
-      "prod_callers_count": 10,
+      "prod_callers_count": 13,
       "dev_callers_count": 0,
       "forbidden_alternatives": []
     },
@@ -954,8 +954,8 @@
       "src_files": 1,
       "src_lines": 9,
       "is_micro_crate": true,
-      "prod_callers_count": 25,
-      "dev_callers_count": 0,
+      "prod_callers_count": 23,
+      "dev_callers_count": 1,
       "forbidden_alternatives": [
         "crc32fast crate",
         "custom crc32c table/intrinsic"
@@ -1061,8 +1061,8 @@
         "wal::{ DEFAULT_WAL_MAX_FRAME_BYTES, DEFAULT_WAL_MAX_TOTAL_BYTES, WAL_COMPRESS_THRESHOLD, WAL_FLAG_BATCH, WAL_HEADER_LEN, WAL_MAGIC, WAL_OP_DELETE, WAL_OP_PUT, WalDecodeLimits, WalOp, WalRecord, WalRecovery, decode_sealed_wal_strict, decode_sealed_wal_strict_with_limits, decode_wal_stream, decode_wal_stream_with_limits, encode_wal_batch, encode_wal_batch_ref, encode_wal_batch_ref_into, encode_wal_frame, encode_wal_frame_ref, encode_wal_frame_ref_into, encode_wal_frame_with, encode_wal_frame_with_into, peek_wal_frame_codec, }"
       ],
       "features": [],
-      "src_files": 17,
-      "src_lines": 6651,
+      "src_files": 18,
+      "src_lines": 6748,
       "is_micro_crate": false,
       "prod_callers_count": 7,
       "dev_callers_count": 2,
@@ -1769,7 +1769,7 @@
       "src_lines": 490,
       "is_micro_crate": false,
       "prod_callers_count": 16,
-      "dev_callers_count": 9,
+      "dev_callers_count": 10,
       "forbidden_alternatives": [
         "custom Hybrid Logical Clock or SystemTime wall-clock ordering"
       ]
@@ -2070,7 +2070,7 @@
       "src_files": 36,
       "src_lines": 7376,
       "is_micro_crate": false,
-      "prod_callers_count": 111,
+      "prod_callers_count": 112,
       "dev_callers_count": 2,
       "forbidden_alternatives": [
         "std::collections::HashMap",
@@ -2340,7 +2340,7 @@
         "verify"
       ],
       "src_files": 16,
-      "src_lines": 4976,
+      "src_lines": 4968,
       "is_micro_crate": false,
       "prod_callers_count": 6,
       "dev_callers_count": 0,
@@ -2549,7 +2549,7 @@
       "src_files": 10,
       "src_lines": 1218,
       "is_micro_crate": false,
-      "prod_callers_count": 5,
+      "prod_callers_count": 6,
       "dev_callers_count": 0,
       "forbidden_alternatives": []
     },
@@ -3268,7 +3268,7 @@
         "std"
       ],
       "src_files": 7,
-      "src_lines": 1322,
+      "src_lines": 1317,
       "is_micro_crate": false,
       "prod_callers_count": 1,
       "dev_callers_count": 0,
@@ -6679,7 +6679,7 @@
       "src_lines": 5551,
       "is_micro_crate": false,
       "prod_callers_count": 90,
-      "dev_callers_count": 4,
+      "dev_callers_count": 5,
       "forbidden_alternatives": [
         "duplicate ID newtypes (TenantId/TableId/ShardId/Tso)",
         "duplicate Datum/RowRef/RowCodec"
