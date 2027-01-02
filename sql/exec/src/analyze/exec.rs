@@ -342,7 +342,7 @@ impl<B: KvStore> AnalyzeExec<B> {
           &mut sample_byte,
           &mut sample_cap,
           budget.sample_byte,
-          row_work_mem_byte,
+          |row| row_work_mem_byte(row),
         )?;
         sample_reserved
           .resize(sample_byte)
@@ -434,7 +434,7 @@ impl<B: KvStore> AnalyzeExec<B> {
             &mut sample_byte,
             &mut sample_cap,
             budget.sample_byte,
-            row_work_mem_byte,
+            |row| row_work_mem_byte(row),
           )?;
           sample_reserved
             .resize(sample_byte)

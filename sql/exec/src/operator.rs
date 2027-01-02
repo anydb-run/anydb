@@ -60,8 +60,7 @@ use crate::{
   expr::{BoundScalar, Predicate, ScalarExpr, cmp_datum},
   hierarchy::HierarchyExec,
   runtime_filter::{
-    RuntimeFilter, canonical_encode_datum_into, canonical_encode_into, canonical_hash_datum,
-    salted_partition,
+    RuntimeFilter, canonical_encode_datum_into, canonical_hash_datum, salted_partition,
   },
   scan::{ScanExec, datum_to_i64, encode_pk_handle_ordered},
   sequence::SequenceExec,

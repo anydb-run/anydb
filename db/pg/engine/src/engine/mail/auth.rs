@@ -5,7 +5,7 @@ use anydb_exec::{Error as ExecError, Result as ExecResult, SysViewError};
 use anydb_pg_err::{SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR};
 use anydb_rel_sys::GrantRow;
 use anydb_spi_kv::KvStore;
-use anydb_spi_rel::{RelCatalog, RelRow, StaticTable, TenantRow, TenantRowKey};
+use anydb_spi_rel::{Handle, RelCatalog, RelRow, ShardKey, StaticTable, TenantRow, TenantRowKey};
 use anydb_spi_tenant::{CAP_TENANT_ADMIN, SessionIdentity};
 use anydb_spi_type::{RowScratch, SchemaId, TenantId};
 use anydb_store::{KvRelEngine, KvRelTable, SqlTxn};
@@ -71,8 +71,8 @@ pub(crate) async fn require_mail_tenant_admin<B: KvStore + Clone + 'static>(
 const MAX_TENANT_ANCESTOR_DEPTH: usize = 64;
 
 fn decode_tenant_row(
-  shard: &anydb_spi_rel::ShardKey,
-  handle: &anydb_spi_rel::Handle,
+  shard: &ShardKey,
+  handle: &Handle,
   raw: &[u8],
   scratch: &mut RowScratch,
 ) -> MailResult<TenantRow> {

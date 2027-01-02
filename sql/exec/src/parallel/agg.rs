@@ -1,6 +1,5 @@
 //! Worker service and coordinator run for cross-core hash aggregation.
 
-use core::mem::take;
 use std::{path::PathBuf, rc::Rc};
 
 use crate::{

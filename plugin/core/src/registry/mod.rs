@@ -15,10 +15,7 @@ use ihash::{HashMap, HashMapExt};
 use wsieve::WSieve;
 
 pub use self::resolve::{AvailableExtension, FuncSig, InstalledExtension};
-use self::undo::{
-  merge_index_am_into, register_func_into, register_guc_into, register_shared_func_into,
-  register_shared_op_into, register_type_into,
-};
+use self::undo::{register_func_into, register_guc_into, register_type_into};
 use crate::{
   datum::plugin_err,
   def::{PluginFuncDef, normalize_ext_name},

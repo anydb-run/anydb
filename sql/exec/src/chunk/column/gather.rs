@@ -287,7 +287,7 @@ fn gather_decimal_chunks(
 }
 
 /// Gathers optional fixed-scale decimal chunks when every source lane shares the scale.
-fn gather_scaled_decimal_chunks<'a, T: Copy + Default>(
+fn gather_scaled_decimal_chunks<'a, T: Copy + Default + 'a>(
   dst: &mut FixedBuf<T>,
   scale: &mut i16,
   src_li: &[&'a ColumnVec],

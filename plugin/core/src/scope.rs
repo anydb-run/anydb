@@ -3,7 +3,7 @@
 mod builtin;
 
 use core::mem::take;
-use std::rc::Rc;
+use std::{borrow::Cow, rc::Rc};
 
 use anydb_spi_plugin::{PluginGucDef, PluginIndexAmDef, PluginOpDef, PluginScope, PluginTypeDef};
 use anydb_spi_type::SqlType;
@@ -12,7 +12,11 @@ pub use builtin::{
 };
 use ihash::{HashMap, HashMapExt};
 
-use crate::{def::PluginFuncDef, name::ExtName, registry::InstalledExtension};
+use crate::{
+  def::{PluginFuncDef, normalize_ext_name},
+  name::{ExtName, NameFold},
+  registry::InstalledExtension,
+};
 
 /// Complete snapshot of one installed extension and all objects it contributed.
 #[derive(Clone, Debug)]

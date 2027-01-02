@@ -1,7 +1,7 @@
 use crate::runtime_filter::{
-  IntSlice, canonical_encode_datum_into_exact, canonical_encode_into_exact, combine_int_hash,
-  direct_int_hash_datum, hash_exact_int_col_batch, hash_exact_int_multi_batch,
-  hash_exact_int_multi_batch_filtered, hash_unified_col_batch,
+  IntSlice, canonical_encode_datum_into_exact, combine_int_hash, direct_int_hash_datum,
+  hash_exact_int_col_batch, hash_exact_int_multi_batch, hash_exact_int_multi_batch_filtered,
+  hash_unified_col_batch,
 };
 
 /// Pre-filtered column hash batch paired with whether the runtime filter ran.
