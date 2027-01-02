@@ -234,8 +234,16 @@ fn pack<H: LuaHost>(ctx: &mut Ctx<'_, H>, op_li: &[Op], arg_li: &[Value]) -> Res
           .to_number()
           .ok_or(Error::Runtime("number expected"))?;
         arg_idx += 1;
-        let value = raw as i64;
-        write_int(&mut out, value as u64, size, op.endian, signed);
+        if !raw.is_finite() || raw < (i64::MIN as f64) || raw >= 18_446_744_073_709_551_616.0 {
+          return Err(Error::Runtime("integer overflow"));
+        }
+        let truncated = raw.trunc();
+        let bits = if truncated >= 0.0 {
+          truncated as u64
+        } else {
+          u64::from_ne_bytes((truncated as i64).to_ne_bytes())
+        };
+        write_int(&mut out, bits, size, op.endian, signed);
       }
       Kind::Float(size) => {
         checked_out_len(out.len(), usize::from(size))?;
@@ -326,6 +334,12 @@ fn unpack_start(pos_arg: Option<&Value>, len: usize) -> Result<usize> {
   Ok(start)
 }
 
+#[derive(Clone, Copy)]
+enum PrefixLen {
+  Valid(u64),
+  Negative,
+}
+
 fn unpack<H: LuaHost>(
   ctx: &mut Ctx<'_, H>,
   op_li: &[Op],
@@ -334,7 +348,7 @@ fn unpack<H: LuaHost>(
 ) -> Result<Vec<Value>> {
   let mut out = Vec::new();
   let mut at = start;
-  let mut last_len: Option<u64> = None;
+  let mut last_len: Option<PrefixLen> = None;
   for op in op_li {
     ctx.charge()?;
     at = align_to(at, align_step(op));
@@ -354,9 +368,13 @@ fn unpack<H: LuaHost>(
         // treated as a huge length (and rejected) instead of wrapping to a
         // negative `i64` and silently decoding zero bytes.
         last_len = Some(if signed {
-          u64::try_from(value).unwrap_or(0)
+          if value < 0 {
+            PrefixLen::Negative
+          } else {
+            PrefixLen::Valid(u64::from_ne_bytes(value.to_ne_bytes()))
+          }
         } else {
-          raw_value
+          PrefixLen::Valid(raw_value)
         });
         out.push(Value::Number(if signed {
           value as f64
@@ -394,10 +412,13 @@ fn unpack<H: LuaHost>(
         at = end;
       }
       Kind::Prefix => {
-        let Some(raw_len) = last_len.take() else {
+        let Some(prefix) = last_len.take() else {
           return Err(Error::Runtime(
             "c0 requires an immediately preceding integer",
           ));
+        };
+        let PrefixLen::Valid(raw_len) = prefix else {
+          return Err(Error::Runtime("invalid string length"));
         };
         let len = usize::try_from(raw_len).map_err(|_| Error::Runtime("truncated struct data"))?;
         let end = at

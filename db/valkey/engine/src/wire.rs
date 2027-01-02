@@ -286,7 +286,7 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
           break;
         }
         if needs_maintain || ctx.refresh.is_zero() {
-          if !maintain_login(ctx, &mut login, &mut usage, policy).await {
+          if !maintain_login(ctx, &mut login, &mut gate, &mut usage, policy).await {
             return None;
           }
           if !needs_maintain {
@@ -444,6 +444,7 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
                 if revoked {
                   login = None;
                   client.reset_for_reauth();
+                  gate.reset();
                 }
                 continue;
               }
@@ -560,7 +561,7 @@ where
       Either::Left(Ok(stream)) => stream,
       Either::Left(Err(_)) | Either::Right(()) => return,
     };
-    let _ = select(
+    select(
       cold_pin(|| connection(&ctx, transport, tls)),
       task_abort.aborted(),
     )

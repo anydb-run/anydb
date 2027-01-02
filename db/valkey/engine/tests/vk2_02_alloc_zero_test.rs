@@ -233,54 +233,59 @@ fn vk2_02_fast_path_pipeline_uses_zero_txns_and_zero_read_heap_allocs() -> TestR
     )
     .as_bytes();
 
-    // Warm read_miss_batch once so thread-local cells and buffers are settled.
-    out.clear();
-    {
-      let mut sink = ReplySink {
-        out: &mut out,
-        max_output: usize::MAX,
-      };
-      let mut state = PipelineState {
-        cursors: &mut cursors,
-        tx: &mut tx,
-        limits: &limits,
-        abort: &abort,
-      };
-      let warm_outcome = sess
-        .pipeline_with_state(&store, &meter, read_miss_batch, &mut sink, &mut state)
-        .await?;
-      assert!(
-        matches!(warm_outcome, PipelineOutcome::Consumed(len) if len == read_miss_batch.len())
+    for version in [RespVersion::Resp2, RespVersion::Resp3] {
+      sess.version = version;
+      // Warm read_miss_batch once so thread-local cells and buffers are settled.
+      out.clear();
+      {
+        let mut sink = ReplySink {
+          out: &mut out,
+          max_output: usize::MAX,
+        };
+        let mut state = PipelineState {
+          cursors: &mut cursors,
+          tx: &mut tx,
+          limits: &limits,
+          abort: &abort,
+        };
+        let warm_outcome = sess
+          .pipeline_with_state(&store, &meter, read_miss_batch, &mut sink, &mut state)
+          .await?;
+        assert!(
+          matches!(warm_outcome, PipelineOutcome::Consumed(len) if len == read_miss_batch.len())
+        );
+      }
+
+      store.begins.set(0);
+      ALLOC_CNT.with(|cnt| cnt.set(0));
+      TRACK_ALLOCS.with(|track| track.set(true));
+      for _ in 0..8 {
+        out.clear();
+        let mut sink = ReplySink {
+          out: &mut out,
+          max_output: usize::MAX,
+        };
+        let mut state = PipelineState {
+          cursors: &mut cursors,
+          tx: &mut tx,
+          limits: &limits,
+          abort: &abort,
+        };
+        let outcome = sess
+          .pipeline_with_state(&store, &meter, read_miss_batch, &mut sink, &mut state)
+          .await?;
+        assert!(
+          matches!(outcome, PipelineOutcome::Consumed(len) if len == read_miss_batch.len())
+        );
+      }
+      TRACK_ALLOCS.with(|track| track.set(false));
+      let allocs = ALLOC_CNT.with(Cell::get);
+      assert_eq!(store.begins.get(), 0);
+      assert_eq!(
+        allocs, 0,
+        "expected 0 heap allocations on pipelined EXISTS/TTL/HGET fast path ({version:?}), got {allocs}"
       );
     }
-
-    store.begins.set(0);
-    ALLOC_CNT.with(|cnt| cnt.set(0));
-    TRACK_ALLOCS.with(|track| track.set(true));
-    for _ in 0..8 {
-      out.clear();
-      let mut sink = ReplySink {
-        out: &mut out,
-        max_output: usize::MAX,
-      };
-      let mut state = PipelineState {
-        cursors: &mut cursors,
-        tx: &mut tx,
-        limits: &limits,
-        abort: &abort,
-      };
-      let outcome = sess
-        .pipeline_with_state(&store, &meter, read_miss_batch, &mut sink, &mut state)
-        .await?;
-      assert!(matches!(outcome, PipelineOutcome::Consumed(len) if len == read_miss_batch.len()));
-    }
-    TRACK_ALLOCS.with(|track| track.set(false));
-    let allocs = ALLOC_CNT.with(Cell::get);
-    assert_eq!(store.begins.get(), 0);
-    assert_eq!(
-      allocs, 0,
-      "expected 0 heap allocations on pipelined EXISTS/TTL/HGET fast path, got {allocs}"
-    );
     Ok(())
   })
 }

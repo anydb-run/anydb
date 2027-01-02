@@ -10,7 +10,7 @@ use anydb_valkey_proto::{
 };
 use hio_buf::LocalBufMut;
 
-use crate::cmd::ConnClass;
+use crate::{cmd::ConnClass, reply_len::bulk_len};
 
 const ERR_SYNTAX: &[u8] = b"ERR syntax error";
 
@@ -157,6 +157,15 @@ pub(crate) enum ConnAction {
   Close,
 }
 
+/// Result of executing a connection-layer command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConnCmdOutcome {
+  /// Handled with a follow-up connection action.
+  Action(ConnAction),
+  /// Reply exceeded `max_output`; caller must reject with oversize error.
+  Oversize,
+}
+
 fn parse_conn_by_class<'a>(
   class: ConnClass,
   args: &'a [CmdArg<'_>],
@@ -214,15 +223,16 @@ pub(crate) fn exec_conn_cmd(
   cmd: &CmdArgLi<'_>,
   class: ConnClass,
   authenticated: bool,
+  max_output: usize,
   gate: &mut ReplyGate,
   out: &mut LocalBufMut,
-) -> proto::Result<Option<ConnAction>> {
+) -> proto::Result<Option<ConnCmdOutcome>> {
   if matches!(class, ConnClass::Client | ConnClass::Echo) && !authenticated {
     if !gate.is_suppressed() {
       put_noauth(out)?;
     }
     gate.finish_cmd();
-    return Ok(Some(ConnAction::Continue));
+    return Ok(Some(ConnCmdOutcome::Action(ConnAction::Continue)));
   }
   let parsed = match parse_conn_by_class(class, cmd.rest()) {
     Ok(Some(parsed)) => parsed,
@@ -232,7 +242,7 @@ pub(crate) fn exec_conn_cmd(
         put_error(out, ERR_SYNTAX)?;
       }
       gate.finish_cmd();
-      return Ok(Some(ConnAction::Continue));
+      return Ok(Some(ConnCmdOutcome::Action(ConnAction::Continue)));
     }
   };
   match parsed {
@@ -241,35 +251,40 @@ pub(crate) fn exec_conn_cmd(
         put_ok(out)?;
       }
       gate.finish_cmd();
-      Ok(Some(ConnAction::Close))
+      Ok(Some(ConnCmdOutcome::Action(ConnAction::Close)))
     }
     ConnCmd::Reset => {
       gate.reset();
       put_simple(out, b"RESET")?;
-      Ok(Some(ConnAction::Reset))
+      Ok(Some(ConnCmdOutcome::Action(ConnAction::Reset)))
     }
     ConnCmd::ClientReply(ClientReplyOp::On) => {
       gate.set_on();
       put_ok(out)?;
       gate.finish_cmd();
-      Ok(Some(ConnAction::Continue))
+      Ok(Some(ConnCmdOutcome::Action(ConnAction::Continue)))
     }
     ConnCmd::ClientReply(ClientReplyOp::Off) => {
       gate.set_off();
       gate.finish_cmd();
-      Ok(Some(ConnAction::Continue))
+      Ok(Some(ConnCmdOutcome::Action(ConnAction::Continue)))
     }
     ConnCmd::ClientReply(ClientReplyOp::Skip) => {
       gate.set_skip();
       gate.finish_cmd();
-      Ok(Some(ConnAction::Continue))
+      Ok(Some(ConnCmdOutcome::Action(ConnAction::Continue)))
     }
     ConnCmd::Echo(msg) => {
       if !gate.is_suppressed() {
+        let limit = gate.sink_limit(max_output);
+        if bulk_len(msg.len()) > limit {
+          gate.finish_cmd();
+          return Ok(Some(ConnCmdOutcome::Oversize));
+        }
         put_bulk(out, Some(msg))?;
       }
       gate.finish_cmd();
-      Ok(Some(ConnAction::Continue))
+      Ok(Some(ConnCmdOutcome::Action(ConnAction::Continue)))
     }
   }
 }

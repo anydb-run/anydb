@@ -14,7 +14,7 @@ use hio_buf::LocalBufMut;
 use super::{
   ConnCtx, Login, Policy,
   wire_auth::{pin_generation, verify},
-  wire_conn::{ConnAction, ReplyGate, exec_conn_cmd},
+  wire_conn::{ConnAction, ConnCmdOutcome, ReplyGate, exec_conn_cmd},
   wire_usage::MeteredUsage,
 };
 use crate::{
@@ -177,6 +177,7 @@ impl<P: TenantPlaneSpi, K: KvStore> WaitRefresh for WireRefresh<'_, P, K> {
 pub(super) async fn maintain_login<P: TenantPlaneSpi, K: KvStore>(
   ctx: &ConnCtx<P, K>,
   login: &mut Option<Login>,
+  gate: &mut ReplyGate,
   usage: &mut MeteredUsage<'_>,
   policy: Policy,
 ) -> bool {
@@ -209,6 +210,7 @@ pub(super) async fn maintain_login<P: TenantPlaneSpi, K: KvStore>(
     }
     RefreshAction::Revoked => {
       *login = None;
+      gate.reset();
       true
     }
     RefreshAction::Close => {
@@ -511,11 +513,26 @@ pub(super) fn try_route_conn<P, K>(
     ConnClass::Session | ConnClass::Auth | ConnClass::Hello => Ok(RouteOutcome::PassThrough),
     ConnClass::Quit | ConnClass::Reset | ConnClass::Echo => {
       let before = state.out.len();
-      let Some(action) = exec_conn_cmd(cmd, class, state.login.is_some(), state.gate, state.out)?
+      let Some(outcome) = exec_conn_cmd(
+        cmd,
+        class,
+        state.login.is_some(),
+        ctx.max_output,
+        state.gate,
+        state.out,
+      )?
       else {
         return Ok(RouteOutcome::PassThrough);
       };
       record_command();
+      let ConnCmdOutcome::Action(action) = outcome else {
+        state.out.truncate(before);
+        if let Some(active) = state.login.as_ref() {
+          state.usage.prepare(&active.session);
+          state.usage.add_bytes(read_len, 0);
+        }
+        return Ok(RouteOutcome::Oversize(before));
+      };
       if let Some(active) = state.login.as_ref() {
         let emitted = state.out.len().saturating_sub(before);
         state.usage.prepare(&active.session);
@@ -528,9 +545,23 @@ pub(super) fn try_route_conn<P, K>(
     }
     ConnClass::Client => {
       let before = state.out.len();
-      if let Some(action) = exec_conn_cmd(cmd, class, state.login.is_some(), state.gate, state.out)?
-      {
+      if let Some(outcome) = exec_conn_cmd(
+        cmd,
+        class,
+        state.login.is_some(),
+        ctx.max_output,
+        state.gate,
+        state.out,
+      )? {
         record_command();
+        let ConnCmdOutcome::Action(action) = outcome else {
+          state.out.truncate(before);
+          if let Some(active) = state.login.as_ref() {
+            state.usage.prepare(&active.session);
+            state.usage.add_bytes(read_len, 0);
+          }
+          return Ok(RouteOutcome::Oversize(before));
+        };
         if let Some(active) = state.login.as_ref() {
           let emitted = state.out.len().saturating_sub(before);
           state.usage.prepare(&active.session);

@@ -16,7 +16,7 @@ const MAX_DEPTH: u32 = 128;
 /// Maximum values one pack or unpack traversal may visit.
 const MAX_NODE_CNT: u32 = 100_000;
 /// Maximum packed bytes of one `cmsgpack.pack` result.
-const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_OUTPUT_BYTES: usize = super::MAX_LUA_STRING_BYTES;
 
 /// `cmsgpack` entries installed from this module.
 pub(super) const ENTRY_LI: &[(&str, Native)] = &[

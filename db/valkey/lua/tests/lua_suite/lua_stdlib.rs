@@ -1,6 +1,9 @@
 use core::str;
 
-use crate::support::{number, text};
+use anydb_valkey_lua::{Error, LuaVm, compile_source};
+use hio_sync::AbortSource;
+
+use crate::support::{NullHost, block_on, number, text};
 
 #[test]
 fn string_patterns_cover_find_match_gsub_and_gmatch() {
@@ -482,4 +485,85 @@ fn string_concat_gsub_and_struct_c0_enforce_limits_and_bit_shifts_mask() {
     number("return pcall(cjson.encode, string.char(0xff)) and 1 or 0"),
     0.0
   );
+}
+
+#[test]
+fn gv7_gate2_cjson_struct_and_bit_edge_cases() {
+  // cjson.encode(-0.0) preserves negative zero.
+  assert_eq!(
+    text("return cjson.encode(-0.0)"),
+    Box::from(b"-0".as_slice())
+  );
+
+  // cjson.decode enforces pre-DOM depth, node-count, and instruction budget bounds.
+  assert_eq!(
+    number("return pcall(cjson.decode, string.rep('[', 200)) and 1 or 0"),
+    0.0
+  );
+  assert_eq!(
+    number("return pcall(cjson.decode, '[' .. string.rep('1,', 200001) .. '1]') and 1 or 0"),
+    0.0
+  );
+  let source = AbortSource::new();
+  let big_json = format!("[{}1]", "1,".repeat(40_000));
+  let proto = compile_source(format!("return cjson.decode({big_json:?})").as_bytes()).unwrap();
+  let mut low_budget_vm = LuaVm::with_host_budget(NullHost, 50);
+  assert!(matches!(
+    block_on(low_budget_vm.execute(&proto, &source.token())),
+    Err(Error::BudgetExhausted)
+  ));
+
+  // cjson.encode and cmsgpack.pack enforce the 8 MiB MAX_LUA_STRING_BYTES cap.
+  assert_eq!(
+    number(
+      "local s = string.rep('a', 1048576) \
+       local t = {s, s, s, s, s, s, s, s} \
+       return pcall(cjson.encode, t) and 1 or 0"
+    ),
+    0.0
+  );
+  assert_eq!(
+    number(
+      "local s = string.rep('a', 1048576) \
+       local t = {s, s, s, s, s, s, s, s} \
+       return pcall(cmsgpack.pack, t) and 1 or 0"
+    ),
+    0.0
+  );
+
+  // struct.pack/unpack preserve unsigned 64-bit values >= 2^63 and reject negative c0 counts.
+  assert_eq!(
+    number(
+      "local p = struct.pack('>I8', 9223372036854775808) \
+       return struct.unpack('>I8', p) == 9223372036854775808 and 1 or 0"
+    ),
+    1.0
+  );
+  assert_eq!(
+    number(
+      "local p = struct.pack('>i4', -1) .. 'abc' \
+       return pcall(struct.unpack, '>i4c0', p) and 1 or 0"
+    ),
+    0.0
+  );
+
+  // bit library handles shifts >= 2^31 and values >= 2^63 modularly, and rejects non-numbers.
+  assert_eq!(number("return bit.lshift(1, 2147483648)"), 1.0);
+  assert_eq!(number("return bit.rshift(8, 2147483649)"), 4.0);
+  assert_eq!(number("return bit.tobit(9223372036854775808)"), 0.0);
+  assert_eq!(number("return bit.tobit(4294967301)"), 5.0);
+  for bad_call in [
+    "bit.bnot('bad')",
+    "bit.band(1, nil)",
+    "bit.tobit({})",
+    "bit.tohex(1, 'bad')",
+  ] {
+    assert_eq!(
+      number(&format!(
+        "return pcall(function() return {bad_call} end) and 1 or 0"
+      )),
+      0.0,
+      "expected error for {bad_call}"
+    );
+  }
 }

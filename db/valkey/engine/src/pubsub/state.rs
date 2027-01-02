@@ -11,7 +11,7 @@ use hio_sync::Notify;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
-  auth::{check_channel_read, check_pattern_read},
+  auth::{channel_visible, check_channel_read, check_pattern_read, pattern_literal_prefix},
   frame::PubSubFrame,
   hub::{PubSubError, PubSubLimits, PubSubScope, PubSubStats, PublishOutcome},
   queue::SubQueue,
@@ -152,16 +152,37 @@ impl HubState {
           let pats: Vec<Rc<[u8]>> = record.patterns.drain().collect();
           (record.scope, chs, pats)
         } else {
-          let stale: Vec<Rc<[u8]>> = record
+          let stale_ch: Vec<Rc<[u8]>> = record
             .channels
             .iter()
-            .filter(|ch| !ch.starts_with(&access.prefix))
+            .filter(|ch| !channel_visible(access, ch))
             .cloned()
             .collect();
-          for ch in &stale {
+          for ch in &stale_ch {
             record.channels.remove(ch);
           }
-          (record.scope, stale, Vec::new())
+          let stale_pat: Vec<Rc<[u8]>> = record
+            .patterns
+            .iter()
+            .filter(|pat| !pattern_intersects_prefix(pat, &access.prefix))
+            .cloned()
+            .collect();
+          for pat in &stale_pat {
+            record.patterns.remove(pat);
+          }
+          record.queue.borrow_mut().retain(|frame| match frame {
+            PubSubFrame::Message { channel, .. } => channel_visible(access, channel),
+            PubSubFrame::Pmessage {
+              pattern, channel, ..
+            } => {
+              channel_visible(access, channel) && pattern_intersects_prefix(pattern, &access.prefix)
+            }
+            PubSubFrame::Subscribe { .. }
+            | PubSubFrame::Unsubscribe { .. }
+            | PubSubFrame::Psubscribe { .. }
+            | PubSubFrame::Punsubscribe { .. } => true,
+          });
+          (record.scope, stale_ch, stale_pat)
         }
       })
     else {
@@ -568,6 +589,30 @@ impl HubState {
       to_wake,
     )
   }
+}
+
+fn pattern_has_wildcard(pattern: &[u8]) -> bool {
+  let mut idx = 0;
+  while let Some(&byte) = pattern.get(idx) {
+    match byte {
+      b'*' | b'?' | b'[' => return true,
+      b'\\' => idx += 2,
+      _ => idx += 1,
+    }
+  }
+  false
+}
+
+fn pattern_intersects_prefix(pattern: &[u8], prefix: &[u8]) -> bool {
+  if prefix.is_empty() {
+    return true;
+  }
+  let lit = pattern_literal_prefix(pattern);
+  let common = lit.len().min(prefix.len());
+  if lit[..common] != prefix[..common] {
+    return false;
+  }
+  lit.len() >= prefix.len() || pattern_has_wildcard(pattern)
 }
 
 type SubBuckets = HashMap<Rc<[u8]>, HashSet<u64>>;

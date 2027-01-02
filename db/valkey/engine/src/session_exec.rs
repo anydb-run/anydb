@@ -430,6 +430,7 @@ impl Session {
           store,
           wakeup: &wakeup,
           cmd: sr_cmd,
+          client_id: io.client_id,
           in_script: false,
         };
         let res = hio::cold_pin(|| {

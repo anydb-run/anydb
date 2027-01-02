@@ -10,7 +10,6 @@ mod table;
 
 use core::{
   cell::RefCell,
-  fmt::Write,
   hash::{Hash, Hasher},
   str,
 };
@@ -254,14 +253,10 @@ pub fn number_text(raw: f64) -> String {
       "inf".to_owned()
     };
   }
-  if raw.fract() == 0.0 && raw.abs() < 1e15 {
-    let mut out = String::new();
-    let _ = write!(out, "{}", raw as i64);
-    return out;
+  if raw.fract() == 0.0 && raw.abs() < 1e15 && raw.to_bits() != (-0.0_f64).to_bits() {
+    return (raw as i64).to_string();
   }
-  let mut out = String::new();
-  let _ = write!(out, "{raw}");
-  out
+  raw.to_string()
 }
 
 /// Table keys with Lua equality semantics.

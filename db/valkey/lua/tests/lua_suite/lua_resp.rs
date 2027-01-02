@@ -368,3 +368,20 @@ fn pair_replies_flatten_in_resp2_and_nest_in_resp3() {
   };
   assert_eq!(double.get("double"), Some(&LuaValue::Number(5.0)));
 }
+
+#[test]
+fn table_numeric_keys_preserve_double_for_non_int_and_out_of_range() {
+  let mut inner = LuaTable::new();
+  inner.set_key(LuaKey::number(1.5), LuaValue::Number(10.0));
+  inner.set_key(LuaKey::number(1e20), LuaValue::Number(20.0));
+  inner.set_key(LuaKey::number(7.0), LuaValue::Number(30.0));
+  let mut wrapper = LuaTable::new();
+  wrapper.set("map", LuaValue::Table(Box::new(inner)));
+  let ScriptReply::Map(entries) = LuaValue::Table(Box::new(wrapper)).to_reply(RespVersion::Resp3)
+  else {
+    panic!("RESP3 table must map to ScriptReply::Map");
+  };
+  assert!(entries.contains(&(ScriptReply::Double(1.5), ScriptReply::Integer(10))));
+  assert!(entries.contains(&(ScriptReply::Double(1e20), ScriptReply::Integer(20))));
+  assert!(entries.contains(&(ScriptReply::Integer(7), ScriptReply::Integer(30))));
+}

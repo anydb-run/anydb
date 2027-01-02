@@ -2,9 +2,9 @@
 
 use std::rc::Rc;
 
-use super::{arg, number_arg, string_value};
+use super::{number_arg, string_value};
 use crate::{
-  Result,
+  Error, Result,
   builtin::Native,
   rt::{Key, TableRef, Value},
 };
@@ -39,37 +39,46 @@ pub(super) fn invoke(native: Native, arg_li: &[Value]) -> Result<Option<Vec<Valu
     Native::BitBand => vec![signed(fold(arg_li, u32::MAX, |acc, raw| acc & raw)?)],
     Native::BitBor => vec![signed(fold(arg_li, 0, |acc, raw| acc | raw)?)],
     Native::BitBxor => vec![signed(fold(arg_li, 0, |acc, raw| acc ^ raw)?)],
-    Native::BitBnot => vec![signed(!raw_bit(arg(arg_li, 0)))],
+    Native::BitBnot => vec![signed(!bit_arg(arg_li, 0)?)],
     Native::BitLshift => {
-      let raw = raw_bit(arg(arg_li, 0));
-      let shift = (number_arg(arg_li, 1)? as i32 as u32) & 31;
+      let raw = bit_arg(arg_li, 0)?;
+      let shift = bit_arg(arg_li, 1)? & 31;
       vec![signed(raw << shift)]
     }
     Native::BitRshift => {
-      let raw = raw_bit(arg(arg_li, 0));
-      let shift = (number_arg(arg_li, 1)? as i32 as u32) & 31;
+      let raw = bit_arg(arg_li, 0)?;
+      let shift = bit_arg(arg_li, 1)? & 31;
       vec![signed(raw >> shift)]
     }
     Native::BitArshift => {
-      let raw = raw_bit(arg(arg_li, 0)) as i32;
-      let shift = (number_arg(arg_li, 1)? as i32 as u32) & 31;
-      vec![signed((raw >> shift) as u32)]
+      let raw = i32::from_ne_bytes(bit_arg(arg_li, 0)?.to_ne_bytes());
+      let shift = bit_arg(arg_li, 1)? & 31;
+      vec![signed(u32::from_ne_bytes((raw >> shift).to_ne_bytes()))]
     }
     Native::BitRol => {
-      let raw = raw_bit(arg(arg_li, 0));
-      let shift = (number_arg(arg_li, 1)? as i32 as u32) & 31;
+      let raw = bit_arg(arg_li, 0)?;
+      let shift = bit_arg(arg_li, 1)? & 31;
       vec![signed(raw.rotate_left(shift))]
     }
     Native::BitRor => {
-      let raw = raw_bit(arg(arg_li, 0));
-      let shift = (number_arg(arg_li, 1)? as i32 as u32) & 31;
+      let raw = bit_arg(arg_li, 0)?;
+      let shift = bit_arg(arg_li, 1)? & 31;
       vec![signed(raw.rotate_right(shift))]
     }
-    Native::BitBswap => vec![signed(raw_bit(arg(arg_li, 0)).swap_bytes())],
-    Native::BitTobit => vec![signed(raw_bit(arg(arg_li, 0)))],
+    Native::BitBswap => vec![signed(bit_arg(arg_li, 0)?.swap_bytes())],
+    Native::BitTobit => vec![signed(bit_arg(arg_li, 0)?)],
     Native::BitTohex => {
-      let raw = raw_bit(arg(arg_li, 0));
-      let width = arg_li.get(1).and_then(Value::to_number).unwrap_or(8.0) as i32;
+      let raw = bit_arg(arg_li, 0)?;
+      let width = match arg_li.get(1) {
+        None | Some(Value::Nil) => 8,
+        Some(val) => {
+          let num = val.to_number().ok_or(Error::Runtime("number expected"))?;
+          if !num.is_finite() {
+            return Err(Error::Runtime("number out of range"));
+          }
+          num.trunc().clamp(-8.0, 8.0) as i32
+        }
+      };
       vec![string_value(to_hex(raw, width))]
     }
     _ => return Ok(None),
@@ -80,18 +89,25 @@ pub(super) fn invoke(native: Native, arg_li: &[Value]) -> Result<Option<Vec<Valu
 fn fold(arg_li: &[Value], init: u32, op: impl Fn(u32, u32) -> u32) -> Result<u32> {
   let mut acc = init;
   for value in arg_li {
-    let raw = value.to_number().unwrap_or(0.0) as i64 as u32;
-    acc = op(acc, raw);
+    let num = value.to_number().ok_or(Error::Runtime("number expected"))?;
+    acc = op(acc, to_bit_u32(num));
   }
   Ok(acc)
 }
 
-fn raw_bit(value: Value) -> u32 {
-  value.to_number().unwrap_or(0.0) as i64 as u32
+fn bit_arg(arg_li: &[Value], idx: usize) -> Result<u32> {
+  number_arg(arg_li, idx).map(to_bit_u32)
+}
+
+fn to_bit_u32(raw: f64) -> u32 {
+  if !raw.is_finite() {
+    return 0;
+  }
+  raw.trunc().rem_euclid(4_294_967_296.0) as u32
 }
 
 fn signed(raw: u32) -> Value {
-  Value::Number(f64::from(raw as i32))
+  Value::Number(f64::from(i32::from_ne_bytes(raw.to_ne_bytes())))
 }
 
 fn to_hex(raw: u32, width: i32) -> Vec<u8> {

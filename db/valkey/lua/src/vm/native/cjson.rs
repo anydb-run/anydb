@@ -18,8 +18,10 @@ use crate::{
 const MAX_DEPTH: u32 = 128;
 /// Maximum values one encode or decode traversal may visit.
 const MAX_NODE_CNT: u32 = 100_000;
-/// Maximum encoded bytes of one `cjson.encode` result.
-const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum encoded/decoded bytes of one `cjson` payload.
+const MAX_OUTPUT_BYTES: usize = super::MAX_LUA_STRING_BYTES;
+/// Instruction budget stride while pre-scanning raw JSON input.
+const PRECHECK_STRIDE: usize = 256;
 
 /// `cjson` entries installed from this module.
 pub(super) const ENTRY_LI: &[(&str, Native)] = &[
@@ -66,6 +68,7 @@ pub(super) fn invoke<H: LuaHost>(
     }
     Native::JsonDecode => {
       let raw = bytes_arg(arg_li, 0)?;
+      precheck_json(ctx, &raw)?;
       let value: JsonValue =
         sonic_rs::from_slice(&raw).map_err(|_| Error::Runtime("malformed json document"))?;
       let mut node_cnt = 0;
@@ -82,6 +85,54 @@ pub(super) fn invoke<H: LuaHost>(
     _ => return Ok(None),
   };
   Ok(Some(out))
+}
+
+fn precheck_json<H: LuaHost>(ctx: &mut Ctx<'_, H>, raw: &[u8]) -> Result<()> {
+  if raw.len() > MAX_OUTPUT_BYTES {
+    return Err(Error::Runtime("json document is too large"));
+  }
+  let mut in_str = false;
+  let mut esc = false;
+  let mut depth = 0_u32;
+  let mut node_est = 1_u32;
+  let max_nodes = MAX_NODE_CNT.saturating_mul(2);
+  for (idx, &byte) in raw.iter().enumerate() {
+    if idx.is_multiple_of(PRECHECK_STRIDE) {
+      ctx.charge()?;
+    }
+    if in_str {
+      if esc {
+        esc = false;
+      } else if byte == b'\\' {
+        esc = true;
+      } else if byte == b'"' {
+        in_str = false;
+      }
+      continue;
+    }
+    match byte {
+      b'"' => in_str = true,
+      b'[' | b'{' => {
+        depth = depth.saturating_add(1);
+        if depth > MAX_DEPTH {
+          return Err(Error::Runtime("json nesting is too deep"));
+        }
+        node_est = node_est.saturating_add(1);
+        if node_est > max_nodes {
+          return Err(Error::Runtime("json document has too many nodes"));
+        }
+      }
+      b']' | b'}' => depth = depth.saturating_sub(1),
+      b',' => {
+        node_est = node_est.saturating_add(1);
+        if node_est > max_nodes {
+          return Err(Error::Runtime("json document has too many nodes"));
+        }
+      }
+      _ => {}
+    }
+  }
+  Ok(())
 }
 
 fn empty_as_array<H: LuaHost>(ctx: &Ctx<'_, H>) -> bool {

@@ -11,6 +11,8 @@ use anydb_ddl::ValkeyDbHead;
 use hio_sync::{Notified, Notify};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
+use crate::cmd::client::next_client_id;
+
 /// Isolation scope identifying one logical Valkey database.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BlockScope {
@@ -145,7 +147,6 @@ struct ScopeStats {
 }
 
 struct HubState {
-  next_client_id: u64,
   next_waiter_id: u64,
   next_key_id: u64,
   next_link_id: u64,
@@ -160,7 +161,6 @@ struct HubState {
 impl HubState {
   fn new() -> Self {
     Self {
-      next_client_id: 1,
       next_waiter_id: 1,
       next_key_id: 1,
       next_link_id: 1,
@@ -431,13 +431,12 @@ impl WaiterHub {
     }
   }
 
-  /// Allocates a monotonically increasing non-zero client id on this worker.
+  /// Allocates a monotonically increasing non-zero client id from the shared
+  /// worker-thread allocator (`1..=i64::MAX`) so internal waiters and wire
+  /// connections never collide in `WaiterHub`.
   #[must_use]
   pub fn next_client_id(&self) -> u64 {
-    let mut state = self.inner.state.borrow_mut();
-    let id = state.next_client_id;
-    state.next_client_id = id.wrapping_add(1).max(1);
-    id
+    next_client_id()
   }
 
   /// Registers one client waiter atomically across all supplied keys.

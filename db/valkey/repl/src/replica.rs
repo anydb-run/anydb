@@ -4,7 +4,7 @@
 //! deterministically in tests; this module owns the socket loop that feeds it
 //! and hands every decoded action to the caller's applier.
 
-use core::{future::Future, pin::pin};
+use core::{future::Future, pin::pin, time::Duration};
 use std::time::Instant;
 
 use hio::{
@@ -73,6 +73,12 @@ pub async fn replica_connect(cfg: &ReplicaCfg, abort: &AbortToken) -> Result<Tcp
 ///
 /// Rejects an invalid configuration, a failed socket operation, a rejected
 /// handshake, a rejected applied action and a corrupt upstream stream.
+fn deadline_after(now: Instant, dur: Duration) -> Result<Instant> {
+  now
+    .checked_add(dur)
+    .ok_or(Error::Link("replica timer overflow"))
+}
+
 pub async fn replicaof_run<A: ReplicaApply>(
   cfg: ReplicaCfg,
   mut stream: TcpStream,
@@ -86,8 +92,8 @@ pub async fn replicaof_run<A: ReplicaApply>(
   let hello = client.start()?;
   let (mut reader, mut writer) = stream.split();
   let start = Instant::now();
-  let mut heartbeat_deadline = start + progress_timeout;
-  let mut progress_deadline = start + max_heartbeat_window;
+  let mut heartbeat_deadline = deadline_after(start, progress_timeout)?;
+  let mut progress_deadline = deadline_after(start, max_heartbeat_window)?;
   write_all(
     &mut writer,
     hello,
@@ -98,7 +104,7 @@ pub async fn replicaof_run<A: ReplicaApply>(
   // One read buffer is allocated for the whole loop and handed back by every
   // `read`, so a long-lived link never reallocates per packet.
   let mut buf = vec![0_u8; READ_BUF_BYTES];
-  let mut next_ack = Instant::now() + ack_interval;
+  let mut next_ack = deadline_after(Instant::now(), ack_interval)?;
   // A request can arrive before the matching EXEC in a later read.
   let mut ack_due = false;
   loop {
@@ -134,7 +140,7 @@ pub async fn replicaof_run<A: ReplicaApply>(
                 // A scheduled ACK may carry an older committed offset while a
                 // transaction is pending, so keep any requested ACK pending.
               }
-              next_ack = Instant::now() + ack_interval;
+              next_ack = deadline_after(Instant::now(), ack_interval)?;
             }
           }
         }
@@ -148,9 +154,9 @@ pub async fn replicaof_run<A: ReplicaApply>(
     }
     let (mut actions, real_progress) = client.feed_tracked(&buf[..cnt])?;
     let now = Instant::now();
-    heartbeat_deadline = now + progress_timeout;
+    heartbeat_deadline = deadline_after(now, progress_timeout)?;
     if real_progress {
-      progress_deadline = now + max_heartbeat_window;
+      progress_deadline = deadline_after(now, max_heartbeat_window)?;
     } else if now >= progress_deadline {
       return Err(Error::Link("replica link made no progress"));
     }

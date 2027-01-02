@@ -11,8 +11,8 @@ use std::{
 
 use anydb_valkey_proto::{Error as ProtoError, RespDecoder, RespFrame, RespVersion, encode_vec};
 use anydb_valkey_repl::{
-  Error, ReplPos, ReplicaAction, ReplicaApply, ReplicaCfg, Result as ReplResult, replica_connect,
-  replicaof_run,
+  Error, RdbVersion, ReplPos, ReplicaAction, ReplicaApply, ReplicaCfg, Result as ReplResult,
+  SnapshotEntry, SnapshotValue, encode_snapshot, replica_connect, replicaof_run,
 };
 use hio::{
   Either, Runtime,
@@ -48,6 +48,7 @@ struct TxState {
   checkpoint: ReplPos,
   commits: usize,
   calls: usize,
+  snapshots: usize,
 }
 
 impl TxState {
@@ -60,6 +61,7 @@ impl TxState {
       checkpoint: ReplPos::new(REPL_ID, BASE_OFFSET),
       commits: 0,
       calls: 0,
+      snapshots: 0,
     }
   }
 }
@@ -93,7 +95,7 @@ impl ReplicaApply for TxApply {
             state.repl_id = pos.repl_id;
             state.checkpoint = pos;
           }
-          ReplicaAction::Snapshot(_) => {}
+          ReplicaAction::Snapshot(_) => state.snapshots = state.snapshots.saturating_add(1),
           ReplicaAction::Send(_) | ReplicaAction::Ack => {}
           ReplicaAction::Write(write) => {
             let Some(name) = write.arg_li.first().cloned() else {
@@ -518,6 +520,64 @@ fn endless_heartbeats_without_progress_hit_progress_ceiling() -> TestResult {
       "ceiling elapsed={elapsed:?}"
     );
     drop(server.await);
+    TestResult::Ok(())
+  })
+}
+
+#[test]
+fn diskless_multi_chunk_entry_refreshes_progress_deadline() -> TestResult {
+  let runtime = Runtime::new()?;
+  runtime.block_on(async {
+    let timeout = Duration::from_millis(80);
+    let marker = [b'f'; 40];
+    let big_entry = SnapshotEntry {
+      db_id: 0,
+      key: b"big_diskless".to_vec(),
+      expire_at_ms: None,
+      value: SnapshotValue::String(vec![b'x'; 64 * 1024]),
+    };
+    let rdb = encode_snapshot(&[big_entry], RdbVersion::V11, 6, 1)?;
+    let listener = listen((Ipv4Addr::LOCALHOST, 0))?;
+    let addr = listener.local_addr()?;
+    let rdb_clone = rdb.clone();
+    let server = hio::spawn_local(async move {
+      let (mut stream, _peer) = listener.accept().await?;
+      let mut pending = Vec::new();
+      let _psync = read_handshake(&mut stream, &mut pending).await?;
+      let mut hdr = format!(
+        "+FULLRESYNC {} 0\r\n$EOF:",
+        String::from_utf8_lossy(&REPL_ID)
+      )
+      .into_bytes();
+      hdr.extend_from_slice(&marker);
+      hdr.extend_from_slice(b"\r\n");
+      write_bytes(&mut stream, hdr).await?;
+      // Stream one large RDB entry over 20 slow chunks (600ms > 5 * 80ms ceiling)
+      // so `Payload::Diskless` must treat fed RDB bytes as real progress.
+      let step = rdb_clone.len().div_ceil(20);
+      for chunk in rdb_clone.chunks(step) {
+        sleep(Duration::from_millis(30)).await;
+        write_bytes(&mut stream, chunk.to_vec()).await?;
+      }
+      write_bytes(&mut stream, marker.to_vec()).await?;
+      sleep(Duration::from_millis(20)).await;
+      drop(stream);
+      TestResult::Ok(())
+    });
+    let cfg = ReplicaCfg::new("127.0.0.1", addr.port(), 7000).with_progress_timeout(timeout);
+    let abort = AbortSource::new();
+    let token = abort.token();
+    let stream = replica_connect(&cfg, &token).await?;
+    let state = Rc::new(RefCell::new(TxState::new()));
+    let result = replicaof_run(cfg, stream, TxApply::new(Rc::clone(&state)), &token).await;
+    assert!(result.is_err(), "closing the primary ends the link");
+    let err = result.unwrap_err();
+    assert!(
+      format!("{err}").contains("closed by the primary"),
+      "unexpected error instead of clean stream completion: {err}"
+    );
+    assert_eq!(state.borrow().snapshots, 1);
+    server.await??;
     TestResult::Ok(())
   })
 }

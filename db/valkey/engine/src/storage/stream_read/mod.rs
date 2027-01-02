@@ -37,8 +37,9 @@ use wakeup::WakeResult;
 pub(crate) use wakeup::{StreamWaitOutcome, StreamWakeup};
 
 use super::{
-  Batch, Failure, Result, WRONGTYPE, blocking::WAIT_QUEUE_FULL_ERR, instance_subkey_prefix, key,
-  prefix_end, split,
+  Batch, Failure, Result, WRONGTYPE,
+  blocking::{CLIENT_UNBLOCK_ERR, UnblockMode, WAIT_QUEUE_FULL_ERR},
+  instance_subkey_prefix, key, prefix_end, split,
 };
 use crate::{
   Access, Session,
@@ -68,6 +69,7 @@ pub(crate) struct StreamReadExec<'a, K: KvStore> {
   pub(crate) store: &'a K,
   pub(crate) wakeup: &'a StreamWakeup,
   pub(crate) cmd: StreamReadCmd,
+  pub(crate) client_id: u64,
   pub(crate) in_script: bool,
 }
 
@@ -171,7 +173,7 @@ pub(crate) async fn exec_stream_read_blocking<K: KvStore>(
       Some(
         ctx
           .wakeup
-          .register(head, &unique_keys)
+          .register(head, ctx.client_id, &unique_keys)
           .map_err(|_| Failure::Command(WAIT_QUEUE_FULL_ERR))?,
       )
     } else {
@@ -206,7 +208,15 @@ pub(crate) async fn exec_stream_read_blocking<K: KvStore>(
           .wait_step(deadline, refresher.next_deadline(), abort)
           .await
         {
-          WakeResult::Notified => continue,
+          WakeResult::Notified => {
+            if let Some(mode) = ticket.unblock_mode() {
+              return match mode {
+                UnblockMode::Timeout => Ok(StreamWaitOutcome::Reply(Reply::NullArray)),
+                UnblockMode::Error => Err(Failure::Command(CLIENT_UNBLOCK_ERR)),
+              };
+            }
+            continue;
+          }
           WakeResult::Refresh => {
             drop(ticket);
             if !refresh_stream_session(session, &mut head, refresher).await? {

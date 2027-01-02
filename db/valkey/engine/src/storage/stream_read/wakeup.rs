@@ -13,7 +13,7 @@ use hio::{Either, select, time::sleep};
 use hio_sync::AbortToken;
 
 use super::super::blocking::{
-  BlockScope, BlockTarget, HubError, WaitTicket, WaiterHub, waiter_hub,
+  BlockScope, BlockTarget, HubError, UnblockMode, WaitTicket, WaiterHub, waiter_hub,
 };
 
 /// Outcome of a blocking stream read command.
@@ -60,13 +60,16 @@ impl StreamWakeup {
   pub(super) fn register(
     &self,
     head: ValkeyDbHead,
+    client_id: u64,
     keys: &[&[u8]],
   ) -> Result<StreamWaitTicket, HubError> {
     let scope = BlockScope::from_head(head);
-    let client_id = self.hub.next_client_id();
-    let ticket = self
-      .hub
-      .register(&scope, client_id, BlockTarget::Stream, keys)?;
+    let cid = if client_id != 0 {
+      client_id
+    } else {
+      self.hub.next_client_id()
+    };
+    let ticket = self.hub.register(&scope, cid, BlockTarget::Stream, keys)?;
     Ok(StreamWaitTicket { ticket })
   }
 
@@ -133,6 +136,10 @@ impl StreamWaitTicket {
 
   pub(super) fn mark_completed(&self) {
     self.ticket.mark_completed();
+  }
+
+  pub(super) fn unblock_mode(&self) -> Option<UnblockMode> {
+    self.ticket.unblock_mode()
   }
 }
 

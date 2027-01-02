@@ -209,3 +209,17 @@ fn deep_pattern_stops_before_exhausting_the_worker_stack() {
     "{err:?}"
   );
 }
+
+#[test]
+fn pattern_find_exhausts_instruction_budget() {
+  let source = AbortSource::new();
+  let plain_proto = compile("return string.find(string.rep('a', 50000), 'b', 1, true)");
+  let mut vm_plain = LuaVm::with_host_budget(NullHost, 32);
+  let err_plain = block_on(vm_plain.execute(&plain_proto, &source.token())).unwrap_err();
+  assert!(matches!(err_plain, Error::BudgetExhausted), "{err_plain:?}");
+
+  let pat_proto = compile("return string.find(string.rep('a', 25), string.rep('a?', 25) .. 'b')");
+  let mut vm_pat = LuaVm::with_host_budget(NullHost, 32);
+  let err_pat = block_on(vm_pat.execute(&pat_proto, &source.token())).unwrap_err();
+  assert!(matches!(err_pat, Error::BudgetExhausted), "{err_pat:?}");
+}

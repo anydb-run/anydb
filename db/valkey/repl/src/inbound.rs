@@ -212,6 +212,7 @@ pub struct ReplicaClient {
   repl_id: [u8; REPL_ID_LEN],
   offset: u64,
   last_ack_offset: u64,
+  decoder_fed_bytes: u64,
 }
 
 impl ReplicaClient {
@@ -240,6 +241,7 @@ impl ReplicaClient {
       repl_id,
       offset,
       last_ack_offset: 0,
+      decoder_fed_bytes: 0,
     })
   }
 
@@ -314,6 +316,7 @@ impl ReplicaClient {
       Payload::Fixed(rem) => Some(rem),
       _ => None,
     };
+    let fed_before = self.decoder_fed_bytes;
     self.input.extend_from_slice(bytes);
     let mut action_li = Vec::new();
     loop {
@@ -365,7 +368,8 @@ impl ReplicaClient {
       || self.offset != offset_before
       || !self.input.is_empty()
       || self.diskless_buf.len() != diskless_before
-      || fixed_progressed;
+      || fixed_progressed
+      || self.decoder_fed_bytes != fed_before;
     Ok((action_li, real_progress))
   }
 
@@ -488,7 +492,12 @@ impl ReplicaClient {
         let take = usize::try_from(remaining)
           .unwrap_or(usize::MAX)
           .min(self.input.len());
-        Self::feed_rdb(&mut self.decoder, &self.input[..take], action_li)?;
+        Self::feed_rdb(
+          &mut self.decoder,
+          &mut self.decoder_fed_bytes,
+          &self.input[..take],
+          action_li,
+        )?;
         self.input.drain(..take);
         let left = remaining - take as u64;
         if left == 0 {
@@ -512,7 +521,12 @@ impl ReplicaClient {
               return Err(Error::Corrupt);
             }
           } else {
-            Self::feed_rdb(&mut self.decoder, &self.diskless_buf[..end], action_li)?;
+            Self::feed_rdb(
+              &mut self.decoder,
+              &mut self.decoder_fed_bytes,
+              &self.diskless_buf[..end],
+              action_li,
+            )?;
           }
           // The primary may pipeline the first incremental commands right
           // after the marker, so they go back to the stream parser.
@@ -529,7 +543,12 @@ impl ReplicaClient {
           let keep = EOF_MARKER_LEN - 1;
           if self.diskless_buf.len() > keep {
             let split = self.diskless_buf.len() - keep;
-            Self::feed_rdb(&mut self.decoder, &self.diskless_buf[..split], action_li)?;
+            Self::feed_rdb(
+              &mut self.decoder,
+              &mut self.decoder_fed_bytes,
+              &self.diskless_buf[..split],
+              action_li,
+            )?;
             self.diskless_buf.drain(..split);
             if self.decoder.is_finished() && self.decoder.buffered_byte() > 0 {
               return Err(Error::Corrupt);
@@ -563,10 +582,12 @@ impl ReplicaClient {
   /// Feeds one snapshot chunk into the RDB decoder and collects its records.
   fn feed_rdb(
     decoder: &mut RdbDecoder,
+    fed_bytes: &mut u64,
     chunk: &[u8],
     action_li: &mut Vec<ReplicaAction>,
   ) -> Result<()> {
     decoder.feed(chunk)?;
+    *fed_bytes = fed_bytes.saturating_add(chunk.len() as u64);
     while let Some(entry) = decoder.next_entry()? {
       match entry {
         RdbEntry::Entry(entry) => action_li.push(ReplicaAction::Snapshot(entry)),

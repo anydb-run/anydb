@@ -5,7 +5,8 @@ use core::cell::Cell;
 use std::alloc::{GlobalAlloc, Layout, System};
 
 use anydb_valkey_proto::{
-  CmdArgLi, RequestCursor, RequestDecoder, command_spec, put_bulk, put_integer, put_ok,
+  CmdArgLi, RequestCursor, RequestDecoder, RespFrame, RespVersion, command_spec, put_bulk,
+  put_integer, put_ok, put_reply_frame_limited,
 };
 use hio_buf::LocalBufMut;
 
@@ -83,26 +84,36 @@ fn hot_path_pipeline_decode_lookup_and_reply_encode_make_zero_allocations() {
   while warm_dec.next_cmd_into(&mut cursor, &mut cmd).unwrap() {
     assert!(command_spec(cmd.name().unwrap()).is_some());
   }
+  put_reply_frame_limited(
+    &mut reply_buf,
+    &RespFrame::Simple(b"OK"),
+    RespVersion::Resp3,
+    usize::MAX,
+  )
+  .unwrap();
   reply_buf.clear();
 
   let allocs = measure_allocs(|| {
     for _ in 0..32 {
-      let mut dec = RequestDecoder::new(batch);
-      let mut seen = 0usize;
-      while dec.next_cmd_into(&mut cursor, &mut cmd).unwrap() {
-        let name = cmd.name().unwrap();
-        let spec = command_spec(name).unwrap();
-        match spec.name {
-          b"SET" => put_ok(&mut reply_buf).unwrap(),
-          b"INCR" | b"DEL" | b"EXISTS" | b"TTL" => put_integer(&mut reply_buf, 1).unwrap(),
-          b"HGET" => put_bulk(&mut reply_buf, Some(b"val")).unwrap(),
-          _ => panic!("unexpected hot-path command"),
+      for version in [RespVersion::Resp2, RespVersion::Resp3] {
+        let mut dec = RequestDecoder::new(batch);
+        let mut seen = 0usize;
+        while dec.next_cmd_into(&mut cursor, &mut cmd).unwrap() {
+          let name = cmd.name().unwrap();
+          let spec = command_spec(name).unwrap();
+          match spec.name {
+            b"SET" => put_ok(&mut reply_buf).unwrap(),
+            b"INCR" | b"DEL" | b"EXISTS" | b"TTL" => put_integer(&mut reply_buf, 1).unwrap(),
+            b"HGET" => put_bulk(&mut reply_buf, Some(b"val")).unwrap(),
+            _ => panic!("unexpected hot-path command"),
+          }
+          put_reply_frame_limited(&mut reply_buf, &RespFrame::Null, version, usize::MAX).unwrap();
+          seen += 1;
         }
-        seen += 1;
+        assert_eq!(seen, 6);
+        assert_eq!(dec.position(), batch.len());
+        reply_buf.clear();
       }
-      assert_eq!(seen, 6);
-      assert_eq!(dec.position(), batch.len());
-      reply_buf.clear();
     }
   });
 
