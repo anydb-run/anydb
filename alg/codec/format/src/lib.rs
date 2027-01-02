@@ -31,8 +31,7 @@ pub use error::{FormatErr, FormatResult};
 pub use filter::{
   FILTER_CHUNK_KEYS, FILTER_HEADER_LEN, FILTER_MAGIC, FilterKeyDomain, FilterKind, FilterPolicy,
   KeySplitFn, MAX_FILTER_CHUNK_KEYS, SMALL_FILTER_KEY_LIMIT, SstFilter, SstFilterBuilder,
-  SstFilterRef, build_chunk_filter_kind, full_key_split, mvcc_user_key_split,
-  parse_filter_header_key_domain,
+  SstFilterRef, full_key_split, mvcc_user_key_split, parse_filter_header_key_domain,
 };
 pub use index::{
   BlockHandle, DEFAULT_INDEX_INLINE_THRESHOLD, DEFAULT_INDEX_PARTITION_BYTES,

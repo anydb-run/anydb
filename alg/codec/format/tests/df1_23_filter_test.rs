@@ -4,8 +4,8 @@
 use core::error::Error;
 
 use anydb_kv_format::{
-  FILTER_HEADER_LEN, FilterKeyDomain, FilterKind, FilterPolicy, FormatErr, SstFilter,
-  SstFilterBuilder, SstFilterRef, build_chunk_filter_kind, crc32c,
+  FILTER_HEADER_LEN, FilterKeyDomain, FilterKind, FilterPolicy, FormatErr, SMALL_FILTER_KEY_LIMIT,
+  SstFilter, SstFilterBuilder, SstFilterRef, crc32c,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -234,25 +234,50 @@ fn full_key_still_prunes_an_interior_gap_using_the_digest() -> TestResult {
 
 #[test]
 fn omit_policy_keeps_small_chunks_empty_without_bloom_overhead() -> TestResult {
-  assert_eq!(
-    build_chunk_filter_kind(FilterPolicy::Omit, &[1, 2])?,
-    FilterKind::Empty
-  );
-  let large_hashes: Vec<u64> = (1_u64..=64).collect();
-  assert_eq!(
-    build_chunk_filter_kind(FilterPolicy::Omit, &large_hashes)?,
-    FilterKind::Empty
-  );
+  for count in [2_usize, SMALL_FILTER_KEY_LIMIT + 16] {
+    let mut builder = SstFilterBuilder::new(FilterPolicy::Omit)?;
+    for idx in 0..count {
+      let key = format!("omit-k{idx:04}");
+      builder.push_key(key.as_bytes())?;
+    }
+    let built = builder.finish()?;
+    assert!(built.is_omitted());
+    assert_eq!(built.chunk_cnt(), 0);
+    assert_eq!(built.kind(), FilterKind::Empty);
+    assert!(built.may_contain(b"nonexistent"));
+    let raw = built.encode()?;
+    let view = SstFilterRef::decode(&raw)?;
+    assert!(view.is_omitted());
+    assert_eq!(view.kind(), FilterKind::Empty);
+    assert!(view.may_contain(b"nonexistent"));
+  }
 
-  let mut builder = SstFilterBuilder::new(FilterPolicy::Omit)?;
-  builder.push_key(b"k1")?;
-  builder.push_key(b"k2")?;
-  let built = builder.finish()?;
-  assert!(built.is_omitted());
-  assert!(built.may_contain(b"nonexistent"));
-  let raw = built.encode()?;
-  let view = SstFilterRef::decode(&raw)?;
-  assert!(view.is_omitted());
-  assert!(view.may_contain(b"nonexistent"));
+  for (policy, large_kind) in [
+    (
+      FilterPolicy::Bf8 {
+        fallback_bits_per_key: 10,
+      },
+      FilterKind::Bf8,
+    ),
+    (FilterPolicy::Ribbon { result_bits: 7 }, FilterKind::Ribbon),
+  ] {
+    let mut small_builder = SstFilterBuilder::new(policy)?;
+    for idx in 0..8_usize {
+      let key = format!("small-k{idx:02}");
+      small_builder.push_key(key.as_bytes())?;
+    }
+    let small = small_builder.finish()?;
+    assert_eq!(small.chunk_kind(0), Some(FilterKind::FastLocalBloom));
+    assert!(small.may_contain(b"small-k03"));
+
+    let mut large_builder = SstFilterBuilder::new(policy)?;
+    for idx in 0..(SMALL_FILTER_KEY_LIMIT + 16) {
+      let key = format!("large-k{idx:04}");
+      large_builder.push_key(key.as_bytes())?;
+    }
+    let large = large_builder.finish()?;
+    assert_eq!(large.chunk_kind(0), Some(large_kind));
+    assert!(large.may_contain(b"large-k0005"));
+  }
   Ok(())
 }

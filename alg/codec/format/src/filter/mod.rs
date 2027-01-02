@@ -526,16 +526,6 @@ fn build_chunk_filter(
   }
 }
 
-/// Builds a chunk filter for `policy` and returns its resulting [`FilterKind`].
-#[doc(hidden)]
-pub fn build_chunk_filter_kind(
-  policy: FilterPolicy,
-  sorted_hashes: &[u64],
-) -> FormatResult<FilterKind> {
-  let mut scratch = Scratch::new();
-  Ok(build_chunk_filter(policy, &mut scratch, sorted_hashes)?.kind())
-}
-
 /// Owned static SST filter supporting chunked point lookups and optional range digests.
 #[derive(Debug, Clone)]
 pub struct SstFilter {
