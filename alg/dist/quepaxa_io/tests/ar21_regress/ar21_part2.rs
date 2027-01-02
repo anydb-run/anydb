@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use aok::{OK, Void};
 use memento_hash::NodeId;
 use quepaxa_io::{
-  Action, ConfigCmd, Envelope, FIRST_STEP, Input, LEADER_PRIORITY, Msg, PersistId, PersistMode,
-  Proposal, Replica, Slot, Snapshot, Summary, ValueKey,
+  Action, ConfigCmd, Envelope, FIRST_STEP, Input, LEADER_PRIORITY, Msg, PersistId, Proposal,
+  Replica, Slot, Snapshot, Summary, ValueKey,
 };
 
 use super::{

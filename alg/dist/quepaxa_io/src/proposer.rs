@@ -120,7 +120,7 @@ fn build_group_mask(all_peers: &[NodeId], group: &[NodeId]) -> u64 {
 /// Shared immutable voter membership and quorum masks referenced by active [`SlotProposer`]s.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VoterView {
-  cfg_epoch: u64,
+  pub(crate) cfg_epoch: u64,
   peers: Box<[NodeId]>,
   old_mask: u64,
   new_mask: u64,

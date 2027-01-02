@@ -38,7 +38,7 @@ use crate::{
   config::{ConfigCmd, VoterConfig, normalize_voter_li},
   durable::{PersistId, PersistMode, PersistRecord, Snapshot, merge_watermark_pair},
   error::{ConsensusErr, ConsensusResult},
-  msg::Msg,
+  msg::{Envelope, Msg},
   pipeline_tuner::PipelineTuner,
   proposal::{MAX_SLOT, PriorityRng, SharedBytes, SharedProposal, Slot, ValueKey},
   proposer::{SlotProposer, VoterView},
