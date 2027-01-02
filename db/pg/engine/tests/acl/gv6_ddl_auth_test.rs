@@ -594,3 +594,85 @@ fn gv6_123_create_or_replace_view_checks_live_owner_on_stale_dir_and_rejects_mat
     Ok(())
   }))
 }
+
+#[test]
+fn gv6_108_drop_owned_by_and_cascade_schema_enforce_child_ownership() -> TestResult {
+  let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+  rt.block_on(Box::pin(async {
+    let (engine, mut admin, org_auth) = setup_engine("gv6_108_org", "main_db").await?;
+    exec_all(
+      &mut admin,
+      "CREATE ROLE alice LOGIN PASSWORD 'p' NOSUPERUSER;\
+       CREATE ROLE bob LOGIN PASSWORD 'p' NOSUPERUSER;\
+       CREATE SCHEMA s_alice AUTHORIZATION alice;\
+       CREATE SCHEMA s_bob AUTHORIZATION bob;\
+       GRANT CONNECT, CREATE ON DATABASE main_db TO alice, bob;\
+       GRANT USAGE ON SCHEMA s_alice TO bob;\
+       GRANT USAGE ON SCHEMA s_bob TO alice;\
+       CREATE TABLE s_alice.p (id int) PARTITION BY RANGE (id);\
+       CREATE TABLE s_bob.c_bob PARTITION OF s_alice.p FOR VALUES FROM (0) TO (10);\
+       ALTER TABLE s_alice.p OWNER TO alice;\
+       ALTER TABLE s_bob.c_bob OWNER TO bob;\
+       CREATE TYPE s_alice.bob_enum AS ENUM ('a', 'b');\
+       ALTER TYPE s_alice.bob_enum OWNER TO bob;\
+       CREATE TABLE s_alice.alice_tbl (id int);\
+       ALTER TABLE s_alice.alice_tbl OWNER TO alice;",
+    )
+    .await?;
+
+    let mut alice = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      login(&org_auth, "gv6_108_org", "alice", "main_db").await?,
+    );
+    // DROP SCHEMA s_alice CASCADE must refuse because s_alice.p has cross-schema child s_bob.c_bob owned by bob,
+    // and must also refuse because s_alice contains bob's enum.
+    assert_eq!(
+      err_sqlstate(&mut alice, "DROP SCHEMA s_alice CASCADE").await?,
+      "42501"
+    );
+    // DROP OWNED BY alice must fail on s_alice.p whose child is owned by bob and preserve s_bob.c_bob and bob_enum.
+    assert_eq!(
+      err_sqlstate(&mut admin, "DROP OWNED BY alice").await?,
+      "42501"
+    );
+    assert_eq!(
+      query_rows(&mut admin, "SELECT count(*) FROM s_bob.c_bob").await?,
+      vec![vec![String::from("0")]]
+    );
+    assert_eq!(
+      query_rows(
+        &mut admin,
+        "SELECT enumlabel FROM pg_enum e JOIN pg_type t ON e.enumtypid = t.oid WHERE t.typname = 'bob_enum' ORDER BY enumsortorder",
+      )
+      .await?,
+      vec![vec![String::from("a")], vec![String::from("b")]]
+    );
+    Ok(())
+  }))
+}
+
+#[test]
+fn gv6_124_alter_view_rejects_missing_and_unsupported_actions() -> TestResult {
+  let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+  rt.block_on(Box::pin(async {
+    let (_engine, mut admin, _org_auth) = setup_engine("gv6_124_org", "main_db").await?;
+    exec_all(&mut admin, "CREATE VIEW v1 AS SELECT 1 AS x").await?;
+    assert_eq!(
+      err_sqlstate(&mut admin, "ALTER VIEW missing_v RENAME TO v2").await?,
+      "42P01"
+    );
+    assert_eq!(
+      err_sqlstate(&mut admin, "ALTER VIEW v1 RENAME COLUMN x TO y").await?,
+      "0A000"
+    );
+    assert_eq!(
+      err_sqlstate(&mut admin, "ALTER VIEW v1 ALTER COLUMN x SET DEFAULT 2").await?,
+      "0A000"
+    );
+    assert_eq!(
+      query_rows(&mut admin, "SELECT x FROM v1").await?,
+      vec![vec![String::from("1")]]
+    );
+    Ok(())
+  }))
+}

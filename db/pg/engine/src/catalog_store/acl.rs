@@ -11,7 +11,7 @@ use anydb_base::{
 };
 use anydb_catalog::{
   Catalog, CatalogMutation, Error as CatalogError, MetaKind, MetaObject, commit_txn_mutations,
-  is_cas_conflict, meta_object_key, meta_object_schema_prefix, parse_meta_object_key,
+  is_cas_conflict, meta_object_schema_prefix, parse_meta_object_key,
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond};
 use ihash::{HashMap, HashMapExt};
@@ -19,6 +19,7 @@ use ordkey::prefix_end;
 
 use super::{
   MetaKey,
+  acl_codec::{acl_object_id, acl_raw_key, obj_owner_identity},
   ext_codec::{
     DecodedExtPayload, decode_ext_payload, encode_col_acl_payload, encode_db_acl_strict_payload,
     encode_default_acl_payload, encode_obj_acl_payload, encode_obj_owner_payload,
@@ -31,7 +32,6 @@ use crate::{
   engine::{
     ColAclPayload, DefaultAclPayload, ObjAclKind, ObjAclPayload, ObjAclTarget, ObjOwnerPayload,
     RoleDefaultPayload, RoleSetting, TableAclDelta, TableAclGrant, TableAclPayload, TableAclUpdate,
-    seed_id,
   },
 };
 
@@ -83,29 +83,6 @@ struct PendingAclWrite {
 
 /// Derives a stable non-table ACL object identifier.
 ///
-/// Table ACL records use the table identifier directly. Every allocated table
-/// identifier stays below the signed 64-bit bound, so the mirrored hash range
-/// at the top of `u64` never collides with a table record.
-fn acl_object_id(namespace: &str, name: &str) -> u64 {
-  u64::MAX - seed_id(namespace, name)
-}
-
-/// Raw key of one ACL row in the reserved namespace.
-pub(super) fn acl_raw_key(
-  org_id: OrgId,
-  db_id: DatabaseId,
-  schema_id: SchemaId,
-  object_id: u64,
-) -> Vec<u8> {
-  meta_object_key(
-    MetaKind::Extension.table_id(),
-    org_id.get(),
-    db_id.get(),
-    schema_id.get(),
-    object_id,
-  )
-}
-
 /// Raw key of the single ACL record owned by `table_id`.
 fn table_acl_raw_key(org_id: OrgId, db_id: DatabaseId, table_id: TableId) -> Vec<u8> {
   acl_raw_key(org_id, db_id, ACL_SCHEMA_ID, table_id.get())
@@ -142,12 +119,6 @@ fn obj_acl_identity(db_id: DatabaseId, kind: ObjAclKind, obj_id: u64) -> (Databa
   let name = format!("acl:o:{}:{obj_id}", kind.tag());
   let key_id = acl_object_id("acl:obj", &name);
   (scope_db, name, key_id)
-}
-
-pub(super) fn obj_owner_identity(kind: ObjAclKind, obj_id: u64) -> (String, u64) {
-  let name = format!("own:o:{}:{obj_id}", kind.tag());
-  let key_id = acl_object_id("acl:owner", &name);
-  (name, key_id)
 }
 
 type AclTargetParts = (Vec<u8>, OrgId, DatabaseId, u64, String, bool);

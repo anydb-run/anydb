@@ -6,9 +6,10 @@ use anydb_catalog::{
   CatalogNameKind, MetaKind, MetaObject, autoid_key, meta_name_key, meta_object_key,
   table_scoped_name,
 };
+use anydb_exec::delete_stats_table;
 use anydb_spi_kv::KvStore;
 
-use super::prelude::*;
+use super::{database_role::require_table_owner, prelude::*};
 use crate::{
   catalog_store::col_acl_raw_key,
   engine::{OrgId, auto_id_key_for_column},
@@ -539,5 +540,162 @@ pub(super) async fn stage_partition_detach<
     )
     .await
     .map_err(store_diag)?;
+  Ok(())
+}
+
+/// Resolved descendant partition descriptor for pre-checked bottom-up drops.
+#[derive(Clone)]
+pub(super) struct PartitionDescendant {
+  pub(super) table_id: TableId,
+  pub(super) schema_id: SchemaId,
+  pub(super) name: String,
+  pub(super) phys_table_id: i64,
+  pub(super) owner: RoleId,
+}
+
+/// Collects every descendant partition of `parent_id` in top-down BFS order.
+pub(super) fn collect_partition_descendants<
+  B: KvStore + Clone + 'static,
+  P: TenantPlaneSpi + 'static,
+>(
+  engine: &EngineCtx<B, P>,
+  org_id: OrgId,
+  db_id: DatabaseId,
+  parent_id: TableId,
+) -> Vec<PartitionDescendant> {
+  let mut out = Vec::new();
+  let mut stack = engine.tier2.partition_child_li(org_id, db_id, parent_id);
+  let dir = engine.catalog.dir.borrow();
+  while let Some(route) = stack.pop() {
+    let child_id = TableId::new(route.table_id);
+    if engine.tier2.is_partitioned(org_id, db_id, child_id) {
+      stack.extend(engine.tier2.partition_child_li(org_id, db_id, child_id));
+    }
+    if let Some(entry) = dir.table_by_id(org_id, db_id, child_id) {
+      out.push(PartitionDescendant {
+        table_id: child_id,
+        schema_id: entry.meta.schema_id,
+        name: entry.meta.name.to_string(),
+        phys_table_id: entry.meta.phys_table_id,
+        owner: entry.meta.owner,
+      });
+    }
+  }
+  out
+}
+
+/// Validates ownership across `table_id` and all descendants without mutating storage.
+pub(super) fn check_partition_tree_owner<
+  B: KvStore + Clone + 'static,
+  P: TenantPlaneSpi + 'static,
+>(
+  engine: &EngineCtx<B, P>,
+  auth: &SessionIdentity,
+  table_id: TableId,
+  owner: RoleId,
+  table_name: &str,
+  action: &str,
+) -> PgResult<Vec<PartitionDescendant>> {
+  require_table_owner(auth, owner, table_name, action)?;
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let db_id = DatabaseId::new(auth.db_id.get());
+  let descendant_li = collect_partition_descendants(engine, org_id, db_id, table_id);
+  for child in &descendant_li {
+    require_table_owner(auth, child.owner, &child.name, action)?;
+  }
+  Ok(descendant_li)
+}
+
+/// Drops a table and its pre-validated descendant partition tree bottom-up,
+/// marking the database stale if an intermediate storage failure occurs so
+/// Tier-2 routes and cached descriptors never diverge from KV (`GV6_30`).
+pub(super) async fn drop_partition_tree_in<
+  B: KvStore + Clone + 'static,
+  P: TenantPlaneSpi + 'static,
+>(
+  engine: &EngineCtx<B, P>,
+  auth: &SessionIdentity,
+  schema_id: SchemaId,
+  table_name: &str,
+  table_id: TableId,
+  old_phys_table_id: i64,
+  descendant_li: &[PartitionDescendant],
+  drop_stats: bool,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let db_id = DatabaseId::new(auth.db_id.get());
+  let mut any_dropped = false;
+  for child in descendant_li.iter().rev() {
+    if let Err(err) = stage_partition_detach(engine, auth, child.table_id, budget).await {
+      if any_dropped {
+        engine.mark_db_stale(org_id, db_id, 0, None);
+      }
+      return Err(err);
+    }
+    match drop_one_table_in(engine, auth, child.schema_id, &child.name, budget).await {
+      Ok(dropped) => {
+        any_dropped |= dropped;
+        if dropped && drop_stats {
+          delete_retired_table_stats(engine, auth, child.phys_table_id, budget).await?;
+        }
+        engine
+          .tier2
+          .drop_partition_scheme(org_id, db_id, child.table_id);
+        engine
+          .tier2
+          .detach_partition_child_parent(org_id, db_id, child.table_id);
+      }
+      Err(err) => {
+        engine.mark_db_stale(org_id, db_id, 0, None);
+        return Err(err);
+      }
+    }
+  }
+  if let Err(err) = stage_partition_detach(engine, auth, table_id, budget).await {
+    if any_dropped {
+      engine.mark_db_stale(org_id, db_id, 0, None);
+    }
+    return Err(err);
+  }
+  match drop_one_table_in(engine, auth, schema_id, table_name, budget).await {
+    Ok(dropped) => {
+      if dropped && drop_stats {
+        delete_retired_table_stats(engine, auth, old_phys_table_id, budget).await?;
+      }
+    }
+    Err(err) => {
+      engine.mark_db_stale(org_id, db_id, 0, None);
+      return Err(err);
+    }
+  }
+  engine.tier2.drop_partition_scheme(org_id, db_id, table_id);
+  engine
+    .tier2
+    .detach_partition_child_parent(org_id, db_id, table_id);
+  Ok(())
+}
+
+/// Removes `SYS_STATS` rows and local cache entries of one dropped physical table.
+async fn delete_retired_table_stats<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
+  engine: &EngineCtx<B, P>,
+  auth: &SessionIdentity,
+  phys_table_id: i64,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  delete_stats_table(
+    &engine.catalog.kv,
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    phys_table_id,
+    budget,
+  )
+  .await
+  .map_err(store_diag)?;
+  engine.catalog.stats_cache.evict_phys_table(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    phys_table_id,
+  );
   Ok(())
 }

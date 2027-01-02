@@ -71,7 +71,12 @@ pub(super) async fn apply_alter_action<
         }
         AlterActionDetail::RowLevelSecurity(RlsToggle::Force) => embed.meta.force_rls = true,
         AlterActionDetail::RowLevelSecurity(RlsToggle::Enable) => embed.meta.rls = true,
-        _ => {}
+        _ => {
+          return Err(pg_error(
+            SQLSTATE_SYNTAX_ERROR,
+            "malformed ROW LEVEL SECURITY clause",
+          ));
+        }
       }
       *dirty = true;
     }

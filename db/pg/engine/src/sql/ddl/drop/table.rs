@@ -1,20 +1,18 @@
 //! DROP TABLE and DROP INDEX execution.
 
 use anydb_base::DatabaseId;
-use anydb_exec::delete_stats_table;
 use anydb_spi_kv::KvStore;
 
 use super::{
   super::{
     alter_table::fk_targets_index,
     context::resolve_object_schema,
-    database_role::require_table_owner,
     prelude::*,
-    storage::{drop_one_table_in, stage_partition_detach},
+    storage::{check_partition_tree_owner, drop_partition_tree_in},
   },
   DropLiReq,
 };
-use crate::engine::{IndexUsageSyncReq, OrgId};
+use crate::engine::OrgId;
 
 pub(super) async fn drop_table_li<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
   req: DropLiReq<'_, B, P>,
@@ -73,93 +71,21 @@ pub(super) async fn drop_table_li<B: KvStore + Clone + 'static, P: TenantPlaneSp
         entry.meta.phys_table_id,
       )
     };
-    require_table_owner(auth, owner, &table_name, "drop table")?;
-    // Resolve every descendant by logical table id so children living in
-    // another schema are dropped by their exact qualified name.
-    let mut child_route_li = Vec::new();
-    let mut stack = engine.tier2.partition_child_li(
-      OrgId::new(auth.tenant_id.get()),
-      DatabaseId::new(auth.db_id.get()),
+    let descendant_li =
+      check_partition_tree_owner(engine, auth, table_id, owner, &table_name, "drop table")?;
+    drop_partition_tree_in(
+      engine,
+      auth,
+      schema_id,
+      &table_name,
       table_id,
-    );
-    while let Some(route) = stack.pop() {
-      let child_id = TableId::new(route.table_id);
-      if engine.tier2.is_partitioned(
-        OrgId::new(auth.tenant_id.get()),
-        DatabaseId::new(auth.db_id.get()),
-        child_id,
-      ) {
-        stack.extend(engine.tier2.partition_child_li(
-          OrgId::new(auth.tenant_id.get()),
-          DatabaseId::new(auth.db_id.get()),
-          child_id,
-        ));
-      }
-      child_route_li.push(route);
-    }
-    // Stage a detached parent snapshot in storage before mutating Tier-2.
-    stage_partition_detach(engine, auth, table_id, budget).await?;
-    if drop_one_table_in(engine, auth, schema_id, &table_name, budget).await? {
-      delete_retired_table_stats(engine, auth, old_phys_table_id, budget).await?;
-    }
-    for route in child_route_li {
-      let child = engine
-        .catalog
-        .dir
-        .borrow()
-        .table_by_id(
-          OrgId::new(auth.tenant_id.get()),
-          DatabaseId::new(auth.db_id.get()),
-          TableId::new(route.table_id),
-        )
-        .map(|entry| {
-          (
-            entry.meta.schema_id,
-            entry.meta.name.to_string(),
-            entry.meta.phys_table_id,
-          )
-        });
-      if let Some((child_schema, child_name, child_phys)) = child
-        && drop_one_table_in(engine, auth, child_schema, &child_name, budget).await?
-      {
-        delete_retired_table_stats(engine, auth, child_phys, budget).await?;
-      }
-    }
-    engine.tier2.drop_partition_scheme(
-      OrgId::new(auth.tenant_id.get()),
-      DatabaseId::new(auth.db_id.get()),
-      table_id,
-    );
-    engine.tier2.detach_partition_child_parent(
-      OrgId::new(auth.tenant_id.get()),
-      DatabaseId::new(auth.db_id.get()),
-      table_id,
-    );
+      old_phys_table_id,
+      &descendant_li,
+      true,
+      budget,
+    )
+    .await?;
   }
-  Ok(())
-}
-
-/// Removes `SYS_STATS` rows and local cache entries of one dropped physical table.
-async fn delete_retired_table_stats<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
-  engine: &EngineCtx<B, P>,
-  auth: &SessionIdentity,
-  phys_table_id: i64,
-  budget: TimeoutBudget,
-) -> PgResult<()> {
-  delete_stats_table(
-    &engine.catalog.kv,
-    OrgId::new(auth.tenant_id.get()),
-    DatabaseId::new(auth.db_id.get()),
-    phys_table_id,
-    budget,
-  )
-  .await
-  .map_err(store_diag)?;
-  engine.catalog.stats_cache.evict_phys_table(
-    OrgId::new(auth.tenant_id.get()),
-    DatabaseId::new(auth.db_id.get()),
-    phys_table_id,
-  );
   Ok(())
 }
 

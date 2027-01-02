@@ -6,17 +6,15 @@ use anydb_base::DatabaseId;
 use anydb_pg_parser::{Lexer, Tag, Token, TokenKind, word};
 use anydb_spi_kv::KvStore;
 
+mod view;
+
+pub(super) use view::exec_alter_view;
+
 use super::{
-  CatalogEffect,
-  acl_object::effective_obj_owner,
-  acl_owner_to::{AlterObjOwnerTarget, exec_alter_obj_owner, require_object_owner},
-  context::{DdlCtx, node_list_part_li, resolve_object_schema},
-  database_role::require_table_owner,
-  index_expr::remap_expr_raw,
-  parse_util::node_list_name,
-  prelude::*,
+  CatalogEffect, acl_owner_to::require_object_owner, context::DdlCtx,
+  database_role::require_table_owner, index_expr::remap_expr_raw, prelude::*,
 };
-use crate::engine::{ObjAclKind, OrgId};
+use crate::engine::OrgId;
 
 /// Lexes up to the five tokens of one RENAME clause, skipping SQL comments.
 fn lex_rename_tok_li(text: &str) -> Option<Vec<Token<'_>>> {
@@ -120,7 +118,7 @@ pub(super) fn rename_to_target(text: &str) -> Option<String> {
 }
 
 /// Whether `text` starts with a `RENAME COLUMN` clause rather than `RENAME TO`.
-fn is_rename_column_clause(text: &str) -> bool {
+pub(super) fn is_rename_column_clause(text: &str) -> bool {
   rename_column_target(text).is_some()
     || lex_rename_tok_li(text).is_some_and(|tok_li| {
       matches!(tok_li.as_slice(), [first, column, ..]
@@ -223,171 +221,6 @@ pub(super) fn rename_constraint_in<B: KvStore + Clone + 'static, P: TenantPlaneS
   Ok(false)
 }
 
-/// Applies the modelled `ALTER VIEW` / `ALTER MATERIALIZED VIEW` actions.
-pub(super) async fn exec_alter_view<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
-  ctx: &DdlCtx<'_, '_, B, P>,
-  tbl: &AlterTable,
-  if_exists: bool,
-) -> PgResult<()> {
-  let DdlCtx {
-    engine,
-    auth,
-    arena,
-    sql,
-    search_li,
-    budget,
-    temp_owner: _,
-  } = *ctx;
-  let org = OrgId::new(auth.tenant_id.get());
-  let db = DatabaseId::new(auth.db_id.get());
-  let part_li = node_list_part_li(arena, tbl.name);
-  let Some((schema_id, view_name)) =
-    resolve_object_schema(engine, auth, &part_li, search_li, |schema_id, name| {
-      engine
-        .catalog
-        .dir
-        .borrow()
-        .view_in(org, db, schema_id, name)
-        .is_some()
-    })
-  else {
-    if if_exists {
-      return Ok(());
-    }
-    return Err(Box::new(PgDiag::new(
-      SQLSTATE_UNDEFINED_TABLE,
-      format!(
-        "view \"{}\" does not exist",
-        part_li.last().cloned().unwrap_or_default()
-      ),
-    )));
-  };
-  for &action_id in arena.list_slice(tbl.action_li) {
-    let Node::AlterAction(action) = arena.node(action_id) else {
-      continue;
-    };
-    if action.kind == AlterActionKind::Owner {
-      let AlterActionDetail::Owner(role_li) = &action.detail else {
-        continue;
-      };
-      let owner_name = node_list_name(arena, *role_li)?;
-      let view_meta = engine
-        .catalog
-        .dir
-        .borrow()
-        .view_in(org, db, schema_id, &view_name)
-        .map(|v| (v.meta.view_id, v.backing_table));
-      let Some((view_id, backing)) = view_meta else {
-        return Ok(());
-      };
-      exec_alter_obj_owner(
-        engine,
-        auth,
-        AlterObjOwnerTarget {
-          kind: ObjAclKind::View,
-          obj_id: u64::from(view_id),
-          schema_id,
-          name: &view_name,
-          backing_table: backing,
-        },
-        &owner_name,
-        budget,
-      )
-      .await?;
-      return Ok(());
-    }
-    if action.kind != AlterActionKind::Rename {
-      continue;
-    }
-    let text = action.span.slice(sql);
-    if is_rename_column_clause(text) {
-      return Err(pg_error(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
-        "ALTER VIEW RENAME COLUMN",
-      ));
-    }
-    let Some(new_name) = rename_to_target(text) else {
-      continue;
-    };
-    if new_name == view_name {
-      return Ok(());
-    }
-    let mut entry = {
-      let dir = engine.catalog.dir.borrow();
-      if dir.view_in(org, db, schema_id, &new_name).is_some()
-        || dir.table_in(org, db, schema_id, &new_name).is_some()
-      {
-        return Err(pg_error(
-          SQLSTATE_DUPLICATE_TABLE,
-          format!("relation \"{new_name}\" already exists"),
-        ));
-      }
-      dir
-        .view_in(org, db, schema_id, &view_name)
-        .cloned()
-        .ok_or_else(|| {
-          PgDiag::new(
-            SQLSTATE_UNDEFINED_TABLE,
-            format!("view \"{view_name}\" does not exist"),
-          )
-        })?
-    };
-    // Renaming a view requires its view owner (or schema owner when unset);
-    // a materialized view also requires the owner of the backing table.
-    let view_owner = effective_obj_owner(
-      engine,
-      org,
-      db,
-      ObjAclKind::View,
-      u64::from(entry.meta.view_id),
-      schema_id,
-    )
-    .ok_or_else(|| {
-      PgDiag::new(
-        "3F000",
-        format!("schema of object \"{view_name}\" does not exist"),
-      )
-    })?;
-    require_object_owner(auth, view_owner, &view_name)?;
-    if let Some(backing_id) = entry.backing_table {
-      let backing = engine
-        .catalog
-        .dir
-        .borrow()
-        .table_by_id(org, db, backing_id)
-        .map(|table| (table.meta.owner, table.meta.name.to_string()));
-      if let Some((owner, backing_name)) = backing {
-        require_table_owner(auth, owner, &backing_name, "alter materialized view")?;
-      }
-    }
-    entry.meta.name = LocalHipStr::from(new_name.as_str());
-    catalog_store::delete_view_row(
-      &engine.catalog.kv,
-      org,
-      db,
-      schema_id,
-      entry.meta.view_id,
-      budget,
-    )
-    .await
-    .map_err(store_diag)?;
-    catalog_store::persist_view_row(&engine.catalog.kv, org, db, &entry, budget)
-      .await
-      .map_err(store_diag)?;
-    let mut dir = engine.catalog.dir.borrow_mut();
-    dir.drop_view_in(org, db, schema_id, &view_name);
-    dir.insert_view(org, db, entry);
-    return Ok(());
-  }
-  if arena.list_slice(tbl.action_li).is_empty() {
-    return Ok(());
-  }
-  Err(pg_error(
-    SQLSTATE_FEATURE_NOT_SUPPORTED,
-    "ALTER VIEW action",
-  ))
-}
-
 /// Renames one table while keeping its identifier, indexes and constraints.
 pub(super) async fn alter_table_rename<
   B: KvStore + Clone + 'static,
@@ -434,106 +267,80 @@ pub(super) async fn alter_table_rename<
         )
       })?
   };
-  require_table_owner(auth, embed.meta.owner, table_name, "alter table")?;
-  let mut meta = embed.meta.clone();
-  meta.name = LocalHipStr::from(new_name);
-  meta.table_version = meta.table_version.saturating_add(1);
-  // Stage the parent partition snapshot with the renamed child before any
-  // in-memory mutation.
-  let parent_update = engine
+  let mut child_embed = embed;
+  require_table_owner(auth, child_embed.meta.owner, table_name, "alter table")?;
+  let org = OrgId::new(auth.tenant_id.get());
+  let db = DatabaseId::new(auth.db_id.get());
+  let previous_version = child_embed.meta.table_version;
+  child_embed.meta.name = LocalHipStr::from(new_name);
+  child_embed.meta.table_version = previous_version.saturating_add(1);
+  // Stage the parent partition snapshot with the renamed child so both rows
+  // commit in one atomic catalog transaction (`GV6_126`).
+  let mut parent_update = engine
     .tier2
-    .parent_of_child(
-      OrgId::new(auth.tenant_id.get()),
-      DatabaseId::new(auth.db_id.get()),
-      meta.table_id,
-    )
+    .parent_of_child(org, db, child_embed.meta.table_id)
     .and_then(|parent_id| {
-      let parent = engine
+      let parent_embed = engine
         .catalog
         .dir
         .borrow()
-        .table_by_id(
-          OrgId::new(auth.tenant_id.get()),
-          DatabaseId::new(auth.db_id.get()),
-          parent_id,
-        )
-        .map(|entry| (entry.meta.schema_id, entry.meta.name.to_string()))?;
-      let (parent_schema, parent_name) = parent;
-      let mut snapshot = engine.tier2.part_snapshot_for_table(
-        OrgId::new(auth.tenant_id.get()),
-        DatabaseId::new(auth.db_id.get()),
-        parent_id.get(),
-      )?;
+        .table_by_id(org, db, parent_id)
+        .cloned()?;
+      let mut snapshot = engine
+        .tier2
+        .part_snapshot_for_table(org, db, parent_id.get())?;
       for (child_name, child_meta, _) in &mut snapshot.child_li {
-        if child_meta.table_id == meta.table_id.get() {
+        if child_meta.table_id == child_embed.meta.table_id.get() {
           *child_name = new_name.to_owned();
           child_meta.name = LocalHipStr::from(new_name);
         }
       }
-      Some((parent_schema, parent_name, snapshot))
+      Some((parent_embed, snapshot))
     });
-  let mut self_part = engine.tier2.part_snapshot_for_table(
-    OrgId::new(auth.tenant_id.get()),
-    DatabaseId::new(auth.db_id.get()),
-    meta.table_id.get(),
-  );
+  let mut self_part =
+    engine
+      .tier2
+      .part_snapshot_for_table(org, db, child_embed.meta.table_id.get());
   if let Some(snapshot) = self_part.as_mut() {
     snapshot.parent = new_name.to_owned();
   }
   engine
-    .persist_table_meta_with_part(
-      OrgId::new(auth.tenant_id.get()),
-      DatabaseId::new(auth.db_id.get()),
-      &meta,
+    .persist_table_rename(
+      &child_embed,
+      previous_version,
       self_part.as_ref(),
+      parent_update
+        .as_mut()
+        .map(|(parent_embed, snapshot)| (parent_embed, &*snapshot)),
       budget,
     )
     .await
     .map_err(store_diag)?;
-  if let Some((parent_schema, parent_name, snapshot)) = &parent_update {
-    engine
-      .persist_table_with_part(
-        TableRef {
-          org_id: OrgId::new(auth.tenant_id.get()),
-          db_id: DatabaseId::new(auth.db_id.get()),
-          schema_id: *parent_schema,
-          name: parent_name,
-        },
-        Some(snapshot),
-        budget,
-      )
-      .await
-      .map_err(store_diag)?;
-  }
-  engine.tier2.rename_partition_table(
-    OrgId::new(auth.tenant_id.get()),
-    DatabaseId::new(auth.db_id.get()),
-    meta.table_id,
-    new_name,
-  );
+  engine
+    .tier2
+    .rename_partition_table(org, db, child_embed.meta.table_id, new_name);
   {
     let mut dir = engine.catalog.dir.borrow_mut();
     dir
-      .rename_table(
-        OrgId::new(auth.tenant_id.get()),
-        DatabaseId::new(auth.db_id.get()),
-        schema_id,
-        table_name,
-        new_name,
-      )
+      .rename_table(org, db, schema_id, table_name, new_name)
       .ok_or_else(|| {
         PgDiag::new(
           SQLSTATE_UNDEFINED_TABLE,
           format!("relation \"{table_name}\" does not exist"),
         )
       })?;
-    if let Some(slot) = dir.table_mut_in(
-      OrgId::new(auth.tenant_id.get()),
-      DatabaseId::new(auth.db_id.get()),
-      schema_id,
-      new_name,
-    ) {
-      slot.meta = meta;
+    if let Some(slot) = dir.table_mut_in(org, db, schema_id, new_name) {
+      slot.meta = child_embed.meta;
+    }
+    if let Some((parent_embed, _)) = parent_update
+      && let Some(slot) = dir.table_mut_in(
+        org,
+        db,
+        parent_embed.meta.schema_id,
+        parent_embed.meta.name.as_str(),
+      )
+    {
+      slot.meta = parent_embed.meta;
     }
   }
   Ok(CatalogEffect::Shared)

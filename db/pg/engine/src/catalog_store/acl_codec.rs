@@ -1,7 +1,7 @@
 //! `icode` codecs for table/object ACL grants and object ownership records.
 
-use anydb_base::{ColId, DatabaseId, OrgId, RoleId, TableId, TimeoutBudget};
-use anydb_catalog::{Catalog, MetaObject};
+use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SchemaId, TableId, TimeoutBudget};
+use anydb_catalog::{Catalog, MetaKind, MetaObject, meta_object_key};
 use anydb_spi_kv::KvStore;
 
 use super::codec::corrupt;
@@ -9,9 +9,34 @@ use crate::{
   Result,
   engine::{
     ACL_SCHEMA_ID, ColAclPayload, ObjAclKind, ObjAclPayload, ObjOwnerPayload, TableAclGrant,
-    TableAclPayload,
+    TableAclPayload, seed_id,
   },
 };
+
+pub(super) fn acl_object_id(namespace: &str, name: &str) -> u64 {
+  u64::MAX - seed_id(namespace, name)
+}
+
+pub(super) fn acl_raw_key(
+  org_id: OrgId,
+  db_id: DatabaseId,
+  schema_id: SchemaId,
+  object_id: u64,
+) -> Vec<u8> {
+  meta_object_key(
+    MetaKind::Extension.table_id(),
+    org_id.get(),
+    db_id.get(),
+    schema_id.get(),
+    object_id,
+  )
+}
+
+pub(super) fn obj_owner_identity(kind: ObjAclKind, obj_id: u64) -> (String, u64) {
+  let name = format!("own:o:{}:{obj_id}", kind.tag());
+  let key_id = acl_object_id("acl:owner", &name);
+  (name, key_id)
+}
 
 #[derive(Debug, Default, icode::Encode, icode::Decode)]
 pub(super) struct AclGrantWire(pub u64, pub u16, pub u16, pub u64);
@@ -108,8 +133,8 @@ pub(crate) async fn get_obj_owner<B: KvStore + Clone + 'static>(
   obj_id: u64,
   budget: TimeoutBudget,
 ) -> Result<Option<RoleId>> {
-  let (_, key_id) = super::acl::obj_owner_identity(kind, obj_id);
-  let key = super::acl::acl_raw_key(org_id, db_id, ACL_SCHEMA_ID, key_id);
+  let (_, key_id) = obj_owner_identity(kind, obj_id);
+  let key = acl_raw_key(org_id, db_id, ACL_SCHEMA_ID, key_id);
   let Some(raw) = catalog.get_raw(&key, budget).await? else {
     return Ok(None);
   };

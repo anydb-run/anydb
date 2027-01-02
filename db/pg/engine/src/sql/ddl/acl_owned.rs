@@ -138,69 +138,60 @@ async fn drop_owned_table_li<B: KvStore + Clone + 'static, P: TenantPlaneSpi + '
   old_id_li: &[RoleId],
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  let drop_target_li: Vec<(SchemaId, TableId, String)> = {
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let db_id = DatabaseId::new(auth.db_id.get());
+  let drop_target_li: Vec<(
+    SchemaId,
+    TableId,
+    String,
+    i64,
+    Vec<super::storage::PartitionDescendant>,
+  )> = {
     let dir = engine.catalog.dir.borrow();
     dir
-      .table_li(
-        OrgId::new(auth.tenant_id.get()),
-        DatabaseId::new(auth.db_id.get()),
-      )
+      .table_li(org_id, db_id)
       .filter(|(_, embed)| old_id_li.contains(&embed.meta.owner))
-      .map(|(name, embed)| (embed.meta.schema_id, embed.meta.table_id, name.to_owned()))
+      .map(|(name, embed)| {
+        (
+          embed.meta.schema_id,
+          embed.meta.table_id,
+          name.to_owned(),
+          embed.meta.phys_table_id,
+          Vec::new(),
+        )
+      })
       .collect()
   };
-  for (schema_id, table_id, table_name) in drop_target_li {
-    // Detach children before their parent so no dangling partition route
-    // survives the drop.
-    let mut child_route_li = Vec::new();
-    let mut stack = engine.tier2.partition_child_li(
-      OrgId::new(auth.tenant_id.get()),
-      DatabaseId::new(auth.db_id.get()),
-      table_id,
-    );
-    while let Some(route) = stack.pop() {
-      let child_id = TableId::new(route.table_id);
-      if engine.tier2.is_partitioned(
-        OrgId::new(auth.tenant_id.get()),
-        DatabaseId::new(auth.db_id.get()),
-        child_id,
-      ) {
-        stack.extend(engine.tier2.partition_child_li(
-          OrgId::new(auth.tenant_id.get()),
-          DatabaseId::new(auth.db_id.get()),
-          child_id,
+  let mut checked_li = Vec::with_capacity(drop_target_li.len());
+  for (schema_id, table_id, table_name, phys_id, _) in drop_target_li {
+    let descendant_li =
+      super::storage::collect_partition_descendants(engine, org_id, db_id, table_id);
+    for child in &descendant_li {
+      if !old_id_li.contains(&child.owner) {
+        return Err(pg_error(
+          SQLSTATE_INSUFFICIENT_PRIVILEGE,
+          format!(
+            "cannot drop table \"{}\" because partition \"{}\" has a different owner",
+            table_name, child.name
+          ),
         ));
       }
-      child_route_li.push(route);
     }
-    for route in child_route_li {
-      let child = {
-        engine
-          .catalog
-          .dir
-          .borrow()
-          .table_by_id(
-            OrgId::new(auth.tenant_id.get()),
-            DatabaseId::new(auth.db_id.get()),
-            TableId::new(route.table_id),
-          )
-          .map(|entry| (entry.meta.schema_id, entry.meta.name.to_string()))
-      };
-      if let Some((child_schema, child_name)) = child {
-        let _ = drop_one_table_in(engine, auth, child_schema, &child_name, budget).await?;
-      }
-    }
-    let _ = drop_one_table_in(engine, auth, schema_id, &table_name, budget).await?;
-    engine.tier2.drop_partition_scheme(
-      OrgId::new(auth.tenant_id.get()),
-      DatabaseId::new(auth.db_id.get()),
+    checked_li.push((schema_id, table_id, table_name, phys_id, descendant_li));
+  }
+  for (schema_id, table_id, table_name, phys_id, descendant_li) in checked_li {
+    super::storage::drop_partition_tree_in(
+      engine,
+      auth,
+      schema_id,
+      &table_name,
       table_id,
-    );
-    engine.tier2.detach_partition_child_parent(
-      OrgId::new(auth.tenant_id.get()),
-      DatabaseId::new(auth.db_id.get()),
-      table_id,
-    );
+      phys_id,
+      &descendant_li,
+      false,
+      budget,
+    )
+    .await?;
   }
   Ok(())
 }
@@ -519,27 +510,38 @@ async fn drop_owned_schema_li<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 
     .cloned()
     .collect();
   for schema in schema_li {
-    let empty = {
+    let org_id = OrgId::new(auth.tenant_id.get());
+    let db_id = DatabaseId::new(auth.db_id.get());
+    let has_dir_obj = {
       let dir = engine.catalog.dir.borrow();
-      !dir
-        .table_li(
-          OrgId::new(auth.tenant_id.get()),
-          DatabaseId::new(auth.db_id.get()),
-        )
+      dir
+        .table_li(org_id, db_id)
         .any(|(_, embed)| embed.meta.schema_id == schema.schema_id)
-        && !dir
-          .view_li(
-            OrgId::new(auth.tenant_id.get()),
-            DatabaseId::new(auth.db_id.get()),
-          )
+        || dir
+          .view_li(org_id, db_id)
           .any(|entry| entry.meta.schema_id == schema.schema_id)
-        && !dir
-          .sequence_li(
-            OrgId::new(auth.tenant_id.get()),
-            DatabaseId::new(auth.db_id.get()),
-          )
+        || dir
+          .sequence_li(org_id, db_id)
           .any(|entry| entry.meta.schema_id == schema.schema_id)
+        || dir
+          .enum_li(org_id, db_id)
+          .any(|item| item.schema_id == schema.schema_id)
     };
+    let empty = !has_dir_obj
+      && engine
+        .tier2
+        .routine_meta_li_for_schema(org_id, db_id, schema.schema_id)
+        .is_empty()
+      && engine
+        .plugin
+        .host
+        .ext_li_in_schema(org_id, db_id, schema.schema_id)
+        .is_empty()
+      && engine
+        .plugin
+        .host
+        .c_func_li_in_schema(org_id, db_id, schema.schema_id)
+        .is_empty();
     if !empty {
       if !cascade {
         return Err(pg_error(

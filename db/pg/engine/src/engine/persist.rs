@@ -157,6 +157,41 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
     self.persist_table_ext_with_gc(req, budget).await
   }
 
+  /// Atomically persists a renamed table descriptor together with its optional
+  /// parent partition snapshot in one catalog transaction (`GV6_126`).
+  pub(crate) async fn persist_table_rename(
+    &self,
+    child: &EmbedTable,
+    previous_version: u64,
+    child_part: Option<&PartEntrySnapshot>,
+    parent: Option<(&mut EmbedTable, &PartEntrySnapshot)>,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let child_ext = catalog_store::encode_table_ext(
+      child.identity_col,
+      &child.fk_li,
+      child.temp_owner,
+      &child.fk_conindid_li,
+      child_part,
+    )?;
+    let mut req = self.table_gc_req(&child.meta, &child_ext);
+    let parent_ext;
+    if let Some((parent_embed, parent_snapshot)) = parent {
+      parent_embed.meta.table_version = parent_embed.meta.table_version.saturating_add(1);
+      parent_ext = catalog_store::encode_table_ext(
+        parent_embed.identity_col,
+        &parent_embed.fk_li,
+        parent_embed.temp_owner,
+        &parent_embed.fk_conindid_li,
+        Some(parent_snapshot),
+      )?;
+      req.expected_table_version = Some(previous_version);
+      req.partition = Some((&parent_embed.meta, &parent_ext));
+    }
+    self.persist_table_ext_with_gc(req, budget).await?;
+    Ok(())
+  }
+
   fn table_gc_req<'a>(
     &self,
     meta: &'a TableMeta,
@@ -199,6 +234,13 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
       }
     }
     self.catalog.table_store.borrow_mut().remove(&meta.table_id);
+    if let Some((part_meta, _)) = req.partition {
+      self
+        .catalog
+        .table_store
+        .borrow_mut()
+        .remove(&part_meta.table_id);
+    }
     Ok(outcome.commit_ts)
   }
 

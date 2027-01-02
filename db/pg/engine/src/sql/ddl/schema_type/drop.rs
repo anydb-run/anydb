@@ -8,7 +8,7 @@ use super::super::{
   context::{PluginDdl, check_schema_name},
   extension_drop::drop_extension_scope,
   prelude::*,
-  storage::{drop_one_table_in, stage_partition_detach},
+  storage::{PartitionDescendant, check_partition_tree_owner, drop_partition_tree_in},
 };
 use crate::engine::{ObjAclKind, OrgId};
 
@@ -36,7 +36,7 @@ pub(in crate::sql::ddl) async fn drop_schema<
       "cannot drop schema public because it is required by the database system",
     ));
   }
-  let (schema_id, schema_owner, table_li, view_li, sequence_li, enum_li) = {
+  let table_li: Vec<(TableId, String, RoleId, i64)> = {
     let dir = engine.catalog.dir.borrow();
     let Some(schema) = dir
       .schema(
@@ -61,14 +61,33 @@ pub(in crate::sql::ddl) async fn drop_schema<
         "cannot drop schema public because it is required by the database system",
       ));
     }
-    let table_li: Vec<(TableId, String)> = dir
+    dir
       .table_li(
         OrgId::new(auth.tenant_id.get()),
         DatabaseId::new(auth.db_id.get()),
       )
       .filter(|(_, table)| table.meta.schema_id == schema_id)
-      .map(|(table_name, table)| (table.meta.table_id, table_name.to_owned()))
-      .collect();
+      .map(|(table_name, table)| {
+        (
+          table.meta.table_id,
+          table_name.to_owned(),
+          table.meta.owner,
+          table.meta.phys_table_id,
+        )
+      })
+      .collect()
+  };
+  let (schema_id, schema_owner, view_li, sequence_li, enum_li) = {
+    let dir = engine.catalog.dir.borrow();
+    let schema = dir
+      .schema(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        name,
+      )
+      .cloned()
+      .ok_or_else(|| pg_error("3F000", format!("schema \"{name}\" does not exist")))?;
+    let schema_id = schema.schema_id;
     let view_li: Vec<(String, u64)> = dir
       .view_li(
         OrgId::new(auth.tenant_id.get()),
@@ -101,7 +120,6 @@ pub(in crate::sql::ddl) async fn drop_schema<
     (
       schema_id,
       schema.owner_role_id,
-      table_li,
       view_li,
       sequence_li,
       enum_li,
@@ -142,60 +160,34 @@ pub(in crate::sql::ddl) async fn drop_schema<
       "permission denied to drop extension",
     ));
   }
-  for (table_id, table_name) in &table_li {
-    // Resolve descendants by logical table id so a child in another schema is
-    // dropped by its exact qualified name.
-    let mut child_route_li = Vec::new();
-    let mut stack = engine.tier2.partition_child_li(
-      OrgId::new(auth.tenant_id.get()),
-      DatabaseId::new(auth.db_id.get()),
+  // Pre-check ownership across all tables in the schema and any descendant
+  // partitions (which may reside in another schema and belong to another role).
+  let mut drop_plan: Vec<(TableId, String, i64, Vec<PartitionDescendant>)> =
+    Vec::with_capacity(table_li.len());
+  for (table_id, table_name, table_owner, phys_id) in &table_li {
+    let descendant_li = check_partition_tree_owner(
+      engine,
+      auth,
       *table_id,
-    );
-    while let Some(route) = stack.pop() {
-      let child_id = TableId::new(route.table_id);
-      if engine.tier2.is_partitioned(
-        OrgId::new(auth.tenant_id.get()),
-        DatabaseId::new(auth.db_id.get()),
-        child_id,
-      ) {
-        stack.extend(engine.tier2.partition_child_li(
-          OrgId::new(auth.tenant_id.get()),
-          DatabaseId::new(auth.db_id.get()),
-          child_id,
-        ));
-      }
-      child_route_li.push(route);
-    }
-    stage_partition_detach(engine, auth, *table_id, budget).await?;
-    let _dropped = drop_one_table_in(engine, auth, schema_id, table_name, budget).await?;
-    for route in child_route_li {
-      let child_id = TableId::new(route.table_id);
-      let child = engine
-        .catalog
-        .dir
-        .borrow()
-        .table_by_id(
-          OrgId::new(auth.tenant_id.get()),
-          DatabaseId::new(auth.db_id.get()),
-          child_id,
-        )
-        .map(|entry| (entry.meta.schema_id, entry.meta.name.to_string()));
-      if let Some((child_schema, child_name)) = child {
-        stage_partition_detach(engine, auth, child_id, budget).await?;
-        let _child_dropped =
-          drop_one_table_in(engine, auth, child_schema, &child_name, budget).await?;
-      }
-    }
-    engine.tier2.drop_partition_scheme(
-      OrgId::new(auth.tenant_id.get()),
-      DatabaseId::new(auth.db_id.get()),
+      *table_owner,
+      table_name,
+      "drop table",
+    )?;
+    drop_plan.push((*table_id, table_name.clone(), *phys_id, descendant_li));
+  }
+  for (table_id, table_name, phys_id, descendant_li) in &drop_plan {
+    drop_partition_tree_in(
+      engine,
+      auth,
+      schema_id,
+      table_name,
       *table_id,
-    );
-    engine.tier2.detach_partition_child_parent(
-      OrgId::new(auth.tenant_id.get()),
-      DatabaseId::new(auth.db_id.get()),
-      *table_id,
-    );
+      *phys_id,
+      descendant_li,
+      false,
+      budget,
+    )
+    .await?;
   }
   // Commit the schema-row and owned-object deletion before mutating in-memory
   // directory state.
