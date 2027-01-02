@@ -10,12 +10,14 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import {
+  buildExpectedClippyMap,
   checkLintConfig,
   renderClippyToml,
   renderLintsSection,
   replaceLintsInCargoToml,
   writeLintConfig
 } from './generateLintConfig.js'
+import { validateDeltaRefs } from './lib/lintConfigValidate.js'
 
 const LIVE_ROOT = resolve(import.meta.dirname, '..')
 const LIVE_LINTS_JSON = readFileSync(join(LIVE_ROOT, 'conf/lints.json'), 'utf8')
@@ -380,4 +382,168 @@ test('checkLintConfig supports opt.listClippyFiles snapshot enumeration', async 
   expect(res.unregistered_clippy_toml).toEqual([
     'alg/hash/ghost_override/clippy.toml'
   ])
+})
+
+test('GV9_19: buildExpectedClippyMap throws explicitly without swallowing errors and writeLintConfig never unlinks on invalid delta', async () => {
+  makeMiniRepo()
+  await writeLintConfig(tempDir)
+  const spec = JSON.parse(
+    readFileSync(join(tempDir, 'conf/lints.json'), 'utf8')
+  )
+  const badGroupSpec = structuredClone(spec)
+  badGroupSpec.clippy.package_deltas['alg/hash/ihash'] = {
+    exempt_type_groups: ['no_such_group']
+  }
+  expect(() =>
+    buildExpectedClippyMap(badGroupSpec, ['.', 'alg/hash', 'hio/core', 'plugin'])
+  ).toThrow(/未知 disallowed_type_groups 组名/)
+
+  const badThreshSpec = structuredClone(spec)
+  badThreshSpec.clippy.package_deltas['alg/hash/ihash'] = {
+    threshold_overrides: { 'no-such-threshold': 10 }
+  }
+  expect(() =>
+    buildExpectedClippyMap(badThreshSpec, ['.', 'alg/hash', 'hio/core', 'plugin'])
+  ).toThrow(/未知 threshold_overrides 键名/)
+
+  // Invalid shape (string instead of array) must report invalid_delta_shape and preserve clippy.toml on disk.
+  spec.clippy.package_deltas['alg/hash/ihash'] = {
+    exempt_type_groups: 'atomics'
+  }
+  write('conf/lints.json', JSON.stringify(spec, null, 2) + '\n')
+  const checkRes = await checkLintConfig(tempDir)
+  expect(checkRes.ok).toBe(false)
+  expect(checkRes.violations.some((v) => v.kind === 'invalid_delta_shape')).toBe(
+    true
+  )
+  await expect(writeLintConfig(tempDir)).rejects.toThrow()
+  expect(existsSync(join(tempDir, 'alg/hash/ihash/clippy.toml'))).toBe(true)
+})
+
+test('GV9_19: validateDeltaRefs enforces todo card validity, forbids GV9_19 and misattributed CG1_12, and validates test_exempt_*', async () => {
+  makeMiniRepo()
+  const spec = JSON.parse(
+    readFileSync(join(tempDir, 'conf/lints.json'), 'utf8')
+  )
+  spec.clippy.package_deltas['alg/hash/ihash'] = {
+    test_exempt_types: ['std::sync::Arc']
+  }
+  spec.clippy.pending_clippy_toml_deltas = {
+    'alg/hash/ihash': {
+      exempt_types: ['std::hash::RandomState'],
+      test_exempt_types: ['std::hash::RandomState', 'std::sync::NoSuchType'],
+      test_exempt_methods: ['std::thread::NoSuchSpawn'],
+      test_exempt_macros: ['std::no_such_macro'],
+      reason: 'self-referencing GV9_19 must be rejected',
+      todo: 'GV9_19'
+    },
+    'hio/core/ctrl': {
+      exempt_methods: ['std::time::Instant::now'],
+      reason: 'closed card must be rejected when closedTodoIds provided',
+      todo: 'FD2_01'
+    }
+  }
+  const errs = validateDeltaRefs(
+    tempDir,
+    spec,
+    ['.', 'alg/hash', 'hio/core', 'plugin'],
+    null,
+    { closedTodoIds: ['FD2_01'] }
+  )
+  const kinds = new Set(errs.map((e) => e.kind))
+  expect(kinds.has('unknown_delta_field')).toBe(true)
+  expect(kinds.has('invalid_exempt_type')).toBe(true)
+  expect(kinds.has('invalid_exempt_method')).toBe(true)
+  expect(kinds.has('invalid_exempt_macro')).toBe(true)
+  expect(kinds.has('invalid_pending_delta')).toBe(true)
+  expect(
+    errs.some((e) => e.detail.includes('GV9_19') && e.kind === 'invalid_pending_delta')
+  ).toBe(true)
+  expect(
+    errs.some((e) => e.detail.includes('FD2_01') && e.kind === 'invalid_pending_delta')
+  ).toBe(true)
+
+  // CG1_12 is allowed only inside Valkey RPC scope (spi/worker, app/srv, db/valkey).
+  const okSpec = JSON.parse(readFileSync(join(tempDir, 'conf/lints.json'), 'utf8'))
+  write('db/valkey/engine/Cargo.toml', '[package]\nname = "vk_engine"\n')
+  okSpec.clippy.pending_clippy_toml_deltas = {
+    'db/valkey/engine': {
+      test_exempt_methods: ['std::thread::Builder::spawn'],
+      reason: 'valkey rpc scope allows CG1_12',
+      todo: 'CG1_12'
+    }
+  }
+  const okErrs = validateDeltaRefs(tempDir, okSpec, [
+    '.',
+    'alg/hash',
+    'hio/core',
+    'plugin'
+  ])
+  expect(okErrs).toEqual([])
+})
+
+test('GV9_19: test_exempt_* preserves clippy.toml for tests while checkLintConfig blocks src/ leaks', async () => {
+  makeMiniRepo()
+  const spec = JSON.parse(
+    readFileSync(join(tempDir, 'conf/lints.json'), 'utf8')
+  )
+  spec.clippy.pending_clippy_toml_deltas = {
+    'alg/hash/ihash': {
+      test_exempt_types: ['std::sync::Arc', 'std::sync::Mutex'],
+      test_exempt_methods: ['std::thread::Builder::spawn'],
+      reason: 'test-only exemptions',
+      todo: 'GV8_17'
+    }
+  }
+  write('conf/lints.json', JSON.stringify(spec, null, 2) + '\n')
+  write(
+    'alg/hash/ihash/src/lib.rs',
+    `pub enum Method { Arc }\npub fn ok_fn() -> Method { let _m = hio_sync::Mutex::new(()); Method::Arc }\n`
+  )
+  write(
+    'alg/hash/ihash/tests/basic.rs',
+    `use std::sync::{Arc, Mutex};\npub fn t() { let _ = Arc::new(Mutex::new(1)); }\n`
+  )
+  await writeLintConfig(tempDir)
+
+  // clippy.toml still exempts Arc/Mutex/Builder::spawn so cargo clippy --tests passes.
+  const ihashToml = Bun.TOML.parse(
+    readFileSync(join(tempDir, 'alg/hash/ihash/clippy.toml'), 'utf8')
+  )
+  const typePaths = ihashToml['disallowed-types'].map((x) =>
+    typeof x === 'string' ? x : x.path
+  )
+  expect(typePaths).not.toContain('std::sync::Arc')
+  expect(typePaths).not.toContain('std::sync::Mutex')
+
+  const cleanCheck = await checkLintConfig(tempDir)
+  expect(cleanCheck.ok).toBe(true)
+
+  // Introducing Arc in production src/ must fail checkLintConfig.
+  write(
+    'alg/hash/ihash/src/lib.rs',
+    `use std::sync::Arc;\npub fn leak() -> Arc<u8> { Arc::new(1) }\n`
+  )
+  const leakCheck = await checkLintConfig(tempDir)
+  expect(leakCheck.ok).toBe(false)
+  expect(
+    leakCheck.violations.some(
+      (v) => v.kind === 'prod_test_only_exemption_leak' && v.file === 'alg/hash/ihash/src/lib.rs'
+    )
+  ).toBe(true)
+})
+
+test('GV9_19: live conf/lints.json has no GV9_19 todos and splits test-only exemptions cleanly', () => {
+  const liveSpec = JSON.parse(LIVE_LINTS_JSON)
+  const pending = liveSpec.clippy.pending_clippy_toml_deltas
+  for (const [dir, delta] of Object.entries(pending)) {
+    expect(delta.todo).not.toBe('GV9_19')
+    if (delta.todo === 'CG1_12') {
+      expect(/^(?:spi\/worker|app\/srv|db\/valkey)(?:\/|$)/.test(dir)).toBe(true)
+    }
+  }
+  expect(pending['kv/lsm'].test_exempt_types).toContain('std::sync::Arc')
+  expect(pending['kv/lsm'].exempt_types).toBeUndefined()
+  expect(pending['obj/server'].test_exempt_types).toContain('std::sync::Arc')
+  expect(pending['obj/server'].exempt_types).toBeUndefined()
 })

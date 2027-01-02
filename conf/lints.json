@@ -300,28 +300,28 @@
         "todo": "CG1_11"
       },
       "spi/rel": {
-        "exempt_methods": ["std::time::Instant::now"],
+        "test_exempt_methods": ["std::time::Instant::now"],
         "reason": "Existing std::time::Instant::now calls in spi/rel under root workspace.",
         "todo": "CG1_11"
       },
       "alg/cache": {
-        "exempt_methods": ["std::time::Instant::now"],
-        "exempt_macros": ["std::println"],
+        "test_exempt_methods": ["std::time::Instant::now"],
+        "test_exempt_macros": ["std::println"],
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing Instant::now, example/bench println!, and type_complexity > 150 in alg/cache.",
         "todo": "CG1_11"
       },
       "alg/cache/s3fifo": {
-        "exempt_types": [
+        "test_exempt_types": [
           "std::sync::atomic::AtomicUsize",
           "core::sync::atomic::AtomicUsize"
         ],
         "reason": "Existing AtomicUsize usage in alg/cache/s3fifo pending single-core refactor.",
-        "todo": "GV9_19"
+        "todo": "GV8_17"
       },
       "alg/codec": {
-        "exempt_methods": ["std::time::Instant::now"],
-        "exempt_macros": ["std::println", "std::eprintln"],
+        "test_exempt_methods": ["std::time::Instant::now"],
+        "test_exempt_macros": ["std::println", "std::eprintln"],
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing Instant::now, example/bench println!/eprintln!, and type_complexity > 150 in alg/codec.",
         "todo": "CG1_11"
@@ -332,27 +332,24 @@
           "core::sync::atomic::AtomicUsize"
         ],
         "reason": "Existing AtomicUsize usage in alg/codec/nt_bench binary/tests.",
-        "todo": "FD2_01"
+        "todo": "GV8_17"
       },
       "alg/dist": {
         "exempt_methods": ["std::time::Instant::now"],
-        "exempt_macros": ["std::println"],
+        "test_exempt_macros": ["std::println"],
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing Instant::now, example/bench println!, and type_complexity > 150 in alg/dist.",
         "todo": "CG1_11"
       },
       "alg/dist/sd_reload": {
-        "exempt_types": [
-          "std::sync::atomic::AtomicU8",
-          "core::sync::atomic::AtomicU8"
-        ],
+        "exempt_types": ["std::sync::atomic::AtomicU8", "core::sync::atomic::AtomicU8"],
         "exempt_methods": ["std::process::Command::new"],
         "reason": "Existing AtomicU8 and test Command::new usage in alg/dist/sd_reload.",
         "todo": "FD2_07"
       },
       "alg/hash": {
-        "exempt_methods": ["std::time::Instant::now"],
-        "exempt_macros": ["std::println", "std::eprintln"],
+        "test_exempt_methods": ["std::time::Instant::now"],
+        "test_exempt_macros": ["std::println", "std::eprintln"],
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing Instant::now, example/bench println!/eprintln!, and type_complexity > 150 in alg/hash.",
         "todo": "CG1_11"
@@ -362,41 +359,41 @@
           "std::sync::atomic::AtomicUsize",
           "core::sync::atomic::AtomicUsize"
         ],
-        "exempt_methods": ["std::thread::Builder::spawn"],
+        "test_exempt_methods": ["std::thread::Builder::spawn"],
         "reason": "Existing AtomicUsize and test Builder::spawn in alg/hash/ihash/tests/adversarial.rs:335.",
         "todo": "GV8_17"
       },
       "alg/net": {
-        "exempt_macros": ["std::println"],
+        "test_exempt_macros": ["std::println"],
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing example println! and type_complexity > 150 in alg/net.",
-        "todo": "GV9_19"
+        "todo": "GV8_17"
       },
       "alg/sketch": {
-        "exempt_methods": ["std::time::Instant::now"],
-        "exempt_macros": ["std::println"],
+        "test_exempt_methods": ["std::time::Instant::now"],
+        "test_exempt_macros": ["std::println"],
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing Instant::now, example/bench println!, and type_complexity > 150 in alg/sketch.",
         "todo": "CG1_11"
       },
       "alg/struct": {
-        "exempt_methods": ["std::time::Instant::now"],
-        "exempt_macros": ["std::println", "std::eprintln"],
+        "test_exempt_methods": ["std::time::Instant::now"],
+        "test_exempt_macros": ["std::println", "std::eprintln"],
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing Instant::now, example/bench println!/eprintln!, and type_complexity > 150 in alg/struct.",
         "todo": "CG1_11"
       },
       "alg/struct/byte_ancestor": {
-        "exempt_types": [
+        "test_exempt_types": [
           "std::sync::atomic::AtomicUsize",
           "core::sync::atomic::AtomicUsize"
         ],
         "reason": "Existing AtomicUsize usage in alg/struct/byte_ancestor.",
-        "todo": "GV9_19"
+        "todo": "GV8_17"
       },
       "alg/text": {
-        "exempt_methods": ["std::time::Instant::now"],
-        "exempt_macros": ["std::println", "std::eprintln"],
+        "test_exempt_methods": ["std::time::Instant::now"],
+        "test_exempt_macros": ["std::println", "std::eprintln"],
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing Instant::now, example/bench println!/eprintln!, and type_complexity > 150 in alg/text.",
         "todo": "CG1_11"
@@ -408,7 +405,7 @@
         ],
         "exempt_methods": ["std::process::Command::new"],
         "reason": "Existing AtomicUsize and Command::new usage in alg/text/mcut_bench.",
-        "todo": "GV9_19"
+        "todo": "GV8_17"
       },
       "app": {
         "exempt_methods": ["std::time::Instant::now"],
@@ -416,26 +413,21 @@
         "todo": "CG1_11"
       },
       "app/cli": {
-        "exempt_types": [
-          "std::sync::atomic::AtomicU64",
-          "core::sync::atomic::AtomicU64"
-        ],
-        "exempt_methods": [
-          "std::process::Command::new",
-          "std::thread::spawn"
-        ],
+        "exempt_methods": ["std::process::Command::new"],
+        "test_exempt_types": ["std::sync::atomic::AtomicU64", "core::sync::atomic::AtomicU64"],
+        "test_exempt_methods": ["std::thread::spawn"],
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing Command::new, type_complexity > 150, and test AtomicU64/std::thread::spawn in app/cli.",
         "todo": "GV8_17"
       },
       "app/compact": {
-        "exempt_types": [
+        "test_exempt_types": [
           "std::sync::atomic::AtomicUsize",
           "core::sync::atomic::AtomicUsize",
           "std::sync::atomic::AtomicU64",
           "core::sync::atomic::AtomicU64"
         ],
-        "exempt_methods": ["std::thread::spawn"],
+        "test_exempt_methods": ["std::thread::spawn"],
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing type_complexity > 150, test AtomicUsize/AtomicU64, and std::thread::spawn in app/compact.",
         "todo": "GV8_17"
@@ -460,17 +452,15 @@
           "std::sync::Mutex",
           "std::sync::atomic::AtomicU8",
           "core::sync::atomic::AtomicU8",
-          "std::sync::atomic::AtomicU32",
-          "core::sync::atomic::AtomicU32",
           "std::sync::atomic::AtomicUsize",
           "core::sync::atomic::AtomicUsize",
           "std::sync::atomic::AtomicU64",
           "core::sync::atomic::AtomicU64"
         ],
-        "exempt_methods": [
-          "std::process::Command::new",
+        "exempt_methods": ["std::process::Command::new", "std::thread::Builder::spawn"],
+        "test_exempt_types": ["std::sync::atomic::AtomicU32", "core::sync::atomic::AtomicU32"],
+        "test_exempt_methods": [
           "std::thread::spawn",
-          "std::thread::Builder::spawn",
           "std::sync::mpsc::channel",
           "std::sync::mpsc::sync_channel"
         ],
@@ -479,7 +469,8 @@
         "todo": "GV8_17"
       },
       "app/tests/verify_e2e": {
-        "exempt_types": [
+        "exempt_methods": ["std::process::Command::new"],
+        "test_exempt_types": [
           "std::sync::Arc",
           "alloc::sync::Arc",
           "std::sync::Mutex",
@@ -488,8 +479,7 @@
           "std::sync::atomic::AtomicU64",
           "core::sync::atomic::AtomicU64"
         ],
-        "exempt_methods": [
-          "std::process::Command::new",
+        "test_exempt_methods": [
           "std::thread::spawn",
           "std::thread::Builder::spawn",
           "std::sync::mpsc::channel"
@@ -504,17 +494,17 @@
         "todo": "CG1_11"
       },
       "cache/cache": {
-        "exempt_methods": ["std::thread::Builder::spawn"],
+        "test_exempt_methods": ["std::thread::Builder::spawn"],
         "reason": "Existing Builder::spawn usage in cache/cache tests.",
         "todo": "GV8_17"
       },
       "cache/hybrid": {
-        "exempt_methods": ["std::thread::Builder::spawn"],
+        "test_exempt_methods": ["std::thread::Builder::spawn"],
         "reason": "Existing Builder::spawn usage in cache/hybrid tests.",
         "todo": "GV8_17"
       },
       "cluster": {
-        "exempt_methods": ["std::time::Instant::now"],
+        "test_exempt_methods": ["std::time::Instant::now"],
         "threshold_overrides": {
           "type-complexity-threshold": 250,
           "too-many-arguments-threshold": 7
@@ -523,19 +513,19 @@
         "todo": "CG1_11"
       },
       "compact": {
-        "exempt_methods": ["std::time::Instant::now"],
+        "test_exempt_methods": ["std::time::Instant::now"],
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing Instant::now and type_complexity > 150 in compact.",
         "todo": "CG1_11"
       },
       "compact/kv/compact_worker": {
-        "exempt_methods": ["std::thread::spawn"],
-        "exempt_macros": ["std::eprintln"],
+        "test_exempt_methods": ["std::thread::spawn"],
+        "test_exempt_macros": ["std::eprintln"],
         "reason": "Existing eprintln! and test std::thread::spawn in compact/kv/compact_worker.",
         "todo": "GV8_17"
       },
       "cron": {
-        "exempt_methods": ["std::time::Instant::now"],
+        "test_exempt_methods": ["std::time::Instant::now"],
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing Instant::now and type_complexity > 150 in cron.",
         "todo": "CG1_11"
@@ -546,12 +536,12 @@
         "todo": "CG1_11"
       },
       "db/pg/engine": {
-        "exempt_methods": ["std::thread::Builder::spawn"],
+        "test_exempt_methods": ["std::thread::Builder::spawn"],
         "reason": "Existing Builder::spawn usage in db/pg/engine.",
         "todo": "GV8_17"
       },
       "db/pg/plpgsql": {
-        "exempt_methods": ["std::thread::Builder::spawn"],
+        "test_exempt_methods": ["std::thread::Builder::spawn"],
         "reason": "Existing Builder::spawn usage in db/pg/plpgsql.",
         "todo": "GV8_17"
       },
@@ -561,12 +551,12 @@
         "todo": "CG1_11"
       },
       "db/valkey/engine": {
-        "exempt_methods": ["std::thread::Builder::spawn"],
+        "test_exempt_methods": ["std::thread::Builder::spawn"],
         "reason": "Existing Builder::spawn usage in db/valkey/engine.",
         "todo": "GV8_17"
       },
       "db/valkey/lua": {
-        "exempt_methods": ["std::thread::Builder::spawn"],
+        "test_exempt_methods": ["std::thread::Builder::spawn"],
         "reason": "Existing Builder::spawn usage in db/valkey/lua.",
         "todo": "GV8_17"
       },
@@ -581,12 +571,12 @@
         "todo": "CG1_11"
       },
       "hio/driver/epoll": {
-        "exempt_methods": ["std::time::Instant::now"],
+        "test_exempt_methods": ["std::time::Instant::now"],
         "reason": "Existing Instant::now calls in hio/driver/epoll tests.",
         "todo": "CG1_11"
       },
       "hio/driver/fs": {
-        "exempt_methods": ["std::time::Instant::now"],
+        "test_exempt_methods": ["std::time::Instant::now"],
         "reason": "Existing Instant::now calls in hio/driver/fs tests.",
         "todo": "CG1_11"
       },
@@ -596,38 +586,38 @@
         "todo": "CG1_08"
       },
       "hio/driver/linux": {
-        "exempt_methods": ["std::time::Instant::now"],
+        "test_exempt_methods": ["std::time::Instant::now"],
         "reason": "Existing Instant::now calls in hio/driver/linux tests.",
         "todo": "CG1_11"
       },
       "hio/http": {
-        "exempt_methods": ["std::time::Instant::now"],
+        "test_exempt_methods": ["std::time::Instant::now"],
         "reason": "Existing Instant::now calls in hio/http workspace.",
         "todo": "CG1_11"
       },
       "hio/net": {
-        "exempt_methods": ["std::time::Instant::now"],
+        "test_exempt_methods": ["std::time::Instant::now"],
         "reason": "Existing Instant::now calls in hio/net workspace.",
         "todo": "CG1_11"
       },
       "hio/rpc": {
-        "exempt_methods": ["std::time::Instant::now"],
+        "test_exempt_methods": ["std::time::Instant::now"],
         "reason": "Existing Instant::now calls in hio/rpc workspace.",
         "todo": "CG1_11"
       },
       "hio/tls": {
-        "exempt_methods": ["std::time::Instant::now"],
+        "test_exempt_methods": ["std::time::Instant::now"],
         "reason": "Existing Instant::now calls in hio/tls workspace.",
         "todo": "CG1_11"
       },
       "kv": {
-        "exempt_methods": ["std::time::Instant::now"],
+        "test_exempt_methods": ["std::time::Instant::now"],
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing Instant::now and type_complexity > 150 in kv.",
         "todo": "CG1_11"
       },
       "kv/lsm": {
-        "exempt_types": [
+        "test_exempt_types": [
           "std::sync::Arc",
           "alloc::sync::Arc",
           "std::sync::atomic::AtomicBool",
@@ -635,17 +625,14 @@
           "std::sync::atomic::AtomicU64",
           "core::sync::atomic::AtomicU64"
         ],
-        "exempt_macros": ["std::println"],
+        "test_exempt_macros": ["std::println"],
         "reason": "Existing println! and test Arc/AtomicBool/AtomicU64 in kv/lsm.",
-        "todo": "GV10_24"
+        "todo": "GV8_17"
       },
       "kv/rpc": {
-        "exempt_types": [
-          "std::sync::atomic::AtomicU64",
-          "core::sync::atomic::AtomicU64"
-        ],
+        "test_exempt_types": ["std::sync::atomic::AtomicU64", "core::sync::atomic::AtomicU64"],
         "reason": "Existing AtomicU64 in kv/rpc tests.",
-        "todo": "GV10_27"
+        "todo": "GV8_17"
       },
       "kv/txn": {
         "threshold_overrides": { "too-many-arguments-threshold": 7 },
@@ -653,31 +640,28 @@
         "todo": "CG1_14"
       },
       "net": {
-        "exempt_methods": ["std::time::Instant::now"],
+        "test_exempt_methods": ["std::time::Instant::now"],
         "reason": "Existing Instant::now calls in net workspace.",
         "todo": "CG1_11"
       },
       "obj": {
-        "exempt_methods": ["std::time::Instant::now"],
+        "test_exempt_methods": ["std::time::Instant::now"],
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing Instant::now and type_complexity > 150 in obj.",
         "todo": "CG1_11"
       },
       "obj/disk": {
-        "exempt_types": [
-          "std::sync::atomic::AtomicU64",
-          "core::sync::atomic::AtomicU64"
-        ],
+        "test_exempt_types": ["std::sync::atomic::AtomicU64", "core::sync::atomic::AtomicU64"],
         "reason": "Existing AtomicU64 usage in obj/disk tests.",
-        "todo": "GV10_23"
+        "todo": "GV8_17"
       },
       "obj/pool": {
-        "exempt_macros": ["std::println"],
+        "test_exempt_macros": ["std::println"],
         "reason": "Existing println! in obj/pool pending logging cleanup.",
         "todo": "FD2_10"
       },
       "obj/server": {
-        "exempt_types": [
+        "test_exempt_types": [
           "std::sync::Arc",
           "alloc::sync::Arc",
           "std::sync::atomic::AtomicUsize",
@@ -687,13 +671,13 @@
         "todo": "FD2_03"
       },
       "plugin": {
-        "exempt_methods": ["std::time::Instant::now"],
+        "test_exempt_methods": ["std::time::Instant::now"],
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing Instant::now and type_complexity > 150 in plugin.",
         "todo": "CG1_11"
       },
       "plugin/pg_abi": {
-        "exempt_methods": ["std::thread::Builder::spawn"],
+        "test_exempt_methods": ["std::thread::Builder::spawn"],
         "reason": "Existing Builder::spawn usage in plugin/pg_abi.",
         "todo": "GV8_17"
       },
@@ -704,20 +688,20 @@
         "todo": "CG1_11"
       },
       "proto/dns/dns/verify": {
-        "exempt_methods": ["std::process::Command::new"],
+        "test_exempt_methods": ["std::process::Command::new"],
         "reason": "Existing Command::new usage in proto/dns/dns/verify.",
-        "todo": "GV9_05"
+        "todo": "GV8_17"
       },
       "proto/mail": {
-        "exempt_methods": ["std::time::Instant::now"],
+        "test_exempt_methods": ["std::time::Instant::now"],
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing Instant::now and type_complexity > 150 in proto/mail.",
         "todo": "CG1_11"
       },
       "proto/mail/mail/server": {
-        "exempt_types": ["std::sync::Mutex"],
+        "test_exempt_types": ["std::sync::Mutex"],
         "reason": "Existing std::sync::Mutex in proto/mail/mail/server tests.",
-        "todo": "GV9_06"
+        "todo": "GV8_17"
       },
       "proto/s3": {
         "exempt_methods": ["std::time::Instant::now"],
@@ -726,16 +710,13 @@
         "todo": "CG1_11"
       },
       "proto/s3/gateway": {
-        "exempt_types": [
+        "test_exempt_types": [
           "std::sync::Arc",
           "alloc::sync::Arc",
           "std::sync::atomic::AtomicBool",
           "core::sync::atomic::AtomicBool"
         ],
-        "exempt_methods": [
-          "std::thread::Builder::spawn",
-          "std::sync::mpsc::channel"
-        ],
+        "test_exempt_methods": ["std::thread::Builder::spawn", "std::sync::mpsc::channel"],
         "threshold_overrides": { "too-many-arguments-threshold": 7 },
         "reason": "Existing Builder::spawn, 7-arg functions, and test Arc/AtomicBool/mpsc::channel in proto/s3/gateway.",
         "todo": "GV8_17"
@@ -752,7 +733,7 @@
         "todo": "GV7_50"
       },
       "sql": {
-        "exempt_methods": ["std::time::Instant::now"],
+        "test_exempt_methods": ["std::time::Instant::now"],
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing Instant::now and type_complexity > 150 in sql.",
         "todo": "CG1_11"
@@ -775,14 +756,14 @@
         "todo": "FD2_48"
       },
       "worker": {
-        "exempt_methods": ["std::time::Instant::now"],
+        "test_exempt_methods": ["std::time::Instant::now"],
         "reason": "Existing Instant::now calls in worker workspace.",
         "todo": "CG1_11"
       },
       "worker/host": {
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing type_complexity > 150 in worker/host.",
-        "todo": "GV6_125"
+        "todo": "GV8_17"
       }
     }
   },

@@ -682,3 +682,72 @@ test('GV9_21: fastGate hard-blocks forbidden_reimplementation on newly added Rus
     )
   })
 })
+
+test('GV9_19: fastGate --staged blocks test_exempt_* symbol leak into production src/ while allowing tests/', async () => {
+  await withGitWorkspace(async ({ anydb, ratchetPath }) => {
+    const liveSpec = JSON.parse(
+      readFileSync(join(ANYDB_ROOT, 'conf/lints.json'), 'utf8')
+    )
+    const miniLintSpec = {
+      version: 1,
+      clippy: {
+        base: liveSpec.clippy.base,
+        package_deltas: {},
+        pending_deltas: {},
+        pending_clippy_toml_deltas: {
+          'app/srv': {
+            test_exempt_types: [
+              'std::sync::Arc',
+              'std::sync::atomic::AtomicU64',
+              'core::sync::atomic::AtomicU64'
+            ],
+            test_exempt_methods: ['std::thread::Builder::spawn'],
+            reason: 'test-only exemptions in app/srv',
+            todo: 'GV8_17'
+          }
+        }
+      },
+      workspace_lints: {
+        base: {
+          rust: { unsafe_op_in_unsafe_fn: 'deny' },
+          clippy: {}
+        },
+        workspace_deltas: {},
+        standalone_workspaces: {},
+        deferred_lints: {}
+      }
+    }
+    writeText(
+      join(anydb, 'conf/lints.json'),
+      JSON.stringify(miniLintSpec, null, 2) + '\n'
+    )
+    gitSync(anydb, 'add', '-A')
+    gitSync(anydb, 'commit', '-q', '-m', 'seed lints.json')
+
+    // Adding test_exempt_* symbol in tests/ and non-Arc enum in src/ must pass.
+    writeText(
+      join(anydb, 'app/srv/tests/use_arc_test.rs'),
+      `use std::sync::{Arc, atomic::{AtomicU64, Ordering}};\n#[test]\nfn ok() { let a = Arc::new(AtomicU64::new(1)); assert_eq!(a.load(Ordering::Relaxed), 1); }\n`
+    )
+    writeText(
+      join(anydb, 'app/srv/src/lib.rs'),
+      `pub enum Auth { Arc }\npub fn serve(v: u64) -> u64 { let _a = Auth::Arc; alg_hash_a::hash_u64(v) }\n`
+    )
+    gitSync(anydb, 'add', '-A')
+    const okRes = await runFastGate({ anydb, ratchet: ratchetPath, staged: true })
+    expect(okRes.violations).toEqual([])
+    expect(okRes.ok).toBe(true)
+
+    // Adding std::sync::Arc in src/ must be hard-blocked by fastGate.
+    writeText(
+      join(anydb, 'app/srv/src/lib.rs'),
+      `use std::sync::Arc;\npub fn serve(v: u64) -> u64 { let _a = Arc::new(v); alg_hash_a::hash_u64(v) }\n`
+    )
+    gitSync(anydb, 'add', 'app/srv/src/lib.rs')
+    const badRes = await runFastGate({ anydb, ratchet: ratchetPath, staged: true })
+    expect(badRes.ok).toBe(false)
+    expect(
+      badRes.violations.some((v) => v.kind === 'prod_test_only_exemption_leak')
+    ).toBe(true)
+  })
+})

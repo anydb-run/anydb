@@ -19,6 +19,11 @@ import {
   scanDiffRsLines
 } from './lib/fastGateScan.js'
 import {
+  loadLintSpecForGate,
+  scanAllTestExemptSrcLeaks,
+  scanTestExemptLeaksInLines
+} from './lib/lintConfigValidate.js'
+import {
   checkRatchetIncremental,
   evaluateRatchet,
   loadRatchetJson,
@@ -160,6 +165,25 @@ const runFullBaselineGate = async (anydbDir, rootDir, ratchetPath, opt = {}) => 
     })
   }
 
+  try {
+    const lintData = await loadLintSpecForGate(anydbDir)
+    if (lintData) {
+      violations.push(
+        ...scanAllTestExemptSrcLeaks(
+          anydbDir,
+          lintData.spec,
+          lintData.workspaces
+        )
+      )
+    }
+  } catch (err) {
+    violations.push({
+      kind: 'lint_config_error',
+      file: 'conf/lints.json',
+      detail: err?.message ?? String(err)
+    })
+  }
+
   if (typeof opt.afterGate === 'function') {
     await opt.afterGate({
       root: rootDir,
@@ -253,6 +277,21 @@ const runFastGate = async (opt = {}) => {
   }
 
   let cachedMergeBase = null
+  let lintData = null
+  if (!deletedSet.has('conf/lints.json')) {
+    try {
+      lintData = await loadLintSpecForGate(
+        anydbDir,
+        mode === 'staged' || mode === 'diff' ? readCurrentFile : null
+      )
+    } catch (err) {
+      violations.push({
+        kind: 'lint_config_error',
+        file: 'conf/lints.json',
+        detail: err?.message ?? String(err)
+      })
+    }
+  }
   const readBaseFileText = (relPath) => {
     if (mode === 'files') return null
     if (opt.staged) {
@@ -418,6 +457,18 @@ const runFastGate = async (opt = {}) => {
         })
       }
     }
+
+    if (lintData && addedSet && addedSet.size > 0) {
+      violations.push(
+        ...scanTestExemptLeaksInLines(
+          lintData.spec,
+          lintData.workspaces,
+          rel,
+          rawText,
+          addedSet
+        )
+      )
+    }
   }
 
   if (shouldCheckPrimitives && primMod) {
@@ -467,9 +518,35 @@ const runFastGate = async (opt = {}) => {
     try {
       const { checkLintConfig } = await import(lintScript)
       const useSnapshot = mode === 'staged' || mode === 'diff'
+      let readSrcFileText = readCurrentFile
+      if (useSnapshot) {
+        const st = gitExec(anydbDir, ['status', '--porcelain', '-z'])
+        if (st.code === 0) {
+          const dirty = new Set()
+          const parts = st.stdout.split('\0')
+          for (let i = 0; i < parts.length; i++) {
+            const p = parts[i]
+            if (!p || p.length < 4) continue
+            const code = p.slice(0, 2)
+            dirty.add(p.slice(3).replaceAll('\\', '/'))
+            if (code.includes('R') || code.includes('C')) {
+              const next = parts[++i]
+              if (next) dirty.add(next.replaceAll('\\', '/'))
+            }
+          }
+          readSrcFileText = (rel) => {
+            const norm = rel.replaceAll('\\', '/')
+            if (deletedSet.has(norm)) return null
+            if (dirty.has(norm)) return readCurrentFile(norm)
+            const abs = join(anydbDir, norm)
+            return existsSync(abs) ? readFileSync(abs, 'utf8') : null
+          }
+        }
+      }
       const lintOpt = useSnapshot
         ? {
             readFileText: readCurrentFile,
+            readSrcFileText,
             listClippyFiles: () => listGitTreeClippyFiles(anydbDir, mode),
             deletedSet: mode === 'staged' ? deletedSet : new Set(),
             addedClippyRels: changed

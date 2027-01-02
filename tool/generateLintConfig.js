@@ -10,7 +10,11 @@ import {
 import { join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
-import { validateDeltaRefs } from './lib/lintConfigValidate.js'
+import {
+  findOwnerWorkspaceDir,
+  scanAllTestExemptSrcLeaks,
+  validateDeltaRefs
+} from './lib/lintConfigValidate.js'
 
 const DEFAULT_ROOT = resolve(import.meta.dirname, '..')
 const SKIP_DIR_SET = new Set([
@@ -54,7 +58,10 @@ const formatTomlArray = (key, items) => {
 
 export const renderClippyToml = (spec, delta = null) => {
   const base = spec.clippy.base
-  const exemptTypes = new Set(delta?.exempt_types ?? [])
+  const exemptTypes = new Set([
+    ...(delta?.exempt_types ?? []),
+    ...(delta?.test_exempt_types ?? [])
+  ])
   for (const grp of delta?.exempt_type_groups ?? []) {
     const members = base.disallowed_type_groups?.[grp]
     if (!members) {
@@ -62,8 +69,14 @@ export const renderClippyToml = (spec, delta = null) => {
     }
     for (const item of members) exemptTypes.add(entryPath(item))
   }
-  const exemptMethods = new Set(delta?.exempt_methods ?? [])
-  const exemptMacros = new Set(delta?.exempt_macros ?? [])
+  const exemptMethods = new Set([
+    ...(delta?.exempt_methods ?? []),
+    ...(delta?.test_exempt_methods ?? [])
+  ])
+  const exemptMacros = new Set([
+    ...(delta?.exempt_macros ?? []),
+    ...(delta?.test_exempt_macros ?? [])
+  ])
 
   const allTypes = Object.values(base.disallowed_type_groups ?? {}).flat()
   const disallowedTypes = allTypes.filter((x) => !exemptTypes.has(entryPath(x)))
@@ -249,6 +262,9 @@ const mergeClippyDeltas = (...deltas) => {
   const exemptTypeGroups = new Set()
   const exemptMethods = new Set()
   const exemptMacros = new Set()
+  const testExemptTypes = new Set()
+  const testExemptMethods = new Set()
+  const testExemptMacros = new Set()
   const thresholdOverrides = {}
   let comment = null
   for (const d of active) {
@@ -257,6 +273,9 @@ const mergeClippyDeltas = (...deltas) => {
     for (const x of d.exempt_type_groups ?? []) exemptTypeGroups.add(x)
     for (const x of d.exempt_methods ?? []) exemptMethods.add(x)
     for (const x of d.exempt_macros ?? []) exemptMacros.add(x)
+    for (const x of d.test_exempt_types ?? []) testExemptTypes.add(x)
+    for (const x of d.test_exempt_methods ?? []) testExemptMethods.add(x)
+    for (const x of d.test_exempt_macros ?? []) testExemptMacros.add(x)
     for (const [k, v] of Object.entries(d.threshold_overrides ?? {})) {
       if (thresholdOverrides[k] === undefined) thresholdOverrides[k] = v
       else if (
@@ -275,24 +294,20 @@ const mergeClippyDeltas = (...deltas) => {
     merged.exempt_type_groups = [...exemptTypeGroups]
   if (exemptMethods.size > 0) merged.exempt_methods = [...exemptMethods]
   if (exemptMacros.size > 0) merged.exempt_macros = [...exemptMacros]
+  if (testExemptTypes.size > 0) merged.test_exempt_types = [...testExemptTypes]
+  if (testExemptMethods.size > 0) {
+    merged.test_exempt_methods = [...testExemptMethods]
+  }
+  if (testExemptMacros.size > 0) {
+    merged.test_exempt_macros = [...testExemptMacros]
+  }
   if (Object.keys(thresholdOverrides).length > 0) {
     merged.threshold_overrides = thresholdOverrides
   }
   return merged
 }
 
-const findOwnerWorkspaceDir = (dir, workspaces) => {
-  let best = ''
-  for (const wsDir of workspaces) {
-    if (wsDir === '.') continue
-    if (dir === wsDir || dir.startsWith(`${wsDir}/`)) {
-      if (wsDir.length > best.length) best = wsDir
-    }
-  }
-  return best || (workspaces.includes('.') ? '.' : null)
-}
-
-const buildExpectedClippyMap = (spec, workspaces) => {
+export const buildExpectedClippyMap = (spec, workspaces) => {
   const wsSet = new Set(workspaces)
   const pkgDeltas = spec.clippy?.package_deltas ?? {}
   const pendingClippyDeltas = spec.clippy?.pending_clippy_toml_deltas ?? {}
@@ -460,6 +475,14 @@ export const checkLintConfig = async (base = DEFAULT_ROOT, opt = {}) => {
 
   for (const wsDir of workspaces) checkCargoLints(wsDir, false)
   for (const sDir of Object.keys(standalones)) checkCargoLints(sDir, true)
+
+  if (!hasRenderSchemaErr && !opt.skipTestExemptSrcCheck) {
+    const srcReader =
+      typeof opt.readSrcFileText === 'function' ? opt.readSrcFileText : readRel
+    violations.push(
+      ...scanAllTestExemptSrcLeaks(root, spec, workspaces, srcReader)
+    )
+  }
 
   return {
     ok: violations.length === 0,
