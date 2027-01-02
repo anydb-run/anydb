@@ -9,8 +9,8 @@ use anydb_obj_pool::{
   ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, single_drive_profile,
 };
 use anydb_spi_obj::{
-  DeleteCond, DeleteMatch, ListCursor, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult,
-  ObjStore, PutCond, PutMatch, RangeSpec, ReadPage, ReadPageReq,
+  DeleteCond, DeleteMatch, ListCursor, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta,
+  ObjResult, ObjStore, PutCond, PutMatch, RangeSpec, ReadPage, ReadPageReq,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use hio::{Runtime, time::sleep};
@@ -35,7 +35,7 @@ impl ObjStore for TombstoneRetainingMeta {
       && self.inject_delete_conflict_then_get_err.replace(false)
     {
       self.fail_next_meta_get.set(true);
-      return Err(anydb_spi_obj::ObjErr::VersionConflict {
+      return Err(ObjErr::VersionConflict {
         expected: 1,
         actual: 2,
       });
@@ -45,7 +45,7 @@ impl ObjStore for TombstoneRetainingMeta {
 
   async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
     if key.as_str().starts_with(OBJ_ENTRY_PREFIX) && self.fail_next_meta_get.replace(false) {
-      return Err(anydb_spi_obj::ObjErr::Backend(
+      return Err(ObjErr::Backend(
         "injected catalog read error during delete conflict resolution".into(),
       ));
     }
@@ -246,8 +246,8 @@ fn list_page_ec_step_sets_pre_live_cursor_and_propagates_delete_get_error() -> T
       assert!(pool.delete_ec(key).await?);
     }
 
-    // Limit=2 across raw pages capped at 1 page returns tombstones+live or stops early:
-    // check pre_live_cursor sits at item-0015 strictly before first live item-0016 when stopped.
+    // `limit = 16` requests 17 raw rows (0..16 tombstones + first live `item-0016`) on page 1,
+    // then hits the 1 ms duration cap with 1 live item and `pre_live_cursor = "pl/item-0015"`.
     meta.read_page_delay.set(Duration::from_millis(12));
     let step = pool
       .list_page_ec_step(
@@ -257,7 +257,7 @@ fn list_page_ec_step_sets_pre_live_cursor_and_propagates_delete_get_error() -> T
       )
       .await?;
     assert!(step.exhausted_budget);
-    assert_eq!(step.page.item_li.len(), 4);
+    assert_eq!(step.page.item_li.len(), 1);
     assert_eq!(step.page.item_li[0].key.as_str(), "pl/item-0016");
     assert_eq!(
       step.pre_live_cursor.as_ref().map(ListCursor::as_str),
@@ -301,7 +301,7 @@ fn list_page_ec_step_sets_pre_live_cursor_and_propagates_delete_get_error() -> T
       .await
       .expect_err("injected catalog get failure must propagate");
     assert!(
-      matches!(del_err, anydb_spi_obj::ObjErr::Backend(_)),
+      matches!(del_err, ObjErr::Backend(_)),
       "expected ObjErr::Backend propagation, got {del_err:?}"
     );
     Ok(())
