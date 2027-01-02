@@ -190,7 +190,7 @@ impl<S: KvStore + Clone> LeaseRenewSpi for TenantPlane<S> {
     deadline: Option<DeadlineMs>,
     abort: &AbortToken,
   ) -> TenantResult<usize> {
-    self.check_abort_deadline(deadline, Some(abort))?;
+    self.check_lease_abort_deadline(deadline, Some(abort))?;
     let now = self.lease_now_ms();
     let ttl = self.lease_ttl_ms.get();
     Ok(self.leases.borrow_mut().renew_li(now, ttl))
@@ -201,7 +201,7 @@ impl<S: KvStore + Clone> LeaseRenewSpi for TenantPlane<S> {
     deadline: Option<DeadlineMs>,
     abort: &AbortToken,
   ) -> TenantResult<usize> {
-    self.check_abort_deadline(deadline, Some(abort))?;
+    self.check_lease_abort_deadline(deadline, Some(abort))?;
     let now = self.lease_now_ms();
     Ok(self.leases.borrow_mut().flush_grace(now))
   }
@@ -230,7 +230,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
 }
 
 impl<S: KvStore + Clone> TenantPlane<S> {
-  fn check_abort_deadline(
+  fn check_lease_abort_deadline(
     &self,
     deadline: Option<DeadlineMs>,
     abort: Option<&AbortToken>,
@@ -240,6 +240,22 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     }
     if let Some(dl) = deadline
       && self.lease_now_ms() > dl.get()
+    {
+      return Err(TenantErr::Timeout);
+    }
+    Ok(())
+  }
+
+  fn check_abort_deadline(
+    &self,
+    deadline: Option<DeadlineMs>,
+    abort: Option<&AbortToken>,
+  ) -> TenantResult<()> {
+    if abort.is_some_and(AbortToken::is_aborted) {
+      return Err(TenantErr::Cancelled);
+    }
+    if let Some(dl) = deadline
+      && self.external_deadline_now_ms() > dl.get()
     {
       return Err(TenantErr::Timeout);
     }

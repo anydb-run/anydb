@@ -306,6 +306,126 @@ fn gv6_100_array_cast_rejects_space_delimited_and_empty_text() {
       .into_owned(),
     OwnedDatum::Text("1 2".into())
   );
+
+  // `Column` and `Coalesce` sysview catalog vectors widen cleanly to `int2[]` / `oid[]`
+  // while still rejecting malformed comma/NULL elements and literal `'1 2'::int2[]`.
+  let col_cast = |raw: &str, to: SqlType| -> Result<OwnedDatum, Error> {
+    let node_li = [
+      ExprNode::Column(0),
+      ExprNode::Cast {
+        arg: ExprId(0),
+        to,
+        type_mod: -1,
+      },
+    ];
+    let ir = ExprIr::from_node_li(&node_li);
+    let col_li = [Datum::Text(raw)];
+    let ctx = EvalCtx::new(&col_li, &[]);
+    eval_row(&ir, ExprId(1), &ctx).map(Datum::into_owned)
+  };
+  let OwnedDatum::Array(col_int2) =
+    col_cast("1 2", SqlType::Int2Array).expect("column int2vector -> int2[]")
+  else {
+    panic!("expected array");
+  };
+  assert_eq!(col_int2.as_ref().lbound(0), Some(0));
+  assert_eq!(col_int2.as_ref().get_datum(0), Some(Datum::Int2(1)));
+  assert_eq!(col_int2.as_ref().get_datum(1), Some(Datum::Int2(2)));
+  assert!(matches!(
+    col_cast("1,2", SqlType::Int2Array),
+    Err(Error::InvalidCast(_))
+  ));
+  assert!(matches!(
+    col_cast("1 NULL 2", SqlType::Int2Array),
+    Err(Error::InvalidCast(_))
+  ));
+
+  let coalesce_cast = |first: Datum<'_>, second: Datum<'_>| -> Result<OwnedDatum, Error> {
+    let node_li = [
+      ExprNode::Column(0),
+      ExprNode::Column(1),
+      ExprNode::Coalesce(0..2),
+      ExprNode::Cast {
+        arg: ExprId(2),
+        to: SqlType::Int2Array,
+        type_mod: -1,
+      },
+    ];
+    let ir = ExprIr::new(&node_li, &[ExprId(0), ExprId(1)]);
+    let col_li = [first, second];
+    let ctx = EvalCtx::new(&col_li, &[]);
+    eval_row(&ir, ExprId(3), &ctx).map(Datum::into_owned)
+  };
+  let OwnedDatum::Array(coal_arr) =
+    coalesce_cast(Datum::Null, Datum::Text("3 4")).expect("coalesce int2vector -> int2[]")
+  else {
+    panic!("expected array");
+  };
+  assert_eq!(coal_arr.as_ref().lbound(0), Some(0));
+  assert_eq!(coal_arr.as_ref().get_datum(0), Some(Datum::Int2(3)));
+  assert_eq!(coal_arr.as_ref().get_datum(1), Some(Datum::Int2(4)));
+  assert!(matches!(
+    coalesce_cast(Datum::Null, Datum::Text("3,4")),
+    Err(Error::InvalidCast(_))
+  ));
+
+  // Literal `ExprNode::Text("1 2")::int2[]` remains strictly rejected.
+  let lit_node_li = [
+    ExprNode::Text("1 2"),
+    ExprNode::Cast {
+      arg: ExprId(0),
+      to: SqlType::Int2Array,
+      type_mod: -1,
+    },
+  ];
+  let lit_ir = ExprIr::from_node_li(&lit_node_li);
+  assert!(matches!(
+    eval_row(&lit_ir, ExprId(1), &EvalCtx::new(&[], &[])),
+    Err(Error::Base(err)) if matches!(*err, BaseError::InvalidText("expected '{' in array literal"))
+  ));
+
+  // Vector self/cross-casts keep canonical single-space text so `[0]` subscripts work.
+  assert_eq!(
+    cast_via_vector("1 2", SqlType::Int2Vector, SqlType::OidVector).expect("int2vector::oidvector"),
+    OwnedDatum::Text("1 2".into())
+  );
+  let vec_subscript_li = [
+    ExprNode::Param(0),
+    ExprNode::Cast {
+      arg: ExprId(0),
+      to: SqlType::Int2Vector,
+      type_mod: -1,
+    },
+    ExprNode::Cast {
+      arg: ExprId(1),
+      to: SqlType::Int2Vector,
+      type_mod: -1,
+    },
+    ExprNode::Int4(0),
+    ExprNode::FuncCall {
+      id: FuncId::Int2VectorGet,
+      arg_li: 0..2,
+    },
+  ];
+  let vec_sub_ir = ExprIr::new(&vec_subscript_li, &[ExprId(2), ExprId(3)]);
+  assert_eq!(
+    eval_row(
+      &vec_sub_ir,
+      ExprId(4),
+      &EvalCtx::new(&[], &[Datum::Text("  1  2\t")])
+    )
+    .expect("whitespace normalized int2vector[0]")
+    .into_owned(),
+    OwnedDatum::Int2(1)
+  );
+  assert_eq!(
+    eval_cast_text("+1  2", SqlType::Int2Vector).expect("canonical +1"),
+    OwnedDatum::Text("1 2".into())
+  );
+  assert_eq!(
+    eval_cast_text("  ", SqlType::Int2Vector).expect("whitespace-only vector"),
+    OwnedDatum::Text("".into())
+  );
 }
 
 #[test]

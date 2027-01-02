@@ -35,29 +35,6 @@ pub(crate) fn cast_catalog_vector_to_array<'a>(
   cast_to_array(vector, to, type_mod, ctx)
 }
 
-/// Validates space-separated catalog vector tokens without materializing an array.
-fn validate_catalog_vector_tokens(text: &str, to: SqlType) -> Result<()> {
-  let is_int2 = to == SqlType::Int2Vector;
-  for token in text.split_ascii_whitespace() {
-    if is_int2 {
-      token.parse::<i16>().map(|_| ()).map_err(|_| {
-        Error::InvalidCast(Box::new(CastPairData {
-          from: "text",
-          to: to.name(),
-        }))
-      })?;
-    } else {
-      token.parse::<u32>().map(|_| ()).map_err(|_| {
-        Error::InvalidCast(Box::new(CastPairData {
-          from: "text",
-          to: to.name(),
-        }))
-      })?;
-    }
-  }
-  Ok(())
-}
-
 /// Parses space-separated catalog vector tokens into typed integer datums.
 fn parse_catalog_vector_tokens(text: &str, to: SqlType) -> Result<(SqlType, Vec<OwnedDatum>)> {
   let elem_ty = if to == SqlType::Int2Vector {
@@ -87,6 +64,37 @@ fn parse_catalog_vector_tokens(text: &str, to: SqlType) -> Result<(SqlType, Vec<
   Ok((elem_ty, item_li))
 }
 
+/// Parses and normalizes space-separated catalog vector text into canonical single-space form.
+fn normalize_catalog_vector_text<'a>(
+  raw: &str,
+  from: SqlType,
+  to: SqlType,
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
+  let (_, item_li) = parse_catalog_vector_tokens(raw, to)?;
+  if item_li.is_empty() {
+    return Ok(Datum::Text(""));
+  }
+  let mut out = String::new();
+  let mut buf = itoa::Buffer::new();
+  for (index, item) in item_li.iter().enumerate() {
+    if index != 0 {
+      out.push(' ');
+    }
+    match item {
+      OwnedDatum::Int2(v) => out.push_str(buf.format(*v)),
+      OwnedDatum::Oid(v) => out.push_str(buf.format(*v)),
+      _ => {
+        return Err(Error::InvalidCast(Box::new(CastPairData {
+          from: from.name(),
+          to: to.name(),
+        })));
+      }
+    }
+  }
+  Ok(Datum::Text(ctx.alloc_text_owned(out)))
+}
+
 /// Validates or formats a value into canonical space-separated catalog vector text.
 pub(super) fn cast_to_catalog_vector_text<'a>(
   value: Datum<'a>,
@@ -100,10 +108,7 @@ pub(super) fn cast_to_catalog_vector_text<'a>(
     SqlType::Oid
   };
   match value {
-    Datum::Text(raw) => {
-      validate_catalog_vector_tokens(raw, to)?;
-      Ok(Datum::Text(raw))
-    }
+    Datum::Text(raw) => normalize_catalog_vector_text(raw, from, to, ctx),
     Datum::Array(arr) => {
       if arr.ndim() > 1 || arr.has_null() {
         return Err(Error::InvalidCast(Box::new(CastPairData {
@@ -143,8 +148,7 @@ pub(super) fn cast_to_catalog_vector_text<'a>(
           from: from.name(),
           to: to.name(),
         })))?;
-      validate_catalog_vector_tokens(&rendered, to)?;
-      Ok(Datum::Text(ctx.alloc_text_owned(rendered)))
+      normalize_catalog_vector_text(&rendered, from, to, ctx)
     }
   }
 }

@@ -159,7 +159,7 @@ fn gv8_36_lease_ttl_grace_and_retire_deadline_use_monotonic_clock() {
 
     // Wall-clock jumps (forward and backward) must not alter the monotonic lease clock.
     plane.set_clock_ms(Some(9_999_999_999));
-    assert_eq!(plane.lease_now_ms(), 10_000);
+    assert_eq!(plane.lease_now_ms(), 0);
 
     let (tid, lookup) = setup_user(&plane, "mono-org").await;
     let abort_src = AbortSource::new();
@@ -173,41 +173,61 @@ fn gv8_36_lease_ttl_grace_and_retire_deadline_use_monotonic_clock() {
     // Jump wall clock backward by orders of magnitude; active lease still renews before monotonic TTL.
     plane.set_clock_ms(Some(1));
     ctx.advance_time(10_500_000_000);
-    assert_eq!(plane.lease_now_ms(), 10_500);
-    assert_eq!(plane.renew_li(None, &abort).await.expect("renew"), 1);
+    assert_eq!(plane.lease_now_ms(), 500);
+    assert_eq!(
+      plane.renew_li(Some(DeadlineMs::new(499)), &abort).await,
+      Err(TenantErr::Timeout)
+    );
+    assert_eq!(
+      plane
+        .renew_li(Some(DeadlineMs::new(600)), &abort)
+        .await
+        .expect("renew"),
+      1
+    );
 
-    // Release into disconnect grace at mono=10_500 -> grace expires at mono=11_000.
+    // Release into disconnect grace at mono=500 -> grace expires at mono=1_000.
     plane.release_conn_lease(lease).await.expect("release");
     plane.set_clock_ms(Some(9_999_999_999));
     assert_eq!(
-      plane.flush_grace(None, &abort).await.expect("before grace"),
+      plane
+        .flush_grace(Some(DeadlineMs::new(600)), &abort)
+        .await
+        .expect("before grace"),
       0
     );
 
     // Advance monotonic clock past grace expiry even with wall clock rewound to 0.
     plane.set_clock_ms(Some(0));
     ctx.advance_time(11_000_000_000);
+    assert_eq!(plane.lease_now_ms(), 1_000);
+    assert_eq!(
+      plane.flush_grace(Some(DeadlineMs::new(999)), &abort).await,
+      Err(TenantErr::Timeout)
+    );
     assert_eq!(
       plane
-        .flush_grace(None, &abort)
+        .flush_grace(Some(DeadlineMs::new(1_100)), &abort)
         .await
         .expect("grace expired"),
       1
     );
     assert_eq!(plane.lease_cnt(), 0);
 
-    // Retire deadlines also compare against monotonic clock rather than wall clock.
-    let expired_dl = Some(DeadlineMs::new(10_999));
+    // Retire deadlines stay compatible with external wall-clock callers until `w4i-cross-fd2`.
+    plane.set_clock_ms(Some(11_000));
     assert_eq!(
-      plane.prepare_tenant_destroy(tid, expired_dl).await,
+      plane
+        .prepare_tenant_destroy(tid, Some(DeadlineMs::new(10_999)))
+        .await,
       Err(TenantErr::Timeout)
     );
     let valid_dl = Some(DeadlineMs::new(11_500));
     let token = plane
       .prepare_tenant_destroy(tid, valid_dl)
       .await
-      .expect("prepare within monotonic deadline");
-    ctx.advance_time(11_600_000_000);
+      .expect("prepare within wall-clock deadline");
+    plane.set_clock_ms(Some(11_600));
     assert_eq!(
       plane
         .finish_tenant_destroy_with_hub(&EngineHub::empty(), tid, token, valid_dl)
@@ -222,6 +242,6 @@ fn gv8_36_lease_ttl_grace_and_retire_deadline_use_monotonic_clock() {
         Some(DeadlineMs::new(12_000)),
       )
       .await
-      .expect("finish within monotonic deadline");
+      .expect("finish within wall-clock deadline");
   }));
 }
