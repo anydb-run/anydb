@@ -13,7 +13,7 @@ use anydb_spi_compact::{
 };
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{Epoch, JobId};
-use ihash::{HashMap, HashMapExt};
+use ihash::HashMap;
 
 use crate::{
   planner::{CompactionPlan, CompactionPlanner, LevelSnapshot, SchedPolicy, SstMeta},
