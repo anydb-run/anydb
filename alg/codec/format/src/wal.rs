@@ -2,10 +2,7 @@
 
 use core::mem::size_of;
 
-use icode::{
-  DEFAULT_LIMIT,
-  varint::{decode_var_u64, push_var_u64},
-};
+use icode::varint::{decode_var_u64, push_var_u64};
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
   byteorder::little_endian::{U16, U32, U64},
@@ -167,7 +164,7 @@ pub struct WalDecodeLimits {
 impl Default for WalDecodeLimits {
   fn default() -> Self {
     Self {
-      column_limit: DEFAULT_LIMIT,
+      column_limit: WalRecord::COLUMN_LIMIT,
       max_frame_raw_bytes: DEFAULT_WAL_MAX_FRAME_BYTES,
       max_total_bytes: DEFAULT_WAL_MAX_TOTAL_BYTES,
     }
@@ -242,9 +239,11 @@ fn decode_ops_from(src: &mut &[u8], limit: usize) -> FormatResult<Vec<WalOp>> {
   let mut val_left = limit;
   for _ in 0..op_cnt {
     let kind = take_u8_body(src)?;
-    if kind != WAL_OP_PUT && kind != WAL_OP_DELETE {
-      return Err(FormatErr::InvalidWalOp);
-    }
+    let entry_kind = match kind {
+      WAL_OP_PUT => EntryKind::Put,
+      WAL_OP_DELETE => EntryKind::Delete,
+      _ => return Err(FormatErr::InvalidWalOp),
+    };
     let key_len = take_var_len(src)?;
     key_left = key_left
       .checked_sub(key_len)
@@ -255,8 +254,10 @@ fn decode_ops_from(src: &mut &[u8], limit: usize) -> FormatResult<Vec<WalOp>> {
       val_left = val_left
         .checked_sub(val_len)
         .ok_or(FormatErr::WalTooLarge)?;
+      BlockBuilder::validate_single_entry(key_len, entry_kind, val_len)?;
       take_slice(src, val_len)?.to_vec()
     } else {
+      BlockBuilder::validate_single_entry(key_len, entry_kind, 0)?;
       Vec::new()
     };
     op_li.push(WalOp { kind, key, val });
@@ -519,6 +520,7 @@ pub fn decode_wal_stream_with_limits(
   let mut pos = 0_usize;
   let mut total_decoded = 0_usize;
   let mut truncated_tail = false;
+  let mut prev_frame_last_seq: Option<u64> = None;
   let mut codec_ctx: Option<FormatCodec> = None;
 
   while pos < raw.len() {
@@ -544,6 +546,13 @@ pub fn decode_wal_stream_with_limits(
         limit: limits.max_total_bytes,
       });
     }
+    if let Some(prev_last) = prev_frame_last_seq
+      && parsed.first_seq <= prev_last
+    {
+      return Err(FormatErr::InvalidBlock(Box::from(
+        "WAL frame sequence is not strictly monotonic",
+      )));
+    }
     let decoded = if parsed.codec == CodecKind::Raw {
       decode_payload(
         CodecKind::Raw,
@@ -566,7 +575,7 @@ pub fn decode_wal_stream_with_limits(
     total_decoded = next_total;
 
     let mut body = decoded.as_ref();
-    if parsed.codec_flags & WAL_FLAG_BATCH != 0 {
+    let frame_last_seq = if parsed.codec_flags & WAL_FLAG_BATCH != 0 {
       let is_sparse = parsed.codec_flags & WAL_FLAG_SPARSE_SEQ != 0;
       let mut prev_seq = 0_u64;
       for idx in 0..parsed.record_cnt {
@@ -592,6 +601,7 @@ pub fn decode_wal_stream_with_limits(
           "trailing bytes in batch WAL frame",
         )));
       }
+      prev_seq
     } else {
       if parsed.record_cnt != 1 || parsed.codec_flags & WAL_FLAG_SPARSE_SEQ != 0 {
         return Err(FormatErr::InvalidBlock(Box::from(
@@ -608,7 +618,9 @@ pub fn decode_wal_stream_with_limits(
         seq: parsed.first_seq,
         op_li,
       });
-    }
+      parsed.first_seq
+    };
+    prev_frame_last_seq = Some(frame_last_seq);
     pos += parsed.frame_end;
   }
 
@@ -617,4 +629,21 @@ pub fn decode_wal_stream_with_limits(
     valid_byte: pos,
     truncated_tail,
   })
+}
+
+/// Decodes a sealed immutable WAL segment strictly, rejecting any truncated or torn tail at EOF.
+pub fn decode_sealed_wal_strict(raw: &[u8]) -> FormatResult<Vec<WalRecord>> {
+  decode_sealed_wal_strict_with_limits(raw, WalDecodeLimits::default())
+}
+
+/// Decodes a sealed immutable WAL segment with explicit limits, rejecting truncated tails at EOF.
+pub fn decode_sealed_wal_strict_with_limits(
+  raw: &[u8],
+  limits: WalDecodeLimits,
+) -> FormatResult<Vec<WalRecord>> {
+  let recovery = decode_wal_stream_with_limits(raw, limits)?;
+  if recovery.truncated_tail || recovery.valid_byte != raw.len() {
+    return Err(FormatErr::Truncated);
+  }
+  Ok(recovery.record_li)
 }

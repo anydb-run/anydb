@@ -67,8 +67,8 @@ pub use sst::{
 pub use wal::{
   DEFAULT_WAL_MAX_FRAME_BYTES, DEFAULT_WAL_MAX_TOTAL_BYTES, WAL_COMPRESS_THRESHOLD, WAL_FLAG_BATCH,
   WAL_HEADER_LEN, WAL_MAGIC, WAL_OP_DELETE, WAL_OP_PUT, WalDecodeLimits, WalOp, WalRecord,
-  WalRecovery, decode_wal_stream, decode_wal_stream_with_limits, encode_wal_batch,
-  encode_wal_batch_ref, encode_wal_batch_ref_into, encode_wal_frame, encode_wal_frame_ref,
-  encode_wal_frame_ref_into, encode_wal_frame_with, encode_wal_frame_with_into,
-  peek_wal_frame_codec,
+  WalRecovery, decode_sealed_wal_strict, decode_sealed_wal_strict_with_limits, decode_wal_stream,
+  decode_wal_stream_with_limits, encode_wal_batch, encode_wal_batch_ref, encode_wal_batch_ref_into,
+  encode_wal_frame, encode_wal_frame_ref, encode_wal_frame_ref_into, encode_wal_frame_with,
+  encode_wal_frame_with_into, peek_wal_frame_codec,
 };

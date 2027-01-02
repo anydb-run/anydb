@@ -1,7 +1,10 @@
 use core::{cell::Cell, mem::size_of};
 
 use aok::{OK, Void};
-use hlc_clock::{DEFAULT_MAX_DRIFT_MS, HlcClock, HlcErr, HlcTs, WallClock};
+use hlc_clock::{
+  DEFAULT_LOGICAL_HIGH_WATER, DEFAULT_MAX_DRIFT_MS, HLC_WIRE_LEN, HlcClock, HlcErr, HlcTs,
+  MAX_PHYSICAL_MS, MVCC_TRAILER_LEN, WallClock,
+};
 use log::info;
 
 #[derive(Debug)]
@@ -306,5 +309,145 @@ fn sys_wall_clock_smoke() -> Void {
   assert!(t2 > t1);
   let t3 = sys.observe(t1)?;
   assert!(t3 > t2);
+  OK
+}
+
+#[test]
+fn canonical_80bit_encoding_48bit_bounds_and_mvcc_trailer() -> Void {
+  assert_eq!(HlcTs::ZERO.to_le_bytes()?.len(), HLC_WIRE_LEN);
+  assert_eq!(HlcTs::ZERO.encode_mvcc_trailer(0)?.len(), MVCC_TRAILER_LEN);
+
+  // 48-bit boundary checks.
+  let max_ts = HlcTs::new_checked(MAX_PHYSICAL_MS, u32::MAX)?;
+  assert!(max_ts.is_valid_48bit());
+  assert_eq!(
+    HlcTs::new_checked(MAX_PHYSICAL_MS + 1, 0),
+    Err(HlcErr::PhysicalOverflow {
+      physical_ms: MAX_PHYSICAL_MS + 1,
+    })
+  );
+  let over = HlcTs::new(MAX_PHYSICAL_MS + 1, 0);
+  assert!(!over.is_valid_48bit());
+  assert!(matches!(
+    over.to_le_bytes(),
+    Err(HlcErr::PhysicalOverflow { .. })
+  ));
+  assert!(matches!(
+    over.to_be_bytes(),
+    Err(HlcErr::PhysicalOverflow { .. })
+  ));
+
+  // tick/merge reject > 48-bit physical timestamps without mutating state.
+  let mut ts = HlcTs::new(MAX_PHYSICAL_MS, 5);
+  assert_eq!(
+    ts.tick(MAX_PHYSICAL_MS + 1),
+    Err(HlcErr::PhysicalOverflow {
+      physical_ms: MAX_PHYSICAL_MS + 1,
+    })
+  );
+  assert_eq!(ts, HlcTs::new(MAX_PHYSICAL_MS, 5));
+  assert_eq!(
+    ts.merge(HlcTs::new(MAX_PHYSICAL_MS + 1, 0), MAX_PHYSICAL_MS),
+    Err(HlcErr::PhysicalOverflow {
+      physical_ms: MAX_PHYSICAL_MS + 1,
+    })
+  );
+  assert_eq!(ts, HlcTs::new(MAX_PHYSICAL_MS, 5));
+
+  // 10-byte LE/BE roundtrip and byte-order preservation.
+  let samples = [
+    HlcTs::ZERO,
+    HlcTs::new(1, 0),
+    HlcTs::new(1, 1),
+    HlcTs::new(0x0123_4567_89AB, 0xCDEF_0123),
+    HlcTs::MAX,
+  ];
+  for win in samples.windows(2) {
+    let a = win[0];
+    let b = win[1];
+    assert!(a < b);
+    assert!(a.to_be_bytes()? < b.to_be_bytes()?);
+    // 11-byte MVCC trailer inverts bits so newer timestamps sort FIRST.
+    assert!(a.encode_mvcc_trailer(1)? > b.encode_mvcc_trailer(1)?);
+  }
+  for &s in &samples {
+    let le = s.to_le_bytes()?;
+    assert_eq!(HlcTs::from_le_bytes(&le), s);
+    let be = s.to_be_bytes()?;
+    assert_eq!(HlcTs::from_be_bytes(&be), s);
+    let mvcc = s.encode_mvcc_trailer(0x02)?;
+    assert_eq!(HlcTs::decode_mvcc_trailer(&mvcc), (s, 0x02));
+  }
+  OK
+}
+
+#[test]
+fn logical_high_water_pacing_backoff_guard() -> Void {
+  // Invalid thresholds rejected.
+  assert_eq!(
+    HlcClock::with_pacing(MockWallClock::new(100), 500, 0, 100).unwrap_err(),
+    HlcErr::InvalidPacingThreshold
+  );
+  assert_eq!(
+    HlcClock::with_pacing(MockWallClock::new(100), 500, 101, 100).unwrap_err(),
+    HlcErr::InvalidPacingThreshold
+  );
+
+  // Default clock uses DEFAULT_LOGICAL_HIGH_WATER.
+  let default_clk = HlcClock::new(MockWallClock::new(1_000), 500)?;
+  assert_eq!(default_clk.logical_high_water(), DEFAULT_LOGICAL_HIGH_WATER);
+  assert_eq!(default_clk.hard_logical_limit(), u32::MAX);
+
+  let wall = MockWallClock::new(1_000);
+  let clock = HlcClock::with_pacing(wall, 500, 3, 5)?;
+  assert!(!clock.is_high_water());
+  assert_eq!(clock.pacing_delay_ms(), 0);
+
+  let s0 = clock.now_paced()?;
+  assert_eq!(s0.ts, HlcTs::new(1_000, 0));
+  assert_eq!(s0.backoff_ms, 0);
+
+  let s1 = clock.now_paced()?;
+  assert_eq!(s1.backoff_ms, 0);
+  let s2 = clock.now_paced()?;
+  assert_eq!(s2.ts, HlcTs::new(1_000, 2));
+  assert_eq!(s2.backoff_ms, 0);
+  assert!(!clock.is_high_water());
+
+  // Crossing high-water (3) emits 1ms non-blocking backoff hint.
+  let s3 = clock.now_paced()?;
+  assert_eq!(s3.ts, HlcTs::new(1_000, 3));
+  assert_eq!(s3.backoff_ms, 1);
+  assert!(clock.is_high_water());
+  assert_eq!(clock.pacing_delay_ms(), 1);
+
+  let s4 = clock.now_paced()?;
+  assert_eq!(s4.backoff_ms, 1);
+  let s5 = clock.now_paced()?;
+  assert_eq!(s5.ts, HlcTs::new(1_000, 5));
+  assert_eq!(s5.backoff_ms, 1);
+
+  // Exceeding hard_logical_limit (5) fails closed without mutating state.
+  let err = clock.now_paced().unwrap_err();
+  assert_eq!(
+    err,
+    HlcErr::LogicalPacingBackoff {
+      physical_ms: 1_000,
+      logical: 6,
+      limit: 5,
+    }
+  );
+  assert_eq!(clock.last(), HlcTs::new(1_000, 5));
+
+  // observe_paced also enforces hard_logical_limit without mutating state.
+  assert_eq!(
+    clock.observe_paced(HlcTs::new(1_000, 4)).unwrap_err(),
+    HlcErr::LogicalPacingBackoff {
+      physical_ms: 1_000,
+      logical: 6,
+      limit: 5,
+    }
+  );
+  assert_eq!(clock.last(), HlcTs::new(1_000, 5));
   OK
 }

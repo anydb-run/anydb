@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod any_frame;
 mod backend;
 mod codec;
 mod entropy;
@@ -16,6 +17,7 @@ mod frame;
 mod policy;
 mod text_block;
 
+pub use any_frame::{pack_anyframe, unpack_anyframe, unpack_anyframe_exact};
 pub use backend::{DecodeDict, PreparedDict};
 pub use codec::{EncodeOpts, EncodedFrame, EncodedRef, EncodedSlice, LocalTierCodec};
 pub use entropy::{

@@ -3,8 +3,9 @@
 use std::{any::TypeId, cell::Cell, mem::forget};
 
 use crate::{
-  DEFAULT_LIMIT, DEFAULT_MAX_ALLOC_BYTES, Result,
+  DEFAULT_LIMIT, DEFAULT_MAX_ALLOC_BYTES, Error, Result,
   coder::{Decode, Decoder, Encode, Encoder, In, Out},
+  varint::{decode_var_u64, push_var_u64},
 };
 
 /// Reuses column allocations across calls.
@@ -69,6 +70,94 @@ impl Buffer {
     run_decode(dec, raw, max_len, max_bytes)
   }
 
+  /// Strictly decodes `raw`, rejecting trailing bytes and unknown trailing fields.
+  pub fn decode_exact<'a, T: Decode<'a>>(&mut self, raw: &'a [u8]) -> Result<T> {
+    self.decode_exact_with_budget(raw, DEFAULT_LIMIT, DEFAULT_MAX_ALLOC_BYTES)
+  }
+
+  /// Strictly decodes `raw` with per-column element limit `max_len`.
+  pub fn decode_exact_with_limit<'a, T: Decode<'a>>(
+    &mut self,
+    raw: &'a [u8],
+    max_len: usize,
+  ) -> Result<T> {
+    self.decode_exact_with_budget(raw, max_len, DEFAULT_MAX_ALLOC_BYTES)
+  }
+
+  /// Strictly decodes `raw` with explicit `max_len` and byte budget `max_bytes`.
+  pub fn decode_exact_with_budget<'a, T: Decode<'a>>(
+    &mut self,
+    raw: &'a [u8],
+    max_len: usize,
+    max_bytes: usize,
+  ) -> Result<T> {
+    // SAFETY: decoders only keep raw pointers into older inputs, which are
+    // overwritten by `populate` before any read.
+    let dec = unsafe { self.reg.get::<T::Dec>() };
+    run_decode_exact(dec, raw, max_len, max_bytes)
+  }
+
+  /// Decodes `raw` allowing forward-compatible field skipping and returning `(val, skipped_fields)`.
+  pub fn decode_compat<'a, T: Decode<'a>>(&mut self, raw: &'a [u8]) -> Result<(T, bool)> {
+    self.decode_compat_with_budget(raw, DEFAULT_LIMIT, DEFAULT_MAX_ALLOC_BYTES)
+  }
+
+  /// Decodes `raw` in compat mode with per-column element limit `max_len`.
+  pub fn decode_compat_with_limit<'a, T: Decode<'a>>(
+    &mut self,
+    raw: &'a [u8],
+    max_len: usize,
+  ) -> Result<(T, bool)> {
+    self.decode_compat_with_budget(raw, max_len, DEFAULT_MAX_ALLOC_BYTES)
+  }
+
+  /// Decodes `raw` in compat mode with explicit `max_len` and byte budget `max_bytes`.
+  pub fn decode_compat_with_budget<'a, T: Decode<'a>>(
+    &mut self,
+    raw: &'a [u8],
+    max_len: usize,
+    max_bytes: usize,
+  ) -> Result<(T, bool)> {
+    // SAFETY: decoders only keep raw pointers into older inputs, which are
+    // overwritten by `populate` before any read.
+    let dec = unsafe { self.reg.get::<T::Dec>() };
+    run_decode_compat(dec, raw, max_len, max_bytes)
+  }
+
+  /// Encodes `v` with a leading varint frame length into `out` for [`Self::decode_prefix`].
+  pub fn encode_prefix_into<T: Encode + ?Sized>(&mut self, v: &T, out: &mut Vec<u8>) {
+    let frame = self.encode(v);
+    push_var_u64(out, frame.len() as u64);
+    out.extend_from_slice(frame);
+  }
+
+  /// Decodes a length-prefixed frame at the front of `raw`, returning `(val, consumed_len)`.
+  pub fn decode_prefix<'a, T: Decode<'a>>(&mut self, raw: &'a [u8]) -> Result<(T, usize)> {
+    self.decode_prefix_with_budget(raw, DEFAULT_LIMIT, DEFAULT_MAX_ALLOC_BYTES)
+  }
+
+  /// Decodes a length-prefixed frame with per-column limit `max_len`.
+  pub fn decode_prefix_with_limit<'a, T: Decode<'a>>(
+    &mut self,
+    raw: &'a [u8],
+    max_len: usize,
+  ) -> Result<(T, usize)> {
+    self.decode_prefix_with_budget(raw, max_len, DEFAULT_MAX_ALLOC_BYTES)
+  }
+
+  /// Decodes a length-prefixed frame with explicit `max_len` and `max_bytes`.
+  pub fn decode_prefix_with_budget<'a, T: Decode<'a>>(
+    &mut self,
+    raw: &'a [u8],
+    max_len: usize,
+    max_bytes: usize,
+  ) -> Result<(T, usize)> {
+    // SAFETY: decoders only keep raw pointers into older inputs, which are
+    // overwritten by `populate` before any read.
+    let dec = unsafe { self.reg.get::<T::Dec>() };
+    run_decode_prefix(dec, raw, max_len, max_bytes)
+  }
+
   /// Drops cached per-type column states and clears the output scratch buffer.
   pub fn clear(&mut self) {
     self.reg.0.clear();
@@ -90,14 +179,57 @@ pub(crate) fn run_decode<'a, T: Decode<'a>>(
   max_len: usize,
   max_bytes: usize,
 ) -> Result<T> {
+  run_decode_inner(dec, raw, max_len, max_bytes, false).map(|(val, _)| val)
+}
+
+pub(crate) fn run_decode_exact<'a, T: Decode<'a>>(
+  dec: &mut T::Dec,
+  raw: &'a [u8],
+  max_len: usize,
+  max_bytes: usize,
+) -> Result<T> {
+  run_decode_inner(dec, raw, max_len, max_bytes, true).map(|(val, _)| val)
+}
+
+pub(crate) fn run_decode_compat<'a, T: Decode<'a>>(
+  dec: &mut T::Dec,
+  raw: &'a [u8],
+  max_len: usize,
+  max_bytes: usize,
+) -> Result<(T, bool)> {
+  run_decode_inner(dec, raw, max_len, max_bytes, false)
+}
+
+pub(crate) fn run_decode_prefix<'a, T: Decode<'a>>(
+  dec: &mut T::Dec,
+  raw: &'a [u8],
+  max_len: usize,
+  max_bytes: usize,
+) -> Result<(T, usize)> {
+  let (len_u64, hdr_len) = decode_var_u64(raw)?;
+  let frame_len = usize::try_from(len_u64).map_err(|_| Error::Len)?;
+  let end = hdr_len.checked_add(frame_len).ok_or(Error::Len)?;
+  let frame = raw.get(hdr_len..end).ok_or(Error::Eof)?;
+  let val = run_decode_exact(dec, frame, max_len, max_bytes)?;
+  Ok((val, end))
+}
+
+fn run_decode_inner<'a, T: Decode<'a>>(
+  dec: &mut T::Dec,
+  raw: &'a [u8],
+  max_len: usize,
+  max_bytes: usize,
+  strict_exact: bool,
+) -> Result<(T, bool)> {
   let budget = Cell::new(max_bytes);
-  let mut inp = In::frame(raw, max_len, &budget)?;
+  let skipped = Cell::new(false);
+  let mut inp = In::frame(raw, max_len, &budget, &skipped, strict_exact)?;
   inp.charge_alloc::<T>(1)?;
   dec.populate(&mut inp, 1)?;
   inp.finish()?;
   let value = decode_one(dec);
   dec.validate()?;
-  Ok(value)
+  Ok((value, skipped.get()))
 }
 
 // Out-of-line so the fully inlined coder trees are optimized in isolation.

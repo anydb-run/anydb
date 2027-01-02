@@ -26,6 +26,22 @@ pub fn encode<T: Encode + ?Sized>(v: &T) -> Vec<u8> {
   out.buf
 }
 
+/// Encodes `v` with a leading canonical `u64` varint byte length for [`decode_prefix`].
+pub fn encode_prefix<T: Encode + ?Sized>(v: &T) -> Vec<u8> {
+  let mut out = Vec::new();
+  encode_prefix_into(v, &mut out);
+  out
+}
+
+/// Appends a length-prefixed `icode` frame (`var_u64(frame_len) || frame`) to `out`.
+pub fn encode_prefix_into<T: Encode + ?Sized>(v: &T, out: &mut Vec<u8>) {
+  let mut enc = T::Enc::default();
+  let mut tmp = coder::Out::default();
+  buffer::run_encode(&mut enc, v, &mut tmp);
+  varint::push_var_u64(out, tmp.buf.len() as u64);
+  out.extend_from_slice(&tmp.buf);
+}
+
 /// Default maximum flattened element count or string byte count per length column.
 pub const DEFAULT_LIMIT: usize = 1 << 24;
 
@@ -53,6 +69,74 @@ pub fn decode_with_budget<'a, T: Decode<'a>>(
   max_bytes: usize,
 ) -> Result<T> {
   buffer::run_decode(&mut T::Dec::default(), raw, max_len, max_bytes)
+}
+
+/// Strictly decodes `T`, rejecting trailing bytes, missing fields, and unknown trailing fields.
+pub fn decode_exact<'a, T: Decode<'a>>(raw: &'a [u8]) -> Result<T> {
+  decode_exact_with_budget(raw, DEFAULT_LIMIT, DEFAULT_MAX_ALLOC_BYTES)
+}
+
+/// Strictly decodes `T` with explicit per-column limit `max_len`.
+pub fn decode_exact_with_limit<'a, T: Decode<'a>>(raw: &'a [u8], max_len: usize) -> Result<T> {
+  decode_exact_with_budget(raw, max_len, DEFAULT_MAX_ALLOC_BYTES)
+}
+
+/// Strictly decodes `T` with explicit per-column limit `max_len` and byte budget `max_bytes`.
+pub fn decode_exact_with_budget<'a, T: Decode<'a>>(
+  raw: &'a [u8],
+  max_len: usize,
+  max_bytes: usize,
+) -> Result<T> {
+  buffer::run_decode_exact(&mut T::Dec::default(), raw, max_len, max_bytes)
+}
+
+/// Decodes a length-prefixed `icode` frame from the start of `raw`, returning `(val, consumed_len)`.
+///
+/// The extracted frame is decoded strictly via [`decode_exact_with_budget`].
+pub fn decode_prefix<'a, T: Decode<'a>>(raw: &'a [u8]) -> Result<(T, usize)> {
+  decode_prefix_with_budget(raw, DEFAULT_LIMIT, DEFAULT_MAX_ALLOC_BYTES)
+}
+
+/// Decodes a length-prefixed `icode` frame with explicit per-column limit `max_len`.
+pub fn decode_prefix_with_limit<'a, T: Decode<'a>>(
+  raw: &'a [u8],
+  max_len: usize,
+) -> Result<(T, usize)> {
+  decode_prefix_with_budget(raw, max_len, DEFAULT_MAX_ALLOC_BYTES)
+}
+
+/// Decodes a length-prefixed `icode` frame with explicit `max_len` and byte budget `max_bytes`.
+pub fn decode_prefix_with_budget<'a, T: Decode<'a>>(
+  raw: &'a [u8],
+  max_len: usize,
+  max_bytes: usize,
+) -> Result<(T, usize)> {
+  buffer::run_decode_prefix(&mut T::Dec::default(), raw, max_len, max_bytes)
+}
+
+/// Decodes `T` in forward-compatible mode, returning `(val, skipped_fields)`.
+///
+/// `skipped_fields` is `true` if any struct node skipped unknown trailing fields or an
+/// extensible enum skipped an unknown newer variant.
+pub fn decode_compat<'a, T: Decode<'a>>(raw: &'a [u8]) -> Result<(T, bool)> {
+  decode_compat_with_budget(raw, DEFAULT_LIMIT, DEFAULT_MAX_ALLOC_BYTES)
+}
+
+/// Decodes `T` in forward-compatible mode with explicit per-column limit `max_len`.
+pub fn decode_compat_with_limit<'a, T: Decode<'a>>(
+  raw: &'a [u8],
+  max_len: usize,
+) -> Result<(T, bool)> {
+  decode_compat_with_budget(raw, max_len, DEFAULT_MAX_ALLOC_BYTES)
+}
+
+/// Decodes `T` in forward-compatible mode with explicit `max_len` and byte budget `max_bytes`.
+pub fn decode_compat_with_budget<'a, T: Decode<'a>>(
+  raw: &'a [u8],
+  max_len: usize,
+  max_bytes: usize,
+) -> Result<(T, bool)> {
+  buffer::run_decode_compat(&mut T::Dec::default(), raw, max_len, max_bytes)
 }
 
 /// Items used by derive macro expansions. Not public API.

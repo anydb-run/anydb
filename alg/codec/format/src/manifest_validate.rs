@@ -6,7 +6,8 @@ use crate::{
   error::{FormatErr, FormatResult},
   manifest::{
     DEFAULT_MAX_MANIFEST_CHECKPOINTS, Manifest, ManifestCheckpoint, ManifestLimits, VersionEdit,
-    bad_block, commit_edit_tail, too_large, validate_checkpoints, validate_sst_li,
+    bad_block, check_next_sst_id, commit_edit_tail, too_large, validate_checkpoints,
+    validate_sst_li,
   },
 };
 
@@ -193,20 +194,23 @@ pub fn apply_version_edit_indexed(
   limits: ManifestLimits,
 ) -> FormatResult<()> {
   let (del_set, add_set) = validate_edit_sets_indexed(manifest, edit, live_ids, limits)?;
+  let mut max_added = 0_u64;
+  for meta in &edit.add_sst_li {
+    max_added = max_added.max(meta.sst_id);
+  }
+  let next_after_added = check_next_sst_id(max_added)?;
   if !del_set.is_empty() {
     manifest.sst_li.retain(|m| !del_set.contains(&m.sst_id));
     for &del_id in &del_set {
       live_ids.remove(&del_id);
     }
   }
-  let mut max_added = 0_u64;
   if !add_set.is_empty() {
     for meta in &edit.add_sst_li {
       live_ids.insert(meta.sst_id);
-      max_added = max_added.max(meta.sst_id);
     }
     manifest.sst_li.extend(edit.add_sst_li.iter().cloned());
   }
-  commit_edit_tail(manifest, edit, max_added);
+  commit_edit_tail(manifest, edit, next_after_added);
   Ok(())
 }

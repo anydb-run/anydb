@@ -122,12 +122,23 @@ impl<'a> VarDec<'a> {
         {
           return Err(Error::Variant);
         }
-      } else if bound.is_none_or(|m| usize::from(m) >= written)
-        && s
-          .iter()
-          .any(|&b| usize::from(b) >= written && b != EXTENSIBLE_OTHER_TAG)
-      {
-        return Err(Error::Variant);
+      } else if bound.is_none_or(|m| usize::from(m) >= normal_n) {
+        let mut saw_unknown = false;
+        for &b in s {
+          let idx = usize::from(b);
+          if idx >= written && b != EXTENSIBLE_OTHER_TAG {
+            return Err(Error::Variant);
+          }
+          if idx >= normal_n && b != EXTENSIBLE_OTHER_TAG {
+            saw_unknown = true;
+          }
+        }
+        if saw_unknown {
+          inp.mark_skipped();
+          if inp.is_exact() {
+            return Err(Error::Variant);
+          }
+        }
       }
     }
     self.count.clear();

@@ -22,6 +22,8 @@ name = "main"
 harness = false
 
 [dependencies]
+anyframe = { path = "../anyframe", version = "0.1.0" }
+crc32c_simd = { path = "../crc32c_simd", version = "0.1.0" }
 fearless_simd = "1.4.0"
 fsst_str = { path = "../fsst_str", version = "0.1.1" }
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std"] }

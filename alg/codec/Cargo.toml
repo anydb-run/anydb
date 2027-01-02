@@ -3,6 +3,7 @@ cargo-features = ["panic-immediate-abort"]
 [workspace]
 resolver = "3"
 members = [
+  "anyframe",
   "blob_pack",
   "byte_b64",
   "byte_varint",

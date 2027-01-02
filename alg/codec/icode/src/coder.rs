@@ -300,12 +300,20 @@ pub struct In<'a> {
   meta: &'a [u8],
   pub(crate) cap: usize,
   budget: NonNull<Cell<usize>>,
+  skipped: NonNull<Cell<bool>>,
+  strict_exact: bool,
   root_meta: bool,
   buf_untouched: bool,
 }
 
 impl<'a> In<'a> {
-  pub(crate) fn frame(mut raw: &'a [u8], max_len: usize, budget: &Cell<usize>) -> Result<Self> {
+  pub(crate) fn frame(
+    mut raw: &'a [u8],
+    max_len: usize,
+    budget: &Cell<usize>,
+    skipped: &Cell<bool>,
+    strict_exact: bool,
+  ) -> Result<Self> {
     if max_len > MAX_LEN {
       return Err(Error::Len);
     }
@@ -318,9 +326,24 @@ impl<'a> In<'a> {
       meta,
       cap: max_len,
       budget: NonNull::from(budget),
+      skipped: NonNull::from(skipped),
+      strict_exact,
       root_meta: true,
       buf_untouched: true,
     })
+  }
+
+  /// Reports whether strict exact decoding (`decode_exact`) is active.
+  #[inline]
+  pub(crate) const fn is_exact(&self) -> bool {
+    self.strict_exact
+  }
+
+  /// Records that an unknown trailing field or extensible enum variant was skipped.
+  #[inline]
+  pub(crate) fn mark_skipped(&self) {
+    // SAFETY: `skipped` points to the stack-pinned `Cell<bool>` in `run_decode_inner`, which outlives every `In`.
+    unsafe { self.skipped.as_ref() }.set(true);
   }
 
   /// Deducts `bytes` from the remaining decode allocation budget, failing with [`Error::Len`].
@@ -378,13 +401,19 @@ impl<'a> In<'a> {
     Ok(byte)
   }
 
-  /// Unknown trailing columns are opaque and skipped in O(1) at node boundaries.
+  /// Unknown trailing columns are opaque in compat mode, rejected in exact mode.
   #[inline]
   pub fn finish_node(self, written: usize, known: usize) -> Result<()> {
-    if written <= known {
-      self.finish()
-    } else {
+    if written > known {
+      self.mark_skipped();
+      if self.strict_exact {
+        return Err(Error::Trailing);
+      }
       Ok(())
+    } else if self.strict_exact && written < known {
+      Err(Error::Eof)
+    } else {
+      self.finish()
     }
   }
 
@@ -444,6 +473,8 @@ impl<'a> In<'a> {
         meta,
         cap: self.cap,
         budget: self.budget,
+        skipped: self.skipped,
+        strict_exact: self.strict_exact,
         root_meta: false,
         buf_untouched: false,
       },

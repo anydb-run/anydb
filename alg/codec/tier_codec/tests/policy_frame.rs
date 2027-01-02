@@ -454,3 +454,81 @@ fn raw_frame_zero_touch_tls_and_busy_on_compressible_frame() {
   assert_eq!(enc.codec, CodecKind::Lz4Fast);
   assert_eq!(counting.select_calls(), 1);
 }
+
+#[test]
+fn anyframe_roundtrip_fallback_corruption_and_unknown_incompat() {
+  use anyframe::{
+    ANYFRAME_HDR_LEN, CompAlg, Error as FrameError, INCOMPAT_COMPRESSED, decode_header,
+  };
+  use crc32c_simd::crc32c;
+  use tier_codec::{pack_anyframe, unpack_anyframe, unpack_anyframe_exact};
+
+  const ANY_MAGIC: [u8; 4] = *b"TCF2";
+  let policy = DefaultCodecPolicy {
+    max_frame_raw_bytes: MAX_FRAME_RAW,
+    ..DefaultCodecPolicy::new()
+  };
+  let compressible = compressible_payload();
+
+  for tier in [TierProfile::Hot, TierProfile::Warm] {
+    let frame = pack_anyframe(ANY_MAGIC, 3, tier, &compressible, &policy).unwrap();
+    let hdr = decode_header(&frame, INCOMPAT_COMPRESSED).unwrap();
+    assert_eq!(hdr.magic, ANY_MAGIC);
+    assert_eq!(hdr.format_ver, 3);
+    assert!(hdr.has_incompat(INCOMPAT_COMPRESSED));
+    assert_ne!(hdr.comp_alg().unwrap(), CompAlg::Raw);
+
+    let (ver, decoded) = unpack_anyframe(ANY_MAGIC, &frame, MAX_FRAME_RAW).unwrap();
+    assert_eq!(ver, 3);
+    assert_eq!(decoded, compressible);
+    assert_eq!(
+      unpack_anyframe_exact(ANY_MAGIC, 3, &frame, MAX_FRAME_RAW).unwrap(),
+      compressible
+    );
+    assert!(matches!(
+      unpack_anyframe_exact(ANY_MAGIC, 4, &frame, MAX_FRAME_RAW),
+      Err(CodecError::CorruptInput)
+    ));
+
+    // Corrupting any header byte fails O(1) header CRC check before decompression.
+    let mut bad_hdr = frame.clone();
+    bad_hdr[12] ^= 0x01;
+    assert!(matches!(
+      unpack_anyframe(ANY_MAGIC, &bad_hdr, MAX_FRAME_RAW),
+      Err(CodecError::Frame(FrameError::HeaderChecksumMismatch))
+    ));
+
+    // Corrupting payload fails payload CRC check before decompression.
+    let mut bad_body = frame.clone();
+    bad_body[ANYFRAME_HDR_LEN + 5] ^= 0x01;
+    assert!(matches!(
+      unpack_anyframe(ANY_MAGIC, &bad_body, MAX_FRAME_RAW),
+      Err(CodecError::Frame(FrameError::PayloadChecksumMismatch))
+    ));
+
+    // Unknown incompat_flags bit with valid hdr_crc is hard-rejected.
+    let mut bad_incompat = frame.clone();
+    let bad_bits = hdr.incompat_flags | (1 << 9);
+    bad_incompat[10..12].copy_from_slice(&bad_bits.to_le_bytes());
+    let new_hc = crc32c(&bad_incompat[..20]);
+    bad_incompat[20..24].copy_from_slice(&new_hc.to_le_bytes());
+    assert!(matches!(
+      unpack_anyframe(ANY_MAGIC, &bad_incompat, MAX_FRAME_RAW),
+      Err(CodecError::Frame(FrameError::UnknownIncompatFlags(_)))
+    ));
+  }
+
+  // Short / incompressible inputs fall back to Raw without touching TLS codec.
+  let raw_frame = pack_anyframe(ANY_MAGIC, 1, TierProfile::Hot, b"tiny", &policy).unwrap();
+  assert_eq!(raw_frame.len(), ANYFRAME_HDR_LEN + 4);
+  let hdr = decode_header(&raw_frame, 0).unwrap();
+  assert_eq!(hdr.comp_alg().unwrap(), CompAlg::Raw);
+  with_local_tier_codec(|_| {
+    assert_eq!(
+      unpack_anyframe_exact(ANY_MAGIC, 1, &raw_frame, MAX_FRAME_RAW)?,
+      b"tiny"
+    );
+    Ok(())
+  })
+  .unwrap();
+}

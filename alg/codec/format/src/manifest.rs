@@ -522,13 +522,19 @@ pub fn apply_checkpoint_delta(checkpoints: &mut Vec<ManifestCheckpoint>, edit: &
   }
 }
 
-pub(super) fn commit_edit_tail(manifest: &mut Manifest, edit: &VersionEdit, max_added: u64) {
+pub(super) fn check_next_sst_id(max_added: u64) -> FormatResult<u64> {
+  max_added
+    .checked_add(1)
+    .ok_or_else(|| FormatErr::InvalidBlock(Box::from("manifest next_sst_id overflow")))
+}
+
+pub(super) fn commit_edit_tail(manifest: &mut Manifest, edit: &VersionEdit, next_after_added: u64) {
   manifest.edit_seq = edit.edit_seq;
   manifest.epoch = edit.epoch;
   manifest.next_sst_id = manifest
     .next_sst_id
     .max(edit.next_sst_id)
-    .max(max_added.saturating_add(1));
+    .max(next_after_added);
   manifest.reserved_sst_floor = manifest.reserved_sst_floor.max(edit.reserved_sst_floor);
   manifest.wal_flushed_seq = manifest.wal_flushed_seq.max(edit.wal_flushed_seq);
   manifest.wal_replay_seq = manifest.wal_replay_seq.max(edit.wal_replay_seq);
@@ -546,6 +552,11 @@ pub fn apply_version_edit(
   limits: ManifestLimits,
 ) -> FormatResult<()> {
   let (del_set, add_set) = validate_edit_basics(manifest, edit, limits)?;
+  let mut max_added = 0_u64;
+  for meta in &edit.add_sst_li {
+    max_added = max_added.max(meta.sst_id);
+  }
+  let next_after_added = check_next_sst_id(max_added)?;
   let mut del_found = 0_usize;
   for existing in &manifest.sst_li {
     if del_set.contains(&existing.sst_id) {
@@ -564,13 +575,9 @@ pub fn apply_version_edit(
   if !del_set.is_empty() {
     manifest.sst_li.retain(|m| !del_set.contains(&m.sst_id));
   }
-  let mut max_added = 0_u64;
   if !add_set.is_empty() {
-    for meta in &edit.add_sst_li {
-      max_added = max_added.max(meta.sst_id);
-    }
     manifest.sst_li.extend(edit.add_sst_li.iter().cloned());
   }
-  commit_edit_tail(manifest, edit, max_added);
+  commit_edit_tail(manifest, edit, next_after_added);
   Ok(())
 }

@@ -16,7 +16,8 @@ include = ["/src/", "/examples/", "/tests/", "/benches/", "/README.md"]
 workspace = true
 
 [features]
-default = []
+default = ["std"]
+std = ["thiserror/std"]
 
 [[bench]]
 name = "main"
@@ -28,7 +29,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 rustc-args = ["-C", "target-feature=+aes"]
 
 [dependencies]
-thiserror = "2"
+thiserror = { version = "2", default-features = false }
 
 [dev-dependencies]
 aok = "0.1"

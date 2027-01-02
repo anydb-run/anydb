@@ -1,0 +1,29 @@
+[package]
+name = "anyframe"
+homepage = "https://atomgit.com/anydb/alg-codec/blob/main/anyframe/README.md"
+description = "Unified 24-byte little-endian self-describing persistence envelope (AnyFrame v1)"
+keywords = ["frame", "envelope", "crc32c", "zerocopy", "no-std"]
+categories = ["encoding", "no-std", "data-structures"]
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/tests/", "/README.md"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+alloc = []
+std = ["alloc", "crc32c_simd/std"]
+
+[dependencies]
+crc32c_simd = { version = "0.1.0", path = "../crc32c_simd", default-features = false }
+zerocopy = { version = "0.8.66", default-features = false, features = ["derive"] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+rustc-args = ["-C", "target-feature=+aes"]

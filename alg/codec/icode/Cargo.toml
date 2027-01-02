@@ -49,6 +49,10 @@ required-features = ["derive"]
 name = "roundtrip"
 required-features = ["derive"]
 
+[[test]]
+name = "strict_decode"
+required-features = ["derive"]
+
 [dependencies]
 byte_varint = { version = "0.1.0", path = "../byte_varint" }
 fearless_simd = "1.4.0"
