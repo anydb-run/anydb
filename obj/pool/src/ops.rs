@@ -273,10 +273,16 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           return Ok(true);
         }
         Err(ObjErr::VersionConflict { actual, .. }) => {
-          if let Some(ref pending) = handoff
-            && let Ok(latest) = self.load_latest_entry(key).await
+          let latest = if handoff.is_some() || matches!(cond.match_cond, DeleteMatch::IfVersion(_))
           {
-            if latest.is_some_and(|e| e.kind == EntryKind::Live && e.loc.version == pending.version)
+            self.load_latest_entry(key).await?
+          } else {
+            None
+          };
+          if let Some(ref pending) = handoff {
+            if latest
+              .as_ref()
+              .is_some_and(|e| e.kind == EntryKind::Live && e.loc.version == pending.version)
             {
               let _ = self.delete_gc_handoff(key, pending.version).await;
             } else {
@@ -285,9 +291,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           }
           drop(key_guard);
           if let DeleteMatch::IfVersion(want_ver) = cond.match_cond {
-            let logical_actual = self
-              .load_latest_entry(key)
-              .await?
+            let logical_actual = latest
               .filter(|e| e.kind == EntryKind::Live)
               .map_or(actual, |e| e.loc.version);
             return Err(PoolErr::VersionConflict {
