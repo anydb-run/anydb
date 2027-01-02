@@ -10,9 +10,10 @@ use core::{
   pin::Pin,
   task::{Context, Poll, Waker},
 };
-use std::{fs, rc::Rc};
+use std::{fs, path::Path, rc::Rc};
 
-use anydb_kv_lsm::LsmCfg;
+use anydb_cache_hybrid::{HybridCache, open_region_cache};
+use anydb_kv_lsm::{LsmCfg, LsmEngine, SharedWalSegCache};
 use anydb_kv_txn::{
   CommitUsageMeter, IntentOp, IntentRecord, KvNamespace, LsmKvStore, MvccKeyBuf, PrepareItem,
   PrepareReq, TxnDecision, TxnRecord, TxnTrackRecord, decode_intent_record,
@@ -27,8 +28,9 @@ use anydb_spi_obj::{
   DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
   ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit, UnsupportedPinned,
 };
-use anydb_spi_type::Epoch;
-use hio::spawn_local;
+use anydb_spi_type::{Epoch, ShardId};
+use hio::{PlatDriver, buf, spawn_local};
+use hio_cache::RegionCfg;
 use hlc_clock::{HlcClock, HlcTs};
 use t06_env::{collect_fences, next_dir, open_store};
 
@@ -36,7 +38,8 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 #[derive(Default)]
 struct HookState {
-  fail_wal_put_prefix: Option<&'static str>,
+  fail_sst_read_prefix: Option<&'static str>,
+  pause_range_read_prefix: Option<&'static str>,
   pause_put_prefix: Option<&'static str>,
   pause_put_skip_cnt: usize,
   pause_get_prefix: Option<&'static str>,
@@ -53,8 +56,16 @@ struct HookObjStore {
 }
 
 impl HookObjStore {
-  fn arm_fail_next_wal_put(&self, prefix: &'static str) {
-    self.st.borrow_mut().fail_wal_put_prefix = Some(prefix);
+  fn arm_fail_next_sst_read(&self, prefix: &'static str) {
+    self.st.borrow_mut().fail_sst_read_prefix = Some(prefix);
+  }
+
+  fn arm_pause_range_read(&self, prefix: &'static str) {
+    let mut s = self.st.borrow_mut();
+    s.pause_range_read_prefix = Some(prefix);
+    s.paused = false;
+    s.entered_waker = None;
+    s.release_waker = None;
   }
 
   fn arm_pause_put(&self, prefix: &'static str, skip_cnt: usize) {
@@ -141,41 +152,37 @@ impl ObjStreamStore for HookObjStore {
   }
 }
 
+fn match_pause(
+  slot: &mut Option<&'static str>,
+  skip: &mut usize,
+  paused: &mut bool,
+  key: &str,
+) -> bool {
+  if slot.is_some_and(|pfx| key.starts_with(pfx)) {
+    if *skip > 0 {
+      *skip -= 1;
+    } else {
+      *slot = None;
+      *paused = true;
+      return true;
+    }
+  }
+  false
+}
+
 impl ObjStore for HookObjStore {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-    let (should_fail, should_pause) = {
+    let should_pause = {
       let mut s = self.st.borrow_mut();
-      let fail = match s.fail_wal_put_prefix {
-        Some(pfx) if key.as_str().starts_with(pfx) => {
-          s.fail_wal_put_prefix = None;
-          true
-        }
-        _ => false,
-      };
-      let pause = if !fail {
-        match s.pause_put_prefix {
-          Some(pfx) if key.as_str().starts_with(pfx) => {
-            if s.pause_put_skip_cnt > 0 {
-              s.pause_put_skip_cnt -= 1;
-              false
-            } else {
-              s.pause_put_prefix = None;
-              s.paused = true;
-              true
-            }
-          }
-          _ => false,
-        }
-      } else {
-        false
-      };
-      (fail, pause)
+      let mut skip = s.pause_put_skip_cnt;
+      let mut slot = s.pause_put_prefix;
+      let mut paused = s.paused;
+      let hit = match_pause(&mut slot, &mut skip, &mut paused, key.as_str());
+      s.pause_put_skip_cnt = skip;
+      s.pause_put_prefix = slot;
+      s.paused = paused;
+      hit
     };
-    if should_fail {
-      return Err(ObjErr::Backend(Box::from(
-        "injected transient confirm error",
-      )));
-    }
     if should_pause {
       if let Some(w) = self.st.borrow_mut().entered_waker.take() {
         w.wake();
@@ -186,22 +193,29 @@ impl ObjStore for HookObjStore {
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
-    let should_pause = {
+    let (should_fail, should_pause) = {
       let mut s = self.st.borrow_mut();
-      match s.pause_get_prefix {
-        Some(pfx) if key.as_str().starts_with(pfx) => {
-          if s.pause_skip_cnt > 0 {
-            s.pause_skip_cnt -= 1;
-            false
-          } else {
-            s.pause_get_prefix = None;
-            s.paused = true;
-            true
-          }
-        }
-        _ => false,
-      }
+      let fail = s
+        .fail_sst_read_prefix
+        .take_if(|pfx| key.as_str().starts_with(*pfx))
+        .is_some();
+      let pause = if !fail {
+        let mut skip = s.pause_skip_cnt;
+        let mut slot = s.pause_get_prefix;
+        let mut paused = s.paused;
+        let hit = match_pause(&mut slot, &mut skip, &mut paused, key.as_str());
+        s.pause_skip_cnt = skip;
+        s.pause_get_prefix = slot;
+        s.paused = paused;
+        hit
+      } else {
+        false
+      };
+      (fail, pause)
     };
+    if should_fail {
+      return Err(ObjErr::Backend(Box::from("injected confirm read error")));
+    }
     if should_pause {
       if let Some(w) = self.st.borrow_mut().entered_waker.take() {
         w.wake();
@@ -212,6 +226,34 @@ impl ObjStore for HookObjStore {
   }
 
   async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+    let (should_fail, should_pause) = {
+      let mut s = self.st.borrow_mut();
+      let fail = s
+        .fail_sst_read_prefix
+        .take_if(|pfx| key.as_str().starts_with(*pfx))
+        .is_some();
+      let mut zero = 0;
+      let pause = if !fail {
+        let mut slot = s.pause_range_read_prefix;
+        let mut paused = s.paused;
+        let hit = match_pause(&mut slot, &mut zero, &mut paused, key.as_str());
+        s.pause_range_read_prefix = slot;
+        s.paused = paused;
+        hit
+      } else {
+        false
+      };
+      (fail, pause)
+    };
+    if should_fail {
+      return Err(ObjErr::Backend(Box::from("injected confirm read error")));
+    }
+    if should_pause {
+      if let Some(w) = self.st.borrow_mut().entered_waker.take() {
+        w.wake();
+      }
+      self.wait_release().await;
+    }
     self.inner.range_read(key, range).await
   }
 
@@ -233,8 +275,8 @@ impl ObjStore for HookObjStore {
 }
 
 fn find_key_on_shard(
-  store: &LsmKvStore<HookObjStore, MockWallClock, hio::PlatDriver>,
-  target_shard: anydb_spi_type::ShardId,
+  store: &LsmKvStore<HookObjStore, MockWallClock, PlatDriver>,
+  target_shard: ShardId,
   prefix: &str,
 ) -> TestResult<Vec<u8>> {
   for i in 0..4096_u32 {
@@ -255,7 +297,8 @@ async fn gv6_21_confirm_error_retries_and_queue_stays_bounded() -> TestResult {
   let k0 = find_key_on_shard(&store, fences[0].shard, "k0")?;
   let k1 = find_key_on_shard(&store, fences[1].shard, "k1")?;
 
-  // 1. T1 commits across two shards; transient confirm failure keeps T1 in queue for retry.
+  // 1. T1 commits across two shards; transient confirm read failure keeps T1 queued without
+  // poisoning the shard engine into `Uncertain`.
   let mut tx1 = store.begin(None).await?;
   tx1.put(k0.clone(), b"v1a".to_vec())?;
   tx1.put(k1.clone(), b"v1b".to_vec())?;
@@ -263,15 +306,17 @@ async fn gv6_21_confirm_error_retries_and_queue_stays_bounded() -> TestResult {
   assert_eq!(store.pending_confirm_cnt(), 1);
 
   let primary_sid = store.shard_fence(&k0.clone().min(k1.clone()))?.shard.0;
+  let primary_eng = store
+    .shard(primary_sid as usize)
+    .ok_or("missing primary shard")?;
+  while primary_eng.flush().await?.is_some() {}
   let fail_pfx: &'static str = if primary_sid == 0 {
-    "shard/0/wal/"
+    "shard/0/sst/"
   } else {
-    "shard/1/wal/"
+    "shard/1/sst/"
   };
-  obj.arm_fail_next_wal_put(fail_pfx);
-  let first_clean = store
-    .cleanup_confirmed_txns(HlcTs::new(t1_res.commit_ts.physical_ms + 1_000, 0), None)
-    .await?;
+  obj.arm_fail_next_sst_read(fail_pfx);
+  let first_clean = store.cleanup_confirmed_txns(t1_res.commit_ts, None).await?;
   assert_eq!(first_clean.cleaned_cnt, 0);
   assert_eq!(
     store.pending_confirm_cnt(),
@@ -287,9 +332,7 @@ async fn gv6_21_confirm_error_retries_and_queue_stays_bounded() -> TestResult {
     tx.put(k1.clone(), format!("v{round}b").into_bytes())?;
     last_ts = tx.commit(&fences, None).await?.commit_ts;
   }
-  let second_clean = store
-    .cleanup_confirmed_txns(HlcTs::new(last_ts.physical_ms + 1_000, 0), None)
-    .await?;
+  let second_clean = store.cleanup_confirmed_txns(last_ts, None).await?;
   assert!(second_clean.cleaned_cnt >= 10);
   assert_eq!(store.pending_confirm_cnt(), 0);
   let s0 = store.shard(0).ok_or("missing shard 0")?;
@@ -316,24 +359,26 @@ async fn gv6_21_confirm_error_retries_and_queue_stays_bounded() -> TestResult {
   tx_cancel.put(k0.clone(), b"cancel_a".to_vec())?;
   tx_cancel.put(k1.clone(), b"cancel_b".to_vec())?;
   let cancel_ts = tx_cancel.commit(&fences, None).await?.commit_ts;
+  while primary_eng.flush().await?.is_some() {}
   let queued_before_cancel = store.pending_confirm_cnt();
   assert!(queued_before_cancel > 0);
+  obj.arm_pause_range_read(fail_pfx);
   {
-    let mut fut =
-      Box::pin(store.cleanup_confirmed_txns(HlcTs::new(cancel_ts.physical_ms + 1_000, 0), None));
+    let mut fut = Box::pin(store.cleanup_confirmed_txns(cancel_ts, None));
     let mut cx = Context::from_waker(Waker::noop());
-    if fut.as_mut().poll(&mut cx).is_pending() {
-      drop(fut);
-      assert_eq!(
-        store.pending_confirm_cnt(),
-        queued_before_cancel,
-        "cancelled drain must not lose queued confirmation entries"
-      );
-    }
+    assert!(
+      fut.as_mut().poll(&mut cx).is_pending(),
+      "expected range_read pause inside confirm drain"
+    );
+    drop(fut);
+    obj.release();
+    assert_eq!(
+      store.pending_confirm_cnt(),
+      queued_before_cancel,
+      "cancelled drain must not lose queued confirmation entries"
+    );
   }
-  let post_cancel = store
-    .cleanup_confirmed_txns(HlcTs::new(cancel_ts.physical_ms + 1_000, 0), None)
-    .await?;
+  let post_cancel = store.cleanup_confirmed_txns(cancel_ts, None).await?;
   assert!(post_cancel.cleaned_cnt >= 1);
   assert_eq!(store.pending_confirm_cnt(), 0);
   let _ = fs::remove_dir_all(&dir);
@@ -362,28 +407,29 @@ async fn run_gv6_70_case(
     let cache_dir = dir.join(format!("c{sid}"));
     let disk = open_region_cache_test(driver.clone(), &cache_dir).await?;
     let mut cfg = LsmCfg::mvcc(sid, Epoch(1));
-    cfg.wal_seg_cache = Some(anydb_kv_lsm::SharedWalSegCache::new(1));
-    shards.push(anydb_kv_lsm::LsmEngine::open(cfg, obj.clone(), disk).await?);
+    cfg.wal_seg_cache = Some(SharedWalSegCache::new(1));
+    shards.push(LsmEngine::open(cfg, obj.clone(), disk).await?);
   }
   let store = LsmKvStore::new(clock, shards, 1)?;
   let fences = collect_fences(&store, 2);
-  let s0_id = anydb_spi_type::ShardId(0);
-  let s1_id = anydb_spi_type::ShardId(1);
-  let mut keys_s0 = Vec::with_capacity(64);
+  let s0_id = ShardId(0);
+  let s1_id = ShardId(1);
+  // Seed 65 keys at `t0` in `wal/1` so initial `chunk=64` stops inside `wal/1` without caching `wal/2`.
+  let mut keys_s0 = Vec::with_capacity(65);
   for i in 0..4096_u32 {
     let key = format!("cdc0:{i:04}").into_bytes();
     if store.shard_fence(&key)?.shard == s0_id {
       keys_s0.push(key);
-      if keys_s0.len() == 64 {
+      if keys_s0.len() == 65 {
         break;
       }
     }
   }
-  assert_eq!(keys_s0.len(), 64);
+  assert_eq!(keys_s0.len(), 65);
   let k0 = keys_s0[0].clone();
   let k1 = find_key_on_shard(&store, s1_id, "cdc1")?;
 
-  // Commit 64 keys at commit_ts = T0 in wal/1, then 6 single-key commits in wal/2..wal/7 on shard 0.
+  // Commit 65 keys at commit_ts = T0 in wal/1, then 6 single-key commits in wal/2..wal/7 on shard 0.
   let batch_t0: Vec<WriteItem> = keys_s0
     .iter()
     .map(|key| WriteItem {
@@ -395,7 +441,7 @@ async fn run_gv6_70_case(
   let t0 = store.write_batch(&fences, &batch_t0, None).await?;
   let s0 = store.shard(0).ok_or("missing shard 0")?;
   let _ = s0.flush_wal().await?;
-  let mut expected_post_t0 = Vec::new();
+  let mut expected_post_t0 = vec![t0];
   for idx in 0..6_u32 {
     let mut tx_more = store.begin(None).await?;
     tx_more.put(k0.clone(), format!("more{idx}").into_bytes())?;
@@ -475,16 +521,12 @@ async fn run_gv6_70_case(
 }
 
 async fn open_region_cache_test(
-  driver: Rc<hio::PlatDriver>,
-  dir: &std::path::Path,
-) -> TestResult<anydb_cache_hybrid::HybridCache<hio::PlatDriver>> {
+  driver: Rc<PlatDriver>,
+  dir: &Path,
+) -> TestResult<HybridCache<PlatDriver>> {
   let _ = fs::create_dir_all(dir);
-  let disk = anydb_cache_hybrid::open_region_cache(
-    driver,
-    hio_cache::RegionCfg::new(dir, 2, 4 * hio::buf::io_align() as u64),
-  )
-  .await?;
-  Ok(anydb_cache_hybrid::HybridCache::new(512 * 1024, disk))
+  let disk = open_region_cache(driver, RegionCfg::new(dir, 2, 4 * buf::io_align() as u64)).await?;
+  Ok(HybridCache::new(512 * 1024, disk))
 }
 
 #[hio::test]

@@ -552,8 +552,8 @@ pub async fn poll_shard_cdc_cached<O: ObjStore, D: FsExtDriver>(
   let min_in_flight = engine
     .min_in_flight_commit_ts()
     .map(|(ms, log)| HlcTs::new(ms, log));
-  let resolved_ts = resolved_ts_from_bounds(cache.borrow().min_intent_ts(), min_in_flight);
-  let strict_lt_ts = min_in_flight;
+  let mut resolved_ts = resolved_ts_from_bounds(cache.borrow().min_intent_ts(), min_in_flight);
+  let mut strict_lt_ts = min_in_flight;
 
   let mut filter = CdcPollFilter {
     after,
@@ -664,6 +664,18 @@ pub async fn poll_shard_cdc_cached<O: ObjStore, D: FsExtDriver>(
           else {
             return Err(CdcPollErr::Expired(after));
           };
+          // Refresh resolved bounds after a cold WAL read `.await` in case an earlier intent landed.
+          let (post_resolved, post_in_flight) =
+            compute_shard_resolved_bound_cached(engine, cache).await?;
+          if post_resolved < resolved_ts {
+            resolved_ts = post_resolved;
+            filter.resolved_ts = post_resolved;
+          }
+          if let Some(post_if) = post_in_flight {
+            let next_lt = Some(strict_lt_ts.map_or(post_if, |prev| prev.min(post_if)));
+            strict_lt_ts = next_lt;
+            filter.strict_lt_ts = next_lt;
+          }
           rec_li
         };
         let evs = decode_segment_sorted(&rec_li, meta.min_retained_seq)?;
