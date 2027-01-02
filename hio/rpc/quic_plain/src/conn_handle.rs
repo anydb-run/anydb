@@ -1,14 +1,8 @@
 //! Active plaintext QUIC connection handle (`PlainConn`).
 
-use std::{
-  cell::RefCell,
-  net::SocketAddr,
-  pin::pin,
-  rc::Rc,
-  time::{Duration, Instant},
-};
+use std::{cell::RefCell, net::SocketAddr, pin::pin, rc::Rc, time::Duration};
 
-use hio_exec::{Either, select, sleep};
+use hio_exec::{Either, now_instant, select, sleep};
 use hio_quic_core::{
   dcid::DCID_LEN,
   error::{Error, Result},
@@ -107,7 +101,7 @@ impl<D: UdpDriver + 'static> PlainConn<D> {
           limit,
         });
         let dcid = conn.local_dcid;
-        self.inner.schedule_locked(dcid, &mut conn, Instant::now());
+        self.inner.schedule_locked(dcid, &mut conn, now_instant());
       }
       return Err(Error::StreamLimit);
     }
@@ -149,7 +143,7 @@ impl<D: UdpDriver + 'static> PlainConn<D> {
 
   /// Closes the connection, queues `CONNECTION_CLOSE`, and drains briefly for delivery.
   pub async fn close(&self) {
-    let now = Instant::now();
+    let now = now_instant();
     {
       let mut conn = self.conn.borrow_mut();
       if conn.is_closing_or_closed() {

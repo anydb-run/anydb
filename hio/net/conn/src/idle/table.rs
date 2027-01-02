@@ -41,6 +41,13 @@ impl AbortWatch {
   }
 }
 
+/// Slot group watched under one `AbortToken::id()`, keeping the common
+/// single-slot case inline without a heap `Vec` allocation.
+enum TokenSlots {
+  One(SlabKey),
+  Many(Vec<SlabKey>),
+}
+
 /// Non-generic external `AbortToken` inbox (`'static` regardless of `S`).
 #[derive(Default)]
 pub(super) struct IdleAbortInbox {
@@ -49,7 +56,7 @@ pub(super) struct IdleAbortInbox {
   /// Token identifiers whose one-shot hook fired and can be dropped from `abort_watch_li`.
   fired_token_li: Vec<usize>,
   /// Live watched slots grouped by `AbortToken::id()`.
-  token_slots: HashMap<usize, Vec<SlabKey>>,
+  token_slots: HashMap<usize, TokenSlots>,
   /// Reverse index from encoded `SlabKey` to `(token_id, index_in_token_slots)`.
   slot_map: HashMap<u64, (usize, usize)>,
 }
@@ -62,10 +69,24 @@ impl IdleAbortInbox {
 
   /// Registers `key` under `token_id` for O(1) per-slot detachment and batch trigger.
   fn attach(&mut self, token_id: usize, key: SlabKey) {
-    let slots = self.token_slots.entry(token_id).or_default();
-    let idx = slots.len();
-    slots.push(key);
-    self.slot_map.insert(key.encode(), (token_id, idx));
+    match self.token_slots.get_mut(&token_id) {
+      None => {
+        self.token_slots.insert(token_id, TokenSlots::One(key));
+        self.slot_map.insert(key.encode(), (token_id, 0));
+      }
+      Some(slot @ TokenSlots::One(_)) => {
+        let TokenSlots::One(first) = *slot else {
+          return;
+        };
+        *slot = TokenSlots::Many(vec![first, key]);
+        self.slot_map.insert(key.encode(), (token_id, 1));
+      }
+      Some(TokenSlots::Many(slots)) => {
+        let idx = slots.len();
+        slots.push(key);
+        self.slot_map.insert(key.encode(), (token_id, idx));
+      }
+    }
   }
 
   /// Detaches `key` from its token watcher group in O(1).
@@ -73,37 +94,58 @@ impl IdleAbortInbox {
   /// Returns `Some(token_id)` when `token_id` has no live watched slots left.
   fn detach(&mut self, key: SlabKey) -> Option<usize> {
     let (token_id, idx) = self.slot_map.remove(&key.encode())?;
-    let slots = self.token_slots.get_mut(&token_id)?;
-    let last = slots.len().checked_sub(1)?;
-    slots.swap_remove(idx);
-    if idx < last {
-      let moved = slots[idx];
-      if let Some(entry) = self.slot_map.get_mut(&moved.encode()) {
-        entry.1 = idx;
+    let remove_group = match self.token_slots.get_mut(&token_id)? {
+      TokenSlots::One(_) => true,
+      TokenSlots::Many(slots) => {
+        let Some(last) = slots.len().checked_sub(1) else {
+          self.token_slots.remove(&token_id);
+          return Some(token_id);
+        };
+        slots.swap_remove(idx);
+        if idx < last {
+          let moved = slots[idx];
+          if let Some(entry) = self.slot_map.get_mut(&moved.encode()) {
+            entry.1 = idx;
+          }
+        }
+        if slots.len() == 1 {
+          let rem = slots[0];
+          if let Some(slot) = self.token_slots.get_mut(&token_id) {
+            *slot = TokenSlots::One(rem);
+          }
+        } else if slots.capacity() > 64 && slots.len().saturating_mul(4) <= slots.capacity() {
+          slots.shrink_to(slots.len().saturating_mul(2).max(16));
+        }
+        false
       }
-    }
-    if slots.is_empty() {
+    };
+    if remove_group {
       self.token_slots.remove(&token_id);
       return Some(token_id);
-    }
-    if slots.capacity() > 64 && slots.len().saturating_mul(4) <= slots.capacity() {
-      slots.shrink_to(slots.len().saturating_mul(2).max(16));
     }
     None
   }
 
   /// Moves every slot currently watching `token_id` into `pending_li`.
   fn enqueue_token(&mut self, token_id: usize) -> bool {
-    let Some(slots) = self.token_slots.remove(&token_id) else {
+    let Some(group) = self.token_slots.remove(&token_id) else {
       return false;
     };
-    for &slot_key in &slots {
-      self.slot_map.remove(&slot_key.encode());
-    }
-    if self.pending_li.is_empty() {
-      self.pending_li = slots;
-    } else {
-      self.pending_li.extend(slots);
+    match group {
+      TokenSlots::One(slot_key) => {
+        self.slot_map.remove(&slot_key.encode());
+        self.pending_li.push(slot_key);
+      }
+      TokenSlots::Many(slots) => {
+        for &slot_key in &slots {
+          self.slot_map.remove(&slot_key.encode());
+        }
+        if self.pending_li.is_empty() {
+          self.pending_li = slots;
+        } else {
+          self.pending_li.extend(slots);
+        }
+      }
     }
     self.fired_token_li.push(token_id);
     true

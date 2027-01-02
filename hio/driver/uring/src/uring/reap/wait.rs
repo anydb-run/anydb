@@ -256,7 +256,7 @@ fn arm_wake_poll(inner: &mut DriverInner) -> IoResult<()> {
   }
   if inner.ring.sq_free() == 0 {
     loop {
-      match flush_staged(inner, false) {
+      match submit_drain_step(inner) {
         Ok(_) => break,
         Err(err) if interrupted(&err) => continue,
         Err(err) => return Err(err),
@@ -264,10 +264,10 @@ fn arm_wake_poll(inner: &mut DriverInner) -> IoResult<()> {
     }
   }
   if inner.ring.sq_free() == 0 {
-    return Err(IoError::from(io::Error::new(
-      io::ErrorKind::WouldBlock,
-      TXT_RING_FULL,
-    )));
+    // Transient SQ backpressure (e.g. SQPOLL thread lagging `sq_head`): leave
+    // `wake_armed = false` so `wait_inner` skips the blocking enter this turn
+    // and harvests via `flush_staged` / `reap` instead of returning `WouldBlock`.
+    return Ok(());
   }
   let fd = inner.wake.event_fd();
   let sqe = if inner.wake_poll_multi {
@@ -276,10 +276,7 @@ fn arm_wake_poll(inner: &mut DriverInner) -> IoResult<()> {
     Sqe::prep_poll_in(fd, UDATA_WAKE_POLL)
   };
   if inner.ring.push_sqe(sqe).is_err() {
-    return Err(IoError::from(io::Error::new(
-      io::ErrorKind::WouldBlock,
-      TXT_RING_FULL,
-    )));
+    return Ok(());
   }
   inner.wake_armed = true;
   Ok(())

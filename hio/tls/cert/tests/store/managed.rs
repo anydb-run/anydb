@@ -401,3 +401,32 @@ fn dynamic_cache_reads_wall_time_through_the_crate_clock() {
     "the dynamic cache reads the crate clock instead of the host clock"
   );
 }
+
+#[test]
+fn dynamic_cache_mixed_off_and_on_executor_does_not_jump_epoch() -> TestResult {
+  let store = SniCertStore::new(SniCertCacheCfg::default(), None);
+  // Upsert outside any executor (wall clock unavailable -> None).
+  assert!(store.upsert_host_validated(HostCertUpsert {
+    tenant_id: 7,
+    raw_host: "mixed.example.org",
+    cert_pem: hio_fixture::LOCALHOST_CERT_PEM,
+    key_pem: hio_fixture::KEY_PEM,
+    version: 1,
+    not_before_ms: 1_000,
+    not_after_ms: 100_000,
+    now_ms: 10_000,
+  })?);
+
+  // Reading inside an executor (~1.7T ms wall clock) must not subtract `0`
+  // from wall time and falsely expire a certificate inserted off-executor.
+  let ctx = hio_exec::CoreContext::new();
+  {
+    let _enter = ctx.enter();
+    hio_exec::set_wall_clock_us(1_700_000_000_000_000);
+    let hit = store
+      .load_sync(Some("mixed.example.org"))
+      .ok_or("entry must not expire by 57-year wall epoch jump")?;
+    assert_eq!(hit.scope, Some(CertScope::Exact));
+  }
+  Ok(())
+}

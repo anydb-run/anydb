@@ -4,9 +4,13 @@
 
 use std::{collections::VecDeque, net::SocketAddr, time::Instant};
 
-use hio_quic_core::batch::take_buf as take_pooled_buf;
+use hio_quic_core::{
+  batch::take_buf as take_pooled_buf,
+  ctrl::{CtrlFreshView, CtrlPackStep, CtrlStreamAccess},
+};
+use ihash::HashMap;
 
-use super::{Conn, State};
+use super::{Conn, State, Stream};
 use crate::{
   endpoint::recycle_buf,
   error::Error,
@@ -44,6 +48,174 @@ struct SentMeta {
   size: u64,
   /// Whether any encoded frame requires an acknowledgement.
   ack_eliciting: bool,
+}
+
+/// Adapter forwarding [`CtrlStreamAccess`] operations onto `Conn::stream`.
+pub(super) struct QuicStreams<'a>(pub(super) &'a mut HashMap<u64, Stream>);
+
+impl CtrlStreamAccess for QuicStreams<'_> {
+  #[inline]
+  fn pending_max_stream_data(&self, id: u64) -> Option<u64> {
+    self
+      .0
+      .get(&id)
+      .filter(|st| {
+        st.recv
+          .as_ref()
+          .is_some_and(|recv| !recv.stop_sent && recv.reset.is_none())
+      })
+      .and_then(|st| st.pending_max_stream_data)
+  }
+
+  #[inline]
+  fn set_pending_max_stream_data(&mut self, id: u64, max: u64) -> bool {
+    let Some(st) = self.0.get_mut(&id) else {
+      return false;
+    };
+    match st.pending_max_stream_data {
+      Some(old) if old >= max => false,
+      Some(_) => {
+        st.pending_max_stream_data = Some(max);
+        false
+      }
+      None => {
+        st.pending_max_stream_data = Some(max);
+        true
+      }
+    }
+  }
+
+  #[inline]
+  fn clear_pending_max_stream_data(&mut self, id: u64) {
+    if let Some(st) = self.0.get_mut(&id) {
+      st.pending_max_stream_data = None;
+    }
+  }
+
+  #[inline]
+  fn pending_stream_blocked(&self, id: u64) -> Option<u64> {
+    self
+      .0
+      .get(&id)
+      .filter(|st| st.send.as_ref().is_some_and(|send| send.reset.is_none()))
+      .and_then(|st| st.pending_stream_blocked)
+  }
+
+  #[inline]
+  fn set_pending_stream_blocked(&mut self, id: u64, limit: u64) -> bool {
+    self
+      .0
+      .get_mut(&id)
+      .is_some_and(|st| st.pending_stream_blocked.replace(limit).is_none())
+  }
+
+  #[inline]
+  fn clear_pending_stream_blocked(&mut self, id: u64) {
+    if let Some(st) = self.0.get_mut(&id) {
+      st.pending_stream_blocked = None;
+    }
+  }
+
+  #[inline]
+  fn reset_done_or_missing(&self, id: u64) -> bool {
+    self
+      .0
+      .get(&id)
+      .and_then(|st| st.send.as_ref())
+      .is_none_or(|send| send.reset_acked)
+  }
+
+  #[inline]
+  fn mark_reset_queued(&mut self, id: u64) -> bool {
+    let Some(st) = self.0.get_mut(&id) else {
+      return false;
+    };
+    if st.ctrl_reset_queued {
+      return false;
+    }
+    st.ctrl_reset_queued = true;
+    true
+  }
+
+  #[inline]
+  fn clear_reset_queued(&mut self, id: u64) {
+    if let Some(st) = self.0.get_mut(&id) {
+      st.ctrl_reset_queued = false;
+    }
+  }
+}
+
+impl CtrlFreshView for Conn {
+  #[inline]
+  fn is_stream_fresh(&self, _id: u64, _offset: u64, _len: u64, _fin: bool) -> bool {
+    true
+  }
+
+  #[inline]
+  fn is_reset_fresh(&self, id: u64) -> bool {
+    self
+      .stream
+      .get(&id)
+      .and_then(|s| s.send.as_ref())
+      .is_some_and(|send| send.reset.is_some() && !send.reset_acked)
+  }
+
+  #[inline]
+  fn is_stop_sending_fresh(&self, id: u64) -> bool {
+    self
+      .stream
+      .get(&id)
+      .and_then(|s| s.recv.as_ref())
+      .is_some_and(|recv| recv.stop_sent && recv.asm.final_size.is_none() && recv.reset.is_none())
+  }
+
+  #[inline]
+  fn send_blocked_at(&self) -> Option<u64> {
+    self.send_blocked_at
+  }
+
+  #[inline]
+  fn stream_blocked_at(&self, id: u64) -> Option<u64> {
+    self
+      .stream
+      .get(&id)
+      .and_then(|s| s.send.as_ref())
+      .filter(|send| send.reset.is_none())
+      .and_then(|send| send.blocked_at)
+  }
+
+  #[inline]
+  fn is_streams_blocked_fresh(&self, _dir: Dir, _limit: u64) -> bool {
+    true
+  }
+
+  #[inline]
+  fn recv_max_data(&self) -> u64 {
+    self.recv_max_data
+  }
+
+  #[inline]
+  fn recv_max_stream_data(&self, id: u64) -> Option<u64> {
+    self
+      .stream
+      .get(&id)
+      .and_then(|s| s.recv.as_ref())
+      .filter(|recv| !recv.stop_sent && recv.reset.is_none())
+      .map(|recv| recv.max_data)
+  }
+
+  #[inline]
+  fn max_streams_floor(&self, dir: Dir) -> Option<u64> {
+    Some(match dir {
+      Dir::Bidi => self.granted_bidi,
+      Dir::Uni => self.granted_uni,
+    })
+  }
+
+  #[inline]
+  fn handshake_done_fresh(&self) -> bool {
+    self.key_li[SPACE_DATA].is_some()
+  }
 }
 
 impl Conn {
@@ -414,197 +586,19 @@ impl Conn {
   /// Packs priority-ordered control frames from the control queue in O(1) per
   /// frame, stopping at the first frame that does not fit.
   fn pack_ctrl_frames(&mut self, cap: usize, record: &mut Vec<Frame>, ack_eliciting: &mut bool) {
-    if self.ctrl.handshake_done {
-      if !self.try_pack_ctrl(&Frame::HandshakeDone, cap, record, ack_eliciting) {
-        return;
+    self.ctrl.pack(&mut QuicStreams(&mut self.stream), |frame| {
+      let start = self.frame_scratch.len();
+      frame.encode(&mut self.frame_scratch);
+      if self.frame_scratch.len() > cap {
+        self.frame_scratch.truncate(start);
+        return CtrlPackStep::Deferred;
       }
-      self.ctrl.handshake_done = false;
-    }
-    if let Some(max) = self.ctrl.max_data {
-      if !self.try_pack_ctrl(&Frame::MaxData(max), cap, record, ack_eliciting) {
-        return;
+      *ack_eliciting |= frame.ack_eliciting();
+      if frame.retransmittable() {
+        record.push(frame.clone());
       }
-      self.ctrl.max_data = None;
-    }
-    if let Some(max) = self.ctrl.max_streams_bidi {
-      if !self.try_pack_ctrl(
-        &Frame::MaxStreams {
-          dir: Dir::Bidi,
-          max,
-        },
-        cap,
-        record,
-        ack_eliciting,
-      ) {
-        return;
-      }
-      self.ctrl.max_streams_bidi = None;
-    }
-    if let Some(max) = self.ctrl.max_streams_uni {
-      if !self.try_pack_ctrl(
-        &Frame::MaxStreams { dir: Dir::Uni, max },
-        cap,
-        record,
-        ack_eliciting,
-      ) {
-        return;
-      }
-      self.ctrl.max_streams_uni = None;
-    }
-    while let Some(id) = self.ctrl.max_stream_data_q.front().copied() {
-      let max = self
-        .stream
-        .get(&id)
-        .filter(|st| {
-          st.recv
-            .as_ref()
-            .is_some_and(|recv| !recv.stop_sent && recv.reset.is_none())
-        })
-        .and_then(|st| st.pending_max_stream_data);
-      let Some(max) = max else {
-        self.ctrl.max_stream_data_q.pop_front();
-        if let Some(st) = self.stream.get_mut(&id) {
-          st.pending_max_stream_data = None;
-        }
-        continue;
-      };
-      if !self.try_pack_ctrl(
-        &Frame::MaxStreamData { id, max },
-        cap,
-        record,
-        ack_eliciting,
-      ) {
-        return;
-      }
-      self.ctrl.max_stream_data_q.pop_front();
-      if let Some(st) = self.stream.get_mut(&id) {
-        st.pending_max_stream_data = None;
-      }
-    }
-    while let Some((id, code, final_size)) = self.ctrl.reset_stream_q.front().copied() {
-      if self
-        .stream
-        .get(&id)
-        .and_then(|st| st.send.as_ref())
-        .is_none_or(|send| send.reset_acked)
-      {
-        self.ctrl.reset_stream_q.pop_front();
-        if let Some(st) = self.stream.get_mut(&id) {
-          st.ctrl_reset_queued = false;
-        }
-        continue;
-      }
-      if !self.try_pack_ctrl(
-        &Frame::ResetStream {
-          id,
-          code,
-          final_size,
-        },
-        cap,
-        record,
-        ack_eliciting,
-      ) {
-        return;
-      }
-      self.ctrl.reset_stream_q.pop_front();
-      if let Some(st) = self.stream.get_mut(&id) {
-        st.ctrl_reset_queued = false;
-      }
-    }
-    while let Some((id, code)) = self.ctrl.stop_sending_q.front().copied() {
-      if !self.try_pack_ctrl(&Frame::StopSending { id, code }, cap, record, ack_eliciting) {
-        return;
-      }
-      self.ctrl.stop_sending_q.pop_front();
-      self.ctrl.stop_sending_set.remove(&id);
-    }
-    if let Some(limit) = self.ctrl.data_blocked {
-      if !self.try_pack_ctrl(&Frame::DataBlocked(limit), cap, record, ack_eliciting) {
-        return;
-      }
-      self.ctrl.data_blocked = None;
-    }
-    if let Some(limit) = self.ctrl.streams_blocked_bidi {
-      if !self.try_pack_ctrl(
-        &Frame::StreamsBlocked {
-          dir: Dir::Bidi,
-          limit,
-        },
-        cap,
-        record,
-        ack_eliciting,
-      ) {
-        return;
-      }
-      self.ctrl.streams_blocked_bidi = None;
-    }
-    if let Some(limit) = self.ctrl.streams_blocked_uni {
-      if !self.try_pack_ctrl(
-        &Frame::StreamsBlocked {
-          dir: Dir::Uni,
-          limit,
-        },
-        cap,
-        record,
-        ack_eliciting,
-      ) {
-        return;
-      }
-      self.ctrl.streams_blocked_uni = None;
-    }
-    while let Some(id) = self.ctrl.stream_data_blocked_q.front().copied() {
-      let limit = self
-        .stream
-        .get(&id)
-        .filter(|st| st.send.as_ref().is_some_and(|send| send.reset.is_none()))
-        .and_then(|st| st.pending_stream_blocked);
-      let Some(limit) = limit else {
-        self.ctrl.stream_data_blocked_q.pop_front();
-        if let Some(st) = self.stream.get_mut(&id) {
-          st.pending_stream_blocked = None;
-        }
-        continue;
-      };
-      if !self.try_pack_ctrl(
-        &Frame::StreamDataBlocked { id, limit },
-        cap,
-        record,
-        ack_eliciting,
-      ) {
-        return;
-      }
-      self.ctrl.stream_data_blocked_q.pop_front();
-      if let Some(st) = self.stream.get_mut(&id) {
-        st.pending_stream_blocked = None;
-      }
-    }
-    while let Some(frame) = self.ctrl.misc_q.pop_front() {
-      if !self.try_pack_ctrl(&frame, cap, record, ack_eliciting) {
-        self.ctrl.misc_q.push_front(frame);
-        break;
-      }
-    }
-  }
-
-  /// Encodes one control frame into the payload if it fits within `cap`.
-  fn try_pack_ctrl(
-    &mut self,
-    frame: &Frame,
-    cap: usize,
-    record: &mut Vec<Frame>,
-    ack_eliciting: &mut bool,
-  ) -> bool {
-    let start = self.frame_scratch.len();
-    frame.encode(&mut self.frame_scratch);
-    if self.frame_scratch.len() > cap {
-      self.frame_scratch.truncate(start);
-      return false;
-    }
-    *ack_eliciting |= frame.ack_eliciting();
-    if frame.retransmittable() {
-      record.push(frame.clone());
-    }
-    true
+      CtrlPackStep::Packed
+    });
   }
 
   /// Fills the remaining payload with new stream bytes.

@@ -11,7 +11,7 @@ use std::{
 };
 
 use hio_ctrl::ExpBackoff;
-use hio_exec::{JoinHandle, select, sleep, spawn_local};
+use hio_exec::{JoinHandle, now_instant, select, sleep, spawn_local};
 use hio_net::NetCore;
 use hio_quic_core::{
   MAX_UDP,
@@ -477,7 +477,7 @@ impl<D: UdpDriver + 'static> Drop for ConnectGuard<'_, D> {
     if !self.completed {
       let mut conn = self.conn.borrow_mut();
       if conn.phase != ConnPhase::Closed {
-        conn.close_with_kind(CloseKind::Closed, Instant::now(), false);
+        conn.close_with_kind(CloseKind::Closed, now_instant(), false);
       }
       drop(conn);
       self.inner.conn_map.borrow_mut().remove(&self.local_dcid);
@@ -591,7 +591,7 @@ impl<D: UdpDriver + 'static> PlainEndpoint<D> {
             continue;
           }
         };
-        let now = Instant::now();
+        let now = now_instant();
         let mut seg_total = 0_u64;
         for idx in 0..cnt {
           if let Some((data, meta)) = batch.pkt(idx) {
@@ -659,7 +659,7 @@ impl<D: UdpDriver + 'static> PlainEndpoint<D> {
   /// Marks this endpoint draining: rejects new connections/streams while existing streams finish.
   pub fn begin_drain(&self) {
     if !self.inner.draining.replace(true) {
-      let now = Instant::now();
+      let now = now_instant();
       let dcid_li: Vec<[u8; DCID_LEN]> = self.inner.conn_map.borrow().keys().copied().collect();
       for dcid in dcid_li {
         self.inner.schedule(dcid, now);
@@ -673,7 +673,7 @@ impl<D: UdpDriver + 'static> PlainEndpoint<D> {
   pub fn close_now(&self) {
     self.inner.draining.set(true);
     self.inner.mark_closed();
-    self.inner.close_all_conns(Instant::now());
+    self.inner.close_all_conns(now_instant());
     if let Some(rx) = self.inner.detached_rx.borrow_mut().take() {
       rx.abort();
     }
@@ -734,7 +734,7 @@ impl<D: UdpDriver + 'static> PlainEndpoint<D> {
   pub async fn connect(&self, server_addr: SocketAddr) -> Result<PlainConn<D>> {
     let local_dcid = fresh_client_dcid();
     let placeholder_peer = fresh_client_dcid();
-    let now = Instant::now();
+    let now = now_instant();
     let mut state = ConnState::new(
       server_addr,
       local_dcid,

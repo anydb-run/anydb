@@ -57,8 +57,7 @@ use hio_posix::{
   fs::{MAX_OFF, TXT_PATH_NUL, open_file, path_to_cstring},
 };
 use hio_queue::{
-  Backoff, RawQueue, SpscRing,
-  barrier::park_fence,
+  Backoff, CoalescedWake, RawQueue, SpscRing,
   park::{Doorbell, wait_timeout, wake_one},
 };
 use hio_slab::{CompleteAction, PagedSlab, SlotKey, SlotState};

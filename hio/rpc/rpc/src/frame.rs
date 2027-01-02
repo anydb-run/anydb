@@ -314,7 +314,7 @@ pub(crate) async fn write_rpc_err_parts<S: RpcStream>(
   .await
 }
 
-async fn write_rpc_head_parts<S: RpcStream>(
+pub(crate) async fn write_rpc_head_parts<S: RpcStream>(
   stream: &mut S,
   head_desc: &RpcFrameHead,
   payload: &[u8],

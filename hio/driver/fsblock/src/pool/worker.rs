@@ -1,7 +1,5 @@
 #[cfg(target_os = "macos")]
 use core::ptr;
-#[cfg(miri)]
-use core::sync::atomic::fence;
 
 use super::{job::*, *};
 
@@ -159,21 +157,14 @@ pub(super) fn worker_loop(shared: &PoolShared) {
       match unsafe { shared.done_ring.try_push(done) } {
         Ok(()) => {
           // The first completion of a batch reaches the loop at once; the rest
-          // skip the syscall until the core drains and re-arms the flag. The
-          // `SeqCst` swap closes the Dekker edge against the core's post-drain
-          // recheck, so an entry that skips the wake is always seen there.
-          // Miri models the abstract ordering without the StoreLoad barrier the
-          // x86 LOCK RMW and the AArch64 RCsc rule provide in hardware, so it
-          // needs the explicit fence; release builds keep the hot path free.
-          #[cfg(miri)]
-          fence(Ordering::SeqCst);
-          if !shared.wake_armed.swap(true, Ordering::SeqCst) {
-            let _ = shared.wake.wake();
-          }
+          // skip the syscall until the core drains and re-arms the flag. When
+          // a wake fails, `CoalescedWake` increments its error counter and
+          // rolls back the armed flag so the next completion can retry.
+          shared.wake_gate.notify(|| shared.wake.wake());
         }
         // A ring slot is only handed out while a completion slot is free, so
-        // the completion ring never fills; a debug build rejects the loss.
-        Err(_) => debug_assert!(false, "completion ring overflow"),
+        // the completion ring never fills; abort immediately on corruption.
+        Err(_) => std::process::abort(),
       }
     }
     if shared.shutdown.load(Ordering::SeqCst) {

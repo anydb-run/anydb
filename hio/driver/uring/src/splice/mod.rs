@@ -16,35 +16,34 @@
 //! A dropped future therefore never returns a pipe the kernel still reads from
 //! or writes to: the pair stays with the requests until both completions land
 //! and is then closed, and only a clean, fully drained pair goes back to the
-//! pool for the next transfer.
+//! pool alongside its cached capacity for the next transfer.
+
+mod linked;
 
 use std::{
   cell::RefCell,
   future::Future,
   io::{Error as StdError, ErrorKind as StdErrorKind},
-  mem::{MaybeUninit, replace},
+  mem::MaybeUninit,
   os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-  pin::Pin,
   rc::Rc,
-  task::{Context, Poll, Waker},
-  time::Duration,
 };
 
 use hio_posix::{
   MAX_RW_LEN,
-  err::{interrupted, last_os_err},
+  err::last_os_err,
   fs::{TXT_STREAM_ONLY, clamp_send_range},
 };
-use hio_slab::{InFlightSlot, SlotKey, SlotState};
+use hio_slab::SlotKey;
 use hio_trait::{IoError, IoResult, SendFileDriver, SockType};
+use linked::{LinkedSpliceFuture, LinkedState};
 
 use crate::{
-  cancel::{CTX_BYTE_CNT, OpFuture, UringOp, cancel_flush_threshold, res_len, res_ok},
+  cancel::{CTX_BYTE_CNT, OpFuture, UringOp, res_len, res_ok},
   net::SharedFd,
   uring::{
-    DriverInner, TXT_RING_FULL, UringDriver,
-    abi::{IOSQE_IO_LINK, SpliceSpec, Sqe, op_code},
-    flush_cancel_li, queue_cancel_li,
+    DriverInner, UringDriver,
+    abi::{SpliceSpec, Sqe, op_code},
   },
 };
 
@@ -61,13 +60,13 @@ const SPLICE_F_FD_IN_FIXED: u32 = 1 << 31;
 const TXT_WRITE_ZERO: &str = "splice wrote no byte of the piped range";
 
 /// Message returned if linked pipe ownership could not be reclaimed.
-const TXT_PIPE_LOST: &str = "linked splice lost pipe ownership";
+pub(super) const TXT_PIPE_LOST: &str = "linked splice lost pipe ownership";
 
-/// Message returned when a completed linked splice future is polled again.
-const TXT_POLL_DONE: &str = "linked splice future polled after completion";
+/// Cached pipe descriptor pair `(read_end, write_end)`.
+pub(super) type PipePair = (OwnedFd, OwnedFd);
 
 /// Non-pipe descriptor kept alive while an in-flight splice runs.
-enum SpliceGuard {
+pub(super) enum SpliceGuard {
   /// File side shared with the file handle.
   File { _fd: Rc<OwnedFd> },
   /// Socket side shared through the driver slot table.
@@ -117,25 +116,20 @@ impl UringOp for SpliceOp {
 
 /// Wait for a socket to accept more bytes after a splice step found its send
 /// buffer full.
-///
-/// Both endpoints of the transfer are non-blocking, so a pipe-to-socket step
-/// reports `EAGAIN` while the receiver applies backpressure. The pair holding
-/// the unread bytes rides inside the owner token of this wait: a cancelled wait
-/// still closes that dirty pair when its completion lands instead of pooling it.
 struct PollOutOp {
   /// Socket descriptor, or its registered index when `fixed_idx` is set.
   fd: RawFd,
   /// Fixed-table index of the socket, when it owns one.
   fixed_idx: Option<u32>,
   /// Pipe pair whose bytes wait for room in the send buffer.
-  pipe: (OwnedFd, OwnedFd),
+  pipe: PipePair,
   /// Shared socket descriptor, kept open until the poll completes.
   guard: SharedFd,
 }
 
 impl UringOp for PollOutOp {
-  type Raw = ((OwnedFd, OwnedFd), SharedFd);
-  type Output = (IoResult<()>, (OwnedFd, OwnedFd));
+  type Raw = (PipePair, SharedFd);
+  type Output = (IoResult<()>, PipePair);
 
   #[inline]
   fn kind(&self) -> u8 {
@@ -155,8 +149,6 @@ impl UringOp for PollOutOp {
       pipe,
       guard,
     } = self;
-    // A level poll completes once the send buffer has room, which is exactly
-    // the condition the retried splice step needs.
     let sqe =
       Sqe::prep_poll_add(fd, libc::POLLOUT as u32, key.encode()).with_maybe_fixed(fixed_idx);
     (sqe, (pipe, guard))
@@ -166,8 +158,6 @@ impl UringOp for PollOutOp {
     let (pipe, guard) = raw;
     // The completion proves the kernel finished with the socket descriptor.
     drop(guard);
-    // A poll reports the readiness mask on success; any non-negative value
-    // means the socket may accept bytes again.
     (res_ok(res), pipe)
   }
 
@@ -177,297 +167,12 @@ impl UringOp for PollOutOp {
   }
 }
 
-/// Cached pipe descriptor pair `(read_end, write_end)`.
-type PipePair = (OwnedFd, OwnedFd);
-
-/// Linked two-hop splice completion pair returned by [`LinkedSpliceFuture`].
-type LinkedRes = IoResult<(IoResult<usize>, IoResult<usize>)>;
-
-/// Guard keeping the shared pipe pair and one endpoint descriptor alive
-/// until the kernel completes its slot.
-struct LinkedGuard {
-  pipe: Rc<PipePair>,
-  end: SpliceGuard,
-}
-
-/// Abandons one in-flight splice slot when the linked future is dropped early.
-fn abandon_linked_slot(
-  inner: &mut DriverInner,
-  key: SlotKey,
-  guard: LinkedGuard,
-) -> (Option<Waker>, Option<LinkedGuard>) {
-  match inner.slab.get_checked(key).map(InFlightSlot::state) {
-    None | Some(SlotState::Orphan | SlotState::OrphanNotif) => (None, Some(guard)),
-    Some(SlotState::Completed | SlotState::Free) => {
-      inner.slab.free(key);
-      (None, Some(guard))
-    }
-    Some(SlotState::Submitted | SlotState::Waiting | SlotState::PendingNotif) => {
-      let mut guard_slot = Some(guard);
-      let mut can_free = true;
-      let mut displaced = None;
-      if let Some(slot) = inner.slab.get_checked_mut(key)
-        && let Some(g) = guard_slot.take()
-      {
-        (can_free, displaced) = slot.abandon(g);
-      }
-      if can_free {
-        inner.slab.free(key);
-      } else {
-        inner.cancel_li.push(key.encode());
-      }
-      (displaced, guard_slot)
-    }
-  }
-}
-
-/// Polls one linked slot, returning its guard on completion or arming `waker`.
-fn poll_linked_slot(
-  inner: &mut DriverInner,
-  key: SlotKey,
-  res: &mut Option<IoResult<usize>>,
-  guard: &mut Option<LinkedGuard>,
-  waker: &Waker,
-) -> (Option<LinkedGuard>, Option<Waker>) {
-  if res.is_some() {
-    return (None, None);
-  }
-  if let Some((raw_res, _)) = inner.slab.take_result_and_free(key) {
-    *res = Some(res_len(raw_res));
-    (guard.take(), None)
-  } else {
-    let disp = inner
-      .slab
-      .get_checked_mut(key)
-      .and_then(|slot| slot.register_waker(waker));
-    (None, disp)
-  }
-}
-
-/// Releases one harvested linked guard outside the driver borrow, keeping one
-/// shared pipe reference until both slots finish.
-fn release_linked_guard(guard: Option<LinkedGuard>, pipe_keep: &mut Option<Rc<PipePair>>) {
-  if let Some(g) = guard {
-    if pipe_keep.is_none() {
-      *pipe_keep = Some(g.pipe);
-    } else {
-      drop(g.pipe);
-    }
-    drop(g.end);
-  }
-}
-
-/// Progress of [`LinkedSpliceFuture`].
-enum LinkedState {
-  /// Ready to submit both linked SQEs into the ring.
-  Init {
-    spec_a: SpliceSpec,
-    spec_b: SpliceSpec,
-    sock_fixed_idx: Option<u32>,
-    pipe: (OwnedFd, OwnedFd),
-    file_fd: Rc<OwnedFd>,
-    sock_fd: SharedFd,
-  },
-  /// Both linked SQEs submitted; awaiting completions of both slots.
-  InFlight {
-    key_a: SlotKey,
-    key_b: SlotKey,
-    guard_a: Option<LinkedGuard>,
-    guard_b: Option<LinkedGuard>,
-    res_a: Option<IoResult<usize>>,
-    res_b: Option<IoResult<usize>>,
-    pipe_keep: Option<Rc<PipePair>>,
-  },
-  /// Completed or dropped.
-  Done,
-}
-
-/// Submits Step A (`file -> pipe_w` with `IOSQE_IO_LINK`) and Step B
-/// (`pipe_r -> sock`) in a single ring submission and collects both results.
-struct LinkedSpliceFuture<'a> {
-  driver: &'a Rc<RefCell<DriverInner>>,
-  state: LinkedState,
-}
-
-impl Future for LinkedSpliceFuture<'_> {
-  type Output = (LinkedRes, Option<PipePair>);
-
-  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    // SAFETY: none of `LinkedState`'s fields are structurally pinned.
-    let this = unsafe { self.get_unchecked_mut() };
-    match replace(&mut this.state, LinkedState::Done) {
-      LinkedState::Init {
-        spec_a,
-        spec_b,
-        sock_fixed_idx,
-        pipe,
-        file_fd,
-        sock_fd,
-      } => {
-        let mut inner = this.driver.borrow_mut();
-        if !inner.cancel_li.is_empty() {
-          queue_cancel_li(&mut inner);
-        }
-        if inner.ring.sq_free() < 2 {
-          let flush_res = loop {
-            match inner.ring.submit_and_wait(0, Some(Duration::ZERO)) {
-              Ok(_) => break Ok(()),
-              Err(err) if interrupted(&err) => continue,
-              Err(err) if err.raw_os_error() == Some(libc::EAGAIN) => break Ok(()),
-              Err(err) => break Err(err),
-            }
-          };
-          if let Err(err) = flush_res {
-            drop(inner);
-            drop(file_fd);
-            drop(sock_fd);
-            return Poll::Ready((Err(err), Some(pipe)));
-          }
-          inner.reclaim_msg_targets();
-        }
-        if inner.ring.sq_free() < 2 {
-          drop(inner);
-          drop(file_fd);
-          drop(sock_fd);
-          return Poll::Ready((
-            Err(IoError::from(StdError::new(
-              StdErrorKind::WouldBlock,
-              TXT_RING_FULL,
-            ))),
-            Some(pipe),
-          ));
-        }
-        let (key_a, slot_a_nn) = inner.slab.alloc_with_ptr(op_code::OP_SPLICE, 0);
-        let (key_b, slot_b_nn) = inner.slab.alloc_with_ptr(op_code::OP_SPLICE, 0);
-        let mut sqe_a = Sqe::prep_splice(spec_a, key_a.encode());
-        sqe_a.flag |= IOSQE_IO_LINK;
-        let sqe_b = Sqe::prep_splice(spec_b, key_b.encode()).with_maybe_fixed(sock_fixed_idx);
-        inner.ring.push_sqe_known(sqe_a);
-        inner.ring.push_sqe_known(sqe_b);
-
-        let pipe_rc = Rc::new(pipe);
-        let guard_a = LinkedGuard {
-          pipe: Rc::clone(&pipe_rc),
-          end: SpliceGuard::File { _fd: file_fd },
-        };
-        let guard_b = LinkedGuard {
-          pipe: pipe_rc,
-          end: SpliceGuard::Sock { _fd: sock_fd },
-        };
-        this.state = LinkedState::InFlight {
-          key_a,
-          key_b,
-          guard_a: Some(guard_a),
-          guard_b: Some(guard_b),
-          res_a: None,
-          res_b: None,
-          pipe_keep: None,
-        };
-        // SAFETY: both `slot_a_nn` and `slot_b_nn` came from live distinct slab
-        // allocations above while `inner` uniquely borrows the slab.
-        unsafe { &mut *slot_a_nn.as_ptr() }.arm_waker(cx.waker());
-        // SAFETY: `key_b != key_a`, so `slot_b_nn` aliases neither `slot_a_nn` nor any other slot.
-        unsafe { &mut *slot_b_nn.as_ptr() }.arm_waker(cx.waker());
-        Poll::Pending
-      }
-      LinkedState::InFlight {
-        key_a,
-        key_b,
-        mut guard_a,
-        mut guard_b,
-        mut res_a,
-        mut res_b,
-        mut pipe_keep,
-      } => {
-        let (rel_a, rel_b, disp_a, disp_b) = {
-          let mut inner = this.driver.borrow_mut();
-          let (rel_a, disp_a) =
-            poll_linked_slot(&mut inner, key_a, &mut res_a, &mut guard_a, cx.waker());
-          let (rel_b, disp_b) =
-            poll_linked_slot(&mut inner, key_b, &mut res_b, &mut guard_b, cx.waker());
-          (rel_a, rel_b, disp_a, disp_b)
-        };
-        drop(disp_a);
-        drop(disp_b);
-        release_linked_guard(rel_a, &mut pipe_keep);
-        release_linked_guard(rel_b, &mut pipe_keep);
-        match (res_a, res_b) {
-          (Some(ra), Some(rb)) => {
-            if let Some(pipe) = pipe_keep.take().and_then(Rc::into_inner) {
-              return Poll::Ready((Ok((ra, rb)), Some(pipe)));
-            }
-            Poll::Ready((Err(IoError::from(StdError::other(TXT_PIPE_LOST))), None))
-          }
-          (ra, rb) => {
-            this.state = LinkedState::InFlight {
-              key_a,
-              key_b,
-              guard_a,
-              guard_b,
-              res_a: ra,
-              res_b: rb,
-              pipe_keep,
-            };
-            Poll::Pending
-          }
-        }
-      }
-      LinkedState::Done => Poll::Ready((Err(IoError::from(StdError::other(TXT_POLL_DONE))), None)),
-    }
-  }
-}
-
-impl Drop for LinkedSpliceFuture<'_> {
-  fn drop(&mut self) {
-    let LinkedState::InFlight {
-      key_a,
-      key_b,
-      mut guard_a,
-      mut guard_b,
-      res_a,
-      res_b,
-      pipe_keep,
-    } = replace(&mut self.state, LinkedState::Done)
-    else {
-      return;
-    };
-    let (mut disp_a, mut disp_b) = (None, None);
-    let (mut drop_a, mut drop_b) = (None, None);
-    {
-      let mut inner = self.driver.borrow_mut();
-      if res_a.is_none()
-        && let Some(g) = guard_a.take()
-      {
-        (disp_a, drop_a) = abandon_linked_slot(&mut inner, key_a, g);
-      }
-      if res_b.is_none()
-        && let Some(g) = guard_b.take()
-      {
-        (disp_b, drop_b) = abandon_linked_slot(&mut inner, key_b, g);
-      }
-      if !inner.cancel_li.is_empty()
-        && inner.cancel_li.len() >= cancel_flush_threshold(inner.ring.sq_cap())
-        && flush_cancel_li(&mut inner).is_ok()
-      {
-        inner.reclaim_msg_targets();
-      }
-    }
-    drop(disp_a);
-    drop(disp_b);
-    drop(drop_a);
-    drop(drop_b);
-    drop(guard_a);
-    drop(guard_b);
-    drop(pipe_keep);
-  }
-}
-
 impl UringDriver {
-  /// Takes a cached pipe pair, or creates one with both ends non-blocking and
-  /// close-on-exec, resized up to [`SPLICE_CHUNK`] (1 MiB) best-effort.
-  fn take_pipe(&self) -> IoResult<(OwnedFd, OwnedFd)> {
-    if let Some(pipe) = self.inner.borrow_mut().splice_pipe_li.pop() {
-      return Ok(pipe);
+  /// Takes a cached `(pipe, chunk_cap)` pair, or creates one with both ends
+  /// non-blocking and close-on-exec, measuring its pipe capacity once on open.
+  fn take_pipe(&self) -> IoResult<(PipePair, u64)> {
+    if let Some((read_fd, write_fd, chunk_cap)) = self.inner.borrow_mut().splice_pipe_li.pop() {
+      return Ok(((read_fd, write_fd), chunk_cap));
     }
     let mut fd_li = [0; 2];
     // SAFETY: `fd_li` addresses two writable `c_int` slots, and a successful
@@ -477,9 +182,16 @@ impl UringDriver {
       return Err(last_os_err());
     }
     // Best-effort pipe expansion to match `SPLICE_CHUNK` (1 MiB); kernels or
-    // sysctl limits with a smaller cap still work cleanly via `pipe_chunk_cap`.
+    // sysctl limits with a smaller cap are queried once at creation time.
     // SAFETY: `fd_li[1]` is a freshly opened pipe write descriptor.
     let _ = unsafe { libc::fcntl(fd_li[1], libc::F_SETPIPE_SZ, SPLICE_CHUNK as libc::c_int) };
+    // SAFETY: `fd_li[1]` is an open pipe write descriptor.
+    let cap = unsafe { libc::fcntl(fd_li[1], libc::F_GETPIPE_SZ) };
+    let chunk_cap = if cap > 0 {
+      (cap as u64).min(SPLICE_CHUNK)
+    } else {
+      SPLICE_CHUNK
+    };
     // SAFETY: the call above created both descriptors, and each one is owned
     // exactly once by the values below.
     let pipe = unsafe {
@@ -488,29 +200,19 @@ impl UringDriver {
         OwnedFd::from_raw_fd(fd_li[1]),
       )
     };
-    Ok(pipe)
+    Ok((pipe, chunk_cap))
   }
 
-  /// Effective per-step splice limit bounded by the pipe's actual capacity.
-  fn pipe_chunk_cap(pipe_w: &OwnedFd) -> u64 {
-    // SAFETY: `pipe_w` is an open pipe write descriptor.
-    let cap = unsafe { libc::fcntl(pipe_w.as_raw_fd(), libc::F_GETPIPE_SZ) };
-    if cap > 0 {
-      (cap as u64).min(SPLICE_CHUNK)
-    } else {
-      SPLICE_CHUNK
-    }
-  }
-
-  /// Returns a clean pipe pair to the pool, or closes it when the pool is full.
-  fn put_pipe(&self, pipe: (OwnedFd, OwnedFd)) {
+  /// Returns a clean pipe pair and its cached capacity to the pool, or closes
+  /// it when the pool is full.
+  fn put_pipe(&self, pipe: PipePair, chunk_cap: u64) {
     let mut pipe = Some(pipe);
     {
       let mut inner = self.inner.borrow_mut();
       if inner.splice_pipe_li.len() < PIPE_POOL_MAX
-        && let Some(pipe) = pipe.take()
+        && let Some((read_fd, write_fd)) = pipe.take()
       {
-        inner.splice_pipe_li.push(pipe);
+        inner.splice_pipe_li.push((read_fd, write_fd, chunk_cap));
       }
     }
     // A pair the pool did not take closes after the borrow ends, so the release
@@ -625,8 +327,7 @@ impl SendFileDriver for UringDriver {
       }
       let use_link = self.inner.borrow().ring.sq_cap() >= 2;
       let mut use_fixed_in = file_fixed_idx.is_some();
-      let mut pipe = self.take_pipe()?;
-      let mut chunk_cap = Self::pipe_chunk_cap(&pipe.1);
+      let (mut pipe, chunk_cap) = self.take_pipe()?;
       let mut total = 0u64;
       let mut cur_off = off;
       let mut rem = len;
@@ -683,15 +384,12 @@ impl SendFileDriver for UringDriver {
             Ok(moved) => moved,
             Err(err) if err.raw_os_error() == Some(libc::EINVAL) && use_fixed_in => {
               use_fixed_in = false;
-              self.put_pipe(pipe);
-              pipe = self.take_pipe()?;
-              chunk_cap = Self::pipe_chunk_cap(&pipe.1);
               continue;
             }
             Err(err) => return Err(err),
           };
           if moved == 0 {
-            self.put_pipe(pipe);
+            self.put_pipe(pipe, chunk_cap);
             return Ok(total);
           }
           let in_pipe = match res_b {
@@ -758,15 +456,12 @@ impl SendFileDriver for UringDriver {
           Ok(moved) => moved,
           Err(err) if err.raw_os_error() == Some(libc::EINVAL) && use_fixed_in => {
             use_fixed_in = false;
-            self.put_pipe(pipe);
-            pipe = self.take_pipe()?;
-            chunk_cap = Self::pipe_chunk_cap(&pipe.1);
             continue;
           }
           Err(err) => return Err(err),
         };
         if moved == 0 {
-          self.put_pipe(pipe);
+          self.put_pipe(pipe, chunk_cap);
           return Ok(total);
         }
         let (drained, back) = self
@@ -777,7 +472,7 @@ impl SendFileDriver for UringDriver {
         cur_off += drained as u64;
         rem -= drained as u64;
       }
-      self.put_pipe(pipe);
+      self.put_pipe(pipe, chunk_cap);
       Ok(total)
     }
   }

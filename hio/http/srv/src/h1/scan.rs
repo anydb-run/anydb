@@ -96,6 +96,8 @@ const TXT_BAD_VERSION: &str = "unsupported HTTP version";
 const TXT_DUP_HOST: &str = "duplicate Host field";
 /// Text of an empty Host field.
 const TXT_EMPTY_HOST: &str = "empty Host field";
+/// Text of an invalid Host authority value.
+const TXT_BAD_HOST: &str = "invalid Host field";
 /// Text of a duplicate Content-Length.
 const TXT_DUP_CL: &str = "duplicate Content-Length";
 /// Text of a missing Host field.
@@ -249,6 +251,9 @@ impl HeadLine for HeadParse {
         }
         if field.val.is_empty() {
           return Err(SrvError::BadRequest(TXT_EMPTY_HOST));
+        }
+        if !valid_authority(field.val) {
+          return Err(SrvError::BadRequest(TXT_BAD_HOST));
         }
         self.host = true;
         Ok(())

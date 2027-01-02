@@ -6,8 +6,9 @@
 //! generation. Waiting is a condition check followed by a park on that
 //! generation, so no lock, atomic or channel sits on the path.
 
-use std::{cell::RefCell, net::SocketAddr, rc::Rc, time::Instant};
+use std::{cell::RefCell, net::SocketAddr, rc::Rc};
 
+use hio_exec::now_instant;
 use hio_quic_core::{frame::Dir, recovery::PathTelemetry, stream::MAX_SEND_BUF};
 
 use crate::{
@@ -49,7 +50,7 @@ impl QuicConn {
   fn wake(&self) {
     self.notify.bump();
     let mut inner = self.inner.borrow_mut();
-    inner.schedule(self.id, Instant::now());
+    inner.schedule(self.id, now_instant());
     inner.notify.bump();
   }
 
@@ -494,7 +495,7 @@ impl QuicConn {
 
   /// Closes the connection with an application error code.
   pub fn close(&self, app_err: u64, reason: &[u8]) -> Result<()> {
-    let now = Instant::now();
+    let now = now_instant();
     self.with(|conn| {
       conn.close_app(app_err, reason, now);
       Ok(())

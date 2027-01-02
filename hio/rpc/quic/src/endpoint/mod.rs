@@ -19,7 +19,7 @@ use std::{
 
 pub(crate) use flush::recycle_buf;
 use hio_ctrl::ExpBackoff;
-use hio_exec::{Either, select, sleep};
+use hio_exec::{Either, now_instant, select, sleep};
 use hio_net::NetCore;
 use hio_signal::ShutdownFlag;
 use hio_sync::AbortToken;
@@ -47,7 +47,7 @@ impl Drop for ConnectGuard<'_> {
     if !self.armed {
       return;
     }
-    let now = Instant::now();
+    let now = now_instant();
     let mut inner = self.inner.borrow_mut();
     let mut need_sched = false;
     if let Some(entry) = inner.conn.get_mut(&self.id)
@@ -142,12 +142,12 @@ impl<D: UdpDriver> Endpoint<D> {
 
   /// Signals graceful draining for new connections and wakes parked accept waiters.
   pub fn begin_drain(&self) {
-    self.inner.borrow_mut().start_drain(Instant::now());
+    self.inner.borrow_mut().start_drain(now_instant());
   }
 
   /// Immediately drains, reclaims open connection state, and wakes all waiters.
   pub fn close_now(&self) {
-    let now = Instant::now();
+    let now = now_instant();
     let mut inner = self.inner.borrow_mut();
     inner.start_drain(now);
     let closed: Vec<u64> = inner.conn.keys().copied().collect();
@@ -202,7 +202,7 @@ impl<D: UdpDriver> Endpoint<D> {
     let policy = ExpBackoff::from_duration(RECV_BACKOFF_MIN, RECV_BACKOFF_MAX);
     let mut backoff = policy.state();
     loop {
-      let now = Instant::now();
+      let now = now_instant();
       if let Some(until) = recv_retry_at
         && now >= until
         && let Some(batch) = parked_batch.take()
@@ -241,9 +241,9 @@ impl<D: UdpDriver> Endpoint<D> {
       let mut wait = self
         .inner
         .borrow()
-        .wait_hint(Instant::now(), !pending.is_empty());
+        .wait_hint(now_instant(), !pending.is_empty());
       if let Some(until) = recv_retry_at {
-        let rem = until.saturating_duration_since(Instant::now());
+        let rem = until.saturating_duration_since(now_instant());
         wait = Some(wait.map_or(rem, |cur| cur.min(rem)));
       }
       let notify = Rc::clone(&self.inner.borrow().notify);
@@ -294,7 +294,7 @@ impl<D: UdpDriver> Endpoint<D> {
         None
       };
       if let Some((res, mut batch)) = recv_ready {
-        let now = Instant::now();
+        let now = now_instant();
         match res {
           Ok(cnt) => {
             recv_fail = 0;
@@ -330,7 +330,7 @@ impl<D: UdpDriver> Endpoint<D> {
 
   /// Connects to `addr` and waits until the handshake is confirmed (`HANDSHAKE_DONE`).
   pub async fn connect(&self, addr: SocketAddr, server_name: &str) -> Result<QuicConn> {
-    let now = Instant::now();
+    let now = now_instant();
     let (id, notify) = {
       let mut inner = self.inner.borrow_mut();
       let Some(cfg) = inner.client.clone() else {

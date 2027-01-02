@@ -5,14 +5,14 @@ use core::{
   future::{Future, ready},
   result::Result as CoreResult,
 };
-use std::{rc::Rc, time::UNIX_EPOCH};
+use std::rc::Rc;
 
 use hio_cert_trait::{CertBundle, CertLoader, CertScope, ExpiredCert};
 use s3fifo::S3Fifo;
 use thiserror::Error as ThisError;
 use x509_lite::{normalize_tls_host, wildcard_host_for};
 
-use crate::{Clock as _, ExecWallClock, pair::validate_pem_bundle_syntax};
+use crate::pair::validate_pem_bundle_syntax;
 
 const DEFAULT_SNI_CACHE_MAX_ENTRIES: usize = 4096;
 const DEFAULT_SNI_CACHE_TTL_MS: u64 = 5 * 60 * 1000;
@@ -147,7 +147,7 @@ struct CachedCertEntry {
   not_before_ms: u64,
   not_after_ms: u64,
   loaded_at_ms: u64,
-  loaded_wall_ms: u64,
+  loaded_wall_ms: Option<u64>,
 }
 
 /// Cached default certificate and key pair in PEM encoding.
@@ -432,7 +432,7 @@ impl SniCertStore {
       not_before_ms,
       not_after_ms,
       loaded_at_ms: now_ms,
-      loaded_wall_ms: wall_unix_ms(),
+      loaded_wall_ms: try_wall_unix_ms(),
     });
     Ok(true)
   }
@@ -486,7 +486,7 @@ impl SniCertStore {
     host: Option<&str>,
     explicit_now_ms: Option<u64>,
   ) -> Option<CertBundle> {
-    let wall_now_ms = wall_unix_ms();
+    let wall_now_ms = try_wall_unix_ms();
     let now_override = self.now_override_ms.get();
     let mut saw_expired = false;
     let mut st = self.state.borrow_mut();
@@ -568,22 +568,25 @@ fn is_entry_expired(
   entry: &CachedCertEntry,
   explicit_now_ms: Option<u64>,
   now_override_ms: u64,
-  wall_now_ms: u64,
+  wall_now_ms: Option<u64>,
 ) -> bool {
   let effective_now = match explicit_now_ms {
     Some(now_ms) => now_ms,
-    None => entry
-      .loaded_at_ms
-      .saturating_add(wall_now_ms.saturating_sub(entry.loaded_wall_ms))
-      .max(now_override_ms),
+    None => {
+      let wall_elapsed = match (entry.loaded_wall_ms, wall_now_ms) {
+        (Some(loaded_wall), Some(now_wall)) => now_wall.saturating_sub(loaded_wall),
+        _ => 0,
+      };
+      entry
+        .loaded_at_ms
+        .saturating_add(wall_elapsed)
+        .max(now_override_ms)
+    }
   };
   entry.not_after_ms <= effective_now
 }
 
-/// Reads the crate wall clock as Unix milliseconds.
-fn wall_unix_ms() -> u64 {
-  ExecWallClock
-    .now()
-    .duration_since(UNIX_EPOCH)
-    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+/// Reads the executor wall clock as Unix milliseconds when an executor is entered.
+fn try_wall_unix_ms() -> Option<u64> {
+  hio_exec::try_wall_clock_ms().ok()
 }

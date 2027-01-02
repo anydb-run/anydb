@@ -312,6 +312,7 @@ impl DecodeState {
 fn decode_srv_err(err: DecompressErr) -> SrvError {
   match err {
     DecompressErr::TooLarge => SrvError::BodyTooLarge,
+    DecompressErr::Busy => SrvError::ServiceUnavailable,
     DecompressErr::Unsupported | DecompressErr::Corrupt => {
       SrvError::BadRequest("invalid content coding")
     }

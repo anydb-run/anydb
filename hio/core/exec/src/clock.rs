@@ -30,17 +30,70 @@ thread_local! {
   static OFF_EXEC_INSTANT: Cell<Option<(Instant, Instant)>> = const { Cell::new(None) };
 }
 
-/// Projects `now_ns` from `anchor_inst` read at `anchor_ns`.
+/// Adds `dur` to `base`, saturating at the platform `Instant` upper bound
+/// instead of panicking or returning `None` across an overflow boundary.
 #[inline]
-fn project_instant(anchor_inst: Instant, anchor_ns: u64, now_ns: u64) -> Instant {
-  anchor_inst + Duration::from_nanos(now_ns.saturating_sub(anchor_ns))
+pub(crate) fn add_instant_saturating(base: Instant, dur: Duration) -> Instant {
+  if let Some(inst) = base.checked_add(dur) {
+    return inst;
+  }
+  saturate_instant_add(base, dur)
 }
 
-/// Cached monotonic instant projected from the entered `hio_exec` clock,
-/// returning `None` when no context is entered.
+#[cold]
+#[inline(never)]
+fn saturate_instant_add(base: Instant, dur: Duration) -> Instant {
+  let mut lo = 0_u64;
+  let mut hi = dur.as_secs();
+  while lo < hi {
+    let mid = hi - ((hi - lo) >> 1);
+    if base.checked_add(Duration::from_secs(mid)).is_some() {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  let base_secs = base.checked_add(Duration::from_secs(lo)).unwrap_or(base);
+  let max_subsec = if lo == dur.as_secs() {
+    dur.subsec_nanos()
+  } else {
+    999_999_999
+  };
+  let mut sub_lo = 0_u32;
+  let mut sub_hi = max_subsec;
+  while sub_lo < sub_hi {
+    let mid = sub_hi - ((sub_hi - sub_lo) >> 1);
+    if base_secs
+      .checked_add(Duration::from_nanos(u64::from(mid)))
+      .is_some()
+    {
+      sub_lo = mid;
+    } else {
+      sub_hi = mid - 1;
+    }
+  }
+  base_secs
+    .checked_add(Duration::from_nanos(u64::from(sub_lo)))
+    .unwrap_or(base_secs)
+}
+
+/// Projects `now_ns` from `anchor_inst` read at `anchor_ns`.
+#[inline]
+pub(crate) fn project_instant(anchor_inst: Instant, anchor_ns: u64, now_ns: u64) -> Instant {
+  add_instant_saturating(
+    anchor_inst,
+    Duration::from_nanos(now_ns.saturating_sub(anchor_ns)),
+  )
+}
+
+/// Cached telemetry monotonic instant projected from the entered `hio_exec`
+/// clock, returning `None` when no context is entered.
 ///
 /// Uses the per-tick cached reading (`cached_now_ns` / `cached_now_instant`)
-/// without issuing a host clock syscall when an anchor is installed.
+/// without issuing a host clock syscall; in a timer-free loop this telemetry
+/// reading may lag up to one reclaim sample stride (64 turns). Callers
+/// computing exact timeout budgets inside an entered context should use
+/// [`try_now_instant`] or [`now_instant`].
 #[inline]
 pub fn try_cached_now_instant() -> Option<Instant> {
   let ptr = tls::with_state(|state| state.core_ctx().get()).flatten()?;
@@ -51,7 +104,7 @@ pub fn try_cached_now_instant() -> Option<Instant> {
   }
   let now_ns = inner.cached_now_ns.get();
   if let Some((anchor_inst, anchor_ns)) = inner.clock_anchor.get() {
-    return anchor_inst.checked_add(Duration::from_nanos(now_ns.saturating_sub(anchor_ns)));
+    return Some(project_instant(anchor_inst, anchor_ns, now_ns));
   }
   Some(EXEC_INSTANT_ANCHOR.with(|cell| {
     let (anchor_inst, anchor_ns) = match cell.get() {
@@ -75,12 +128,12 @@ pub(crate) fn sync_off_exec_on_exit(inner: &CoreInner) {
     Some(inst)
   } else if let Some((anchor_inst, anchor_ns)) = inner.clock_anchor.get() {
     let now_ns = inner.cached_now_ns.get();
-    anchor_inst.checked_add(Duration::from_nanos(now_ns.saturating_sub(anchor_ns)))
+    Some(project_instant(anchor_inst, anchor_ns, now_ns))
   } else {
     let now_ns = inner.cached_now_ns.get();
     EXEC_INSTANT_ANCHOR.with(|cell| match cell.get() {
       Some((anchor_inst, anchor_ns)) if now_ns >= anchor_ns => {
-        anchor_inst.checked_add(Duration::from_nanos(now_ns - anchor_ns))
+        Some(project_instant(anchor_inst, anchor_ns, now_ns))
       }
       _ => None,
     })
@@ -93,7 +146,7 @@ pub(crate) fn sync_off_exec_on_exit(inner: &CoreInner) {
     let monotonic = match cell.get() {
       Some((prev_host, prev_proj)) => {
         let elapsed = host_now.saturating_duration_since(prev_host);
-        (prev_proj + elapsed).max(host_now)
+        add_instant_saturating(prev_proj, elapsed).max(host_now)
       }
       None => host_now,
     };
@@ -104,7 +157,10 @@ pub(crate) fn sync_off_exec_on_exit(inner: &CoreInner) {
 /// Current monotonic instant projected from the active `hio_exec` nanosecond
 /// clock.
 ///
-/// Returns [`ExecError::NoExecutor`] when no context is entered.
+/// This is the exact timeout clock: if a timer-free turn skipped reading the
+/// driving clock, `try_now_instant` refreshes from that clock before projecting
+/// onto the active anchor. Returns [`ExecError::NoExecutor`] when no context
+/// is entered.
 #[inline]
 pub fn try_now_instant() -> Result<Instant, ExecError> {
   let now_ns = try_now_ns()?;
@@ -124,16 +180,16 @@ pub fn try_now_instant() -> Result<Instant, ExecError> {
   }))
 }
 
-/// Current monotonic instant projected from the active `hio_exec` cached
-/// nanosecond clock.
+/// Current monotonic instant projected from the active `hio_exec` clock.
 ///
-/// Inside an entered context this reads the per-tick cached instant with zero
-/// host clock syscalls; off-executor monotonicity across exit is synchronized on
-/// the outermost `CoreGuard` drop. Outside an executor the reading advances
-/// from the last projected instant by the elapsed host time.
+/// Inside an entered context this delegates to the exact timeout clock
+/// [`try_now_instant`], refreshing a stale reading left by timer-free turns and
+/// saturating at the platform bound instead of falling back to the host clock.
+/// Outside an executor the reading advances from the last projected instant by
+/// the elapsed host time.
 #[inline]
 pub fn now_instant() -> Instant {
-  if let Some(projected) = try_cached_now_instant() {
+  if let Ok(projected) = try_now_instant() {
     return projected;
   }
   let host_now = Instant::now();
@@ -141,7 +197,7 @@ pub fn now_instant() -> Instant {
     let reading = match cell.get() {
       Some((prev_host, prev_proj)) => {
         let elapsed = host_now.saturating_duration_since(prev_host);
-        (prev_proj + elapsed).max(host_now)
+        add_instant_saturating(prev_proj, elapsed).max(host_now)
       }
       None => host_now,
     };

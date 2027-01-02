@@ -22,7 +22,7 @@ use dns_wire::{
   ResourceRecord, hinfo_rfc8482, normalize_name,
 };
 use hio_buf::{LocalBuf, LocalBufMut};
-use hio_exec::{Either, select, timeout, try_now_ns};
+use hio_exec::{Either, now_instant, select, timeout, try_now_ns};
 use hio_net::NetCore;
 use hio_sync::AbortToken;
 use hio_trait::{NS_PER_SEC, NetStdDriver, UdpDriver};
@@ -499,8 +499,11 @@ impl<D: UdpDriver, Z: DnsZoneSpi> DnsServer<D, Z> {
         match try_now_ns() {
           Ok(ns) => ns,
           Err(_) => {
-            let origin = *fallback_origin.get_or_insert_with(Instant::now);
-            origin.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
+            let origin = *fallback_origin.get_or_insert_with(now_instant);
+            now_instant()
+              .saturating_duration_since(origin)
+              .as_nanos()
+              .min(u128::from(u64::MAX)) as u64
           }
         }
       } else {

@@ -176,7 +176,11 @@ impl CoreInner {
     if let Some((anchor_inst, anchor_ns)) = self.clock_anchor.get() {
       self
         .cached_now_instant
-        .set(anchor_inst.checked_add(Duration::from_nanos(next.saturating_sub(anchor_ns))));
+        .set(Some(crate::clock::project_instant(
+          anchor_inst,
+          anchor_ns,
+          next,
+        )));
     }
   }
 }
@@ -382,7 +386,7 @@ impl CoreContext {
     let cur_ns = inner.cached_now_ns.get();
     inner
       .cached_now_instant
-      .set(instant.checked_add(Duration::from_nanos(cur_ns.saturating_sub(now_ns))));
+      .set(Some(crate::clock::project_instant(instant, now_ns, cur_ns)));
   }
 
   /// Absolute nanosecond deadline of the next node the wheel will fire.

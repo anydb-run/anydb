@@ -17,7 +17,7 @@ use crate::{
   conn::{RpcConn, RpcStream},
   ctx::CallBudget,
   error::{ERR_CANCELED, ERR_DEADLINE_EXCEEDED, ERR_OVERLOADED, RpcErr, RpcResult},
-  frame::{MsgKind, RpcFrame, read_rpc_frame, write_rpc_frame, write_rpc_frame_parts},
+  frame::{MsgKind, RpcFrameHead, read_rpc_frame, write_rpc_frame_parts, write_rpc_head_parts},
 };
 
 /// Per-call options controlling monotonic budget, cancellation, and metadata slots.
@@ -180,7 +180,7 @@ impl<C: RpcConn> ConnRpcClient<C> {
   ) -> RpcResult<Resp> {
     let payload = encode_msg(req)?;
     let bytes = self
-      .unary_raw_with_opts(service_id, method_id, payload, opts)
+      .unary_raw_with_opts(service_id, method_id, &payload, opts)
       .await?;
     decode_msg(&bytes)
   }
@@ -190,7 +190,7 @@ impl<C: RpcConn> ConnRpcClient<C> {
     &self,
     service_id: u32,
     method_id: u32,
-    payload: Vec<u8>,
+    payload: impl AsRef<[u8]>,
     opts: CallOpts,
   ) -> RpcResult<Vec<u8>> {
     if opts.cancel.as_ref().is_some_and(AbortToken::is_aborted) {
@@ -207,13 +207,20 @@ impl<C: RpcConn> ConnRpcClient<C> {
       },
       None => None,
     };
-    let frame = RpcFrame::new(MsgKind::UnaryReq, service_id, method_id, payload)
-      .with_timeout_ms(timeout_ms)
-      .with_hlc_ms(opts.hlc_ms)
-      .with_idem_key(opts.idem_key);
+    let payload_bytes = payload.as_ref();
+    let head = RpcFrameHead {
+      kind: MsgKind::UnaryReq,
+      service_id,
+      method_id,
+      err_code: 0,
+      timeout_ms,
+      hlc_ms: opts.hlc_ms,
+      idem_key: opts.idem_key,
+      payload_len: payload_bytes.len(),
+    };
 
     let call_fut = async {
-      write_rpc_frame(&mut stream, &frame, true).await?;
+      write_rpc_head_parts(&mut stream, &head, payload_bytes, true).await?;
       let resp = read_rpc_frame(&mut stream).await?.ok_or(RpcErr::Closed)?;
       match resp.kind {
         MsgKind::RespOk => Ok(resp.payload),

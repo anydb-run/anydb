@@ -32,6 +32,9 @@ pub enum SrvError {
   /// A transport read exceeded the configured idle timeout.
   #[error("read timed out")]
   Timeout,
+  /// Off-core offload is currently unavailable.
+  #[error("service temporarily unavailable")]
+  ServiceUnavailable,
   /// A content-coding backend failed while writing a response.
   #[cfg(any(
     feature = "compress-zstd",
@@ -83,6 +86,7 @@ impl SrvError {
       Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
       Self::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
       Self::Timeout => StatusCode::REQUEST_TIMEOUT,
+      Self::ServiceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
       Self::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
       #[cfg(any(
         feature = "compress-zstd",

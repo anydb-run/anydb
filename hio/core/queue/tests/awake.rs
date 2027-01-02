@@ -2,6 +2,8 @@
 
 use core::mem::{align_of, size_of};
 use std::{
+  io::ErrorKind,
+  panic::{AssertUnwindSafe, catch_unwind},
   sync::{
     Barrier,
     atomic::{AtomicUsize, Ordering},
@@ -9,7 +11,7 @@ use std::{
   thread,
 };
 
-use hio_queue::{AwakeFlag, CachePad, WakeGate};
+use hio_queue::{AwakeFlag, CachePad, CoalescedWake, WakeGate};
 
 fn assert_send_sync<T: Send + Sync>() {}
 
@@ -188,4 +190,49 @@ fn wake_gate_concurrent_confirm_issues_single_syscall() {
     "after confirm_wake, later senders must skip the syscall"
   );
   assert!(gate.reset_to_idle());
+}
+
+#[test]
+fn coalesced_wake_rolls_back_on_error_and_panic() {
+  let latch = CoalescedWake::new();
+  assert!(!latch.is_armed());
+  assert_eq!(latch.err_cnt(), 0);
+
+  let err = latch
+    .try_wake(|| Err::<(), ErrorKind>(ErrorKind::WouldBlock))
+    .expect_err("failed wake returns error");
+  assert_eq!(err, ErrorKind::WouldBlock);
+  assert!(
+    !latch.is_armed(),
+    "failed wake must roll back armed flag so subsequent completion can retry"
+  );
+  assert_eq!(latch.err_cnt(), 1);
+
+  assert!(
+    !latch.notify(|| Err::<(), ErrorKind>(ErrorKind::WouldBlock)),
+    "notify returns false when callback fails"
+  );
+  assert!(!latch.is_armed());
+  assert_eq!(latch.err_cnt(), 2);
+
+  let panicked = catch_unwind(AssertUnwindSafe(|| {
+    let _ = latch.try_wake::<ErrorKind>(|| panic!("boom"));
+  }));
+  assert!(panicked.is_err());
+  assert!(
+    !latch.is_armed(),
+    "panicking wake must roll back armed flag via Drop guard"
+  );
+  assert_eq!(latch.err_cnt(), 3);
+
+  assert!(latch.notify(|| Ok::<(), ErrorKind>(())));
+  assert!(latch.is_armed());
+  assert!(
+    !latch.notify(|| Ok::<(), ErrorKind>(())),
+    "armed latch coalesces subsequent completion until cleared"
+  );
+  assert_eq!(latch.err_cnt(), 3);
+
+  latch.disarm();
+  assert!(!latch.is_armed());
 }

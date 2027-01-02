@@ -1,14 +1,15 @@
 //! Packet-number-space frame dispatch, ACK handling and stream control frames.
 
-use hio_quic_core::ack::record_recv_pn;
+use hio_quic_core::{ack::record_recv_pn, ctrl::CtrlQueue};
 use rustls::quic::Space as TlsSpace;
 
 use super::{
   recv::{CRYPTO_RECV_MAX, PAYLOAD_CAP},
+  send::QuicStreams,
   *,
 };
 use crate::{
-  frame::{self, AckRange, Dir},
+  frame::{self, AckRange},
   varint::Reader,
 };
 
@@ -302,132 +303,32 @@ impl Conn {
   }
 
   /// Whether a queued or lost control frame still reflects current connection state.
+  #[inline]
   pub fn is_frame_fresh(&self, frame: &Frame) -> bool {
-    match frame {
-      Frame::ResetStream { id, .. } => self
-        .stream
-        .get(id)
-        .and_then(|s| s.send.as_ref())
-        .is_some_and(|send| send.reset.is_some() && !send.reset_acked),
-      Frame::StopSending { id, .. } => self
-        .stream
-        .get(id)
-        .and_then(|s| s.recv.as_ref())
-        .is_some_and(|recv| {
-          recv.stop_sent && recv.asm.final_size.is_none() && recv.reset.is_none()
-        }),
-      Frame::DataBlocked(limit) => self.send_blocked_at == Some(*limit),
-      Frame::StreamDataBlocked { id, limit } => self
-        .stream
-        .get(id)
-        .and_then(|s| s.send.as_ref())
-        .is_some_and(|send| send.reset.is_none() && send.blocked_at == Some(*limit)),
-      Frame::MaxData(max) => *max >= self.recv_max_data,
-      Frame::MaxStreamData { id, max } => self
-        .stream
-        .get(id)
-        .and_then(|s| s.recv.as_ref())
-        .is_some_and(|recv| !recv.stop_sent && recv.reset.is_none() && *max >= recv.max_data),
-      Frame::MaxStreams { dir, max } => match dir {
-        Dir::Bidi => *max >= self.granted_bidi,
-        Dir::Uni => *max >= self.granted_uni,
-      },
-      Frame::HandshakeDone => self.key_li[SPACE_DATA].is_some(),
-      _ => true,
-    }
+    CtrlQueue::is_frame_fresh(frame, self)
   }
 
   /// Enqueues `frame` into the priority control queue in O(1), keeping only the
   /// latest state per slot so repeated losses or updates cannot bloat it.
+  #[inline]
   pub fn push_ctrl_dedup(&mut self, frame: Frame) {
-    match frame {
-      Frame::MaxData(max) => {
-        if self.ctrl.max_data.is_none_or(|old| max > old) {
-          self.ctrl.max_data = Some(max);
-        }
-      }
-      Frame::MaxStreamData { id, max } => {
-        if let Some(st) = self.stream.get_mut(&id) {
-          match st.pending_max_stream_data {
-            Some(old) if old >= max => {}
-            Some(_) => st.pending_max_stream_data = Some(max),
-            None => {
-              st.pending_max_stream_data = Some(max);
-              self.ctrl.max_stream_data_q.push_back(id);
-            }
-          }
-        }
-      }
-      Frame::MaxStreams { dir, max } => {
-        let slot = match dir {
-          Dir::Bidi => &mut self.ctrl.max_streams_bidi,
-          Dir::Uni => &mut self.ctrl.max_streams_uni,
-        };
-        if slot.is_none_or(|old| max > old) {
-          *slot = Some(max);
-        }
-      }
-      Frame::HandshakeDone => {
-        self.ctrl.handshake_done = true;
-      }
-      Frame::DataBlocked(limit) => {
-        self.ctrl.data_blocked = Some(limit);
-      }
-      Frame::StreamDataBlocked { id, limit } => {
-        if let Some(st) = self.stream.get_mut(&id)
-          && st.pending_stream_blocked.replace(limit).is_none()
-        {
-          self.ctrl.stream_data_blocked_q.push_back(id);
-        }
-      }
-      Frame::StreamsBlocked { dir, limit } => match dir {
-        Dir::Bidi => self.ctrl.streams_blocked_bidi = Some(limit),
-        Dir::Uni => self.ctrl.streams_blocked_uni = Some(limit),
-      },
-      Frame::ResetStream {
-        id,
-        code,
-        final_size,
-      } => {
-        if let Some(st) = self.stream.get_mut(&id)
-          && !st.ctrl_reset_queued
-        {
-          st.ctrl_reset_queued = true;
-          self.ctrl.reset_stream_q.push_back((id, code, final_size));
-        }
-      }
-      Frame::StopSending { id, code } => {
-        if self.ctrl.stop_sending_set.insert(id) {
-          self.ctrl.stop_sending_q.push_back((id, code));
-        }
-      }
-      other => self.ctrl.misc_q.push_back(other),
-    }
+    self
+      .ctrl
+      .push_dedup(frame, &mut QuicStreams(&mut self.stream));
   }
 
   /// Requeues a lost frame, filtering stale control updates and moving essential
   /// 1-RTT control frames out of the `cwnd_ok`-gated data retry queue (`AR112_02`).
+  #[inline]
   pub fn requeue_lost(&mut self, space: usize, frame: Frame) {
     if !self.is_frame_fresh(&frame) {
       return;
     }
-    match frame {
-      Frame::ResetStream { .. }
-      | Frame::StopSending { .. }
-      | Frame::DataBlocked(_)
-      | Frame::StreamDataBlocked { .. }
-      | Frame::StreamsBlocked { .. }
-      | Frame::MaxData(_)
-      | Frame::MaxStreamData { .. }
-      | Frame::MaxStreams { .. }
-      | Frame::HandshakeDone
-      | Frame::NewConnectionId { .. }
-      | Frame::RetireConnectionId(_)
-        if space == SPACE_DATA =>
-      {
-        self.push_ctrl_dedup(frame);
-      }
-      other => self.retry_li[space].push_back(other),
+    if let Some(other) = self
+      .ctrl
+      .try_push_lost(space, frame, &mut QuicStreams(&mut self.stream))
+    {
+      self.retry_li[space].push_back(other);
     }
   }
 

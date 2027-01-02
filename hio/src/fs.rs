@@ -15,7 +15,7 @@ pub use hio_fs::ext::{birthtime_ns, from_raw, ino, try_lock_range, unlock_range}
 #[cfg(not(target_os = "none"))]
 pub use hio_fs::{
   ActiveDriver, ActiveFile, ActiveFuture, ActiveOpenOpt, bind_active_driver, swap_active_driver,
-  try_active_driver,
+  try_active_concrete_driver, try_active_driver,
 };
 pub use hio_fs::{
   AtomicSyncMode, AtomicWrite, ContentDigest, DEFAULT_MAX_INFLIGHT_COST, FileFingerprint,

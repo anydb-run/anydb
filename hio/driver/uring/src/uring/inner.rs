@@ -166,9 +166,9 @@ pub(crate) struct DriverInner {
   /// atomic update.
   #[cfg(feature = "tcp")]
   pub(crate) pbuf_tail_dirty: Rc<Cell<u32>>,
-  /// Pipe pairs kept alive while a splice between a file and a socket runs.
+  /// Pipe pairs `(read_end, write_end, chunk_cap)` kept alive across splices.
   #[cfg(all(feature = "fs", feature = "tcp"))]
-  pub(crate) splice_pipe_li: Vec<(OwnedFd, OwnedFd)>,
+  pub(crate) splice_pipe_li: Vec<(OwnedFd, OwnedFd, u64)>,
   /// Multishot accept entries owned by the listeners of this loop.
   #[cfg(any(feature = "tcp", feature = "uds"))]
   pub(crate) accept_slab: GenSlab<MultiAccept>,

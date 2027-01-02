@@ -557,3 +557,67 @@ fn la5_22_hedged_round_settles_primary_and_hedge_by_generation() {
     assert_eq!(views[0].queued_bytes, 0);
   });
 }
+
+#[test]
+fn gv5_23_hedged_and_fallback_share_large_payload_without_cloning() {
+  run(async {
+    let cfg = MultiPathCfg {
+      fail_threshold: 1,
+      hedge_delay: Duration::from_millis(5),
+      circuit_base_backoff: Duration::from_secs(5),
+      ..MultiPathCfg::default()
+    };
+    let mp = Rc::new(MultiPathRpcClient::new(cfg, hot_update_selector()));
+    let (a, meta_a) = gated_path(9550, 1_000, 1);
+    let (b, meta_b) = gated_path(9551, 5_000, 2);
+    let (c, meta_c) = gated_path(9552, 10_000, 3);
+    mp.add_path(meta_a, a.clone()).unwrap();
+    mp.add_path(meta_b, b.clone()).unwrap();
+    mp.add_path(meta_c, c.clone()).unwrap();
+    a.set_err(RpcErr::Closed);
+    b.set_err(RpcErr::Closed);
+    c.set_ok(echo_ok_frame(41, vec![7_u8; 64]));
+
+    let large = vec![9_u8; 256 * 1024];
+    let payload_len = encoded_len(40, large.len());
+    let mp1 = Rc::clone(&mp);
+    let call = spawn_local(async move {
+      mp1
+        .unary_with_plan::<EchoReq, EchoReq>(
+          CallPlan::new(Plane::Data).with_mode(SchedMode::Hedged),
+          SVC,
+          M_ECHO,
+          &EchoReq {
+            seq: 40,
+            data: large,
+          },
+          CallOpts::default().with_timeout(Duration::from_secs(5)),
+        )
+        .await
+    });
+
+    wait_for(
+      || a.calls() == 1 && b.calls() == 1,
+      "hedged primary and secondary share one payload",
+    )
+    .await;
+    let views = mp.slot_views(Plane::Data);
+    assert_eq!(views[0].queued_bytes, payload_len);
+    assert_eq!(views[1].queued_bytes, payload_len);
+
+    a.release();
+    b.release();
+    wait_for(
+      || c.calls() == 1,
+      "fallback path retries with shared payload",
+    )
+    .await;
+    c.release();
+
+    let resp = call.await.unwrap().expect("fallback path wins");
+    assert_eq!(resp.seq, 41);
+    assert_eq!(a.calls(), 1);
+    assert_eq!(b.calls(), 1);
+    assert_eq!(c.calls(), 1);
+  });
+}

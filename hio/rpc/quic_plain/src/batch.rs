@@ -1,17 +1,10 @@
 //! Batched UDP send/receive helpers, GSO/GRO offload, packet buffer recycling,
 //! and explicit runtime capability/telemetry reporting for `hio_quic_plain`.
 
-use std::{
-  collections::VecDeque,
-  mem,
-  net::SocketAddr,
-  rc::Rc,
-  slice::Chunks,
-  time::{Duration, Instant},
-};
+use std::{collections::VecDeque, mem, net::SocketAddr, rc::Rc, slice::Chunks, time::Duration};
 
 use hio_buf::SizeClass;
-use hio_exec::{select, sleep, timeout, yield_now};
+use hio_exec::{now_instant, select, sleep, timeout, yield_now};
 pub(crate) use hio_quic_core::batch::PacketPool;
 use hio_quic_core::batch::{
   SendPrefix, SharedFreePool, is_transient_send_err, recycle_shared, try_send_prefix,
@@ -394,7 +387,7 @@ pub(crate) async fn run_tx_loop<D: UdpDriver + 'static>(tx_inner: Rc<EndpointInn
     // Flush backed-up packets before encoding new datagrams or advancing `next_pn`.
     let had_backlog = !out.is_empty();
     let (more, deadline) = tx_inner.drive_timers_and_tx(
-      Instant::now(),
+      now_instant(),
       &mut pool,
       &mut scratch,
       &mut out,
@@ -439,7 +432,7 @@ pub(crate) async fn run_tx_loop<D: UdpDriver + 'static>(tx_inner: Rc<EndpointInn
     match deadline {
       Some(d) => {
         let wait = d
-          .saturating_duration_since(Instant::now())
+          .saturating_duration_since(now_instant())
           .min(MAX_IDLE_WAIT);
         if wait.is_zero() {
           yield_now().await;
@@ -455,7 +448,7 @@ pub(crate) async fn run_tx_loop<D: UdpDriver + 'static>(tx_inner: Rc<EndpointInn
   for (_, buf) in out.drain(..) {
     pool.put(buf);
   }
-  tx_inner.close_all_conns(Instant::now());
+  tx_inner.close_all_conns(now_instant());
   if let Some(rx) = tx_inner.detached_rx.borrow_mut().take() {
     rx.abort();
   }

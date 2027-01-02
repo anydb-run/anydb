@@ -108,7 +108,7 @@ pub(crate) fn elem_size_align<T>() -> Result<(u32, u32), error::ShmError> {
 }
 
 // The flat root names re-exported below are the primary API of this crate.
-pub use awake::{AwakeFlag, WakeGate};
+pub use awake::{AwakeFlag, CoalescedWake, WakeGate};
 pub use backoff::{Backoff, BackoffCfg};
 pub use cross::{AtomicRefWord, IdSeq, SharedMpscSeg};
 #[cfg(feature = "shm")]

@@ -17,7 +17,7 @@ pub const DEFAULT_MAX_LAYER_CNT: u8 = 2;
 /// Default chunk size used by bounded incremental codec staging.
 pub const DEFAULT_CHUNK_CAP: usize = 64 * 1024;
 /// Maximum staging capacity retained across chunks in chained codecs.
-const CHAIN_BUF_RETAIN_MAX: usize = 128 * 1024;
+pub const CHAIN_BUF_RETAIN_MAX: usize = 128 * 1024;
 
 /// Decoder resource limits for one stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

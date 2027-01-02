@@ -443,6 +443,13 @@ fn sni_resolver_sync_cache_hit_answers_without_a_future() {
     SniResolve::resolve_cached(&store, Some("missing.example.com")).is_none(),
     "an unknown host still needs the async path"
   );
+  assert!(
+    matches!(
+      SniResolve::resolve_cached(&store, Some("bad host!")),
+      Some(None)
+    ),
+    "an invalid SNI answers definitively with Some(None) without boxing a future"
+  );
   assert_eq!(loader.load_cnt(), 1, "the synchronous hit loads nothing");
 }
 

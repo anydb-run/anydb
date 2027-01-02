@@ -143,3 +143,34 @@ fn wake_delivers_directly_and_close_latches() {
     .wake_from_core(CoreId(0))
     .expect("closed cross-core wake is a no-op");
 }
+
+/// Unbounded `submit_wait(None)` never fails with `WouldBlock` under `SQPOLL` or tight SQ depth.
+#[test]
+fn unbounded_submit_wait_handles_tight_sq_and_sqpoll() {
+  for poll_mode in [
+    hio_trait::PollMode::Auto,
+    hio_trait::PollMode::SqPoll { idle_us: 1_000 },
+  ] {
+    let cfg = DriverCfg::new().with_sq_cap(2).with_poll_mode(poll_mode);
+    let (target, wake) = match UringDriver::new(&cfg) {
+      Ok(pair) => pair,
+      Err(err)
+        if matches!(
+          err.kind(),
+          ErrorKind::Unsupported | ErrorKind::PermissionDenied
+        ) || matches!(
+          err.raw_os_error(),
+          Some(libc::ENOSYS | libc::EPERM | libc::EACCES | libc::ENOMEM)
+        ) =>
+      {
+        continue;
+      }
+      Err(err) => panic!("driver creation failed unexpectedly: {err}"),
+    };
+    wake.wake().expect("pre-arm wake succeeds");
+    target
+      .submit_wait(None)
+      .expect("unbounded submit_wait must drain/proceed without WouldBlock");
+    assert!(target.event_wake_cnt() >= 1);
+  }
+}

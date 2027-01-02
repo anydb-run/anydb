@@ -41,6 +41,8 @@ mod os_driver;
 #[path = "../support/mod.rs"]
 mod support;
 
+mod active;
+
 use support::block_on_mock;
 
 /// Payload length of the custom buffer used by the positional tests.

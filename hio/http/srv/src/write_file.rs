@@ -18,16 +18,14 @@ use core::{
 };
 #[cfg(not(unix))]
 use std::io::{Read, Seek, SeekFrom};
-use std::{fs::File, io::ErrorKind as StdErrorKind, rc::Rc};
 #[cfg(unix)]
 use std::os::{
   fd::{AsFd, AsRawFd, RawFd},
   unix::fs::FileExt,
 };
+use std::{fs::File, io::ErrorKind as StdErrorKind, rc::Rc};
 
-use hio_exec::{
-  try_cached_now_ns, try_now_ns, try_register_reclaim, try_spawn_blocking,
-};
+use hio_exec::{try_cached_now_ns, try_now_ns, try_register_reclaim, try_spawn_blocking};
 #[cfg(unix)]
 use hio_fs::send_file_exact;
 use hio_tcp::TcpStream;
@@ -611,6 +609,7 @@ where
   Ok(())
 }
 
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod __test_file_scratch {
   use super::*;

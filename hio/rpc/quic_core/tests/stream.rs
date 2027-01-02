@@ -2,7 +2,10 @@
 //! small reads may move each buffered byte only a constant number of times.
 
 use hio_quic_core::{
+  ctrl::{CtrlFreshView, CtrlPackStep, CtrlQueue, CtrlStreamAccess},
   error::Error,
+  frame::{Dir, Frame},
+  packet::SPACE_DATA,
   stream::{Assembler, MAX_SPARSE_CHUNKS, RetiredSet, SendSide},
 };
 
@@ -429,4 +432,154 @@ fn reset_send_side_is_done_only_after_acknowledgement() {
     send.all_acked(),
     "an acknowledged RESET_STREAM completes the send side"
   );
+}
+
+#[derive(Default)]
+struct TestStreams {
+  max_stream_data: Option<u64>,
+  stream_blocked: Option<u64>,
+  reset_queued: bool,
+  reset_done: bool,
+}
+
+impl CtrlStreamAccess for TestStreams {
+  fn pending_max_stream_data(&self, id: u64) -> Option<u64> {
+    (id == 0).then_some(self.max_stream_data).flatten()
+  }
+  fn set_pending_max_stream_data(&mut self, id: u64, max: u64) -> bool {
+    if id != 0 || self.max_stream_data.is_some_and(|old| old >= max) {
+      return false;
+    }
+    let newly = self.max_stream_data.is_none();
+    self.max_stream_data = Some(max);
+    newly
+  }
+  fn clear_pending_max_stream_data(&mut self, id: u64) {
+    if id == 0 {
+      self.max_stream_data = None;
+    }
+  }
+  fn pending_stream_blocked(&self, id: u64) -> Option<u64> {
+    (id == 0).then_some(self.stream_blocked).flatten()
+  }
+  fn set_pending_stream_blocked(&mut self, id: u64, limit: u64) -> bool {
+    id == 0 && self.stream_blocked.replace(limit).is_none()
+  }
+  fn clear_pending_stream_blocked(&mut self, id: u64) {
+    if id == 0 {
+      self.stream_blocked = None;
+    }
+  }
+  fn reset_done_or_missing(&self, id: u64) -> bool {
+    id != 0 || self.reset_done
+  }
+  fn mark_reset_queued(&mut self, id: u64) -> bool {
+    if id != 0 || self.reset_queued {
+      return false;
+    }
+    self.reset_queued = true;
+    true
+  }
+  fn clear_reset_queued(&mut self, id: u64) {
+    if id == 0 {
+      self.reset_queued = false;
+    }
+  }
+}
+
+struct TestView;
+impl CtrlFreshView for TestView {
+  fn is_stream_fresh(&self, _: u64, _: u64, _: u64, _: bool) -> bool {
+    false
+  }
+  fn is_reset_fresh(&self, id: u64) -> bool {
+    id == 0
+  }
+  fn is_stop_sending_fresh(&self, _: u64) -> bool {
+    false
+  }
+  fn send_blocked_at(&self) -> Option<u64> {
+    None
+  }
+  fn stream_blocked_at(&self, _: u64) -> Option<u64> {
+    None
+  }
+  fn is_streams_blocked_fresh(&self, _: Dir, _: u64) -> bool {
+    false
+  }
+  fn recv_max_data(&self) -> u64 {
+    200
+  }
+  fn recv_max_stream_data(&self, _: u64) -> Option<u64> {
+    Some(100)
+  }
+  fn max_streams_floor(&self, _: Dir) -> Option<u64> {
+    Some(4)
+  }
+  fn handshake_done_fresh(&self) -> bool {
+    true
+  }
+}
+
+#[test]
+fn ctrl_queue_dedups_routes_lost_and_packs_by_priority() {
+  let mut q = CtrlQueue::default();
+  let mut streams = TestStreams::default();
+
+  assert!(!CtrlQueue::is_frame_fresh(&Frame::MaxData(150), &TestView));
+  assert!(CtrlQueue::is_frame_fresh(&Frame::MaxData(250), &TestView));
+  assert!(CtrlQueue::is_frame_fresh(
+    &Frame::MaxStreams {
+      dir: Dir::Bidi,
+      max: 4
+    },
+    &TestView
+  ));
+
+  q.push_dedup(Frame::DataBlocked(10), &mut streams);
+  q.push_dedup(Frame::MaxData(250), &mut streams);
+  q.push_dedup(Frame::MaxData(500), &mut streams);
+  assert!(
+    q.try_push_lost(SPACE_DATA, Frame::HandshakeDone, &mut streams)
+      .is_none()
+  );
+  assert!(
+    q.try_push_lost(
+      SPACE_DATA,
+      Frame::StreamRef {
+        id: 0,
+        offset: 0,
+        len: 4,
+        fin: false,
+      },
+      &mut streams,
+    )
+    .is_some()
+  );
+
+  let mut packed = Vec::new();
+  q.pack(&mut streams, |fr| {
+    packed.push(fr.clone());
+    if packed.len() == 2 {
+      CtrlPackStep::PackedFull
+    } else {
+      CtrlPackStep::Packed
+    }
+  });
+  assert_eq!(packed, vec![Frame::HandshakeDone, Frame::MaxData(500)]);
+  assert_eq!(q.data_blocked, Some(10));
+
+  q.pack(&mut streams, |fr| {
+    packed.push(fr.clone());
+    CtrlPackStep::Packed
+  });
+  assert_eq!(
+    packed,
+    vec![
+      Frame::HandshakeDone,
+      Frame::MaxData(500),
+      Frame::DataBlocked(10)
+    ]
+  );
+  assert!(q.is_empty());
 }

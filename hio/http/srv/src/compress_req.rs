@@ -1,9 +1,11 @@
 //! Bounded request-body `Content-Encoding` decoding with off-core offload.
 
+use core::mem::swap;
+
 use hio_buf::LocalBuf;
 use hio_compress::{
   BuiltinCodec, BuiltinDecoder, CompressError, DEFAULT_CHUNK_CAP, DecodeLimit, Encoding,
-  StreamDecoder, parse_content_encoding_field_li,
+  StreamDecoder, codec::CHAIN_BUF_RETAIN_MAX, parse_content_encoding_field_li,
 };
 use hio_exec::try_spawn_blocking;
 
@@ -35,6 +37,8 @@ pub(crate) enum DecompressErr {
   TooLarge,
   /// The compressed frame is truncated or corrupt.
   Corrupt,
+  /// Offloading decompression to the blocking pool failed.
+  Busy,
 }
 
 impl DecompressErr {
@@ -44,6 +48,7 @@ impl DecompressErr {
       Self::Unsupported => StatusCode::UNSUPPORTED_MEDIA_TYPE,
       Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
       Self::Corrupt => StatusCode::BAD_REQUEST,
+      Self::Busy => StatusCode::SERVICE_UNAVAILABLE,
     }
   }
 }
@@ -120,6 +125,8 @@ fn stream_decoder(
     decoders,
     max_output_byte: max_body_len,
     out_cnt: 0,
+    stage_a: Vec::new(),
+    stage_b: Vec::new(),
   }))
 }
 
@@ -134,9 +141,23 @@ pub(crate) struct ReqDecompressor {
   max_output_byte: usize,
   /// Plaintext bytes emitted so far.
   out_cnt: usize,
+  /// Retained ping-pong staging buffer A for multi-layer chains.
+  stage_a: Vec<u8>,
+  /// Retained ping-pong staging buffer B for multi-layer chains.
+  stage_b: Vec<u8>,
 }
 
 impl ReqDecompressor {
+  /// Releases oversized staging buffers after a multi-layer burst.
+  fn trim_stage_bufs(&mut self) {
+    if self.stage_a.capacity() > CHAIN_BUF_RETAIN_MAX {
+      self.stage_a = Vec::new();
+    }
+    if self.stage_b.capacity() > CHAIN_BUF_RETAIN_MAX {
+      self.stage_b = Vec::new();
+    }
+  }
+
   /// Decodes one compressed chunk, appending plaintext to `dst`.
   pub(crate) fn push(&mut self, src: &[u8], dst: &mut Vec<u8>) -> Result<(), DecompressErr> {
     let before = dst.len();
@@ -151,17 +172,21 @@ impl ReqDecompressor {
           .map_err(map_decode_err)?;
         return self.account(dst.len() - before);
       }
-      let mut plain = src.to_vec();
-      for decoder in rest {
-        let mut next = Vec::new();
+      self.stage_a.clear();
+      rest[0]
+        .push_capped(src, &mut self.stage_a, DEFAULT_CHUNK_CAP)
+        .map_err(map_decode_err)?;
+      for decoder in &mut rest[1..] {
+        self.stage_b.clear();
         decoder
-          .push_capped(&plain, &mut next, DEFAULT_CHUNK_CAP)
+          .push_capped(&self.stage_a, &mut self.stage_b, DEFAULT_CHUNK_CAP)
           .map_err(map_decode_err)?;
-        plain = next;
+        swap(&mut self.stage_a, &mut self.stage_b);
       }
       last
-        .push_capped(&plain, dst, DEFAULT_CHUNK_CAP)
+        .push_capped(&self.stage_a, dst, DEFAULT_CHUNK_CAP)
         .map_err(map_decode_err)?;
+      self.trim_stage_bufs();
     }
     self.account(dst.len() - before)
   }
@@ -173,23 +198,25 @@ impl ReqDecompressor {
       let Some((last, rest)) = self.decoders.split_last_mut() else {
         return Ok(());
       };
-      let mut pending = Vec::new();
+      self.stage_a.clear();
       for decoder in rest {
-        let mut out = Vec::new();
-        if !pending.is_empty() {
+        self.stage_b.clear();
+        if !self.stage_a.is_empty() {
           decoder
-            .push_capped(&pending, &mut out, DEFAULT_CHUNK_CAP)
+            .push_capped(&self.stage_a, &mut self.stage_b, DEFAULT_CHUNK_CAP)
             .map_err(map_decode_err)?;
         }
-        decoder.finish(&mut out).map_err(map_decode_err)?;
-        pending = out;
+        decoder.finish(&mut self.stage_b).map_err(map_decode_err)?;
+        swap(&mut self.stage_a, &mut self.stage_b);
       }
-      if !pending.is_empty() {
+      if !self.stage_a.is_empty() {
         last
-          .push_capped(&pending, dst, DEFAULT_CHUNK_CAP)
+          .push_capped(&self.stage_a, dst, DEFAULT_CHUNK_CAP)
           .map_err(map_decode_err)?;
       }
       last.finish(dst).map_err(map_decode_err)?;
+      self.stage_a = Vec::new();
+      self.stage_b = Vec::new();
     }
     self.account(dst.len() - before)
   }
@@ -271,7 +298,7 @@ async fn decode_one_async(
   if raw.len() >= DECOMPRESS_OFFLOAD_MIN_LEN {
     let input = raw.as_slice().to_vec();
     let Ok(handle) = try_spawn_blocking(move || decode_slice_layer(&input, key, limit)) else {
-      return decode_slice_layer(raw.as_slice(), key, limit).map(LocalBuf::from_vec);
+      return Err(DecompressErr::Busy);
     };
     drop(raw);
     let out = handle.await.map_err(|_| DecompressErr::Corrupt)??;
@@ -296,7 +323,7 @@ async fn decode_one_async(
         decoder.finish(&mut out).map_err(map_decode_err)?;
         Ok(out)
       }) else {
-        return decode_slice_layer(raw.as_slice(), key, limit).map(LocalBuf::from_vec);
+        return Err(DecompressErr::Busy);
       };
       drop(raw);
       let out = handle.await.map_err(|_| DecompressErr::Corrupt)??;

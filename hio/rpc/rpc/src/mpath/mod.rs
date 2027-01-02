@@ -4,7 +4,7 @@
 mod selector;
 mod state;
 
-use std::{cell::RefCell, future::Future, mem, net::SocketAddr, pin::pin, time::Duration};
+use std::{cell::RefCell, future::Future, mem, net::SocketAddr, pin::pin, rc::Rc, time::Duration};
 
 use hio_ctrl::ExecClock;
 use hio_exec::{Either, select, sleep};
@@ -87,11 +87,30 @@ impl MultiPathCfg {
   }
 }
 
+/// Reference-counted request payload shared across hedged and fallback attempts
+/// without cloning payload bytes.
+#[derive(Clone)]
+struct SharedPayload(Rc<Vec<u8>>);
+
+impl SharedPayload {
+  #[inline]
+  fn len(&self) -> usize {
+    self.0.len()
+  }
+}
+
+impl AsRef<[u8]> for SharedPayload {
+  #[inline]
+  fn as_ref(&self) -> &[u8] {
+    &self.0
+  }
+}
+
 struct HedgedCall<'a> {
   plane: Plane,
   service_id: u32,
   method_id: u32,
-  payload: &'a mut Option<Vec<u8>>,
+  payload: &'a SharedPayload,
   opts: &'a CallOpts,
 }
 
@@ -359,9 +378,8 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
     if opts.budget.is_some_and(CallBudget::is_expired) {
       return Err(RpcErr::Timeout);
     }
-    let payload = encode_msg(req)?;
+    let payload = SharedPayload(Rc::new(encode_msg(req)?));
     let payload_len = payload.len();
-    let mut payload_opt = Some(payload);
     let mut tried = TriedPaths::EMPTY;
     let mut last_err = RpcErr::Closed;
     if plan.mode == SchedMode::Hedged {
@@ -371,7 +389,7 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
             plane: plan.plane,
             service_id,
             method_id,
-            payload: &mut payload_opt,
+            payload: &payload,
             opts: &opts,
           },
           &mut tried,
@@ -404,19 +422,14 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
         1
       };
       let attempt_opts = cap_attempt_opts(&opts, plan.plane, rem_cands, now)?;
-      let req_bytes = if has_more_cands {
-        match payload_opt.as_ref() {
-          Some(bytes) => bytes.clone(),
-          None => break,
-        }
-      } else {
-        match payload_opt.take() {
-          Some(bytes) => bytes,
-          None => break,
-        }
-      };
       match self
-        .exec_on_path(path, service_id, method_id, req_bytes, attempt_opts)
+        .exec_on_path(
+          path,
+          service_id,
+          method_id,
+          SharedPayload::clone(&payload),
+          attempt_opts,
+        )
         .await
       {
         Ok(bytes) => {
@@ -520,7 +533,7 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
     tried: &mut TriedPaths,
   ) -> RpcResult<HedgeOutcome> {
     let now = ExecClock.now_ns();
-    let payload_len = call.payload.as_ref().map_or(0, Vec::len);
+    let payload_len = call.payload.len();
     let (primary, hedge, delay, has_fallback_slots) = {
       let mut inner = self.inner.borrow_mut();
       let mut cands = [PathSlotView::ZERO; MAX_PATHS];
@@ -553,7 +566,7 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
     let p_opts = cap_attempt_opts(call.opts, call.plane, p_cand_cnt, now)?;
     tried.insert(primary);
     self.record_cold_probe_by_id(primary);
-    let p_payload = call.payload.as_ref().map_or_else(Vec::new, Vec::clone);
+    let p_payload = SharedPayload::clone(call.payload);
     let mut p_fut =
       pin!(self.exec_on_path(primary, call.service_id, call.method_id, p_payload, p_opts));
     let mut timer = pin!(sleep(delay));
@@ -585,11 +598,7 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
     };
     tried.insert(hedge_path);
     self.record_cold_probe_by_id(hedge_path);
-    let h_payload = if has_fallback_slots {
-      call.payload.as_ref().map_or_else(Vec::new, Vec::clone)
-    } else {
-      call.payload.take().unwrap_or_default()
-    };
+    let h_payload = SharedPayload::clone(call.payload);
     let mut h_fut = pin!(self.exec_on_path(
       hedge_path,
       call.service_id,
@@ -624,7 +633,7 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
     path: PathId,
     service_id: u32,
     method_id: u32,
-    payload: Vec<u8>,
+    payload: SharedPayload,
     opts: CallOpts,
   ) -> RpcResult<Vec<u8>> {
     let bytes = payload.len() as u64;

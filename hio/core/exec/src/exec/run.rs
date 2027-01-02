@@ -219,10 +219,10 @@ impl<D: IoDriver, C: Clock> ExecutorWithClock<D, C> {
       // reclamation of the driver. A clock at `u64::MAX` has no next interval,
       // so the overflow is simply treated as "never due" instead of wrapping.
       // A loop with no armed timer and no reclaim work cannot advance time, so
-      // it skips the clock read and leaves the cooperative slice armed by the
-      // last real reading; `need_preempt` rebuilds that slice from the monotonic
-      // clock as soon as it expires. On the 1/64 sample turn a timer-free loop
-      // still refreshes `cached_now_ns` once so readers never stall at zero.
+      // it skips the clock read and marks the wheel time stale; exact timeout
+      // readers (`now_ns`, `now_instant`) refresh through `time_src`, while
+      // telemetry readers (`try_cached_now_*`) use `cached_now_ns`, refreshed
+      // on the 1/64 sample turn so telemetry never stalls at zero.
       let known_now = post_park_now_ns.take();
       let dirty = reclaim_turn == 0
         && (self.ctx.has_dirty_reclaim_cached() || self.driver.has_dirty_reclaim());

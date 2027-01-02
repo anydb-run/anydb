@@ -6,11 +6,12 @@ use dns_wire::{
 };
 use hio_buf::{LocalBuf, LocalBufMut, ReadRentExt, WriteRentExt};
 use hio_dns::{DnsClient, DnsError, DnsServer, DnsServerCfg, QueryMode};
-use hio_exec::{now_ns, spawn_local, timeout, yield_now};
-use hio_mock::MockDriver;
+use hio_exec::{Executor, now_ns, sleep, spawn_local, timeout, yield_now};
+use hio_mock::{ChaosCfg, MockDriver};
+use hio_net::NetCore;
 use hio_sync::AbortSource;
 use hio_tcp::{TcpListener, TcpStream};
-use hio_trait::ErrorKind;
+use hio_trait::{DriverCfg, ErrorKind};
 use hio_udp::UdpSock;
 
 use super::{TestZone, setup};
@@ -402,5 +403,142 @@ fn tcp_server_propagates_fatal_accept_error() {
       matches!(err, DnsError::Io(ref io_err) if io_err.kind() == ErrorKind::InvalidInput),
       "unexpected error: {err:?}"
     );
+  });
+}
+
+#[test]
+fn tcp_server_write_honors_timeout_and_stop_abort_on_slow_reader() {
+  let (driver, _wake) =
+    MockDriver::with_chaos(&DriverCfg::new(), ChaosCfg::new(1).with_pipe_cap(32))
+      .expect("chaos mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  let core = NetCore::new(Rc::clone(&driver));
+  let lookup_cnt = Rc::new(Cell::new(0));
+  let any_called = Rc::new(Cell::new(false));
+  let version = Rc::new(Cell::new(0));
+  exec.block_on(async {
+    let addr = SocketAddr::from(([127, 0, 0, 1], 53058));
+    let tcp_listener = TcpListener::bind(core.clone(), addr).expect("bind tcp");
+    let abort = AbortSource::new();
+    let cfg = DnsServerCfg {
+      max_tcp_conns: 1,
+      tcp_idle_timeout: Duration::from_millis(40),
+      ..DnsServerCfg::default()
+    };
+    let zone = TestZone {
+      lookup_cnt: Rc::clone(&lookup_cnt),
+      any_called: Rc::clone(&any_called),
+      version: Rc::clone(&version),
+    };
+    let token = abort.token();
+    let srv_task = spawn_local(async move {
+      DnsServer::<MockDriver, TestZone>::serve_tcp(tcp_listener, &zone, cfg, &token)
+        .await
+        .expect("serve_tcp");
+    });
+
+    // Slow reader sends a query (<= 32B frame) and never drains the larger
+    // (> 32B) answer, blocking write_pair_all until tcp_idle_timeout releases slot.
+    let mut slow = TcpStream::connect(core.clone(), addr)
+      .await
+      .expect("connect slow");
+    let q = Message {
+      header: Header {
+        id: 0x6001,
+        flags: 0x0100,
+        qdcount: 1,
+        ..Header::default()
+      },
+      question_li: vec![Question {
+        name: "all.example".to_owned(),
+        qtype: QType::A.code(),
+        qclass: CLASS_IN,
+      }],
+      ..Message::default()
+    };
+    let framed = encode_tcp_frame(&q.encode().expect("encode")).expect("frame");
+    assert!(framed.len() <= 32);
+    let mut tx = LocalBufMut::with_cap(framed.len());
+    tx.put_slice(&framed);
+    let (res, _) = slow.write_all(tx.freeze()).await;
+    res.expect("write query to slow socket");
+
+    sleep(Duration::from_millis(120)).await;
+    drop(slow);
+
+    // Slot was freed by write timeout; a responsive client succeeds.
+    let mut fast = TcpStream::connect(core.clone(), addr)
+      .await
+      .expect("connect fast");
+    let reply = timeout(
+      Duration::from_millis(200),
+      tcp_query_once(&mut fast, 0x6002, "all.example", QType::A),
+    )
+    .await
+    .expect("slot freed after write timeout");
+    assert_eq!(reply.header.id, 0x6002);
+    assert_eq!(reply.answer_li[0].rdata, RData::A([192, 0, 2, 10]));
+
+    abort.abort();
+    timeout(Duration::from_millis(200), srv_task)
+      .await
+      .expect("abort stops serve_tcp promptly")
+      .expect("join serve_tcp");
+  });
+
+  // Also verify stop.aborted() wakes a connection blocked inside write_pair_all
+  // without waiting for a long tcp_idle_timeout.
+  let addr2 = SocketAddr::from(([127, 0, 0, 1], 53059));
+  let exec2 = Executor::with_driver_clock(Rc::clone(&driver));
+  let core2 = NetCore::new(driver);
+  exec2.block_on(async {
+    let tcp_listener = TcpListener::bind(core2.clone(), addr2).expect("bind tcp2");
+    let abort = AbortSource::new();
+    let cfg = DnsServerCfg {
+      max_tcp_conns: 1,
+      tcp_idle_timeout: Duration::from_secs(60),
+      ..DnsServerCfg::default()
+    };
+    let zone = TestZone {
+      lookup_cnt,
+      any_called,
+      version,
+    };
+    let token = abort.token();
+    let srv_task = spawn_local(async move {
+      DnsServer::<MockDriver, TestZone>::serve_tcp(tcp_listener, &zone, cfg, &token)
+        .await
+        .expect("serve_tcp2");
+    });
+
+    let mut stalled = TcpStream::connect(core2, addr2)
+      .await
+      .expect("connect stalled");
+    let q = Message {
+      header: Header {
+        id: 0x6003,
+        flags: 0x0100,
+        qdcount: 1,
+        ..Header::default()
+      },
+      question_li: vec![Question {
+        name: "all.example".to_owned(),
+        qtype: QType::A.code(),
+        qclass: CLASS_IN,
+      }],
+      ..Message::default()
+    };
+    let framed = encode_tcp_frame(&q.encode().expect("encode2")).expect("frame2");
+    let mut tx = LocalBufMut::with_cap(framed.len());
+    tx.put_slice(&framed);
+    let (res, _) = stalled.write_all(tx.freeze()).await;
+    res.expect("write query to stalled socket");
+    yield_now().await;
+
+    abort.abort();
+    timeout(Duration::from_millis(200), srv_task)
+      .await
+      .expect("abort wakes blocked write_pair_all immediately")
+      .expect("join serve_tcp2");
   });
 }

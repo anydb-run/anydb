@@ -287,3 +287,71 @@ fn cached_now_instant_and_ms_follow_anchor_and_poll_step() {
     Some(step_anchor + Duration::from_millis(12))
   );
 }
+
+#[test]
+fn clock_overflow_saturates_without_off_exec_fallback() {
+  let base_host = Instant::now();
+  let ctx = CoreContext::with_now_ns(0);
+  // Install an anchor near Instant::MAX by anchoring at `base_host` then
+  // stepping `now_ns` by `u64::MAX` via `advance_time`. On Linux/Windows
+  // where `Instant` cannot add `u64::MAX` ns or at least exercises large bounds,
+  // verify entered clock APIs never return `None` and never fall back to host.
+  ctx.set_clock_anchor(base_host, 0);
+  {
+    let _enter = ctx.enter();
+    ctx.advance_time(u64::MAX);
+    let exact = try_now_instant().expect("entered context stays exact");
+    let cached = try_cached_now_instant().expect("entered context never drops cache");
+    assert_eq!(now_instant(), exact);
+    assert_eq!(cached, exact);
+    assert!(exact >= base_host);
+    // An entered context must stay on its anchored saturated reading rather
+    // than falling back to host `Instant::now()`.
+    assert!(exact > Instant::now() + Duration::from_secs(3600));
+  }
+  // Exiting synchronizes saturating projected instant without panicking.
+  assert!(now_instant() > Instant::now() + Duration::from_secs(3600));
+}
+
+#[test]
+fn exact_now_instant_refreshes_during_timer_free_loop() {
+  struct ManualClock(Rc<Cell<u64>>);
+  impl Clock for ManualClock {
+    fn now_ns(&self) -> u64 {
+      self.0.get()
+    }
+  }
+
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let now = Rc::new(Cell::new(10_000_000_u64));
+  let exec = Executor::with_clock(driver, ManualClock(Rc::clone(&now)));
+  let anchor = Instant::now();
+  exec.ctx().set_clock_anchor(anchor, 10_000_000);
+
+  let seen_cached = Rc::new(Cell::new(None));
+  let seen_exact = Rc::new(Cell::new(None));
+  let seen_cached_clone = Rc::clone(&seen_cached);
+  let seen_exact_clone = Rc::clone(&seen_exact);
+  let now_clone = Rc::clone(&now);
+
+  exec.block_on(async move {
+    let mut step = 0_u8;
+    poll_fn(|cx| {
+      step += 1;
+      if step == 1 {
+        now_clone.set(45_000_000);
+        cx.waker().wake_by_ref();
+        return Poll::Pending;
+      }
+      // On turn 2 (< 64 sample stride) in a timer-free loop, cached telemetry
+      // may remain at the initial tick while exact `now_instant()` refreshes.
+      seen_cached_clone.set(try_cached_now_instant());
+      seen_exact_clone.set(Some(now_instant()));
+      Poll::Ready(())
+    })
+    .await;
+  });
+
+  assert_eq!(seen_cached.get(), Some(anchor));
+  assert_eq!(seen_exact.get(), Some(anchor + Duration::from_millis(35)));
+}

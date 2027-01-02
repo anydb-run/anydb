@@ -7,7 +7,8 @@ use std::{
 };
 
 use hio_quic_core::{
-  ack::{build_ack_ranges, record_recv_pn},
+  ack::{MAX_RECV_PN_SPAN, build_ack_ranges, record_recv_pn},
+  ctrl::CtrlQueue,
   error::Error,
   frame::{self, AckRange, Dir, Frame, FrameRef},
   packet::{KEY_PHASE_BIT, SPACE_DATA},
@@ -15,7 +16,7 @@ use hio_quic_core::{
   varint::Reader,
 };
 
-use super::{CloseKind, ConnPhase, ConnState, MAX_ACK_RANGES, StreamEntry};
+use super::{CloseKind, ConnPhase, ConnState, MAX_ACK_RANGES, StreamEntry, ctrl::PlainStreams};
 
 /// Parsed metadata for an incoming 1-RTT short-header packet.
 pub(crate) struct ShortPkt<'a> {
@@ -80,20 +81,51 @@ impl ConnState {
       from,
       endpoint_draining,
     } = pkt;
-    self.last_activity = now;
-    self.peer_addr = from;
+    if self.phase == ConnPhase::Closed {
+      return;
+    }
     if self.phase == ConnPhase::Closing {
-      // Reply at most once per 10 ms to avoid close-packet reflection storms.
-      if self
-        .last_close_sent
-        .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(10))
+      // Reply at most once per 10 ms to the active peer to avoid close-packet reflection storms.
+      if from == self.peer_addr
+        && self
+          .last_close_sent
+          .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(10))
       {
         self.close_sent = false;
       }
       return;
     }
-    if self.phase == ConnPhase::Closed {
+    if payload.is_empty() {
       return;
+    }
+    // Reject duplicate ack-eliciting PNs and stale packets behind the replay window
+    // before decoding or mutating peer/activity/draining state.
+    if self.recv_pn[SPACE_DATA].contains(&pn)
+      || self.largest_recv[SPACE_DATA]
+        .is_some_and(|max_pn| pn < max_pn.saturating_sub(MAX_RECV_PN_SPAN))
+    {
+      return;
+    }
+    let mut frame_li = Vec::with_capacity(4);
+    let mut rd = Reader::new(payload);
+    while rd.remaining() > 0 {
+      let Ok(fr) = frame::decode_ref(&mut rd) else {
+        // Silently drop malformed packets without emitting CONNECTION_CLOSE or
+        // mutating peer_addr / last_activity / draining / PN tracking.
+        return;
+      };
+      frame_li.push(fr);
+    }
+    if frame_li.is_empty() {
+      return;
+    }
+
+    let (out_of_order, is_new_largest) = self.note_recv_pn(SPACE_DATA, pn);
+    if from == self.peer_addr || is_new_largest {
+      self.last_activity = now;
+    }
+    if is_new_largest {
+      self.peer_addr = from;
     }
     if self.is_server && !self.recovery.handshake_confirmed {
       self.recovery.confirm_handshake();
@@ -101,21 +133,12 @@ impl ConnState {
     if endpoint_draining {
       self.local_draining = true;
     }
-    if !self.is_server && first & KEY_PHASE_BIT != 0 {
+    if !self.is_server && first & KEY_PHASE_BIT != 0 && (from == self.peer_addr || is_new_largest) {
       self.peer_draining = true;
     }
 
-    let (out_of_order, is_new_largest) = self.note_recv_pn(SPACE_DATA, pn);
     let mut ack_eliciting = false;
-    let mut rd = Reader::new(payload);
-    while rd.remaining() > 0 {
-      let fr = match frame::decode_ref(&mut rd) {
-        Ok(fr) => fr,
-        Err(err) => {
-          self.close_with_error(&err, now, true);
-          return;
-        }
-      };
+    for fr in frame_li {
       match fr {
         FrameRef::Owned(Frame::Padding) => {}
         FrameRef::Owned(Frame::Ping) => ack_eliciting = true,
@@ -288,69 +311,23 @@ impl ConnState {
   }
 
   /// Returns `true` if a previously transmitted frame is still valid to retransmit.
+  #[inline]
   pub(crate) fn is_frame_fresh(&self, frame: &Frame) -> bool {
-    match frame {
-      Frame::StreamRef {
-        id,
-        offset,
-        len,
-        fin,
-      } => self.stream_map.get(id).is_some_and(|st| {
-        if st.send.reset.is_some() {
-          return false;
-        }
-        let end = offset.saturating_add(*len);
-        end > st.send.acked_off || (*fin && !st.send.fin_acked)
-      }),
-      Frame::ResetStream { id, .. } => self
-        .stream_map
-        .get(id)
-        .is_some_and(|st| st.send.reset.is_some() && !st.send.reset_acked),
-      Frame::StopSending { id, .. } => {
-        self.drain_stop_pending.contains(id)
-          || self.stream_map.get(id).is_some_and(|st| {
-            st.recv.stop_sent && st.recv.asm.final_size.is_none() && st.recv.reset.is_none()
-          })
-      }
-      Frame::DataBlocked(limit) => self.conn_blocked_at == Some(*limit),
-      Frame::StreamDataBlocked { id, limit } => self
-        .stream_map
-        .get(id)
-        .is_some_and(|st| st.send.reset.is_none() && st.send.blocked_at == Some(*limit)),
-      Frame::StreamsBlocked { dir, limit } => {
-        *dir == Dir::Bidi && self.streams_blocked_at == Some(*limit)
-      }
-      Frame::MaxData(max) => *max >= self.conn_recv_max,
-      Frame::MaxStreamData { id, max } => self.stream_map.get(id).is_some_and(|st| {
-        !st.recv.stop_sent && st.recv.reset.is_none() && *max >= st.recv.max_data
-      }),
-      Frame::MaxStreams { dir, max } => *dir == Dir::Bidi && *max >= self.local_max_streams_bidi,
-      _ => true,
-    }
+    CtrlQueue::is_frame_fresh(frame, self)
   }
 
   /// Enqueues a lost frame back into its control or data retry queue, skipping stale entries.
+  #[inline]
   pub(crate) fn requeue_lost(&mut self, space: usize, frame: Frame) {
     if !self.is_frame_fresh(&frame) {
       return;
     }
-    match frame {
-      Frame::StreamRef { .. } => self.retry_li[space].push_back(frame),
-      Frame::ResetStream { .. }
-      | Frame::StopSending { .. }
-      | Frame::DataBlocked(_)
-      | Frame::StreamDataBlocked { .. }
-      | Frame::StreamsBlocked { .. }
-      | Frame::MaxData(_)
-      | Frame::MaxStreamData { .. }
-      | Frame::MaxStreams { .. }
-      | Frame::HandshakeDone => {
-        if space == SPACE_DATA {
-          self.push_ctrl_dedup(frame);
-        } else {
-          self.retry_li[space].push_back(frame);
-        }
-      }
+    match self
+      .ctrl
+      .try_push_lost(space, frame, &mut PlainStreams(&mut self.stream_map))
+    {
+      Some(other @ Frame::StreamRef { .. }) => self.retry_li[space].push_back(other),
+      Some(other) if space != SPACE_DATA => self.retry_li[space].push_back(other),
       _ => {}
     }
   }

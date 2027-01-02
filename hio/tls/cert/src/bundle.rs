@@ -23,6 +23,18 @@ use crate::{
   error::CertError,
 };
 
+/// Verified key material shared across TCP and QUIC configurations.
+pub struct PreparedMaterial {
+  /// Verified leaf-first certificate chain and signing key.
+  pub certified: SharedCfg<CertifiedKey>,
+  /// Shared crypto provider used when constructing server configurations.
+  pub provider: SharedCfg<CryptoProvider>,
+  /// Leaf certificate expiry.
+  pub not_after: SystemTime,
+  /// SHA-256 digest of the leaf certificate DER.
+  pub sha256: [u8; 32],
+}
+
 /// Certificate material shared by both cached server configurations.
 pub struct Prepared {
   /// Configuration for a TCP TLS listener.
@@ -33,6 +45,46 @@ pub struct Prepared {
   pub not_after: SystemTime,
   /// SHA-256 digest of the leaf certificate DER.
   pub sha256: [u8; 32],
+}
+
+/// Parses and pairs pre-decoded DER certificate chain and private key into
+/// reusable verified key material without building listener configs yet.
+///
+/// The inputs are `Send`, so [`crate::CertStore`] runs this CPU-heavy asymmetric
+/// verification off-core in the blocking pool.
+///
+/// # Errors
+///
+/// Returns [`CertError`] when the chain or key cannot be parsed or paired.
+pub fn parse_material(
+  chain: Vec<CertificateDer<'static>>,
+  key: PrivateKeyDer<'static>,
+) -> Result<PreparedMaterial, CertError> {
+  let provider = default_provider();
+  let certified = CertifiedKey::from_der(chain, key, &provider)?;
+  let leaf = certified.cert.first().ok_or(CertError::EmptyChain)?;
+  let not_after = parse_not_after(leaf.as_ref()).ok_or(CertError::InvalidValidity)?;
+  let mut sha256 = [0_u8; 32];
+  sha256.copy_from_slice(Sha256::hash(leaf.as_ref()).as_ref());
+  Ok(PreparedMaterial {
+    certified: SharedCfg::new(certified),
+    provider: SharedCfg::new(provider),
+    not_after,
+    sha256,
+  })
+}
+
+/// Builds a TCP or QUIC server configuration from pre-verified [`PreparedMaterial`].
+///
+/// # Errors
+///
+/// Returns [`CertError::Rustls`] when rustls rejects the configuration.
+pub fn build_cfg_for(
+  material: &PreparedMaterial,
+  alpn: Vec<Vec<u8>>,
+  ktls: bool,
+) -> Result<SharedCfg<ServerConfig>, CertError> {
+  build_cfg_with(&material.certified, &material.provider, alpn, ktls)
 }
 
 /// Builds the shared configurations one bundle describes.
@@ -50,20 +102,14 @@ pub fn prepare(bundle: CertBundle, cfg: &CertStoreCfg) -> Result<Prepared, CertE
   let CertBundle { chain, key, .. } = bundle;
   let chain = chain_der(chain)?;
   let key = key_der(key)?;
-  let certified = CertifiedKey::from_der(chain, key, &default_provider())?;
-  let leaf = certified.cert.first().ok_or(CertError::EmptyChain)?;
-  let not_after = parse_not_after(leaf.as_ref()).ok_or(CertError::InvalidValidity)?;
-  let mut sha256 = [0_u8; 32];
-  sha256.copy_from_slice(Sha256::hash(leaf.as_ref()).as_ref());
-  let certified = SharedCfg::new(certified);
-  let provider = SharedCfg::new(default_provider());
-  let tcp = build_cfg_with(&certified, &provider, cfg.alpn_tcp.clone(), cfg.ktls)?;
-  let quic = build_cfg_with(&certified, &provider, cfg.alpn_quic.clone(), false)?;
+  let material = parse_material(chain, key)?;
+  let tcp = build_cfg_for(&material, cfg.alpn_tcp.clone(), cfg.ktls)?;
+  let quic = build_cfg_for(&material, cfg.alpn_quic.clone(), false)?;
   Ok(Prepared {
     tcp,
     quic,
-    not_after,
-    sha256,
+    not_after: material.not_after,
+    sha256: material.sha256,
   })
 }
 

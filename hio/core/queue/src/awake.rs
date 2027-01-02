@@ -8,7 +8,9 @@
 //! handles use this flag; UI loops, runtime cores (`hio_exec::CoreState`) and
 //! channel selectors use [`crate::SleepGate`].
 
-use core::sync::atomic::{AtomicU8, Ordering};
+#[cfg(miri)]
+use core::sync::atomic::fence;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use crate::{backoff::Backoff, pad::CachePad};
 
@@ -308,5 +310,120 @@ impl WakeGate {
   #[inline]
   pub fn reset_to_idle(&self) -> bool {
     self.awake.reset_to_idle()
+  }
+}
+
+/// Coalesced producer-to-loop wake latch with RAII rollback on wake failure.
+///
+/// Multiple worker completions reuse one armed signal until the owning loop
+/// drains via [`Self::disarm`] (recheck pattern) or [`Self::clear`] +
+/// [`Self::take`] (two-step drain loop). If a `wake` callback returns `Err` or
+/// unwinds, the RAII rollback clears the armed flag and increments
+/// [`Self::err_cnt`] so the next completion retries waking the loop instead of
+/// leaving work stranded behind a permanently armed bit.
+pub struct CoalescedWake {
+  armed: CachePad<AtomicBool>,
+  err_cnt: AtomicUsize,
+}
+
+impl Default for CoalescedWake {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+/// Drop guard that rolls [`CoalescedWake`] back when `wake()` fails or unwinds.
+struct WakeRollback<'a> {
+  gate: &'a CoalescedWake,
+  armed: bool,
+}
+
+impl Drop for WakeRollback<'_> {
+  #[inline]
+  fn drop(&mut self) {
+    if self.armed {
+      self.gate.err_cnt.fetch_add(1, Ordering::Relaxed);
+      self.gate.armed.store(false, Ordering::Release);
+    }
+  }
+}
+
+impl CoalescedWake {
+  /// Creates an unarmed coalesced wake latch.
+  #[inline]
+  pub const fn new() -> Self {
+    Self {
+      armed: CachePad::new(AtomicBool::new(false)),
+      err_cnt: AtomicUsize::new(0),
+    }
+  }
+
+  /// Attempts to claim the wake latch and invoke `wake`.
+  ///
+  /// Returns `Ok(false)` when a wake is already armed, `Ok(true)` when `wake`
+  /// ran and succeeded, or `Err(err)` after rolling the armed bit back and
+  /// recording the failure in [`Self::err_cnt`].
+  #[inline]
+  pub fn try_wake<E>(&self, wake: impl FnOnce() -> Result<(), E>) -> Result<bool, E> {
+    // Miri does not model the implicit StoreLoad barrier of x86/AArch64
+    // read-modify-write instructions against the consumer's `park_fence`.
+    #[cfg(miri)]
+    fence(Ordering::SeqCst);
+    if self.armed.swap(true, Ordering::SeqCst) {
+      return Ok(false);
+    }
+    let mut rollback = WakeRollback {
+      gate: self,
+      armed: true,
+    };
+    wake()?;
+    rollback.armed = false;
+    Ok(true)
+  }
+
+  /// Convenience wrapper over [`Self::try_wake`] for worker loops whose only
+  /// response to a failed wake is rollback and counting in [`Self::err_cnt`].
+  ///
+  /// Returns `true` iff this call claimed the latch and `wake` returned `Ok`.
+  #[inline]
+  pub fn notify<E>(&self, wake: impl FnOnce() -> Result<(), E>) -> bool {
+    match self.try_wake(wake) {
+      Ok(woke) => woke,
+      Err(_) => false,
+    }
+  }
+
+  /// Clears the armed flag and executes [`crate::barrier::park_fence`] before
+  /// the consumer rechecks whether its completion queue is empty.
+  #[inline]
+  pub fn disarm(&self) {
+    self.armed.store(false, Ordering::Release);
+    crate::barrier::park_fence();
+  }
+
+  /// Clears the armed flag before a drain pass paired with [`Self::take`].
+  #[inline]
+  pub fn clear(&self) {
+    self.armed.store(false, Ordering::SeqCst);
+  }
+
+  /// Consumes the armed flag after a drain pass and reports whether a worker
+  /// raced to arm a new wake.
+  #[inline]
+  pub fn take(&self) -> bool {
+    self.armed.swap(false, Ordering::SeqCst)
+  }
+
+  /// Number of failed or panicked `wake` invocations rolled back so far.
+  #[inline]
+  pub fn err_cnt(&self) -> usize {
+    self.err_cnt.load(Ordering::Relaxed)
+  }
+
+  /// Whether the wake latch is currently armed.
+  #[inline]
+  pub fn is_armed(&self) -> bool {
+    self.armed.load(Ordering::Acquire)
   }
 }

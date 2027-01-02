@@ -26,7 +26,7 @@ impl FsPool {
       done_ring: SpscRing::new(RING_CAP),
       cancel_li: [const { AtomicBool::new(false) }; RING_CAP],
       shutdown: AtomicBool::new(false),
-      wake_armed: AtomicBool::new(false),
+      wake_gate: CoalescedWake::new(),
       exit_bell: AtomicU32::new(0),
       doorbell: Doorbell::new(),
       skipped_cancel_cnt: AtomicU64::new(0),
@@ -240,6 +240,12 @@ impl FsPool {
       self.shared.doorbell.ring();
     }
     fut_li
+  }
+
+  /// Number of failed worker wake calls rolled back so far.
+  #[inline]
+  pub fn wake_err_cnt(&self) -> usize {
+    self.shared.wake_gate.err_cnt()
   }
 
   /// Runs `f` on the disk worker while `owner` keeps its resources alive.
@@ -539,10 +545,9 @@ impl AuxDrain for FsPool {
         }
         // Re-arm after the pop: a later push wakes the loop, while an earlier
         // one that skipped the wake because the flag was still armed is caught
-        // by the recheck below. `park_fence` orders this registration before
-        // the recheck, pairing with the worker's `SeqCst` swap.
-        self.shared.wake_armed.store(false, Ordering::Release);
-        park_fence();
+        // by the recheck below. `disarm` pairs `park_fence` with the worker's
+        // `SeqCst` swap.
+        self.shared.wake_gate.disarm();
         if self.shared.done_ring.is_empty() {
           break;
         }

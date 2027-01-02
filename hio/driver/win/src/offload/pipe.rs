@@ -9,7 +9,7 @@ use std::{
   panic::{AssertUnwindSafe, catch_unwind},
 };
 
-use hio_queue::{RawQueue, SpscSeg, park::Doorbell};
+use hio_queue::{CoalescedWake, RawQueue, SpscSeg, park::Doorbell};
 use hio_trait::{IoError, RemoteWake};
 
 use super::{OffloadDone, OffloadJob, TXT_OFFLOAD_PANICKED};
@@ -23,7 +23,7 @@ pub(super) struct JobPipe {
   queue: SpscSeg<OffloadJob>,
   bell: Doorbell,
   pub(super) closed: AtomicBool,
-  wake_pending: AtomicBool,
+  wake_gate: CoalescedWake,
   /// Number of wake calls the worker issued for finished jobs.
   wake_cnt: AtomicUsize,
 }
@@ -34,7 +34,7 @@ impl JobPipe {
       queue: SpscSeg::new(),
       bell: Doorbell::new(),
       closed: AtomicBool::new(false),
-      wake_pending: AtomicBool::new(false),
+      wake_gate: CoalescedWake::new(),
       wake_cnt: AtomicUsize::new(0),
     }
   }
@@ -58,25 +58,16 @@ impl JobPipe {
     self.bell.ring();
   }
 
-  /// Records a finished job and reports whether the worker should wake the loop.
-  ///
-  /// A burst of completions sets the flag once: every later completion reuses
-  /// the pending wake until the loop starts harvesting.
-  #[inline]
-  fn claim_wake(&self) -> bool {
-    !self.wake_pending.swap(true, Ordering::SeqCst)
-  }
-
   /// Clears the pending wake before one harvest pass.
   #[inline]
   pub(super) fn clear_wake(&self) {
-    self.wake_pending.store(false, Ordering::SeqCst);
+    self.wake_gate.clear();
   }
 
   /// Consumes the pending wake and reports whether it was set.
   #[inline]
   pub(super) fn take_wake(&self) -> bool {
-    self.wake_pending.swap(false, Ordering::SeqCst)
+    self.wake_gate.take()
   }
 
   /// Wake calls issued by the worker so far.
@@ -155,9 +146,8 @@ pub(super) fn worker_loop(job_pipe: &JobPipe, done_tx: &SpscSeg<OffloadDone>, wa
         outcome,
       });
     }
-    if job_pipe.claim_wake() {
+    if job_pipe.wake_gate.notify(|| wake.wake()) {
       job_pipe.wake_cnt.fetch_add(1, Ordering::Relaxed);
-      let _ = wake.wake();
     }
   }
 }

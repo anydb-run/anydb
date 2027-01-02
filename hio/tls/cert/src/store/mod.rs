@@ -4,13 +4,13 @@ mod evict;
 mod state;
 
 use core::{
-  cell::{Cell, RefCell},
+  cell::{Cell, OnceCell, RefCell},
   time::Duration,
 };
 use std::{borrow::Cow, rc::Rc, time::SystemTime};
 
 use hio_cert_trait::{CertBundle, CertLoader, ExpiredCert};
-use hio_exec::{Either, JoinHandle, select, sleep, spawn_local, timeout};
+use hio_exec::{Either, JoinHandle, select, sleep, spawn_local, timeout, try_spawn_blocking};
 use hio_signal::ShutdownFlag;
 use hio_sync::{Notify, Semaphore};
 use hio_tls::{SniFuture, SniResolve, is_valid_dns_host};
@@ -19,7 +19,9 @@ use rustls::ServerConfig;
 
 use self::{evict::FlightGuard, state::State};
 use crate::{
-  CertStoreCfg, Clock, SharedCfg, SharedQuicServerConfig, bundle::prepare, host::norm_host,
+  CertStoreCfg, Clock, SharedCfg, SharedQuicServerConfig,
+  bundle::{PreparedMaterial, build_cfg_for, chain_der, key_der, parse_material},
+  host::norm_host,
 };
 
 /// Host key of the cache, normalized to lower case; the empty key is the
@@ -60,12 +62,14 @@ enum Site {
   Wild(Key),
 }
 
-/// One cached certificate and its bookkeeping.
+/// One cached certificate and its lazily built protocol configurations.
 struct Entry {
-  /// TCP server configuration.
-  tcp: SharedCfg<ServerConfig>,
-  /// QUIC server configuration.
-  quic: SharedQuicServerConfig,
+  /// Verified certificate material shared across TCP and QUIC configs.
+  material: PreparedMaterial,
+  /// TCP server configuration built on demand.
+  tcp: OnceCell<SharedCfg<ServerConfig>>,
+  /// QUIC server configuration built on demand.
+  quic: OnceCell<SharedQuicServerConfig>,
   /// Leaf certificate expiry.
   not_after: SystemTime,
   /// SHA-256 digest of the leaf DER.
@@ -76,6 +80,44 @@ struct Entry {
   epoch: u64,
   /// Last time the entry served a request.
   last_use: Cell<SystemTime>,
+}
+
+impl Entry {
+  /// Returns the cached TCP server configuration, building it lazily on first use.
+  fn tcp_cfg(&self, cfg: &CertStoreCfg) -> Option<SharedCfg<ServerConfig>> {
+    if let Some(cached) = self.tcp.get() {
+      return Some(share(cached));
+    }
+    match build_cfg_for(&self.material, cfg.alpn_tcp.clone(), cfg.ktls) {
+      Ok(built) => {
+        let cloned = share(&built);
+        let _ = self.tcp.set(built);
+        Some(cloned)
+      }
+      Err(err) => {
+        warn!("tcp tls config build failed: {err}");
+        None
+      }
+    }
+  }
+
+  /// Returns the cached QUIC server configuration, building it lazily on first use.
+  fn quic_cfg(&self, cfg: &CertStoreCfg) -> Option<SharedQuicServerConfig> {
+    if let Some(cached) = self.quic.get() {
+      return Some(share(cached));
+    }
+    match build_cfg_for(&self.material, cfg.alpn_quic.clone(), false) {
+      Ok(built) => {
+        let cloned = share(&built);
+        let _ = self.quic.set(built);
+        Some(cloned)
+      }
+      Err(err) => {
+        warn!("quic tls config build failed: {err}");
+        None
+      }
+    }
+  }
 }
 
 /// Expiry report captured before the cache mutates.
@@ -219,11 +261,15 @@ impl<L: CertLoader, C: Clock> SniResolve for CertStore<L, C> {
 
   #[inline]
   fn resolve_cached(&self, sni: Option<&str>) -> Option<Option<SharedCfg<ServerConfig>>> {
-    let (norm, _) = norm_request(sni)?;
+    let Some((norm, _)) = norm_request(sni) else {
+      // Invalid SNI never resolves to a cert; return a definitive negative
+      // cache result instead of `None` so callers skip `Box::pin(resolve)`.
+      return Some(None);
+    };
     let now = self.inner.clock.now();
     let mut state = self.inner.state.borrow_mut();
     if let Some(entry) = state.peek_hit(norm.as_ref(), now) {
-      return Some(Some(share(&entry.tcp)));
+      return Some(entry.tcp_cfg(&self.inner.cfg));
     }
     state.peek_neg(norm.as_ref(), now).then_some(None)
   }
@@ -265,12 +311,18 @@ impl<L: CertLoader, C: Clock> CertStore<L, C> {
   /// Resolution runs on an hio executor, which bounds each load by the
   /// configured timeout.
   pub async fn resolve_tcp(&self, host: Option<&str>) -> Option<SharedCfg<ServerConfig>> {
-    self.resolve(host).await.map(|entry| share(&entry.tcp))
+    self
+      .resolve(host)
+      .await
+      .and_then(|entry| entry.tcp_cfg(&self.inner.cfg))
   }
 
   /// Resolves the QUIC server configuration for `host`.
   pub async fn resolve_quic(&self, host: Option<&str>) -> Option<SharedQuicServerConfig> {
-    self.resolve(host).await.map(|entry| share(&entry.quic))
+    self
+      .resolve(host)
+      .await
+      .and_then(|entry| entry.quic_cfg(&self.inner.cfg))
   }
 
   /// Drops every entry that could answer `host` and its negative answer.
@@ -451,7 +503,7 @@ impl<L: CertLoader, C: Clock> CertStore<L, C> {
     }
   }
 
-  /// Builds one loaded bundle and rejects one that is already expired.
+  /// Builds one loaded bundle off-core and rejects one that is already expired.
   async fn prepare(
     &self,
     bundle: CertBundle,
@@ -460,20 +512,49 @@ impl<L: CertLoader, C: Clock> CertStore<L, C> {
     now: SystemTime,
   ) -> Option<Rc<Entry>> {
     let scope = bundle.scope;
-    match prepare(bundle, &self.inner.cfg) {
-      Ok(prepared) if prepared.not_after > now => Some(
+    let chain = match chain_der(bundle.chain) {
+      Ok(chain) => chain,
+      Err(err) => {
+        warn!("certificate preparation failed: {err}");
+        self.negate(load, self.inner.cfg.err_ttl, now);
+        return None;
+      }
+    };
+    let key = match key_der(bundle.key) {
+      Ok(key) => key,
+      Err(err) => {
+        warn!("certificate preparation failed: {err}");
+        self.negate(load, self.inner.cfg.err_ttl, now);
+        return None;
+      }
+    };
+    let Ok(handle) = try_spawn_blocking(move || parse_material(chain, key)) else {
+      warn!("certificate preparation offload unavailable");
+      self.negate(load, self.inner.cfg.err_ttl, now);
+      return None;
+    };
+    let parsed = match handle.await {
+      Ok(res) => res,
+      Err(err) => {
+        warn!("certificate preparation offload failed: {err}");
+        self.negate(load, self.inner.cfg.err_ttl, now);
+        return None;
+      }
+    };
+    match parsed {
+      Ok(material) if material.not_after > now => Some(
         self
           .inner
           .state
           .borrow_mut()
-          .insert(prepared, host, scope, now, load),
+          .insert(material, host, scope, now, load),
       ),
-      Ok(prepared) => {
+      Ok(material) => {
         warn!("the loaded certificate is already expired");
         let expired = Expired {
           host: host.map(Box::from),
-          not_after: prepared.not_after,
-          sha256: prepared.sha256,
+          not_after: material.not_after,
+          sha256: material.sha256,
         };
         self.remove_expired(&expired).await;
         self.negate(load, self.inner.cfg.neg_ttl, now);

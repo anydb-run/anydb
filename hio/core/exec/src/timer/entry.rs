@@ -144,19 +144,22 @@ pub fn unregister_wake_hook(id: WakeHookId) -> bool {
   unregister_wake_hook_owned(id)
 }
 
-/// Cached monotonic context clock in nanoseconds with zero syscalls, or `None` if not entered.
+/// Cached telemetry monotonic clock in nanoseconds with zero syscalls, or `None` if not entered.
+///
+/// May lag up to one sample stride (64 turns) in a timer-free loop; callers
+/// needing an exact timeout reading should use [`try_now_ns`] or [`now_ns`].
 #[inline]
 pub fn try_cached_now_ns() -> Option<u64> {
   try_current_ctx_cached_now_ns()
 }
 
-/// Cached monotonic context clock in milliseconds with zero syscalls, or `None` if not entered.
+/// Cached telemetry monotonic clock in milliseconds with zero syscalls, or `None` if not entered.
 #[inline]
 pub fn try_cached_now_ms() -> Option<u64> {
   try_cached_now_ns().map(|ns| ns / 1_000_000)
 }
 
-/// Cached monotonic context clock in nanoseconds with zero syscalls.
+/// Cached telemetry monotonic clock in nanoseconds with zero syscalls.
 ///
 /// # Panics
 ///
@@ -170,13 +173,13 @@ pub fn cached_now_ns() -> u64 {
   }
 }
 
-/// Monotonic context clock in nanoseconds, or `Err(ExecError::NoExecutor)` if not entered.
+/// Exact monotonic timeout clock in nanoseconds, or `Err(ExecError::NoExecutor)` if not entered.
 #[inline]
 pub fn try_now_ns() -> Result<u64, ExecError> {
   try_current_ctx_now_ns().ok_or(ExecError::NoExecutor)
 }
 
-/// Monotonic context clock in nanoseconds.
+/// Exact monotonic timeout clock in nanoseconds.
 ///
 /// # Panics
 ///
@@ -187,13 +190,13 @@ pub fn now_ns() -> u64 {
   current_ctx_now_ns()
 }
 
-/// Monotonic context clock in milliseconds, or `Err(ExecError::NoExecutor)` if not entered.
+/// Exact monotonic timeout clock in milliseconds, or `Err(ExecError::NoExecutor)` if not entered.
 #[inline]
 pub fn try_now_ms() -> Result<u64, ExecError> {
   try_now_ns().map(|ns| ns / 1_000_000)
 }
 
-/// Monotonic context clock in milliseconds.
+/// Exact monotonic timeout clock in milliseconds.
 ///
 /// # Panics
 ///

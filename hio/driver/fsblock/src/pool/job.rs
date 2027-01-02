@@ -177,9 +177,8 @@ pub(super) struct PoolShared {
   pub(super) cancel_li: [AtomicBool; RING_CAP],
   /// Set when the pool is being dropped.
   pub(super) shutdown: AtomicBool,
-  /// Whether a completion already requested a wake the core has not drained
-  /// yet, so later completions of the same batch skip the wake syscall.
-  pub(super) wake_armed: AtomicBool,
+  /// Coalesced worker-to-loop wake latch with failure rollback.
+  pub(super) wake_gate: CoalescedWake,
   /// Set by the worker just before it returns, so teardown blocks on this
   /// epoch instead of polling `JoinHandle::is_finished`.
   pub(super) exit_bell: AtomicU32,

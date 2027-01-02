@@ -70,6 +70,7 @@ mod router;
 mod server;
 mod write;
 mod write_file;
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use write_file::__test_file_scratch;
 

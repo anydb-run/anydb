@@ -209,3 +209,7 @@ required-features = ["mw"]
 name = "middleware"
 path = "tests/middleware/main.rs"
 required-features = ["mw"]
+
+[[test]]
+name = "file_scratch_reclaim_test"
+required-features = ["test-support"]

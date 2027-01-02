@@ -619,4 +619,26 @@ mod h2 {
       assert_eq!(post_empty(&conn).await, 200);
     });
   }
+
+  #[test]
+  fn h2_stream_decodes_nested_layers_with_staging_reuse() {
+    let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+    let exec = Executor::with_driver_clock(Rc::clone(&driver));
+    exec.block_on(async move {
+      let core = NetCore::new(Rc::clone(&driver));
+      let (listener, addr) = bind(&core).await;
+      let app: Router<(), _> = Router::new().post("/echo", super::stream_echo);
+      let cfg = SrvCfg::new().with_stream_body(true);
+      let _server =
+        spawn_local(async move { Server::with_listener(listener).cfg(cfg).serve(app).await });
+
+      let conn = h2_conn(&core, addr).await;
+      let large_plain = b"nested-stream-stage-reuse-".repeat(2500);
+      let inner_coded = encode(Encoding::Gzip, &large_plain);
+      let outer_coded = encode(Encoding::Br, &inner_coded);
+      let (status, echoed) = post_encoded(&conn, &["gzip, br"], outer_coded).await;
+      assert_eq!(status, 200);
+      assert_eq!(echoed, large_plain);
+    });
+  }
 }

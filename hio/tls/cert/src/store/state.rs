@@ -1,6 +1,6 @@
 //! Cache state, lookups, negative answers and insertions for `CertStore`.
 
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, OnceCell, RefCell};
 use std::{
   collections::VecDeque,
   rc::Rc,
@@ -16,7 +16,7 @@ use super::{
   NegEntry, Place, Site,
   evict::{EvictGuard, expired_of, site_of},
 };
-use crate::{CertStoreCfg, bundle::Prepared, host::wildcard_suffix};
+use crate::{CertStoreCfg, bundle::PreparedMaterial, host::wildcard_suffix};
 
 /// Cache state of one core.
 pub(super) struct State {
@@ -244,7 +244,7 @@ impl State {
   /// Returns a prepared entry to its owner, caching it only if still current.
   pub(super) fn insert(
     &mut self,
-    prepared: Prepared,
+    material: PreparedMaterial,
     loaded_host: Option<&str>,
     scope: Option<CertScope>,
     now: SystemTime,
@@ -252,11 +252,14 @@ impl State {
   ) -> Rc<Entry> {
     let site = site_of(&load.key, scope);
     let epoch = self.next_epoch.wrapping_add(1);
+    let not_after = material.not_after;
+    let sha256 = material.sha256;
     let entry = Rc::new(Entry {
-      tcp: prepared.tcp,
-      quic: prepared.quic,
-      not_after: prepared.not_after,
-      sha256: prepared.sha256,
+      material,
+      tcp: OnceCell::new(),
+      quic: OnceCell::new(),
+      not_after,
+      sha256,
       loaded_host: loaded_host.map(Box::from),
       epoch,
       last_use: Cell::new(now),

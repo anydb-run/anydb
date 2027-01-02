@@ -209,7 +209,7 @@ async fn serve_tcp_conn<D: TcpDriver, Z: DnsZoneSpi>(
 ) -> Result<()> {
   let mut rx_len = LocalBufMut::with_cap(2);
   let mut rx_body = LocalBufMut::with_cap(usize::from(EDNS_UDP_MAX));
-  let mut tx = LocalBufMut::with_cap(usize::from(EDNS_UDP_MAX));
+  let mut tx_hdr = LocalBufMut::with_cap(2);
   let mut wire = Vec::with_capacity(usize::from(EDNS_UDP_MAX));
   loop {
     if stop.is_aborted() {
@@ -280,15 +280,25 @@ async fn serve_tcp_conn<D: TcpDriver, Z: DnsZoneSpi>(
     if frame_len == 0 {
       continue;
     }
-    tx.clear();
-    tx.reserve(2 + wire.len());
-    tx.put_slice(&frame_len.to_be_bytes());
-    tx.put_slice(&wire);
-    let pkt = mem::take(&mut tx).freeze();
-    let (res, back) = stream.write_all(pkt).await;
-    tx = match LocalBuf::try_into_mut(back) {
+    tx_hdr.clear();
+    tx_hdr.put_slice(&frame_len.to_be_bytes());
+    let hdr = mem::take(&mut tx_hdr).freeze();
+    let write_out = timeout(
+      cfg.tcp_idle_timeout,
+      select(
+        stop.aborted(),
+        stream.write_pair_all(hdr, mem::take(&mut wire)),
+      ),
+    )
+    .await;
+    let (res, back_hdr, back_wire) = match write_out {
+      Err(_) | Ok(Either::Left(_)) => return Ok(()),
+      Ok(Either::Right(tuple)) => tuple,
+    };
+    wire = back_wire;
+    tx_hdr = match LocalBuf::try_into_mut(back_hdr) {
       Ok(buf) => buf,
-      Err(_) => LocalBufMut::with_cap(usize::from(EDNS_UDP_MAX)),
+      Err(_) => LocalBufMut::with_cap(2),
     };
     res?;
   }

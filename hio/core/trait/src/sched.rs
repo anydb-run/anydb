@@ -24,8 +24,9 @@ pub trait LocalSpawn {
 
 /// Monotonic clock read from the owning core.
 ///
-/// A reading is only comparable with another reading from the same clock and
-/// must not be treated as wall-clock time.
+/// Readings are non-decreasing within one clock instance and may only be
+/// compared or subtracted against readings from the same clock; they must never
+/// be mixed with host `std::time::Instant::now()` or treated as Unix wall time.
 pub trait Clock {
   /// Nanoseconds since an arbitrary fixed origin of this clock.
   fn now_ns(&self) -> u64;

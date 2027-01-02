@@ -469,3 +469,77 @@ fn inline_open_false_routes_opens_to_worker_without_arming() {
   }
   let _ = fs::remove_file(&path);
 }
+
+#[derive(Clone)]
+struct FlakyWake {
+  attempts: Arc<AtomicUsize>,
+  succeeded: Arc<AtomicUsize>,
+  fail_first: usize,
+}
+
+impl RemoteWake for FlakyWake {
+  fn wake(&self) -> IoResult<()> {
+    let n = self.attempts.fetch_add(1, Ordering::SeqCst);
+    if n < self.fail_first {
+      return Err(std::io::Error::new(ErrorKind::WouldBlock, "inject wake full").into());
+    }
+    self.succeeded.fetch_add(1, Ordering::Release);
+    Ok(())
+  }
+}
+
+#[test]
+fn failed_worker_wake_rolls_back_so_next_completion_retries() {
+  let attempts = Arc::new(AtomicUsize::new(0));
+  let succeeded = Arc::new(AtomicUsize::new(0));
+  let pool = FsPool::start(
+    FlakyWake {
+      attempts: Arc::clone(&attempts),
+      succeeded: Arc::clone(&succeeded),
+      fail_first: 1,
+    },
+    "hio-fsblock-flaky-wake",
+  )
+  .expect("disk pool starts");
+
+  let noop_waker = Waker::noop();
+  let mut cx = Context::from_waker(noop_waker);
+
+  let mut first = pin!(pool.submit(FsOp::task(|| Ok(1)), ()));
+  assert!(first.as_mut().poll(&mut cx).is_pending());
+  let deadline = Instant::now() + Duration::from_secs(2);
+  while attempts.load(Ordering::Acquire) < 1 {
+    assert!(Instant::now() < deadline, "first wake never attempted");
+    thread::sleep(Duration::from_millis(1));
+  }
+  assert_eq!(pool.wake_err_cnt(), 1);
+  assert_eq!(succeeded.load(Ordering::Acquire), 0);
+
+  // Without draining first, submit a second job; because the failed wake
+  // rolled back the armed flag, the second completion must issue a retry wake.
+  let mut second = pin!(pool.submit(FsOp::task(|| Ok(2)), ()));
+  assert!(second.as_mut().poll(&mut cx).is_pending());
+  let deadline2 = Instant::now() + Duration::from_secs(2);
+  while succeeded.load(Ordering::Acquire) < 1 {
+    assert!(
+      Instant::now() < deadline2,
+      "second completion never retried wake"
+    );
+    thread::sleep(Duration::from_millis(1));
+  }
+  assert_eq!(attempts.load(Ordering::Acquire), 2);
+  assert_eq!(pool.wake_err_cnt(), 1);
+
+  while pool.in_flight_cnt() > 0 {
+    let _ = pool.drain();
+    thread::yield_now();
+  }
+  assert!(matches!(
+    first.as_mut().poll(&mut cx),
+    Poll::Ready((hio_fsblock::FsOutcome::Ok(1), ()))
+  ));
+  assert!(matches!(
+    second.as_mut().poll(&mut cx),
+    Poll::Ready((hio_fsblock::FsOutcome::Ok(2), ()))
+  ));
+}

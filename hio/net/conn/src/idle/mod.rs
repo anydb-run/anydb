@@ -13,7 +13,7 @@ mod sweep;
 mod table;
 mod wheel;
 
-use core::{mem::replace, num::NonZeroU64};
+use core::{cell::Cell, mem::replace, num::NonZeroU64};
 use std::rc::Rc;
 
 use hio_exec::{
@@ -132,8 +132,8 @@ pub struct IdleConnPool<D: IdlePollDriver, S: IdleSession> {
   due_li: Vec<IdleKey>,
   /// Scratch list of aborted keys drained from the slot table.
   abort_li: Vec<IdleKey>,
-  /// Executor monotonic millisecond reading of pool creation, the base of every parked deadline.
-  start_ms: u64,
+  /// Executor monotonic millisecond reading of first in-executor observation.
+  start_ms: Cell<Option<u64>>,
   /// Reclaim flag shared with the executor tick.
   reclaim: Rc<ReclaimTick>,
   /// Registered reclaim hook handle, absent outside an executor context.
@@ -159,7 +159,7 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
   pub fn new_with_wake(core: NetCore<D>, batch: usize, wake: mpsc::Sender<()>) -> Result<Self> {
     let set = IdleTcpSet::new(core)?;
     let reclaim = Rc::new(ReclaimTick::new(wake));
-    let start_ms = try_exec_now_ms().unwrap_or(0);
+    let start_ms = Cell::new(try_exec_now_ms());
     Ok(Self {
       set,
       slot_handle: IdleSlotHandle::default(),
@@ -181,11 +181,24 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
     })
   }
 
+  #[inline]
+  fn base_ms(&self) -> Option<u64> {
+    if let Some(base) = self.start_ms.get() {
+      return Some(base);
+    }
+    let now = try_exec_now_ms()?;
+    self.start_ms.set(Some(now));
+    Some(now)
+  }
+
   /// Current monotonic millisecond timestamp of this pool.
   #[inline]
   #[must_use]
   pub fn now_ms(&self) -> u64 {
-    try_exec_now_ms().map_or(0, |ms| ms.saturating_sub(self.start_ms))
+    match (self.base_ms(), try_exec_now_ms()) {
+      (Some(base), Some(ms)) => ms.saturating_sub(base),
+      _ => 0,
+    }
   }
 
   /// Dehydrates `req.session` and parks `req.io` inside [`IdleTcpSet`].
@@ -288,7 +301,7 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
     };
     let rel_deadline_ms = deadline_after(now_ms, rel_timeout_ms);
     let abs_deadline_ms = req.deadline_ms.map(|dl| {
-      let ref_now_ms = self.start_ms.saturating_add(now_ms);
+      let ref_now_ms = self.base_ms().unwrap_or(0).saturating_add(now_ms);
       let rem_ms = dl.saturating_sub(ref_now_ms);
       now_ms.saturating_add(rem_ms).max(1)
     });
@@ -516,10 +529,13 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
   ///
   /// Returns the driver failure of the readiness wait.
   pub async fn next_event(&mut self) -> Result<IdleWake> {
-    let deadline_ns = self
-      .wheel
-      .next_boundary_ms()
-      .map(|ms| self.start_ms.saturating_add(ms).saturating_mul(1_000_000));
+    let deadline_ns = self.wheel.next_boundary_ms().map(|ms| {
+      self
+        .base_ms()
+        .unwrap_or(0)
+        .saturating_add(ms)
+        .saturating_mul(1_000_000)
+    });
     Self::next_event_into(&mut self.set, deadline_ns, &mut self.event_li).await
   }
 

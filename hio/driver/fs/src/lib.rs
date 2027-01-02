@@ -57,7 +57,7 @@ mod tear;
 #[cfg(feature = "std")]
 pub use active::{
   ActiveDriver, ActiveFile, ActiveFuture, ActiveOpenOpt, bind_active_driver, swap_active_driver,
-  try_active_driver,
+  try_active_concrete_driver, try_active_driver,
 };
 #[cfg(all(feature = "std", unix))]
 pub use block::{block_size_byte_fd, discard_range_fd, logical_sector_byte_fd};

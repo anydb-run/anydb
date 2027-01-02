@@ -252,7 +252,7 @@ fn smuggling_shape_is_rejected() {
       .with_shutdown_flag(flag);
     let task = spawn_local(async move { srv.serve(app).await });
 
-    let bad_li: [&[u8]; 10] = [
+    let bad_li: [&[u8]; 13] = [
       b"POST /ok HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
       b"POST /ok HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd",
       b"GET /ok HTTP/1.1\r\nHost: x\r\n folded\r\n\r\n",
@@ -261,6 +261,9 @@ fn smuggling_shape_is_rejected() {
       b"GET /ok HTTP/1.1\r\nHost: x\r\nA: 1\r\nB: 2\r\nC: 3\r\nD: 4\r\nE: 5\r\n\r\n",
       b"GET /ok HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n",
       b"GET /ok HTTP/1.1\r\nHost: \r\n\r\n",
+      b"GET /ok HTTP/1.1\r\nHost: bad host\r\n\r\n",
+      b"GET /ok HTTP/1.1\r\nHost: evil.com/path\r\n\r\n",
+      b"GET /ok HTTP/1.1\r\nHost: evil.com\x7f\r\n\r\n",
       b"POST /ok HTTP/1.0\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
       b"GET /ok HTTP/1.1\r\nHost: x\r\nX-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n",
     ];

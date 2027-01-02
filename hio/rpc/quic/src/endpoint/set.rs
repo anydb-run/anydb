@@ -4,10 +4,9 @@ use std::{
   io::{Error as StdIoError, ErrorKind},
   net::SocketAddr,
   rc::Rc,
-  time::Instant,
 };
 
-use hio_exec::{JoinHandle, spawn_local};
+use hio_exec::{JoinHandle, now_instant, spawn_local};
 use hio_net::NetCore;
 use hio_quic_core::fan_in::AcceptFanIn;
 pub use hio_quic_core::fan_in::DEFAULT_ACCEPT_QUEUE_CAP;
@@ -38,7 +37,7 @@ impl<D: UdpDriver> Drop for QuicEndpointSet<D> {
   fn drop(&mut self) {
     self.inner.close_now();
     self.shutdown.set();
-    let now = Instant::now();
+    let now = now_instant();
     for ep in &self.endpoints {
       ep.inner.borrow_mut().start_drain(now);
     }
@@ -113,7 +112,7 @@ impl<D: UdpDriver + 'static> QuicEndpointSet<D> {
           run_st.record_fatal_err(err);
           run_st.begin_drain();
           run_flag.set();
-          let now = Instant::now();
+          let now = now_instant();
           for peer_ep in run_peer_li.iter() {
             peer_ep.inner.borrow_mut().start_drain(now);
           }
@@ -138,7 +137,7 @@ impl<D: UdpDriver + 'static> QuicEndpointSet<D> {
               st.record_fatal_err(err);
               st.begin_drain();
               accept_flag.set();
-              let now = Instant::now();
+              let now = now_instant();
               for peer_ep in accept_peer_li.iter() {
                 peer_ep.inner.borrow_mut().start_drain(now);
               }
@@ -190,7 +189,7 @@ impl<D: UdpDriver + 'static> QuicEndpointSet<D> {
   pub fn begin_drain(&self) {
     self.inner.begin_drain();
     self.shutdown.set();
-    let now = Instant::now();
+    let now = now_instant();
     for ep in &self.endpoints {
       ep.inner.borrow_mut().start_drain(now);
     }
@@ -200,7 +199,7 @@ impl<D: UdpDriver + 'static> QuicEndpointSet<D> {
   pub fn close_now(&self) {
     self.inner.close_now();
     self.shutdown.set();
-    let now = Instant::now();
+    let now = now_instant();
     for ep in &self.endpoints {
       let mut inner = ep.inner.borrow_mut();
       inner.start_drain(now);

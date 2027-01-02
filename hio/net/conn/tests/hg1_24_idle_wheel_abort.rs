@@ -161,3 +161,76 @@ fn idle_pool_10000_independent_abort_tokens_zero_tasks_and_immediate_wake() {
     drop(clients);
   });
 }
+
+#[test]
+fn shared_abort_token_upgrades_one_to_many_and_releases_cleanly() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async move {
+    let core = NetCore::new(Rc::clone(&driver));
+    let (wake, mut wake_rx) = mpsc::channel(1);
+    let mut pool = IdleConnPool::<MockDriver, SteadySession>::new_with_wake(core.clone(), 16, wake)
+      .expect("pool");
+
+    let shared = AbortSource::new();
+    let mut clients = Vec::new();
+    for id in 10_u64..14 {
+      let (client, server) = driver.uds_pair().expect("uds_pair");
+      clients.push(client);
+      pool
+        .park_keyed(
+          id,
+          IdleParkReq {
+            io: TcpStream::from_raw_sock(core.clone(), server),
+            tls: IdleTls::Plain,
+            abort: shared.token(),
+            session: SteadySession,
+            idle_timeout_ms: 0,
+            deep_delay_ms: 0,
+            tenant_id: None,
+            deadline_ms: None,
+          },
+        )
+        .expect("park");
+    }
+    assert_eq!(pool.len(), 4);
+
+    // Detach two slots so group transitions Many(4) -> Many(3) -> Many(2).
+    assert_eq!(pool.take_keyed(11).map(|c| c.id), Some(11));
+    assert_eq!(pool.take_keyed(13).map(|c| c.id), Some(13));
+    assert_eq!(pool.len(), 2);
+
+    // Detach one more to downgrade Many(2) -> One(12), keeping id=10 or id=12.
+    assert_eq!(pool.take_keyed(10).map(|c| c.id), Some(10));
+    assert_eq!(pool.len(), 1);
+
+    // Aborting the shared token fires the surviving inline One(12) slot.
+    shared.abort();
+    assert!(wake_rx.try_recv().is_ok());
+    let sweep = pool.sweep();
+    let resumed: Vec<u64> = sweep.resumed_li.iter().map(|c| c.id).collect();
+    assert_eq!(resumed, vec![12]);
+    assert_eq!(pool.len(), 0);
+  });
+}
+
+#[test]
+fn idle_pool_created_outside_executor_anchors_on_first_in_exec_read() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let core = NetCore::new(Rc::clone(&driver));
+  let (wake, _wake_rx) = mpsc::channel(1);
+  // Constructed before any executor is entered: must report 0 outside and anchor cleanly inside.
+  let pool = IdleConnPool::<MockDriver, SteadySession>::new_with_wake(core, 8, wake).expect("pool");
+  assert_eq!(pool.now_ms(), 0);
+
+  let exec = Executor::with_driver_clock(driver);
+  exec.block_on(async move {
+    let first = pool.now_ms();
+    assert_eq!(
+      first, 0,
+      "first in-executor read must anchor start_ms instead of returning host uptime"
+    );
+    hio_exec::sleep(Duration::from_millis(15)).await;
+    assert!(pool.now_ms() >= 15);
+  });
+}

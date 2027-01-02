@@ -1,331 +1,196 @@
 //! O(1) deduplicating control-frame queue for `ConnState`.
 
 pub(crate) use hio_quic_core::ctrl::CtrlQueue;
-use hio_quic_core::frame::{Dir, Frame};
+use hio_quic_core::{
+  ctrl::{CtrlFreshView, CtrlPackStep, CtrlStreamAccess},
+  frame::{Dir, Frame},
+};
+use ihash::HashMap;
 
-use super::{ConnState, TxScratch};
+use super::{ConnState, StreamEntry, TxScratch};
 
-impl ConnState {
-  /// Enqueues a control frame in O(1), keeping only the latest state per key.
-  pub(crate) fn push_ctrl_dedup(&mut self, frame: Frame) {
-    match frame {
-      Frame::MaxData(max) => {
-        if self.ctrl.max_data.is_none_or(|old| max > old) {
-          self.ctrl.max_data = Some(max);
-        }
+/// Adapter forwarding [`CtrlStreamAccess`] operations onto `ConnState::stream_map`.
+pub(super) struct PlainStreams<'a>(pub(super) &'a mut HashMap<u64, StreamEntry>);
+
+impl CtrlStreamAccess for PlainStreams<'_> {
+  #[inline]
+  fn pending_max_stream_data(&self, id: u64) -> Option<u64> {
+    self
+      .0
+      .get(&id)
+      .filter(|st| !st.recv.stop_sent && st.recv.reset.is_none())
+      .and_then(|st| st.pending_max_stream_data)
+  }
+
+  #[inline]
+  fn set_pending_max_stream_data(&mut self, id: u64, max: u64) -> bool {
+    let Some(st) = self.0.get_mut(&id) else {
+      return false;
+    };
+    match st.pending_max_stream_data {
+      Some(old) if old >= max => false,
+      Some(_) => {
+        st.pending_max_stream_data = Some(max);
+        false
       }
-      Frame::MaxStreamData { id, max } => {
-        if let Some(st) = self.stream_map.get_mut(&id) {
-          match st.pending_max_stream_data {
-            Some(old) if old >= max => {}
-            Some(_) => st.pending_max_stream_data = Some(max),
-            None => {
-              st.pending_max_stream_data = Some(max);
-              self.ctrl.max_stream_data_q.push_back(id);
-            }
-          }
-        }
+      None => {
+        st.pending_max_stream_data = Some(max);
+        true
       }
-      Frame::MaxStreams { dir, max } => {
-        let slot = match dir {
-          Dir::Bidi => &mut self.ctrl.max_streams_bidi,
-          Dir::Uni => &mut self.ctrl.max_streams_uni,
-        };
-        if slot.is_none_or(|old| max > old) {
-          *slot = Some(max);
-        }
-      }
-      Frame::HandshakeDone => {
-        self.ctrl.handshake_done = true;
-      }
-      Frame::DataBlocked(limit) => {
-        self.ctrl.data_blocked = Some(limit);
-      }
-      Frame::StreamDataBlocked { id, limit } => {
-        if let Some(st) = self.stream_map.get_mut(&id)
-          && st.pending_stream_blocked.replace(limit).is_none()
-        {
-          self.ctrl.stream_data_blocked_q.push_back(id);
-        }
-      }
-      Frame::StreamsBlocked { dir, limit } => match dir {
-        Dir::Bidi => self.ctrl.streams_blocked_bidi = Some(limit),
-        Dir::Uni => self.ctrl.streams_blocked_uni = Some(limit),
-      },
-      Frame::ResetStream {
-        id,
-        code,
-        final_size,
-      } => {
-        if let Some(st) = self.stream_map.get_mut(&id)
-          && !st.ctrl_reset_queued
-        {
-          st.ctrl_reset_queued = true;
-          self.ctrl.reset_stream_q.push_back((id, code, final_size));
-        }
-      }
-      Frame::StopSending { id, code } => {
-        if self.ctrl.stop_sending_set.insert(id) {
-          self.ctrl.stop_sending_q.push_back((id, code));
-        }
-      }
-      other => self.ctrl.misc_q.push_back(other),
     }
   }
 
+  #[inline]
+  fn clear_pending_max_stream_data(&mut self, id: u64) {
+    if let Some(st) = self.0.get_mut(&id) {
+      st.pending_max_stream_data = None;
+    }
+  }
+
+  #[inline]
+  fn pending_stream_blocked(&self, id: u64) -> Option<u64> {
+    self
+      .0
+      .get(&id)
+      .filter(|st| st.send.reset.is_none())
+      .and_then(|st| st.pending_stream_blocked)
+  }
+
+  #[inline]
+  fn set_pending_stream_blocked(&mut self, id: u64, limit: u64) -> bool {
+    self
+      .0
+      .get_mut(&id)
+      .is_some_and(|st| st.pending_stream_blocked.replace(limit).is_none())
+  }
+
+  #[inline]
+  fn clear_pending_stream_blocked(&mut self, id: u64) {
+    if let Some(st) = self.0.get_mut(&id) {
+      st.pending_stream_blocked = None;
+    }
+  }
+
+  #[inline]
+  fn reset_done_or_missing(&self, id: u64) -> bool {
+    self.0.get(&id).is_none_or(|st| st.send.reset_acked)
+  }
+
+  #[inline]
+  fn mark_reset_queued(&mut self, id: u64) -> bool {
+    let Some(st) = self.0.get_mut(&id) else {
+      return false;
+    };
+    if st.ctrl_reset_queued {
+      return false;
+    }
+    st.ctrl_reset_queued = true;
+    true
+  }
+
+  #[inline]
+  fn clear_reset_queued(&mut self, id: u64) {
+    if let Some(st) = self.0.get_mut(&id) {
+      st.ctrl_reset_queued = false;
+    }
+  }
+}
+
+impl CtrlFreshView for ConnState {
+  #[inline]
+  fn is_stream_fresh(&self, id: u64, offset: u64, len: u64, fin: bool) -> bool {
+    self.stream_map.get(&id).is_some_and(|st| {
+      if st.send.reset.is_some() {
+        return false;
+      }
+      let end = offset.saturating_add(len);
+      end > st.send.acked_off || (fin && !st.send.fin_acked)
+    })
+  }
+
+  #[inline]
+  fn is_reset_fresh(&self, id: u64) -> bool {
+    self
+      .stream_map
+      .get(&id)
+      .is_some_and(|st| st.send.reset.is_some() && !st.send.reset_acked)
+  }
+
+  #[inline]
+  fn is_stop_sending_fresh(&self, id: u64) -> bool {
+    self.drain_stop_pending.contains(&id)
+      || self.stream_map.get(&id).is_some_and(|st| {
+        st.recv.stop_sent && st.recv.asm.final_size.is_none() && st.recv.reset.is_none()
+      })
+  }
+
+  #[inline]
+  fn send_blocked_at(&self) -> Option<u64> {
+    self.conn_blocked_at
+  }
+
+  #[inline]
+  fn stream_blocked_at(&self, id: u64) -> Option<u64> {
+    self
+      .stream_map
+      .get(&id)
+      .filter(|st| st.send.reset.is_none())
+      .and_then(|st| st.send.blocked_at)
+  }
+
+  #[inline]
+  fn is_streams_blocked_fresh(&self, dir: Dir, limit: u64) -> bool {
+    dir == Dir::Bidi && self.streams_blocked_at == Some(limit)
+  }
+
+  #[inline]
+  fn recv_max_data(&self) -> u64 {
+    self.conn_recv_max
+  }
+
+  #[inline]
+  fn recv_max_stream_data(&self, id: u64) -> Option<u64> {
+    self
+      .stream_map
+      .get(&id)
+      .filter(|st| !st.recv.stop_sent && st.recv.reset.is_none())
+      .map(|st| st.recv.max_data)
+  }
+
+  #[inline]
+  fn max_streams_floor(&self, dir: Dir) -> Option<u64> {
+    (dir == Dir::Bidi).then_some(self.local_max_streams_bidi)
+  }
+
+  #[inline]
+  fn handshake_done_fresh(&self) -> bool {
+    true
+  }
+}
+
+impl ConnState {
+  /// Enqueues a control frame in O(1), keeping only the latest state per key.
+  #[inline]
+  pub(crate) fn push_ctrl_dedup(&mut self, frame: Frame) {
+    self
+      .ctrl
+      .push_dedup(frame, &mut PlainStreams(&mut self.stream_map));
+  }
+
   /// Packs priority-ordered control frames directly from [`CtrlQueue`] in O(1) per frame.
+  #[inline]
   pub(crate) fn pack_ctrl_frames(
     &mut self,
     cap: usize,
     scratch: &mut TxScratch,
     ack_eliciting: &mut bool,
   ) {
-    if self.ctrl.handshake_done {
-      match try_pack_ctrl_frame(&Frame::HandshakeDone, cap, scratch, ack_eliciting) {
-        PackStep::Packed => self.ctrl.handshake_done = false,
-        PackStep::PackedFull => {
-          self.ctrl.handshake_done = false;
-          return;
-        }
-        PackStep::Deferred => return,
-      }
-    }
-    if let Some(max) = self.ctrl.max_data {
-      match try_pack_ctrl_frame(&Frame::MaxData(max), cap, scratch, ack_eliciting) {
-        PackStep::Packed => self.ctrl.max_data = None,
-        PackStep::PackedFull => {
-          self.ctrl.max_data = None;
-          return;
-        }
-        PackStep::Deferred => return,
-      }
-    }
-    if let Some(max) = self.ctrl.max_streams_bidi {
-      match try_pack_ctrl_frame(
-        &Frame::MaxStreams {
-          dir: Dir::Bidi,
-          max,
-        },
-        cap,
-        scratch,
-        ack_eliciting,
-      ) {
-        PackStep::Packed => self.ctrl.max_streams_bidi = None,
-        PackStep::PackedFull => {
-          self.ctrl.max_streams_bidi = None;
-          return;
-        }
-        PackStep::Deferred => return,
-      }
-    }
-    if let Some(max) = self.ctrl.max_streams_uni {
-      match try_pack_ctrl_frame(
-        &Frame::MaxStreams { dir: Dir::Uni, max },
-        cap,
-        scratch,
-        ack_eliciting,
-      ) {
-        PackStep::Packed => self.ctrl.max_streams_uni = None,
-        PackStep::PackedFull => {
-          self.ctrl.max_streams_uni = None;
-          return;
-        }
-        PackStep::Deferred => return,
-      }
-    }
-    while let Some(id) = self.ctrl.max_stream_data_q.front().copied() {
-      let max = self
-        .stream_map
-        .get(&id)
-        .filter(|st| !st.recv.stop_sent && st.recv.reset.is_none())
-        .and_then(|st| st.pending_max_stream_data);
-      let Some(max) = max else {
-        self.ctrl.max_stream_data_q.pop_front();
-        if let Some(st) = self.stream_map.get_mut(&id) {
-          st.pending_max_stream_data = None;
-        }
-        continue;
-      };
-      match try_pack_ctrl_frame(
-        &Frame::MaxStreamData { id, max },
-        cap,
-        scratch,
-        ack_eliciting,
-      ) {
-        PackStep::Packed => {
-          self.ctrl.max_stream_data_q.pop_front();
-          if let Some(st) = self.stream_map.get_mut(&id) {
-            st.pending_max_stream_data = None;
-          }
-        }
-        PackStep::PackedFull => {
-          self.ctrl.max_stream_data_q.pop_front();
-          if let Some(st) = self.stream_map.get_mut(&id) {
-            st.pending_max_stream_data = None;
-          }
-          return;
-        }
-        PackStep::Deferred => return,
-      }
-    }
-    while let Some((id, code, final_size)) = self.ctrl.reset_stream_q.front().copied() {
-      if self
-        .stream_map
-        .get(&id)
-        .is_none_or(|st| st.send.reset_acked)
-      {
-        self.ctrl.reset_stream_q.pop_front();
-        if let Some(st) = self.stream_map.get_mut(&id) {
-          st.ctrl_reset_queued = false;
-        }
-        continue;
-      }
-      match try_pack_ctrl_frame(
-        &Frame::ResetStream {
-          id,
-          code,
-          final_size,
-        },
-        cap,
-        scratch,
-        ack_eliciting,
-      ) {
-        PackStep::Packed => {
-          self.ctrl.reset_stream_q.pop_front();
-          if let Some(st) = self.stream_map.get_mut(&id) {
-            st.ctrl_reset_queued = false;
-          }
-        }
-        PackStep::PackedFull => {
-          self.ctrl.reset_stream_q.pop_front();
-          if let Some(st) = self.stream_map.get_mut(&id) {
-            st.ctrl_reset_queued = false;
-          }
-          return;
-        }
-        PackStep::Deferred => return,
-      }
-    }
-    while let Some((id, code)) = self.ctrl.stop_sending_q.front().copied() {
-      match try_pack_ctrl_frame(
-        &Frame::StopSending { id, code },
-        cap,
-        scratch,
-        ack_eliciting,
-      ) {
-        PackStep::Packed => {
-          self.ctrl.stop_sending_q.pop_front();
-          self.ctrl.stop_sending_set.remove(&id);
-        }
-        PackStep::PackedFull => {
-          self.ctrl.stop_sending_q.pop_front();
-          self.ctrl.stop_sending_set.remove(&id);
-          return;
-        }
-        PackStep::Deferred => return,
-      }
-    }
-    if let Some(limit) = self.ctrl.data_blocked {
-      match try_pack_ctrl_frame(&Frame::DataBlocked(limit), cap, scratch, ack_eliciting) {
-        PackStep::Packed => self.ctrl.data_blocked = None,
-        PackStep::PackedFull => {
-          self.ctrl.data_blocked = None;
-          return;
-        }
-        PackStep::Deferred => return,
-      }
-    }
-    if let Some(limit) = self.ctrl.streams_blocked_bidi {
-      match try_pack_ctrl_frame(
-        &Frame::StreamsBlocked {
-          dir: Dir::Bidi,
-          limit,
-        },
-        cap,
-        scratch,
-        ack_eliciting,
-      ) {
-        PackStep::Packed => self.ctrl.streams_blocked_bidi = None,
-        PackStep::PackedFull => {
-          self.ctrl.streams_blocked_bidi = None;
-          return;
-        }
-        PackStep::Deferred => return,
-      }
-    }
-    if let Some(limit) = self.ctrl.streams_blocked_uni {
-      match try_pack_ctrl_frame(
-        &Frame::StreamsBlocked {
-          dir: Dir::Uni,
-          limit,
-        },
-        cap,
-        scratch,
-        ack_eliciting,
-      ) {
-        PackStep::Packed => self.ctrl.streams_blocked_uni = None,
-        PackStep::PackedFull => {
-          self.ctrl.streams_blocked_uni = None;
-          return;
-        }
-        PackStep::Deferred => return,
-      }
-    }
-    while let Some(id) = self.ctrl.stream_data_blocked_q.front().copied() {
-      let limit = self
-        .stream_map
-        .get(&id)
-        .filter(|st| st.send.reset.is_none())
-        .and_then(|st| st.pending_stream_blocked);
-      let Some(limit) = limit else {
-        self.ctrl.stream_data_blocked_q.pop_front();
-        if let Some(st) = self.stream_map.get_mut(&id) {
-          st.pending_stream_blocked = None;
-        }
-        continue;
-      };
-      match try_pack_ctrl_frame(
-        &Frame::StreamDataBlocked { id, limit },
-        cap,
-        scratch,
-        ack_eliciting,
-      ) {
-        PackStep::Packed => {
-          self.ctrl.stream_data_blocked_q.pop_front();
-          if let Some(st) = self.stream_map.get_mut(&id) {
-            st.pending_stream_blocked = None;
-          }
-        }
-        PackStep::PackedFull => {
-          self.ctrl.stream_data_blocked_q.pop_front();
-          if let Some(st) = self.stream_map.get_mut(&id) {
-            st.pending_stream_blocked = None;
-          }
-          return;
-        }
-        PackStep::Deferred => return,
-      }
-    }
-    while let Some(frame) = self.ctrl.misc_q.front() {
-      match try_pack_ctrl_frame(frame, cap, scratch, ack_eliciting) {
-        PackStep::Packed => {
-          self.ctrl.misc_q.pop_front();
-        }
-        PackStep::PackedFull => {
-          self.ctrl.misc_q.pop_front();
-          return;
-        }
-        PackStep::Deferred => return,
-      }
-    }
+    self
+      .ctrl
+      .pack(&mut PlainStreams(&mut self.stream_map), |frame| {
+        try_pack_ctrl_frame(frame, cap, scratch, ack_eliciting)
+      });
   }
-}
-
-#[derive(Clone, Copy)]
-enum PackStep {
-  Packed,
-  PackedFull,
-  Deferred,
 }
 
 fn try_pack_ctrl_frame(
@@ -333,16 +198,16 @@ fn try_pack_ctrl_frame(
   cap: usize,
   scratch: &mut TxScratch,
   ack_eliciting: &mut bool,
-) -> PackStep {
+) -> CtrlPackStep {
   let room = cap.saturating_sub(scratch.payload.len());
   if room == 0 {
-    return PackStep::Deferred;
+    return CtrlPackStep::Deferred;
   }
   scratch.ctrl_tmp.clear();
   frame.encode(&mut scratch.ctrl_tmp);
   let full = if scratch.ctrl_tmp.len() > room {
     if !scratch.payload.is_empty() {
-      return PackStep::Deferred;
+      return CtrlPackStep::Deferred;
     }
     true
   } else {
@@ -356,8 +221,8 @@ fn try_pack_ctrl_frame(
     scratch.record.push(frame.clone());
   }
   if full {
-    PackStep::PackedFull
+    CtrlPackStep::PackedFull
   } else {
-    PackStep::Packed
+    CtrlPackStep::Packed
   }
 }

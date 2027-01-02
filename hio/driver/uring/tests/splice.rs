@@ -290,3 +290,26 @@ fn large_transfer_applies_backpressure() {
   );
   block_on(&driver, driver.file_close(file)).expect("close failed");
 }
+
+#[test]
+fn sequential_transfers_reuse_pooled_pipe() {
+  let (driver, _wake) = UringDriver::new(&DriverCfg::new()).expect("create the driver");
+  let dir = TempDir::new("splice_reuse");
+  let path = dir.join("payload.bin");
+  let content = payload(256 * 1024);
+  let file = open_payload(&driver, &path, &content);
+
+  for _ in 0..3 {
+    let (sent, got) = transfer(
+      &driver,
+      &file,
+      0,
+      content.len() as u64,
+      &SockCfg::new(),
+      Duration::ZERO,
+    );
+    assert_eq!(sent, content.len() as u64);
+    assert_eq!(got, content);
+  }
+  block_on(&driver, driver.file_close(file)).expect("close failed");
+}
