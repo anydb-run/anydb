@@ -22,7 +22,7 @@ use stock::{
 use crate::{
   Error, KvUsageStore, Result, UsageTarget,
   cancel::ensure_live,
-  key::{SUBJECT_DB, SUBJECT_TENANT, SUBJECT_USER},
+  key::{SUBJECT_DB, SUBJECT_TENANT, SUBJECT_USER, UsageRollupGranularity},
   kv::{
     CasAttempt, TxnMutation, cas_commit_result, commit_txn_mutations, map_kv_err, retry_cas,
     snapshot_ts,
@@ -40,7 +40,7 @@ use crate::{
 ///
 /// The watermark row lives under `SUBJECT_TENANT` with `period_ts = 0`, keeps the last
 /// reconciled `job_id` in `req_cnt` and its `as_of_hour` in `in_byte`.
-pub const GRANULARITY_RECONCILE_WM: u8 = 5;
+pub const GRANULARITY_RECONCILE_WM: u8 = UsageRollupGranularity::ReconcileWatermark.as_u8();
 /// Rows fetched per page of one bounded prefix recalculation scan.
 const PREFIX_SCAN_PAGE_CNT: usize = 256;
 

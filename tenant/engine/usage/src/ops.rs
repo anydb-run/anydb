@@ -11,8 +11,9 @@ use crate::{
   KvUsageStore, Result, UsageTarget,
   cancel::ensure_live,
   key::{
-    GRANULARITY_LIFETIME, GRANULARITY_MONTH, SUBJECT_DB, SUBJECT_TENANT, SUBJECT_USER,
-    decode_usage_rollup_row, month_end_hour, usage_rollup_key,
+    GRANULARITY_LIFETIME, GRANULARITY_META_EXTRA, GRANULARITY_MONTH, GRANULARITY_MONTH_WRITE,
+    SUBJECT_DB, SUBJECT_TENANT, SUBJECT_USER, decode_usage_rollup_row, month_end_hour,
+    usage_rollup_key,
   },
   kv::map_kv_err,
   summary::{DbSummary, MonthSummary, OrgSpaceSummary, UserSpaceSummary, month_chain},
@@ -31,9 +32,6 @@ pub(crate) use rollup::{
 pub use rollup::{
   month_summary_from_rollups, try_org_space_from_rollups, try_user_space_from_rollups,
 };
-
-/// Secondary granularity slot storing metadata bytes & table count alongside lifetime rollups.
-pub(crate) const GRANULARITY_META_EXTRA: u8 = 4;
 
 #[inline]
 pub(crate) fn target_engine_id(target: UsageTarget) -> EngineId {
@@ -266,7 +264,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       SUBJECT_USER,
       user_id.get(),
       engine.get(),
-      GRANULARITY_MONTH + 1,
+      GRANULARITY_MONTH_WRITE,
       u64::from(month),
     );
     let deadline = budget.effective_deadline_checked()?;
@@ -322,7 +320,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       SUBJECT_TENANT,
       org_id.get(),
       engine.get(),
-      GRANULARITY_MONTH + 1,
+      GRANULARITY_MONTH_WRITE,
       u64::from(month),
     );
     let deadline = budget.effective_deadline_checked()?;
@@ -383,7 +381,7 @@ pub(crate) fn month_keys_for_range(
         subject_kind,
         subject_id,
         engine.get(),
-        GRANULARITY_MONTH + 1,
+        GRANULARITY_MONTH_WRITE,
         u64::from(month),
       )
       .into_vec(),

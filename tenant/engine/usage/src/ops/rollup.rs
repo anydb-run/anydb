@@ -3,12 +3,13 @@
 use anydb_rel_sys::UsageRollupRow;
 use anydb_spi_type::EngineId;
 
-use super::{GRANULARITY_META_EXTRA, SubjectScope, TxnBatchMap};
+use super::{SubjectScope, TxnBatchMap};
 use crate::{
   Error, Result,
   key::{
-    GRANULARITY_LIFETIME, GRANULARITY_MONTH, SUBJECT_DB, SUBJECT_TENANT, SUBJECT_USER,
-    decode_usage_rollup_row, encode_usage_rollup_row, usage_rollup_key,
+    GRANULARITY_LIFETIME, GRANULARITY_META_EXTRA, GRANULARITY_MONTH, GRANULARITY_MONTH_WRITE,
+    SUBJECT_DB, SUBJECT_TENANT, SUBJECT_USER, decode_usage_rollup_row, encode_usage_rollup_row,
+    usage_rollup_key,
   },
   kv::TxnMutation,
   summary::{
@@ -343,7 +344,7 @@ pub(crate) fn push_month_summary_mutations(
     subject_kind,
     subject_id,
     engine.get(),
-    GRANULARITY_MONTH + 1,
+    GRANULARITY_MONTH_WRITE,
     period_ts,
   );
   let extra_row = UsageRollupRow {
@@ -351,7 +352,7 @@ pub(crate) fn push_month_summary_mutations(
     subject_kind,
     subject_id,
     engine_id: engine.get(),
-    granularity: GRANULARITY_MONTH + 1,
+    granularity: GRANULARITY_MONTH_WRITE,
     period_ts,
     obj_cnt: summary.write_row_cnt as i64,
     byte_cnt: 0,
@@ -446,7 +447,7 @@ pub(crate) fn settle_space_months(
       subject_kind,
       subject_id,
       engine.get(),
-      GRANULARITY_MONTH + 1,
+      GRANULARITY_MONTH_WRITE,
       u64::from(month),
     );
     let existing = decode_opt_rollup(

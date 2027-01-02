@@ -223,20 +223,6 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       .saturating_add(u64::from(elapsed.subsec_millis()))
   }
 
-  /// Returns the current deadline clock timestamp for external callers passing wall-clock `DeadlineMs`.
-  ///
-  /// When a test overrides `lease_clock_override_ms`, deadline checks follow that override so
-  /// lease-clock deadline tests keep working; otherwise they follow `current_ms()` until external
-  /// callers migrate from wall-clock `DeadlineMs` to monotonic deadlines.
-  #[inline]
-  pub(crate) fn external_deadline_now_ms(&self) -> u64 {
-    #[cfg(feature = "test-support")]
-    if let Some(ms) = self.lease_clock_override_ms.get() {
-      return ms;
-    }
-    self.current_ms()
-  }
-
   /// Returns the count of currently active (non-grace) connection leases.
   #[must_use]
   pub fn active_lease_cnt(&self) -> usize {
@@ -403,7 +389,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       return Err(Error::Spi(TenantErr::Cancelled));
     }
     if let Some(dl) = deadline
-      && self.external_deadline_now_ms() > dl.get()
+      && self.lease_now_ms() > dl.get()
     {
       return Err(Error::Spi(TenantErr::Timeout));
     }

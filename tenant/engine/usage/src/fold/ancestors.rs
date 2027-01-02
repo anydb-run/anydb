@@ -10,14 +10,15 @@ use super::{SpaceDelta, Traffic};
 use crate::{
   Result,
   key::{
-    GRANULARITY_LIFETIME, GRANULARITY_MONTH, SUBJECT_TENANT, encode_usage_pub_row, month_of_hour,
-    month_start_hour, usage_pub_key, usage_rollup_key,
+    GRANULARITY_LIFETIME, GRANULARITY_META_EXTRA, GRANULARITY_MONTH, GRANULARITY_MONTH_WRITE,
+    SUBJECT_TENANT, encode_usage_pub_row, month_of_hour, month_start_hour, usage_pub_key,
+    usage_rollup_key,
   },
   kv::TxnMutation,
   ops::{
-    GRANULARITY_META_EXTRA, SubjectScope, TxnBatchMap, decode_opt_rollup,
-    month_summary_from_rollups, push_month_summary_mutations, push_org_space_mutations,
-    read_many_txn, try_org_space_from_rollups,
+    SubjectScope, TxnBatchMap, decode_opt_rollup, month_summary_from_rollups,
+    push_month_summary_mutations, push_org_space_mutations, read_many_txn,
+    try_org_space_from_rollups,
   },
   summary::{MonthSummary, OrgSpaceSummary, apply_signed_count, month_chain, settle_idle_month},
 };
@@ -145,7 +146,7 @@ pub(super) async fn prepare_org_rollups<T: KvTxn>(
           SUBJECT_TENANT,
           tenant_id,
           engine.get(),
-          GRANULARITY_MONTH + 1,
+          GRANULARITY_MONTH_WRITE,
           u64::from(month),
         )
         .into_vec(),
@@ -335,7 +336,7 @@ fn decode_fetched_month(
     subject_kind,
     subject_id,
     engine.get(),
-    GRANULARITY_MONTH + 1,
+    GRANULARITY_MONTH_WRITE,
     u64::from(month),
   );
   let Some(base) = decode_opt_rollup(

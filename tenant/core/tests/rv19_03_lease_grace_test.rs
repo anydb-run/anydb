@@ -11,11 +11,12 @@ use core::{
 
 use anydb_mock_kv::MemKvStore;
 use anydb_spi_tenant::{
-  AuthSession, CapMask, EngineAuthSpi, EngineHub, EngineLoginReq, LeaseRenewSpi, TenantDestroySpi,
-  TenantErr, TriggerCtx,
+  AuthSession, CapMask, ConnLeaseReq, CredentialMode, CredentialPayload, EngineAdapterSpi,
+  EngineAuthSpi, EngineHub, EngineLoginReq, LeaseRenewSpi, ProvisionReq, ProvisionRes, RetireReq,
+  TenantDestroySpi, TenantErr, TenantResult, TriggerCtx,
 };
-use anydb_spi_type::{DeadlineMs, EngineId, EngineMask, PrincipalId, TenantId};
-use anydb_tenant::TenantPlane;
+use anydb_spi_type::{DeadlineMs, EngineId, EngineMask, PrincipalId, ResourceId, TenantId};
+use anydb_tenant::{ResourceArgs, TenantPlane};
 use hio_exec::CoreContext;
 use hio_sync::AbortSource;
 
@@ -214,20 +215,25 @@ fn gv8_36_lease_ttl_grace_and_retire_deadline_use_monotonic_clock() {
     );
     assert_eq!(plane.lease_cnt(), 0);
 
-    // Retire deadlines stay compatible with external wall-clock callers until `w4i-cross-fd2`.
-    plane.set_clock_ms(Some(11_000));
+    // Retire deadlines also follow the monotonic clock rather than wall-clock jumps.
+    // At mono=1_000, a forward wall-clock jump to 9_999_999_999 must not trigger a false timeout,
+    // while a monotonic deadline below 1_000 must still fail closed even when wall clock rewinds.
+    plane.set_clock_ms(Some(0));
     assert_eq!(
       plane
-        .prepare_tenant_destroy(tid, Some(DeadlineMs::new(10_999)))
+        .prepare_tenant_destroy(tid, Some(DeadlineMs::new(999)))
         .await,
       Err(TenantErr::Timeout)
     );
-    let valid_dl = Some(DeadlineMs::new(11_500));
+    plane.set_clock_ms(Some(9_999_999_999));
+    let valid_dl = Some(DeadlineMs::new(1_500));
     let token = plane
       .prepare_tenant_destroy(tid, valid_dl)
       .await
-      .expect("prepare within wall-clock deadline");
-    plane.set_clock_ms(Some(11_600));
+      .expect("prepare within monotonic deadline despite forward wall jump");
+    plane.set_clock_ms(Some(0));
+    ctx.advance_time(11_600_000_000);
+    assert_eq!(plane.lease_now_ms(), 1_600);
     assert_eq!(
       plane
         .finish_tenant_destroy_with_hub(&EngineHub::empty(), tid, token, valid_dl)
@@ -239,9 +245,180 @@ fn gv8_36_lease_ttl_grace_and_retire_deadline_use_monotonic_clock() {
         &EngineHub::empty(),
         tid,
         token,
-        Some(DeadlineMs::new(12_000)),
+        Some(DeadlineMs::new(2_000)),
       )
       .await
-      .expect("finish within wall-clock deadline");
+      .expect("finish within monotonic deadline despite backward wall jump");
+  }));
+}
+
+struct NoopS3Adapter;
+
+impl EngineAdapterSpi for NoopS3Adapter {
+  const ENGINE_ID: EngineId = EngineId::S3;
+  const ENGINE_NAME: &'static str = "s3";
+
+  fn credential_mode() -> CredentialMode {
+    CredentialMode::Optional
+  }
+
+  fn validate_resource_name(_name: &str) -> TenantResult<()> {
+    Ok(())
+  }
+
+  fn parse_config(bytes: &[u8]) -> TenantResult<Vec<u8>> {
+    Ok(bytes.to_vec())
+  }
+
+  fn encode_credential(kind: u8, bytes: &[u8]) -> TenantResult<CredentialPayload> {
+    Ok(CredentialPayload::new(kind, bytes.to_vec()))
+  }
+
+  async fn provision(&self, req: &ProvisionReq<'_>) -> TenantResult<ProvisionRes> {
+    Ok(ProvisionRes {
+      resource_id: req.resource_id,
+      incarnation: req.incarnation,
+    })
+  }
+
+  async fn retire(&self, _req: &RetireReq) -> TenantResult<()> {
+    Ok(())
+  }
+}
+
+#[test]
+fn gv11_09_all_deadline_paths_follow_monotonic_clock_across_ntp_jumps() {
+  let ctx = CoreContext::with_now_ns(20_000_000_000);
+  let _guard = ctx.enter();
+
+  block_on(Box::pin(async {
+    let store = MemKvStore::new();
+    let plane = TenantPlane::new(store).expect("plane");
+    plane.bootstrap_root(EngineMask::ALL).await.expect("root");
+    let (tid, lookup) = setup_user(&plane, "ntp-org").await;
+
+    let hub = EngineHub::new(NoopS3Adapter);
+    let admin = AuthSession {
+      tenant_id: tid,
+      principal_id: PrincipalId::new(1).expect("admin principal"),
+      engine_id: EngineId::S3,
+      cap_mask: CapMask::ALL,
+      trigger_ctx: TriggerCtx::new(0),
+      is_system: false,
+    };
+    let res = plane
+      .provision_resource(
+        &hub,
+        &ResourceArgs {
+          caller: &admin,
+          namespace: "ns",
+          engine_id: EngineId::S3,
+          name: "bucket",
+          config: b"{}",
+          password: None,
+        },
+      )
+      .await
+      .expect("provision resource");
+    let res_id = ResourceId::new(res.resource_id).expect("resource id");
+    let principal_id = PrincipalId::new(lookup.principal.principal_id).expect("principal id");
+
+    let abort_src = AbortSource::new();
+    let abort = abort_src.token();
+    let login_req = EngineLoginReq {
+      engine_id: EngineId::PG,
+      principal_name: "alice",
+      database_name: "db",
+      tenant_hint: Some("ntp-org"),
+      sni_host: None,
+      is_tls: false,
+      default_tenant: None,
+    };
+    let lease_req = ConnLeaseReq {
+      engine_id: EngineId::PG,
+      tenant_id: tid,
+      principal_id,
+    };
+
+    // Advance monotonic clock to 1_000ms while jumping wall clock far forward;
+    // deadlines at 1_500ms must succeed across auth, lease, CDC req, and retire paths.
+    ctx.advance_time(21_000_000_000);
+    plane.confirm_cdc_sync();
+    assert_eq!(plane.lease_now_ms(), 1_000);
+    plane.set_clock_ms(Some(9_999_999_999));
+
+    let valid_dl = Some(DeadlineMs::new(1_500));
+    let resolved = plane
+      .resolve_auth(&login_req, valid_dl, &abort)
+      .await
+      .expect("resolve_auth immune to forward NTP jump");
+    let lease1 = plane
+      .acquire_conn_lease(&resolved, valid_dl, &abort)
+      .await
+      .expect("acquire_conn_lease immune to forward NTP jump");
+    plane.release_conn_lease(lease1).await.expect("release 1");
+
+    let lease2 = plane
+      .acquire_conn_lease_with_req(lease_req, valid_dl, &abort, || true)
+      .await
+      .expect("acquire_conn_lease_with_req immune to forward NTP jump");
+    plane.release_conn_lease(lease2).await.expect("release 2");
+
+    let allowed = plane
+      .authorize(&admin, res_id, CapMask::ALL, valid_dl, &abort)
+      .await
+      .expect("authorize immune to forward NTP jump");
+    assert!(!allowed);
+
+    // Jump wall clock backward to 0 and advance monotonic clock to 1_501ms:
+    // expired deadlines at 1_500ms must fail closed with Timeout everywhere.
+    plane.set_clock_ms(Some(0));
+    ctx.advance_time(21_501_000_000);
+    plane.confirm_cdc_sync();
+    assert_eq!(plane.lease_now_ms(), 1_501);
+    assert_eq!(
+      plane.resolve_auth(&login_req, valid_dl, &abort).await,
+      Err(TenantErr::Timeout)
+    );
+    assert_eq!(
+      plane.acquire_conn_lease(&resolved, valid_dl, &abort).await,
+      Err(TenantErr::Timeout)
+    );
+    assert_eq!(
+      plane
+        .acquire_conn_lease_with_req(lease_req, valid_dl, &abort, || true)
+        .await,
+      Err(TenantErr::Timeout)
+    );
+    assert_eq!(
+      plane
+        .authorize(&admin, res_id, CapMask::ALL, valid_dl, &abort)
+        .await,
+      Err(TenantErr::Timeout)
+    );
+
+    // Verify prepare + finish (including retire_leaf_resources with active S3 resource) follow
+    // monotonic deadlines across both forward and backward wall-clock jumps.
+    plane.set_clock_ms(Some(9_999_999_999));
+    let retire_tok = plane
+      .prepare_tenant_destroy(tid, Some(DeadlineMs::new(2_000)))
+      .await
+      .expect("prepare within monotonic deadline despite forward NTP jump");
+
+    plane.set_clock_ms(Some(0));
+    ctx.advance_time(22_001_000_000);
+    assert_eq!(plane.lease_now_ms(), 2_001);
+    assert_eq!(
+      plane
+        .finish_tenant_destroy_with_hub(&hub, tid, retire_tok, Some(DeadlineMs::new(2_000)))
+        .await,
+      Err(TenantErr::Timeout)
+    );
+
+    plane.set_clock_ms(Some(9_999_999_999));
+    plane
+      .finish_tenant_destroy_with_hub(&hub, tid, retire_tok, Some(DeadlineMs::new(2_500)))
+      .await
+      .expect("finish with resource retirement within monotonic deadline");
   }));
 }

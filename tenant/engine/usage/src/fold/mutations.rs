@@ -14,14 +14,15 @@ use super::{
 use crate::{
   Error, Result,
   key::{
-    GRANULARITY_LIFETIME, GRANULARITY_MONTH, SUBJECT_DB, SUBJECT_USER, UsageSubjectKind,
-    encode_usage_pub_row, month_of_hour, month_start_hour, usage_pub_key, usage_rollup_key,
+    GRANULARITY_LIFETIME, GRANULARITY_META_EXTRA, GRANULARITY_MONTH, GRANULARITY_MONTH_WRITE,
+    SUBJECT_DB, SUBJECT_USER, UsageSubjectKind, encode_usage_pub_row, month_of_hour,
+    month_start_hour, usage_pub_key, usage_rollup_key,
   },
   kv::{TxnMutation, TxnOp},
   ops::{
-    GRANULARITY_META_EXTRA, SubjectScope, db_summary_with_incarnation, decode_opt_rollup,
-    push_db_summary_with_incarnation, push_month_summary_mutations, push_user_space_mutations,
-    read_many_txn, try_user_space_from_rollups,
+    SubjectScope, db_summary_with_incarnation, decode_opt_rollup, push_db_summary_with_incarnation,
+    push_month_summary_mutations, push_user_space_mutations, read_many_txn,
+    try_user_space_from_rollups,
   },
   summary::{
     DbSummary, MonthSummary, UserSpaceSummary, apply_signed_count, month_chain, settle_idle_month,
@@ -333,7 +334,7 @@ pub(super) async fn fold_org_hours_mutations<T: KvTxn>(
           SUBJECT_USER,
           user_id,
           engine.get(),
-          GRANULARITY_MONTH + 1,
+          GRANULARITY_MONTH_WRITE,
           u64::from(m),
         )
         .into_vec(),

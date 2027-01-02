@@ -24,12 +24,13 @@ pub use bucket::{
 };
 pub use error::{Error, Result};
 pub use key::{
-  GRANULARITY_LIFETIME, GRANULARITY_MONTH, SUBJECT_DB, SUBJECT_TENANT, SUBJECT_USER,
-  UsageSubjectKind, all_colocated_range, decode_usage_delta_row, decode_usage_meta_delta_row,
-  decode_usage_pub_row, decode_usage_rollup_row, encode_usage_delta_row,
-  encode_usage_meta_delta_row, encode_usage_pub_row, encode_usage_rollup_row, month_end_hour,
-  month_of_hour, month_start_hour, next_month, parse_colocated_usage_key, prev_month,
-  tenant_table_range, usage_delta_key, usage_meta_delta_key, usage_pub_key, usage_rollup_key,
+  GRANULARITY_LIFETIME, GRANULARITY_META_EXTRA, GRANULARITY_MONTH, GRANULARITY_MONTH_WRITE,
+  SUBJECT_DB, SUBJECT_TENANT, SUBJECT_USER, UsageRollupGranularity, UsageSubjectKind,
+  all_colocated_range, decode_usage_delta_row, decode_usage_meta_delta_row, decode_usage_pub_row,
+  decode_usage_rollup_row, encode_usage_delta_row, encode_usage_meta_delta_row,
+  encode_usage_pub_row, encode_usage_rollup_row, month_end_hour, month_of_hour, month_start_hour,
+  next_month, parse_colocated_usage_key, prev_month, tenant_table_range, usage_delta_key,
+  usage_meta_delta_key, usage_pub_key, usage_rollup_key,
 };
 pub use kv::{
   ENGINE_CNT, KvUsageStore, MAX_CAS_ROUND, REQUEST_SOURCE, WRITE_BATCH_CNT, WRITE_CONCURRENCY,

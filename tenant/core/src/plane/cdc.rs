@@ -184,7 +184,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       return Err(TenantErr::Cancelled);
     }
     if let Some(dl) = deadline
-      && self.external_deadline_now_ms() > dl.get()
+      && self.lease_now_ms() > dl.get()
     {
       return Err(TenantErr::Timeout);
     }

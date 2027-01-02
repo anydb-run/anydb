@@ -218,7 +218,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     };
     loop {
       if let Some(dl) = deadline
-        && self.current_ms() > dl.get()
+        && self.lease_now_ms() > dl.get()
       {
         return Err(Error::Spi(TenantErr::Timeout));
       }
@@ -269,7 +269,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         pending_li.sort_unstable_by_key(|(id, _, inc, _)| (*id, *inc));
         for (resource_id, engine_id, incarnation, state) in pending_li {
           if let Some(dl) = deadline
-            && self.current_ms() > dl.get()
+            && self.lease_now_ms() > dl.get()
           {
             return Err(Error::Spi(TenantErr::Timeout));
           }
@@ -543,7 +543,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     deadline: Option<DeadlineMs>,
   ) -> TenantResult<()> {
     if let Some(dl) = deadline
-      && self.current_ms() > dl.get()
+      && self.lease_now_ms() > dl.get()
     {
       return Err(TenantErr::Timeout);
     }
@@ -591,7 +591,7 @@ impl<S: KvStore + Clone> TenantDestroySpi for TenantPlane<S> {
     deadline: Option<DeadlineMs>,
   ) -> TenantResult<u64> {
     if let Some(dl) = deadline
-      && self.current_ms() > dl.get()
+      && self.lease_now_ms() > dl.get()
     {
       return Err(TenantErr::Timeout);
     }

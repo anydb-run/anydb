@@ -55,6 +55,47 @@ impl UsageSubjectKind {
 pub const GRANULARITY_LIFETIME: u8 = 0;
 /// Rollup granularity for monthly summary buckets.
 pub const GRANULARITY_MONTH: u8 = 2;
+/// Secondary granularity slot storing monthly write counters alongside [`GRANULARITY_MONTH`].
+pub const GRANULARITY_MONTH_WRITE: u8 = 3;
+/// Secondary granularity slot storing metadata bytes & table count alongside lifetime rollups.
+pub const GRANULARITY_META_EXTRA: u8 = 4;
+
+/// Closed discriminant for `usage_rollup.granularity` values.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UsageRollupGranularity {
+  /// Lifetime database, user, or organization space counters (`period_ts = 0`).
+  Lifetime = GRANULARITY_LIFETIME,
+  /// Monthly read/traffic and byte-hour counters.
+  Month = GRANULARITY_MONTH,
+  /// Monthly write-row and settlement-watermark counters.
+  MonthWrite = GRANULARITY_MONTH_WRITE,
+  /// Lifetime metadata bytes, table count, and incarnation counters (`period_ts = 0`).
+  MetaExtra = GRANULARITY_META_EXTRA,
+  /// Bottommost compaction reconciliation watermark (`period_ts = 0`).
+  ReconcileWatermark = 5,
+}
+
+impl UsageRollupGranularity {
+  /// Converts a persisted `u8` granularity discriminant into [`UsageRollupGranularity`].
+  #[must_use]
+  pub const fn from_u8(raw: u8) -> Option<Self> {
+    match raw {
+      GRANULARITY_LIFETIME => Some(Self::Lifetime),
+      GRANULARITY_MONTH => Some(Self::Month),
+      GRANULARITY_MONTH_WRITE => Some(Self::MonthWrite),
+      GRANULARITY_META_EXTRA => Some(Self::MetaExtra),
+      5 => Some(Self::ReconcileWatermark),
+      _ => None,
+    }
+  }
+
+  /// Returns the persisted `u8` discriminant for this granularity.
+  #[must_use]
+  pub const fn as_u8(self) -> u8 {
+    self as u8
+  }
+}
 
 /// Number of calendar months in one year.
 const MONTH_PER_YEAR: u32 = 12;
@@ -266,6 +307,7 @@ pub fn decode_usage_meta_delta_row(kv_key: &[u8], raw: &[u8]) -> Result<UsageMet
 pub fn decode_usage_rollup_row(kv_key: &[u8], raw: &[u8]) -> Result<UsageRollupRow> {
   let row: UsageRollupRow = decode_rel_row(kv_key, raw)?;
   UsageSubjectKind::from_u8(row.subject_kind).ok_or(Error::CorruptValue)?;
+  UsageRollupGranularity::from_u8(row.granularity).ok_or(Error::CorruptValue)?;
   Ok(row)
 }
 

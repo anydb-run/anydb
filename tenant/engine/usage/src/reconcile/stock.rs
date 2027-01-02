@@ -6,11 +6,14 @@ use anydb_spi_type::EngineId;
 use super::{BottommostStockEntry, GRANULARITY_RECONCILE_WM};
 use crate::{
   Error, Result,
-  key::{GRANULARITY_LIFETIME, SUBJECT_TENANT, encode_usage_rollup_row, usage_rollup_key},
+  key::{
+    GRANULARITY_LIFETIME, GRANULARITY_META_EXTRA, SUBJECT_TENANT, encode_usage_rollup_row,
+    usage_rollup_key,
+  },
   kv::TxnMutation,
   ops::{
-    GRANULARITY_META_EXTRA, SubjectScope, TxnBatchMap, decode_rollup_pair, month_keys_for_range,
-    push_org_space_mutations, settle_space_months, try_org_space_from_rollups,
+    SubjectScope, TxnBatchMap, decode_rollup_pair, month_keys_for_range, push_org_space_mutations,
+    settle_space_months, try_org_space_from_rollups,
   },
   summary::{DbSummary, OrgSpaceSummary},
 };

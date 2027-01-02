@@ -16,11 +16,13 @@ use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_spi_rel::RelRow;
 use anydb_spi_type::EngineId;
 use anydb_usage::{
-  Error, GRANULARITY_LIFETIME, KvUsageStore, SUBJECT_DB, SUBJECT_TENANT, SUBJECT_USER,
-  UnifiedMetaUsageBatch, UnifiedUsageBatch, UsageStore, UsageTarget, all_colocated_range,
-  decode_usage_pub_row, decode_usage_rollup_row, delta_to_usage_row, encode_usage_delta_row,
-  encode_usage_pub_row, encode_usage_rollup_row, tenant_table_range, try_org_space_from_rollups,
-  try_user_space_from_rollups, usage_delta_key, usage_pub_key, usage_rollup_key,
+  Error, GRANULARITY_LIFETIME, GRANULARITY_META_EXTRA, GRANULARITY_MONTH, GRANULARITY_MONTH_WRITE,
+  GRANULARITY_RECONCILE_WM, KvUsageStore, SUBJECT_DB, SUBJECT_TENANT, SUBJECT_USER,
+  UnifiedMetaUsageBatch, UnifiedUsageBatch, UsageRollupGranularity, UsageRow, UsageStore,
+  UsageTarget, all_colocated_range, decode_usage_pub_row, decode_usage_rollup_row,
+  delta_to_usage_row, encode_usage_delta_row, encode_usage_pub_row, encode_usage_rollup_row,
+  tenant_table_range, try_org_space_from_rollups, try_user_space_from_rollups, usage_delta_key,
+  usage_pub_key, usage_rollup_key,
 };
 use hio_sync::AbortSource;
 
@@ -458,4 +460,168 @@ fn gv11_21_decode_rollup_and_pub_reject_unknown_subject_kind() -> TestResult {
     pub_ok
   );
   Ok(())
+}
+
+#[test]
+fn gv11_35_decode_and_write_rollup_reject_invalid_granularity() -> TestResult {
+  assert_eq!(
+    UsageRollupGranularity::from_u8(GRANULARITY_LIFETIME),
+    Some(UsageRollupGranularity::Lifetime)
+  );
+  assert_eq!(
+    UsageRollupGranularity::from_u8(GRANULARITY_MONTH),
+    Some(UsageRollupGranularity::Month)
+  );
+  assert_eq!(
+    UsageRollupGranularity::from_u8(GRANULARITY_MONTH_WRITE),
+    Some(UsageRollupGranularity::MonthWrite)
+  );
+  assert_eq!(
+    UsageRollupGranularity::from_u8(GRANULARITY_META_EXTRA),
+    Some(UsageRollupGranularity::MetaExtra)
+  );
+  assert_eq!(
+    UsageRollupGranularity::from_u8(GRANULARITY_RECONCILE_WM),
+    Some(UsageRollupGranularity::ReconcileWatermark)
+  );
+  for bad in [1_u8, 6, 99, u8::MAX] {
+    assert_eq!(UsageRollupGranularity::from_u8(bad), None);
+    let key = usage_rollup_key(1, SUBJECT_DB, 10, EngineId::PG.get(), bad, 0);
+    let row = UsageRollupRow {
+      tenant_id: 1,
+      subject_kind: SUBJECT_DB,
+      subject_id: 10,
+      engine_id: EngineId::PG.get(),
+      granularity: bad,
+      period_ts: 0,
+      ..UsageRollupRow::default()
+    };
+    let encoded = encode_usage_rollup_row(&row)?;
+    assert!(
+      matches!(
+        decode_usage_rollup_row(key.as_slice(), encoded.as_slice()),
+        Err(Error::CorruptValue)
+      ),
+      "granularity={bad} must fail closed on decode"
+    );
+  }
+
+  for (gran, subject_kind, subject_id, period_ts) in [
+    (GRANULARITY_LIFETIME, SUBJECT_DB, 10, 0),
+    (GRANULARITY_MONTH, SUBJECT_USER, 10, 600),
+    (GRANULARITY_MONTH_WRITE, SUBJECT_USER, 10, 600),
+    (GRANULARITY_META_EXTRA, SUBJECT_DB, 10, 0),
+    (GRANULARITY_RECONCILE_WM, SUBJECT_TENANT, 1, 0),
+  ] {
+    let key = usage_rollup_key(
+      1,
+      subject_kind,
+      subject_id,
+      EngineId::PG.get(),
+      gran,
+      period_ts,
+    );
+    let row = UsageRollupRow {
+      tenant_id: 1,
+      subject_kind,
+      subject_id,
+      engine_id: EngineId::PG.get(),
+      granularity: gran,
+      period_ts,
+      ..UsageRollupRow::default()
+    };
+    let encoded = encode_usage_rollup_row(&row)?;
+    assert_eq!(
+      decode_usage_rollup_row(key.as_slice(), encoded.as_slice())?,
+      row
+    );
+  }
+
+  block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    let sys = cluster.scoped_by_name("anydb")?;
+    let pg = cluster.scoped_by_name("anydb_pg")?;
+    let store = KvUsageStore::new(sys).with_engine(EngineId::PG, pg.clone());
+    let abort = AbortSource::new().token();
+    let budget = TimeoutBudget::empty();
+    let target = UsageTarget::Engine(EngineId::PG);
+
+    for bad in [1_u8, 6, 99] {
+      let bad_key = usage_rollup_key(1, SUBJECT_DB, 10, EngineId::PG.get(), bad, 0);
+      let bad_row = UsageRollupRow {
+        tenant_id: 1,
+        subject_kind: SUBJECT_DB,
+        subject_id: 10,
+        engine_id: EngineId::PG.get(),
+        granularity: bad,
+        period_ts: 0,
+        ..UsageRollupRow::default()
+      };
+      let bad_bytes = encode_usage_rollup_row(&bad_row)?;
+      let err = store
+        .write_target(
+          target,
+          &[UsageRow {
+            target,
+            key: bad_key.clone(),
+            value: bad_bytes,
+          }],
+          budget,
+          &abort,
+        )
+        .await;
+      assert!(
+        matches!(err, Err(Error::CorruptValue)),
+        "write_target must reject invalid granularity={bad}"
+      );
+      assert!(
+        pg.get(bad_key.as_slice(), None, None).await?.is_none(),
+        "invalid granularity={bad} row must not be persisted"
+      );
+    }
+
+    // Even if a pre-existing corrupt granularity=1 row exists at GRANULARITY_LIFETIME slot
+    // or a corrupt row is decoded on read path, decode_usage_rollup_row rejects it fail-closed.
+    let raw_key = usage_rollup_key(
+      1,
+      SUBJECT_DB,
+      10,
+      EngineId::PG.get(),
+      GRANULARITY_LIFETIME,
+      0,
+    );
+    let mut corrupt_row = UsageRollupRow {
+      tenant_id: 1,
+      subject_kind: SUBJECT_DB,
+      subject_id: 10,
+      engine_id: EngineId::PG.get(),
+      granularity: 1,
+      period_ts: 0,
+      ..UsageRollupRow::default()
+    };
+    // Match the physical AAD key to isolate the granularity check from key/value AAD mismatch.
+    let corrupt_key = usage_rollup_key(1, SUBJECT_DB, 10, EngineId::PG.get(), 1, 0);
+    let corrupt_bytes = encode_usage_rollup_row(&corrupt_row)?;
+    put_raw(
+      &pg,
+      corrupt_key.clone().into_vec(),
+      corrupt_bytes.into_vec(),
+    )
+    .await?;
+    let scanned = pg
+      .get(corrupt_key.as_slice(), None, None)
+      .await?
+      .ok_or("missing corrupt row")?;
+    assert!(matches!(
+      decode_usage_rollup_row(corrupt_key.as_slice(), scanned.as_slice()),
+      Err(Error::CorruptValue)
+    ));
+    corrupt_row.granularity = GRANULARITY_LIFETIME;
+    let valid_bytes = encode_usage_rollup_row(&corrupt_row)?;
+    assert_eq!(
+      decode_usage_rollup_row(raw_key.as_slice(), valid_bytes.as_slice())?,
+      corrupt_row
+    );
+    Ok(())
+  }))
 }
