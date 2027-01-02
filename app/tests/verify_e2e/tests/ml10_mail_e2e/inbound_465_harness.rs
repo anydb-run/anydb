@@ -60,8 +60,8 @@ use hio::{
 
 use super::{
   DirGuard, NodeChild, PG_DATABASE, PG_PASSWORD, PG_USER, child, free_peer_block, free_tcp_addr,
-  reserve_tcp_udp_port, submit_wire, unique_dir, wait_health_200, wait_pg_scalar, wait_socket,
-  wire,
+  reserve_tcp_udp_port, short_uds_dir, submit_wire, unique_dir, wait_health_200, wait_pg_scalar,
+  wait_socket, wire,
 };
 
 const DKIM_MASTER_HEX: &str = "1111111111111111111111111111111111111111111111111111111111111111";
@@ -474,6 +474,7 @@ impl ImplicitTlsSmtpClient {
 
 pub(super) struct StorageNodeHarness {
   _dir: DirGuard,
+  _uds_dir: DirGuard,
   pub(super) child: NodeChild,
   pub(super) pg_addr: SocketAddr,
   pub(super) peer_addr: SocketAddr,
@@ -487,10 +488,11 @@ pub(super) fn spawn_storage_node(
   write_mail_ip: bool,
 ) -> StorageNodeHarness {
   let base_dir = unique_dir(tag);
+  let (uds_dir, uds_guard) = short_uds_dir();
   let conf_dir = base_dir.join("conf");
   let data_dir = base_dir.join("data");
   let admin_listen = free_tcp_addr();
-  let admin_uds = base_dir.join("admin.sock");
+  let admin_uds = uds_dir.join("a1.sock");
   let peer_addr = free_peer_block();
   let pg_addr = free_tcp_addr();
   let dns_port = reserve_tcp_udp_port();
@@ -538,6 +540,7 @@ pub(super) fn spawn_storage_node(
   .expect("root mail_cname_base");
   StorageNodeHarness {
     _dir: DirGuard(base_dir),
+    _uds_dir: uds_guard,
     child,
     pg_addr,
     peer_addr,

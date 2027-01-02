@@ -27,7 +27,7 @@ use super::{
     ConfSeed, FIXTURE_TLS_CERT_PEM, FIXTURE_TLS_KEY_PEM, NodeChildSpec, ROLE_MODE_AUTO,
     write_conf_dir_with_mail_ip,
   },
-  free_peer_block, free_tcp_addr, free_tcp_port, reserve_tcp_udp_port,
+  free_peer_block, free_tcp_addr, free_tcp_port, reserve_tcp_udp_port, short_uds_dir,
   submit_child::{SubmitChildSpec, spawn_submit_child},
   submit_wire::{LiveUdpDns, SmtpTlsClient, build_verified_connector, run_smtp_sink_once},
   unique_dir, wait_health_200, wait_ok, wait_pg_scalar, wait_socket, wire,
@@ -146,11 +146,12 @@ where
 fn ml10_sql_onboarding_submit_dkim_and_patrol_suspend_e2e() {
   let root = unique_dir("fullchain");
   let _guard = DirGuard(root.clone());
+  let (uds_dir, _uds_guard) = short_uds_dir();
 
   // Node 1: storage + PG SQL + authoritative DNS + background verify patrol + inbound mail.
   let conf1 = root.join("conf1");
   let data1 = root.join("data1");
-  let uds1 = conf1.join("admin.sock");
+  let uds1 = uds_dir.join("a1.sock");
   let admin1 = free_tcp_addr();
   let peer1 = free_peer_block();
   let pg_addr = free_tcp_addr();

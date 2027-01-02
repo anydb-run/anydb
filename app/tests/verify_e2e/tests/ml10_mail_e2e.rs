@@ -16,7 +16,10 @@ mod submit_wire;
 #[path = "ml10_mail_e2e/wire.rs"]
 mod wire;
 
-use core::time::Duration;
+use core::{
+  sync::atomic::{AtomicU64, Ordering},
+  time::Duration,
+};
 use std::{
   env::{self, VarError},
   fs,
@@ -74,6 +77,17 @@ impl Drop for DirGuard {
   fn drop(&mut self) {
     let _ = fs::remove_dir_all(&self.0);
   }
+}
+
+static UDS_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn short_uds_dir() -> (PathBuf, DirGuard) {
+  let seq = UDS_SEQ.fetch_add(1, Ordering::Relaxed);
+  let dir = PathBuf::from(format!("/tmp/adb-ml10-{}-{seq}", process::id()));
+  let _ = fs::remove_dir_all(&dir);
+  fs::create_dir_all(&dir).expect("create short ml10 uds dir");
+  let guard = DirGuard(dir.clone());
+  (dir, guard)
 }
 
 fn unique_dir(tag: &str) -> PathBuf {
@@ -321,9 +335,10 @@ fn ml10_mail_node_child() {
 fn ml10_multi_process_init_dns_and_mail_e2e() {
   let root = unique_dir("up");
   let _guard = DirGuard(root.clone());
+  let (uds_dir, _uds_guard) = short_uds_dir();
   let conf_dir = root.join("conf");
   let data_dir = root.join("data");
-  let admin_uds = conf_dir.join("admin.sock");
+  let admin_uds = uds_dir.join("a1.sock");
   let admin_listen = free_tcp_addr();
   let peer_listen = free_peer_block();
   let pg_listen = free_tcp_addr();
@@ -442,7 +457,7 @@ fn ml10_multi_process_init_dns_and_mail_e2e() {
     node_id: 8,
     data_dir: data_sql.clone(),
     admin_listen: admin_sql,
-    admin_uds: conf_sql.join("admin.sock"),
+    admin_uds: uds_dir.join("a2.sock"),
     peer_listen: peer_sql,
     pg_plain_listen: Some(pg_sql),
     dns_port: None,
@@ -489,11 +504,12 @@ fn ml10_multi_process_init_dns_and_mail_e2e() {
 fn ml10_systemd_listen_fds_mail_adoption() {
   let root = unique_dir("fds");
   let _guard = DirGuard(root.clone());
+  let (uds_dir, _uds_guard) = short_uds_dir();
   let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind fixture listener");
   let port = listener.local_addr().expect("fixture listener addr").port();
   let conf_dir = root.join("conf");
   let data_dir = root.join("data");
-  let admin_uds = conf_dir.join("admin.sock");
+  let admin_uds = uds_dir.join("a1.sock");
   let admin_listen = free_tcp_addr();
   let peer_listen = free_peer_block();
   let seed = ConfSeed {
@@ -572,10 +588,11 @@ async fn uds_init_off_runtime(
 fn ml10_admin_uds_post_init_retry_repairs_missing_root_base() {
   let root = unique_dir("retry");
   let _guard = DirGuard(root.clone());
+  let (uds_dir, _uds_guard) = short_uds_dir();
   let conf_dir = root.join("conf");
   let data_dir = root.join("data");
-  let admin_uds1 = root.join("admin-1.sock");
-  let admin_uds2 = root.join("admin-2.sock");
+  let admin_uds1 = uds_dir.join("a1.sock");
+  let admin_uds2 = uds_dir.join("a2.sock");
   let admin_listen = free_tcp_addr();
   let peer_listen = free_peer_block();
   let seed = ConfSeed {
