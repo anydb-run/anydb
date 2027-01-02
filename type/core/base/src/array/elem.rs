@@ -386,7 +386,7 @@ pub(super) fn set_key_of_elem(ty: SqlType, item: &OwnedDatum) -> Option<Vec<u8>>
     (SqlType::Bit | SqlType::VarBit, OwnedDatum::Bit(value)) => Some(value.as_bytes().to_vec()),
     (SqlType::TsVector, OwnedDatum::TsVector(value)) => Some(value.as_bytes().to_vec()),
     (SqlType::TsQuery, OwnedDatum::TsQuery(value)) => Some(value.as_bytes().to_vec()),
-    (SqlType::Citext, OwnedDatum::Text(value)) => Some(value.to_lowercase().into_bytes()),
+    (SqlType::Citext, OwnedDatum::Text(value)) => Some(value.to_lowercase().into_bytes().to_vec()),
     // Types without a dedicated canonical form (for example `json`, `raw` or
     // `clob`) compare by their stored bytes, so the raw payload is the key.
     (_, OwnedDatum::Text(value)) => Some(value.as_bytes().to_vec()),
