@@ -249,6 +249,12 @@ impl Superblock {
     if sb.region_scope != 0 {
       return Err(SegProtoErr::IncompatibleFlags(SB_INCOMPAT_MULTI_REGION));
     }
+    if sb.region_id.get() != 0 {
+      return Err(SegProtoErr::IncompatibleFlags(SB_INCOMPAT_MULTI_REGION));
+    }
+    if sb.compat_flags.get() == 0 && sb.geo_zone_hash.get() != 0 {
+      return Err(SegProtoErr::IncompatibleFlags(SB_INCOMPAT_MULTI_REGION));
+    }
     if sb.compat_flags.get() == 0 && sb.reserved != [0_u8; 86] {
       return Err(SegProtoErr::InvalidField("reserved"));
     }
@@ -462,6 +468,9 @@ impl SegmentHeader {
     }
     if hdr.reserved != [0_u8; 3] {
       return Err(SegProtoErr::InvalidField("reserved"));
+    }
+    if StreamClass::from_tag(hdr.stream_class).is_none() {
+      return Err(SegProtoErr::InvalidField("stream_class"));
     }
     if hdr.crc32c.get() != crc32c(&buf[..60]) {
       return Err(SegProtoErr::ChecksumMismatch);

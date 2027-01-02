@@ -2,7 +2,7 @@
 
 mod prefetch;
 
-use core::{future::Future, mem, time::Duration};
+use core::{future::Future, hash::Hasher, mem, time::Duration};
 use std::{rc::Rc, time::Instant};
 
 use anydb_spi_obj::{
@@ -11,6 +11,7 @@ use anydb_spi_obj::{
   PutCond, RangeSpec, StreamGetReq, StreamPutInit, UnsupportedPinned,
 };
 use hio_exec::now_instant;
+use ihash::IHasher;
 use prefetch::{PrefetchRing, deliver_buf_with_ring};
 
 use crate::{
@@ -129,6 +130,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> ObjStreamStor
     let staged = async {
       let mut work_buf = shard_pool.acquire(init.chunk_byte.min(chunk_limit));
       let mut hasher = ChecksumHasher::new(init.checksum_alg);
+      let mut digest_hasher = IHasher::new();
       let mut orig_len = 0_u64;
       loop {
         let piece_opt = if in_flight.is_empty() {
@@ -157,6 +159,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> ObjStreamStor
           ));
         }
         hasher.update(&piece);
+        digest_hasher.write(&piece);
         orig_len += piece.len() as u64;
 
         let mut rest = piece.as_slice();
@@ -227,7 +230,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> ObjStreamStor
         any_abandoned_inflight |= abandoned;
         return Err(ObjErr::from(err));
       }
-      Ok((digest, orig_len))
+      Ok((digest, digest_hasher.finish_u128().to_le_bytes(), orig_len))
     }
     .await;
     drop(in_flight);
@@ -241,7 +244,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> ObjStreamStor
       }
       chunk_metas.push(out.meta);
     }
-    let (digest, orig_len) = match staged {
+    let (digest, content_digest, orig_len) = match staged {
       Ok(result) => {
         drop(write_pin);
         result
@@ -264,7 +267,16 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> ObjStreamStor
 
     let obj_codec = any_compressed_codec.unwrap_or(CodecKind::Raw);
     let obj_high_entropy = init.cond.high_entropy_hint || all_high_entropy;
-    let etag = u64::from(digest.value).rotate_left(32) ^ orig_len ^ prep.new_ver;
+    let etag = u64::from_le_bytes([
+      content_digest[0],
+      content_digest[1],
+      content_digest[2],
+      content_digest[3],
+      content_digest[4],
+      content_digest[5],
+      content_digest[6],
+      content_digest[7],
+    ]) ^ prep.new_ver;
     let cond = PutCond {
       fence: init.cond.fence,
       match_cond: init.cond.match_cond,
@@ -283,6 +295,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> ObjStreamStor
           target: prep.target,
           orig_len,
           etag,
+          content_digest,
           checksum: digest,
           epoch: prep.epoch,
           new_ver: prep.new_ver,

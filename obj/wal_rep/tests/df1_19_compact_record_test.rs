@@ -368,3 +368,41 @@ async fn df1_19_compact_blob_key_preserves_strict_lexicographic_order() {
     );
   }
 }
+
+#[test]
+fn gv11_36_blob_key_ord_roundtrip_and_strict_rejections() -> TestResult {
+  use anydb_obj_wal_rep::{
+    WriteVer,
+    wire::{blob_key_str, parse_blob_key},
+  };
+
+  let boundary_vals = [0_u64, 240, 241, 2288, 2289, 67_824, 67_825, u64::MAX];
+  let mut keys = Vec::with_capacity(boundary_vals.len());
+  for &v in &boundary_vals {
+    let ver = WriteVer {
+      epoch: Epoch(v),
+      seq: v,
+      writer_id: v,
+      attempt_seq: v,
+    };
+    let bk = blob_key_str("k/boundary", ver)?;
+    let (parsed_ver, parsed_key) = parse_blob_key(bk.as_str()).ok_or("parse_blob_key failed")?;
+    assert_eq!(parsed_ver, ver);
+    assert_eq!(parsed_key, "k/boundary");
+    keys.push(bk.as_str().to_owned());
+  }
+  for pair in keys.windows(2) {
+    assert!(pair[0] < pair[1]);
+  }
+
+  // Non-zero trailing bits in final base64 quantum (e.g. "0-" vs "00" for 1-byte raw `[0]`).
+  assert!(parse_blob_key("d/----0/k").is_none());
+  assert!(parse_blob_key("d/0/k").is_none());
+  // Overlong token (> 48 base64 bytes) and trailing extra varint byte must be rejected.
+  let too_long = format!("d/{}/k", "-".repeat(49));
+  assert!(parse_blob_key(&too_long).is_none());
+  // Non-canonical multi-byte varint for small value (tag 251 = 4 bytes encoding 0) must be rejected.
+  let non_canon = byte_b64::encode_ord(&[251, 0, 0, 0, 0, 0, 0, 0]);
+  assert!(parse_blob_key(&format!("d/{non_canon}/k")).is_none());
+  Ok(())
+}

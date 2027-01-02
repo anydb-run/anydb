@@ -63,6 +63,9 @@ impl SealFooter {
     if meta_end != footer_off {
       return Err(SegProtoErr::InvalidField("meta_bounds"));
     }
+    if self.committed_end.get() > meta_start {
+      return Err(SegProtoErr::InvalidField("committed_end"));
+    }
     let meta_len =
       usize::try_from(meta_total_u64).map_err(|_| SegProtoErr::InvalidField("meta_len"))?;
     Ok((meta_start, meta_len))

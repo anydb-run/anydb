@@ -10,6 +10,7 @@ use anydb_spi_type::Epoch;
 use crc32c_simd::{crc32c, crc32c_combine};
 use hio_exec::now_instant;
 use hio_sync::KeySlotGuard;
+use ihash::hash128;
 
 use super::pipeline::{WRITE_PIPELINE_WINDOW, run_chunk_write_window};
 use crate::{
@@ -23,7 +24,8 @@ use crate::{
   },
   types::{
     ChunkMeta, MAX_INLINE_ITEM_BYTES, WriteDurabilityPlan, chunk_limit_for_profile,
-    drive_fault_domain, validate_cluster_fault_domain, verify_confirmed_fault_domain_budget,
+    resolve_drive_fault_domain, validate_cluster_fault_domain,
+    verify_confirmed_fault_domain_budget,
   },
 };
 
@@ -209,7 +211,12 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
       let domain_li: Vec<Box<str>> = set
         .drive_li
         .iter()
-        .map(|d| Box::from(drive_fault_domain(&d.endpoint)))
+        .map(|d| {
+          Box::from(resolve_drive_fault_domain(
+            &d.endpoint,
+            st.locator_map.get(d.endpoint.as_ref()),
+          ))
+        })
         .collect();
       (
         st.cfg.fault_domain_budget,
@@ -366,8 +373,18 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
     }
     let alg = self.state.borrow().cfg.checksum_alg;
     let checksum = Checksum::compute(alg, data);
+    let content_digest = hash128(data).to_le_bytes();
     let prep = self.prepare_inline_cas_write(key, &cond).await?;
-    let etag = u64::from(checksum.value).rotate_left(32) ^ (data.len() as u64) ^ prep.new_ver;
+    let etag = u64::from_le_bytes([
+      content_digest[0],
+      content_digest[1],
+      content_digest[2],
+      content_digest[3],
+      content_digest[4],
+      content_digest[5],
+      content_digest[6],
+      content_digest[7],
+    ]) ^ prep.new_ver;
     let obj_high_entropy = cond.high_entropy_hint;
     let gc_guard = self.new_noop_gc_guard(key);
     self
@@ -380,6 +397,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
           target: prep.target,
           orig_len: data.len() as u64,
           etag,
+          content_digest,
           checksum,
           epoch: prep.epoch,
           new_ver: prep.new_ver,
@@ -452,9 +470,42 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
     opts: PutEcNormalOpts<'_>,
   ) -> PoolResult<(ObjMeta, u8)> {
     let default_alg = self.state.borrow().cfg.checksum_alg;
+    let mut pre_chunk_crcs: Option<(usize, Vec<u32>)> = None;
     let expected = match opts.expected {
       Some(c) => {
-        c.verify(data)?;
+        if c.alg == ChecksumAlg::Crc32c {
+          if let Ok(probe_target) = self.select_target(opts.tier) {
+            let probe_limit =
+              chunk_limit_for_profile(probe_target.codec.profile(), opts.cond.stream_class);
+            if data.len() > probe_limit {
+              let cnt = data.len().div_ceil(probe_limit);
+              let mut crcs = Vec::with_capacity(cnt);
+              let mut combined = 0_u32;
+              for (idx, chunk) in data.chunks(probe_limit).enumerate() {
+                let crc = crc32c(chunk);
+                crcs.push(crc);
+                combined = if idx == 0 {
+                  crc
+                } else {
+                  crc32c_combine(combined, crc, chunk.len() as u64)
+                };
+              }
+              if combined != c.value {
+                return Err(PoolErr::Obj(ObjErr::Corrupt {
+                  expected: c.value,
+                  actual: combined,
+                }));
+              }
+              pre_chunk_crcs = Some((probe_limit, crcs));
+            } else {
+              c.verify(data)?;
+            }
+          } else {
+            c.verify(data)?;
+          }
+        } else {
+          c.verify(data)?;
+        }
         Some(c)
       }
       None if default_alg != ChecksumAlg::Crc32c => Some(Checksum::compute(default_alg, data)),
@@ -534,6 +585,10 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
           Ok(())
         },
         |chunk_idx| {
+          let pre_crc = pre_chunk_crcs
+            .as_ref()
+            .filter(|(limit, crcs)| *limit == chunk_limit && crcs.len() == chunk_cnt)
+            .and_then(|(_, crcs)| crcs.get(chunk_idx).copied());
           self.write_chunk_slab(
             key,
             &prep,
@@ -541,7 +596,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
               chunk_idx,
               raw_chunk: chunk_slice(chunk_idx),
               cond: &cond,
-              precomputed_crc32c: None,
+              precomputed_crc32c: pre_crc,
             },
           )
         },
@@ -580,9 +635,19 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
 
     let final_checksum =
       expected.unwrap_or_else(|| Checksum::new(ChecksumAlg::Crc32c, combined_crc));
+    let content_digest = hash128(data).to_le_bytes();
     let obj_codec = any_compressed_codec.unwrap_or(CodecKind::Raw);
     let obj_high_entropy = cond.high_entropy_hint || all_high_entropy;
-    let etag = u64::from(final_checksum.value).rotate_left(32) ^ (data.len() as u64) ^ prep.new_ver;
+    let etag = u64::from_le_bytes([
+      content_digest[0],
+      content_digest[1],
+      content_digest[2],
+      content_digest[3],
+      content_digest[4],
+      content_digest[5],
+      content_digest[6],
+      content_digest[7],
+    ]) ^ prep.new_ver;
     let tail_cancel = Rc::clone(&prep.tail_cancel);
     let meta = self
       .commit_cas_entry(
@@ -594,6 +659,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
           target: prep.target,
           orig_len: data.len() as u64,
           etag,
+          content_digest,
           checksum: final_checksum,
           epoch: prep.epoch,
           new_ver: prep.new_ver,

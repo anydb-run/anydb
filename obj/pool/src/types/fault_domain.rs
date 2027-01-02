@@ -5,6 +5,7 @@ use ihash::{HashMap, HashMapExt};
 
 use super::PoolState;
 use crate::{
+  catalog::DriveLocator,
   cluster::ClusterState,
   error::{PoolErr, PoolResult},
 };
@@ -15,6 +16,19 @@ pub(crate) fn drive_fault_domain(endpoint: &str) -> &str {
     Some((domain, _)) if !domain.is_empty() && domain != "vol" => domain,
     _ => endpoint,
   }
+}
+
+/// Resolves the failure domain preferring structured [`DriveLocator::node_id`] when non-empty.
+pub(crate) fn resolve_drive_fault_domain<'a>(
+  endpoint: &'a str,
+  locator: Option<&'a DriveLocator>,
+) -> &'a str {
+  if let Some(loc) = locator
+    && !loc.node_id.is_empty()
+  {
+    return loc.node_id.as_ref();
+  }
+  drive_fault_domain(endpoint)
 }
 
 fn domain_slot_counts<D: AsRef<str>>(domains: &[D], slots: &[usize]) -> Vec<usize> {
@@ -217,7 +231,9 @@ pub(crate) fn validate_cluster_fault_domain<B, M>(st: &ClusterState<B, M>) -> Po
       let domains: Vec<&str> = set
         .drive_li
         .iter()
-        .map(|d| drive_fault_domain(&d.endpoint))
+        .map(|d| {
+          resolve_drive_fault_domain(d.endpoint.as_ref(), st.locator_map.get(d.endpoint.as_ref()))
+        })
         .collect();
       plan_fault_domain_write(profile, &domains, budget, meta_ft)?;
       let achieved = if profile.parity_cnt == 0 {

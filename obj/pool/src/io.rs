@@ -49,6 +49,7 @@ pub(crate) struct CasCommitInput {
   pub(crate) target: WriteTarget,
   pub(crate) orig_len: u64,
   pub(crate) etag: u64,
+  pub(crate) content_digest: [u8; 16],
   pub(crate) checksum: Checksum,
   pub(crate) epoch: Epoch,
   pub(crate) new_ver: u64,

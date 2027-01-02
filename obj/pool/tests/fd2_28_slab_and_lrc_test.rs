@@ -11,13 +11,14 @@ use anydb_obj_pool::{
   ShardSlab, adaptive_lrc_stripe_align, single_drive_profile,
 };
 use anydb_spi_obj::{
-  CodecKind, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq,
-  StreamPutInit,
+  Checksum, ChecksumAlg, CodecKind, ListPageReq, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutCond,
+  RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::{PoolId, SetId};
 use crc32c_simd::crc32c;
 use ec_stripe::EcProfile;
 use hio::Runtime;
+use ihash::hash128;
 
 type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 
@@ -435,6 +436,91 @@ fn fd2_28_pool_alg_lrc_rejection_and_simd_roundtrip() -> TestResult {
       .await?;
     let reopened = PoolCluster::open(meta, ClusterCfg::default(), vec![cfg]).await?;
     assert_eq!(reopened.get_ec(&key).await?, payload);
+    Ok(())
+  })
+}
+
+#[test]
+fn gv11_07_pool_cfg_lrc_validation_multichunk_single_pass_crc_and_digest() -> TestResult {
+  run_test(async {
+    let meta = MemObjStore::new();
+    let drives: Vec<MemObjStore> = (0..6).map(|_| MemObjStore::new()).collect();
+    let cfg = PoolCfg::new(
+      PoolId(1),
+      EcProfile::new(4, 2, 1024)?,
+      1,
+      vec![ErasureSetCfg {
+        set_id: SetId(0),
+        drive_li: drives
+          .iter()
+          .enumerate()
+          .map(|(i, drv)| DriveSpec::new(format!("gv11-d{i}"), drv.clone()))
+          .collect(),
+      }],
+    );
+
+    // PoolCfg LRC alignment integration: 1024 is divisible by 32 (2*16), but not 48 (3*16).
+    let ok_hint = cfg.validate_lrc_alignment(2, 1)?;
+    assert_eq!(ok_hint.stripe_align_byte, 1024);
+    assert!(matches!(
+      cfg.validate_lrc_alignment(3, 1),
+      Err(PoolErr::InvalidProfile(_))
+    ));
+
+    let cluster = PoolCluster::open(meta.clone(), ClusterCfg::default(), vec![cfg]).await?;
+
+    // Multi-chunk `put_ec_verified` must reject corrupted checksum before writing any drive shard.
+    let multi_payload: Vec<u8> = (0..DEFAULT_HOT_CHUNK_BYTE * 2 + 12_345)
+      .map(|i| ((i * 37 + 5) & 0xff) as u8)
+      .collect();
+    let good_crc = crc32c(&multi_payload);
+    let bad_key = ObjKey::parse("gv11_07/bad-multi")?;
+    let bad_res = cluster
+      .put_ec_verified(
+        &bad_key,
+        &multi_payload,
+        PutCond::if_absent().with_codec(CodecKind::Raw),
+        Checksum::new(ChecksumAlg::Crc32c, good_crc ^ 1),
+      )
+      .await;
+    assert!(matches!(
+      bad_res,
+      Err(PoolErr::Obj(ObjErr::Corrupt {
+        expected,
+        actual,
+      })) if expected == (good_crc ^ 1) && actual == good_crc
+    ));
+    for drv in &drives {
+      assert!(
+        drv
+          .list_page(&ListPageReq::prefix("", 16))
+          .await?
+          .item_li
+          .is_empty()
+      );
+    }
+
+    // Valid multi-chunk `put_ec_verified` succeeds with real 128-bit `content_digest` in `POBJ`.
+    let good_key = ObjKey::parse("gv11_07/good-multi")?;
+    let good_meta = cluster
+      .put_ec_verified(
+        &good_key,
+        &multi_payload,
+        PutCond::if_absent().with_codec(CodecKind::Raw),
+        Checksum::new(ChecksumAlg::Crc32c, good_crc),
+      )
+      .await?;
+    assert_eq!(good_meta.size_byte, multi_payload.len() as u64);
+    assert_eq!(cluster.get_ec(&good_key).await?, multi_payload);
+
+    let ekey = ObjKey::parse("sys/pool/obj/gv11_07/good-multi")?;
+    let raw_pobj = meta.get(&ekey).await?.data;
+    assert_eq!(&raw_pobj[72..88], &hash128(&multi_payload).to_le_bytes());
+    let loc = cluster
+      .locator_async(&good_key)
+      .await?
+      .ok_or("missing locator")?;
+    assert_eq!(loc.content_digest, hash128(&multi_payload).to_le_bytes());
     Ok(())
   })
 }

@@ -189,8 +189,11 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     cond.codec = CodecKind::Raw;
     let prep = self.prepare_cas_write(pack_key, &cond, None).await?;
     let meta = if shard_len_within_small_limit(&prep.target.codec, total_usize) {
-      let alg = self.state.borrow().cfg.checksum_alg;
-      let mut enc = ShardSliceEncoder::new(&prep.target.codec, total_usize, alg);
+      let (alg, shard_pool) = {
+        let st = self.state.borrow();
+        (st.cfg.checksum_alg, st.shard_pool.clone())
+      };
+      let mut enc = ShardSliceEncoder::new(&prep.target.codec, total_usize, alg, &shard_pool)?;
       for &(blob_id, payload) in items {
         let (hdr, raw_len) = encode_needle_header(blob_id, payload).map_err(pack_err)?;
         let (_, pad_len) = padded_needle_len(raw_len, MIN_ALIGN_SHIFT).map_err(pack_err)?;
@@ -201,7 +204,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         }
       }
       enc.push(&footer)?;
-      let (checksum, stored_crc32c, shard_li) = enc.finish()?;
+      let (checksum, stored_crc32c, content_digest, shard_slab) = enc.finish()?;
       self
         .write_preencoded_pack_shards(
           pack_key,
@@ -212,7 +215,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
             needle_bytes: live_bytes,
             checksum,
             stored_crc32c,
-            shard_li,
+            content_digest,
+            shard_slab,
           },
         )
         .await?

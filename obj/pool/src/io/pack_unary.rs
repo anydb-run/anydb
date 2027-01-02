@@ -1,5 +1,6 @@
 //! Bounded-buffer unary pack chunking and pre-encoded shard dispatch for non-streaming stores.
 
+use core::hash::Hasher;
 use std::rc::Rc;
 
 use anydb_spi_obj::{
@@ -7,9 +8,11 @@ use anydb_spi_obj::{
   ObjStore, PutCond,
 };
 use crc32c_simd::Crc32cHasher;
+use ihash::IHasher;
 
 use super::{
-  CasCommitInput, ChunkWriteReq, PreparedCasWrite, ShardSlab, codec::unary_pack_chunk_limit,
+  CasCommitInput, ChunkWriteReq, LocalShardPool, PreparedCasWrite, ShardSlab,
+  codec::unary_pack_chunk_limit,
 };
 use crate::{
   cluster::PoolCluster,
@@ -23,44 +26,94 @@ pub(crate) struct PreencodedPackCommit {
   pub(crate) needle_bytes: u64,
   pub(crate) checksum: Checksum,
   pub(crate) stored_crc32c: u32,
-  pub(crate) shard_li: Vec<Vec<u8>>,
+  pub(crate) content_digest: [u8; 16],
+  pub(crate) shard_slab: ShardSlab,
 }
 
-/// Encodes packed volume bytes stripe-by-stripe directly into `K + M` shard buffers when
-/// `shard_len <= MAX_SMALL_OBJ_BYTE`, avoiding an intermediate full-volume `Vec<u8>`.
+/// Encodes packed volume bytes stripe-by-stripe directly into a single contiguous
+/// [`ShardSlab`] backed by [`LocalShardPool`] when `shard_len <= MAX_SMALL_OBJ_BYTE`.
 pub(crate) struct ShardSliceEncoder {
   codec: PoolCodec,
   batch_cap: usize,
   total_len: usize,
+  total_slots: usize,
+  shard_cap: usize,
+  shard_written: usize,
   batch_buf: Vec<u8>,
-  shard_vecs: Vec<Vec<u8>>,
+  slab_buf: Vec<u8>,
   checksum_hasher: ChecksumHasher,
   crc32c_hasher: Crc32cHasher,
+  digest_hasher: IHasher,
 }
 
 impl ShardSliceEncoder {
-  pub(crate) fn new(codec: &PoolCodec, total_len: usize, alg: ChecksumAlg) -> Self {
+  pub(crate) fn new(
+    codec: &PoolCodec,
+    total_len: usize,
+    alg: ChecksumAlg,
+    pool: &LocalShardPool,
+  ) -> PoolResult<Self> {
     let profile = codec.profile();
     let total_slots = profile.total_cnt();
     let shard_cap = if profile.parity_cnt == 0 {
       total_len
     } else {
-      profile.shard_len(total_len as u64) as usize
+      usize::try_from(profile.shard_len(total_len as u64)).map_err(|_| {
+        PoolErr::Obj(ObjErr::PayloadTooLarge {
+          limit: usize::MAX,
+          actual: total_len,
+        })
+      })?
     };
+    let slab_total = total_slots.checked_mul(shard_cap).ok_or({
+      PoolErr::Obj(ObjErr::PayloadTooLarge {
+        limit: usize::MAX,
+        actual: total_len,
+      })
+    })?;
     let stripe_len = profile.stripe_byte.max(1) as usize;
     let batch_cap = (DEFAULT_CHUNK_BYTE / stripe_len).max(1) * stripe_len;
-    let shard_vecs = (0..total_slots)
-      .map(|_| Vec::with_capacity(shard_cap))
-      .collect();
-    Self {
+    let mut slab_buf = pool.acquire(slab_total);
+    slab_buf.resize(slab_total, 0);
+    Ok(Self {
       codec: codec.clone(),
       batch_cap,
       total_len,
+      total_slots,
+      shard_cap,
+      shard_written: 0,
       batch_buf: Vec::with_capacity(batch_cap.min(total_len.max(1))),
-      shard_vecs,
+      slab_buf,
       checksum_hasher: ChecksumHasher::new(alg),
       crc32c_hasher: Crc32cHasher::new(),
+      digest_hasher: IHasher::new(),
+    })
+  }
+
+  fn flush_batch(&mut self) -> PoolResult<()> {
+    let encoded = self.codec.encode(&self.batch_buf)?;
+    self.batch_buf.clear();
+    let batch_shard_len = encoded.first().map_or(0, Vec::len);
+    let next_written = self
+      .shard_written
+      .checked_add(batch_shard_len)
+      .ok_or_else(|| PoolErr::Obj(ObjErr::Backend("pack shard length overflow".into())))?;
+    if encoded.len() != self.total_slots || next_written > self.shard_cap {
+      return Err(PoolErr::Obj(ObjErr::Backend(
+        "pack encoded batch exceeded planned contiguous shard slab".into(),
+      )));
     }
+    for (slot, src) in encoded.iter().enumerate() {
+      if src.len() != batch_shard_len {
+        return Err(PoolErr::Obj(ObjErr::Backend(
+          "pack encoded shard length mismatch".into(),
+        )));
+      }
+      let dst_start = slot * self.shard_cap + self.shard_written;
+      self.slab_buf[dst_start..dst_start + batch_shard_len].copy_from_slice(src);
+    }
+    self.shard_written = next_written;
+    Ok(())
   }
 
   pub(crate) fn push(&mut self, mut bytes: &[u8]) -> PoolResult<()> {
@@ -69,34 +122,30 @@ impl ShardSliceEncoder {
     }
     self.checksum_hasher.update(bytes);
     self.crc32c_hasher.update(bytes);
+    self.digest_hasher.write(bytes);
     while !bytes.is_empty() {
       let room = self.batch_cap - self.batch_buf.len();
       let take = bytes.len().min(room);
       self.batch_buf.extend_from_slice(&bytes[..take]);
       bytes = &bytes[take..];
       if self.batch_buf.len() == self.batch_cap {
-        let encoded = self.codec.encode(&self.batch_buf)?;
-        self.batch_buf.clear();
-        for (dst, src) in self.shard_vecs.iter_mut().zip(encoded) {
-          dst.extend_from_slice(&src);
-        }
+        self.flush_batch()?;
       }
     }
     Ok(())
   }
 
-  pub(crate) fn finish(self) -> PoolResult<(Checksum, u32, Vec<Vec<u8>>)> {
-    let mut shard_vecs = self.shard_vecs;
+  pub(crate) fn finish(mut self) -> PoolResult<(Checksum, u32, [u8; 16], ShardSlab)> {
     if !self.batch_buf.is_empty() || self.total_len == 0 {
-      let encoded = self.codec.encode(&self.batch_buf)?;
-      for (dst, src) in shard_vecs.iter_mut().zip(encoded) {
-        dst.extend_from_slice(&src);
-      }
+      self.flush_batch()?;
     }
+    let content_digest = self.digest_hasher.finish_u128().to_le_bytes();
+    let slab = ShardSlab::from_contiguous(self.slab_buf, self.total_slots, self.shard_cap);
     Ok((
       self.checksum_hasher.finalize(),
       self.crc32c_hasher.finalize(),
-      shard_vecs,
+      content_digest,
+      slab,
     ))
   }
 }
@@ -111,6 +160,7 @@ pub(crate) struct UnaryPackChunkWriter<'a, B> {
   chunk_metas: Vec<ChunkMeta>,
   orig_len: u64,
   checksum_hasher: ChecksumHasher,
+  digest_hasher: IHasher,
   any_partial_write: bool,
   any_abandoned_inflight: bool,
   attempted: u32,
@@ -136,6 +186,7 @@ impl<'a, B: ObjStore + Clone + 'static> UnaryPackChunkWriter<'a, B> {
       chunk_metas: Vec::new(),
       orig_len: 0,
       checksum_hasher: ChecksumHasher::new(alg),
+      digest_hasher: IHasher::new(),
       any_partial_write: false,
       any_abandoned_inflight: false,
       attempted: 0,
@@ -200,6 +251,7 @@ impl<'a, B: ObjStore + Clone + 'static> UnaryPackChunkWriter<'a, B> {
       let take = data.len().min(room);
       self.chunk_buf.extend_from_slice(&data[..take]);
       self.checksum_hasher.update(&data[..take]);
+      self.digest_hasher.write(&data[..take]);
       self.orig_len = self.orig_len.saturating_add(take as u64);
       data = &data[take..];
       if self.chunk_buf.len() == self.chunk_limit {
@@ -244,8 +296,18 @@ impl<'a, B: ObjStore + Clone + 'static> UnaryPackChunkWriter<'a, B> {
       return Err(self.abort_with_gc(cluster, err).await);
     }
     let checksum = self.checksum_hasher.finalize();
+    let content_digest = self.digest_hasher.finish_u128().to_le_bytes();
     let obj_high_entropy = self.cond.high_entropy_hint;
-    let etag = u64::from(checksum.value).rotate_left(32) ^ self.orig_len ^ self.prep.new_ver;
+    let etag = u64::from_le_bytes([
+      content_digest[0],
+      content_digest[1],
+      content_digest[2],
+      content_digest[3],
+      content_digest[4],
+      content_digest[5],
+      content_digest[6],
+      content_digest[7],
+    ]) ^ self.prep.new_ver;
     let tail_cancel = Rc::clone(&self.prep.tail_cancel);
     let gc_guard = self
       .gc_guard
@@ -261,6 +323,7 @@ impl<'a, B: ObjStore + Clone + 'static> UnaryPackChunkWriter<'a, B> {
           target: self.prep.target,
           orig_len: self.orig_len,
           etag,
+          content_digest,
           checksum,
           epoch: self.prep.epoch,
           new_ver: self.prep.new_ver,
@@ -304,7 +367,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
       self.new_unpublished_guard(key, prep.target.pool_id, prep.target.set_id, prep.new_ver);
     gc_guard.attach_tail_cancel(Rc::clone(&prep.tail_cancel));
     gc_guard.record_chunk(1);
-    let slab = ShardSlab::from_split(pack.shard_li);
+    let slab = pack.shard_slab;
     let (all_written, _margin, abandoned_inflight) = match self
       .dispatch_shard_slab(key, &prep, 0, slab, shard_cond)
       .await
@@ -319,7 +382,16 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
       }
     };
     let obj_high_entropy = cond.high_entropy_hint;
-    let etag = u64::from(pack.checksum.value).rotate_left(32) ^ pack.orig_len ^ prep.new_ver;
+    let etag = u64::from_le_bytes([
+      pack.content_digest[0],
+      pack.content_digest[1],
+      pack.content_digest[2],
+      pack.content_digest[3],
+      pack.content_digest[4],
+      pack.content_digest[5],
+      pack.content_digest[6],
+      pack.content_digest[7],
+    ]) ^ prep.new_ver;
     let tail_cancel = Rc::clone(&prep.tail_cancel);
     let meta = self
       .commit_cas_entry(
@@ -331,6 +403,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
           target: prep.target,
           orig_len: pack.orig_len,
           etag,
+          content_digest: pack.content_digest,
           checksum: pack.checksum,
           epoch: prep.epoch,
           new_ver: prep.new_ver,

@@ -13,7 +13,7 @@ use anydb_spi_type::{PoolId, SetId};
 use ec_stripe::{EcCodec, EcErr, EcProfile};
 pub(crate) use fault_domain::{
   WriteDurabilityPlan, drive_fault_domain, max_survivable_domain_losses, plan_fault_domain_write,
-  validate_cluster_fault_domain, verify_confirmed_fault_domain_budget,
+  resolve_drive_fault_domain, validate_cluster_fault_domain, verify_confirmed_fault_domain_budget,
 };
 pub(crate) use metrics::entry_storage_metrics;
 pub use metrics::{
@@ -421,6 +421,12 @@ pub(crate) fn validate_pool_profile(profile: EcProfile, max_width: u16) -> PoolR
       format!("pool width {total} exceeds configured max_ec_width {limit}").into(),
     ));
   }
+  let base_lrc = LrcLayoutHint::from_profile(profile, 0, 0);
+  if !base_lrc.is_valid() {
+    return Err(PoolErr::InvalidProfile(
+      "profile violates base LRC stripe alignment invariants".into(),
+    ));
+  }
   let codec = EcCodec::new(profile)?;
   Ok(PoolCodec::Ec(codec))
 }
@@ -570,6 +576,45 @@ impl<B> PoolCfg<B> {
   pub fn with_tier(mut self, tier: impl Into<Box<str>>) -> Self {
     self.tier = tier.into();
     self
+  }
+
+  /// Derives the adaptive [`LrcLayoutHint`] anchored to this pool's erasure profile.
+  #[inline]
+  #[must_use]
+  pub const fn lrc_layout_hint(&self, local_group_cnt: u8, local_parity_cnt: u8) -> LrcLayoutHint {
+    LrcLayoutHint::from_profile(self.profile, local_group_cnt, local_parity_cnt)
+  }
+
+  /// Validates that this pool's `stripe_byte` satisfies the derived [`LrcLayoutHint`] alignment.
+  pub fn validate_lrc_alignment(
+    &self,
+    local_group_cnt: u8,
+    local_parity_cnt: u8,
+  ) -> PoolResult<LrcLayoutHint> {
+    let hint = self.lrc_layout_hint(local_group_cnt, local_parity_cnt);
+    if !hint.is_valid() {
+      return Err(PoolErr::InvalidProfile(
+        format!(
+          "invalid LRC layout hint for {}+{} (groups={local_group_cnt}, local_parity={local_parity_cnt})",
+          self.profile.data_cnt, self.profile.parity_cnt
+        )
+        .into(),
+      ));
+    }
+    if !self
+      .profile
+      .stripe_byte
+      .is_multiple_of(hint.stripe_align_byte)
+    {
+      return Err(PoolErr::InvalidProfile(
+        format!(
+          "stripe_byte {} is not aligned to LRC unit {}",
+          self.profile.stripe_byte, hint.stripe_align_byte
+        )
+        .into(),
+      ));
+    }
+    Ok(hint)
   }
 
   /// Projects this configuration into a store-less [`PoolLayout`].

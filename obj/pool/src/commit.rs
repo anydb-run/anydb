@@ -408,6 +408,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       profile: input.target.codec.profile(),
       orig_len: input.orig_len,
       etag: input.etag,
+      content_digest: input.content_digest,
       checksum: input.checksum,
       epoch: input.epoch,
       version: input.new_ver,

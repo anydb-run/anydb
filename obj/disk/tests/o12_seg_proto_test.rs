@@ -388,4 +388,49 @@ fn g00_reserved_flags_are_disjoint_and_wire_compatible() {
     SegmentHeader::decode(&seg_bytes),
     Err(SegProtoErr::IncompatibleFlags(SB_INCOMPAT_ENVELOPE_ENC))
   );
+
+  // Reject non-zero region_id or geo_zone_hash when single-region / compat_flags == 0.
+  let mut bad_region_id_sb = sb;
+  bad_region_id_sb.region_id.set(7);
+  let bad_region_id_bytes = bad_region_id_sb.to_bytes_for_copy(0);
+  assert_eq!(
+    Superblock::decode_slot(&bad_region_id_bytes, 0),
+    Err(SegProtoErr::IncompatibleFlags(SB_INCOMPAT_MULTI_REGION))
+  );
+
+  let mut bad_geo_sb = sb;
+  bad_geo_sb.geo_zone_hash.set(0x1234);
+  let bad_geo_bytes = bad_geo_sb.to_bytes_for_copy(0);
+  assert_eq!(
+    Superblock::decode_slot(&bad_geo_bytes, 0),
+    Err(SegProtoErr::IncompatibleFlags(SB_INCOMPAT_MULTI_REGION))
+  );
+
+  // Reject unknown stream_class tag in SegmentHeader.
+  let mut bad_stream_seg = SegmentHeader::new(8, 64 * 1024, 1, 0, StreamClass::Fresh, 0);
+  bad_stream_seg.stream_class = 0xFE;
+  let bad_stream_bytes = bad_stream_seg.to_bytes_sealed();
+  assert_eq!(
+    SegmentHeader::decode(&bad_stream_bytes),
+    Err(SegProtoErr::InvalidField("stream_class"))
+  );
+
+  // Reject SealFooter whose committed_end overlaps meta_start.
+  let overlap_sf = SealFooter {
+    magic: *b"ANYDBSL1",
+    version: SEAL_PROTO_VERSION.into(),
+    incompat_flags: 0.into(),
+    seg_id: 11.into(),
+    seg_gen: 1.into(),
+    meta_start: 1024.into(),
+    committed_end: 1025.into(),
+    live_count: 1.into(),
+    ext_len: 0.into(),
+    meta_crc32c: 0.into(),
+    crc32c: 0.into(),
+  };
+  assert_eq!(
+    overlap_sf.validate_bounds(1024 + 64),
+    Err(SegProtoErr::InvalidField("committed_end"))
+  );
 }

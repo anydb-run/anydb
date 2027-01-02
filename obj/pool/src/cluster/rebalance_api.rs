@@ -13,6 +13,7 @@ use anydb_spi_obj::{
 use anydb_spi_type::{Epoch, PoolId};
 use hio_exec::now_instant;
 use hio_sync::KeySlotGuard;
+use ihash::hash128;
 
 use super::{PoolCluster, WriteTarget};
 use crate::{
@@ -28,7 +29,7 @@ use crate::{
   stats::EntryMetrics,
   types::{
     ChunkMeta, MAX_INLINE_ITEM_BYTES, ObjLocator, WriteDurabilityPlan, chunk_limit_for_profile,
-    drive_fault_domain, verify_confirmed_fault_domain_budget,
+    resolve_drive_fault_domain, verify_confirmed_fault_domain_budget,
   },
 };
 
@@ -100,7 +101,12 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
       let domain_li: Vec<Box<str>> = set
         .drive_li
         .iter()
-        .map(|d| Box::from(drive_fault_domain(&d.endpoint)))
+        .map(|d| {
+          Box::from(resolve_drive_fault_domain(
+            &d.endpoint,
+            st.locator_map.get(d.endpoint.as_ref()),
+          ))
+        })
         .collect();
       (
         st.cfg.fault_domain_budget,
@@ -160,13 +166,25 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
     prep: &PreparedCasWrite<B>,
     checksum: Checksum,
   ) -> PoolResult<StagedPoolObj> {
+    let content_digest = hash128(data).to_le_bytes();
+    let etag = u64::from_le_bytes([
+      content_digest[0],
+      content_digest[1],
+      content_digest[2],
+      content_digest[3],
+      content_digest[4],
+      content_digest[5],
+      content_digest[6],
+      content_digest[7],
+    ]) ^ prep.new_ver;
     if data.len() <= MAX_INLINE_ITEM_BYTES {
       let loc = ObjLocator {
         pool_id: prep.target.pool_id,
         set_id: prep.target.set_id,
         profile: prep.target.codec.profile(),
         orig_len: data.len() as u64,
-        etag: u64::from(checksum.value).rotate_left(32) ^ (data.len() as u64) ^ prep.new_ver,
+        etag,
+        content_digest,
         checksum,
         epoch: prep.epoch,
         version: prep.new_ver,
@@ -242,7 +260,8 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
       set_id: prep.target.set_id,
       profile: prep.target.codec.profile(),
       orig_len: data.len() as u64,
-      etag: u64::from(checksum.value).rotate_left(32) ^ (data.len() as u64) ^ prep.new_ver,
+      etag,
+      content_digest,
       checksum,
       epoch: prep.epoch,
       version: prep.new_ver,
@@ -289,6 +308,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
           target: prep.target,
           orig_len: staged.loc.orig_len,
           etag: staged.loc.etag,
+          content_digest: staged.loc.content_digest,
           checksum: staged.loc.checksum,
           epoch: prep.epoch,
           new_ver: prep.new_ver,

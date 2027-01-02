@@ -3,6 +3,7 @@
 use core::{
   cell::{Cell, RefCell},
   future::{Future, poll_fn},
+  hash::Hasher,
   mem,
   pin::pin,
   task::Poll,
@@ -16,6 +17,7 @@ use anydb_spi_obj::{
 };
 use crc32c_simd::{Crc32cHasher, crc32c};
 use hio_sync::Notify;
+use ihash::IHasher;
 
 use super::{
   CasCommitInput, ChunkWriteReq, LocalShardPool, PreparedCasWrite,
@@ -74,6 +76,7 @@ pub(crate) struct PackByteSink<B> {
   total_len: u64,
   checksum_hasher: ChecksumHasher,
   crc32c_hasher: Crc32cHasher,
+  digest_hasher: IHasher,
   start_slot: Rc<RefCell<Option<PackStartPayload<B>>>>,
   start_notify: Rc<Notify>,
   started_flag: Rc<Cell<bool>>,
@@ -159,6 +162,7 @@ impl<B: Clone> PackByteSink<B> {
     self.total_len = next_total;
     self.checksum_hasher.update(data);
     self.crc32c_hasher.update(data);
+    self.digest_hasher.write(data);
 
     let mode = mem::replace(&mut self.mode, SinkMode::Uninit);
     match mode {
@@ -194,9 +198,10 @@ impl<B: Clone> PackByteSink<B> {
     }
   }
 
-  async fn finish(mut self) -> PoolResult<(u64, Checksum, u32, bool)> {
+  async fn finish(mut self) -> PoolResult<(u64, Checksum, u32, [u8; 16], bool)> {
     let digest = self.checksum_hasher.clone().finalize();
     let stored_crc32c = self.crc32c_hasher.clone().finalize();
+    let content_digest = self.digest_hasher.finish_u128().to_le_bytes();
     let orig_len = self.total_len;
 
     let mode = mem::replace(&mut self.mode, SinkMode::Uninit);
@@ -206,7 +211,7 @@ impl<B: Clone> PackByteSink<B> {
           *self.start_slot.borrow_mut() = Some(PackStartPayload::Unary(buf));
           self.started_flag.set(true);
           self.start_notify.notify_one();
-          return Ok((orig_len, digest, stored_crc32c, false));
+          return Ok((orig_len, digest, stored_crc32c, content_digest, false));
         }
         self.spill_to_stream()?;
         let SinkMode::Streaming {
@@ -214,20 +219,32 @@ impl<B: Clone> PackByteSink<B> {
           mut disp,
         } = mem::replace(&mut self.mode, SinkMode::Uninit)
         else {
-          return Ok((orig_len, digest, stored_crc32c, false));
+          return Ok((orig_len, digest, stored_crc32c, content_digest, false));
         };
         if !buf.is_empty() {
           encoder.push_bytes(&buf, &mut disp).await?;
         }
         drop(buf);
         encoder.finish(&mut disp).await?;
-        Ok((orig_len, digest, stored_crc32c, disp.any_lag_shed))
+        Ok((
+          orig_len,
+          digest,
+          stored_crc32c,
+          content_digest,
+          disp.any_lag_shed,
+        ))
       }
       SinkMode::Streaming { encoder, mut disp } => {
         encoder.finish(&mut disp).await?;
-        Ok((orig_len, digest, stored_crc32c, disp.any_lag_shed))
+        Ok((
+          orig_len,
+          digest,
+          stored_crc32c,
+          content_digest,
+          disp.any_lag_shed,
+        ))
       }
-      SinkMode::Uninit => Ok((orig_len, digest, stored_crc32c, false)),
+      SinkMode::Uninit => Ok((orig_len, digest, stored_crc32c, content_digest, false)),
     }
   }
 }
@@ -290,6 +307,7 @@ impl<B: ObjStore + ObjStreamStore + Clone + 'static, M: ObjStore + Clone + 'stat
       total_len: 0,
       checksum_hasher: ChecksumHasher::new(alg),
       crc32c_hasher: Crc32cHasher::new(),
+      digest_hasher: IHasher::new(),
       start_slot: Rc::clone(&start_slot),
       start_notify: Rc::clone(&start_notify),
       started_flag: Rc::clone(&started_flag),
@@ -409,13 +427,14 @@ impl<B: ObjStore + ObjStreamStore + Clone + 'static, M: ObjStore + Clone + 'stat
     let coord_res = {
       let mut produce_fut = pin!(async {
         let (sink, needle_bytes, user_out) = feed(sink).await?;
-        let (orig_len, digest, stored_crc32c, any_lag_shed) = sink.finish().await?;
+        let (orig_len, digest, stored_crc32c, content_digest, any_lag_shed) = sink.finish().await?;
         Ok::<_, PoolErr>((
           needle_bytes,
           user_out,
           orig_len,
           digest,
           stored_crc32c,
+          content_digest,
           any_lag_shed,
         ))
       });
@@ -461,7 +480,7 @@ impl<B: ObjStore + ObjStreamStore + Clone + 'static, M: ObjStore + Clone + 'stat
     }
 
     let (
-      Some((needle_bytes, user_out, orig_len, digest, stored_crc32c, any_lag_shed)),
+      Some((needle_bytes, user_out, orig_len, digest, stored_crc32c, content_digest, any_lag_shed)),
       Some((all_written, abandoned_inflight)),
     ) = (prod_out, run_out)
     else {
@@ -490,7 +509,16 @@ impl<B: ObjStore + ObjStreamStore + Clone + 'static, M: ObjStore + Clone + 'stat
       dict_id: 0,
     };
     let obj_high_entropy = cond.high_entropy_hint;
-    let etag = u64::from(digest.value).rotate_left(32) ^ orig_len ^ prep_owned.new_ver;
+    let etag = u64::from_le_bytes([
+      content_digest[0],
+      content_digest[1],
+      content_digest[2],
+      content_digest[3],
+      content_digest[4],
+      content_digest[5],
+      content_digest[6],
+      content_digest[7],
+    ]) ^ prep_owned.new_ver;
     let tail_cancel = Rc::clone(&prep_owned.tail_cancel);
     let meta = self
       .commit_cas_entry(
@@ -502,6 +530,7 @@ impl<B: ObjStore + ObjStreamStore + Clone + 'static, M: ObjStore + Clone + 'stat
           target: prep_owned.target,
           orig_len,
           etag,
+          content_digest,
           checksum: digest,
           epoch: prep_owned.epoch,
           new_ver: prep_owned.new_ver,

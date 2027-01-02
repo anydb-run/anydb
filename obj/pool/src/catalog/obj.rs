@@ -7,7 +7,6 @@ use anydb_spi_type::{Epoch, PoolId, SetId};
 use crc32c_simd::crc32c;
 use ec_stripe::EcProfile;
 use icode::{Decode, Encode};
-use ihash::hash128;
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout,
   little_endian::{U16, U32, U64},
@@ -132,6 +131,7 @@ struct DecodedObjHead {
   pack_needle_bytes: Option<u64>,
   stored_bytes: u64,
   phys_bytes: u64,
+  content_digest: [u8; 16],
   alg_id: u8,
   incompat_flags: u32,
   stripe_flags: u8,
@@ -187,16 +187,10 @@ impl PersistedObjEntry {
     } else {
       0
     });
-    let (digest_alg, content_digest) = if let Some(ref bytes) = self.inline_data {
-      (DIGEST_ALG_IHASH128, hash128(bytes).to_le_bytes())
-    } else if self.kind == EntryKind::Tombstone {
+    let (digest_alg, content_digest) = if self.kind == EntryKind::Tombstone {
       (DIGEST_ALG_NONE, [0_u8; 16])
     } else {
-      let mut seed = [0_u8; 20];
-      seed[0..8].copy_from_slice(&self.loc.etag.to_le_bytes());
-      seed[8..16].copy_from_slice(&self.loc.orig_len.to_le_bytes());
-      seed[16..20].copy_from_slice(&self.loc.checksum.value.to_le_bytes());
-      (DIGEST_ALG_IHASH128, hash128(&seed).to_le_bytes())
+      (DIGEST_ALG_IHASH128, self.loc.content_digest)
     };
     let view = EncodedObjEntryView {
       pool_id: self.loc.pool_id.0,
@@ -375,6 +369,7 @@ impl PersistedObjEntry {
         profile: head.profile,
         orig_len: head.orig_len,
         etag: wire.etag,
+        content_digest: head.content_digest,
         checksum: Checksum::new(alg, wire.checksum_val),
         epoch: Epoch(wire.epoch),
         version: head.version,
@@ -527,6 +522,7 @@ fn decode_obj_head(raw: &[u8]) -> PoolResult<DecodedObjHead> {
     pack_needle_bytes,
     stored_bytes: hdr.stored_bytes.get(),
     phys_bytes: hdr.phys_bytes.get(),
+    content_digest: hdr.content_digest,
     alg_id,
     incompat_flags,
     stripe_flags,

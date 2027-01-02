@@ -180,6 +180,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       let mut tomb_loc = existing.loc;
       tomb_loc.version = new_ver;
       tomb_loc.orig_len = 0;
+      tomb_loc.content_digest = [0_u8; 16];
       let encoded = PersistedObjEntry {
         kind: EntryKind::Tombstone,
         loc: tomb_loc,

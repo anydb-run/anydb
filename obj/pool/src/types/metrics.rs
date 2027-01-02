@@ -19,6 +19,8 @@ pub struct ObjLocator {
   pub orig_len: u64,
   /// Deterministic content/version tag.
   pub etag: u64,
+  /// 128-bit content digest persisted in `POBJ` v5 (`content_digest`).
+  pub content_digest: [u8; 16],
   /// Algorithm-tagged checksum over the full original payload.
   pub checksum: Checksum,
   /// Fencing epoch recorded with the write.

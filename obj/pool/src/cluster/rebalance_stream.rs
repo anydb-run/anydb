@@ -1,6 +1,6 @@
 //! Streaming cross-pool rebalance staging primitive reusing `PoolCluster` CAS relocation.
 
-use core::future::Future;
+use core::{future::Future, hash::Hasher};
 use std::rc::Rc;
 
 use anydb_spi_obj::{
@@ -8,6 +8,7 @@ use anydb_spi_obj::{
   StreamPutInit,
 };
 use anydb_spi_type::{Epoch, PoolId};
+use ihash::IHasher;
 
 use super::StagedPoolObj;
 use crate::{
@@ -122,6 +123,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
       let mut work_buf = Vec::with_capacity(init.chunk_byte.min(chunk_limit));
       let mut wrote_full_chunk = false;
       let mut hasher = ChecksumHasher::new(init.checksum_alg);
+      let mut digest_hasher = IHasher::new();
       let mut orig_len = 0_u64;
       while let Some(piece) = next_chunk().await.map_err(PoolErr::Obj)? {
         if piece.len() > init.chunk_byte {
@@ -135,6 +137,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
           )));
         }
         hasher.update(&piece);
+        digest_hasher.write(&piece);
         orig_len += piece.len() as u64;
 
         let mut rest = piece.as_slice();
@@ -162,11 +165,16 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
         }
         None
       };
-      Ok((digest, orig_len, inline_data))
+      Ok((
+        digest,
+        digest_hasher.finish_u128().to_le_bytes(),
+        orig_len,
+        inline_data,
+      ))
     }
     .await;
 
-    let (digest, orig_len, inline_data) = match staged {
+    let (digest, content_digest, orig_len, inline_data) = match staged {
       Ok(result) => {
         drop(write_pin);
         result
@@ -197,12 +205,23 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
     } else {
       init.cond.high_entropy_hint || all_high_entropy
     };
+    let etag = u64::from_le_bytes([
+      content_digest[0],
+      content_digest[1],
+      content_digest[2],
+      content_digest[3],
+      content_digest[4],
+      content_digest[5],
+      content_digest[6],
+      content_digest[7],
+    ]) ^ prep.new_ver;
     let loc = ObjLocator {
       pool_id: prep.target.pool_id,
       set_id: prep.target.set_id,
       profile: prep.target.codec.profile(),
       orig_len,
-      etag: u64::from(digest.value).rotate_left(32) ^ orig_len ^ prep.new_ver,
+      etag,
+      content_digest,
       checksum: digest,
       epoch: prep.epoch,
       version: prep.new_ver,
