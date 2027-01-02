@@ -642,11 +642,9 @@ fn reclaim_rejects_bad_scope_and_reports_busy() -> TestResult {
     let og = old.generation;
     let key = ctrl(o, b'l', og);
     let mut txn = s.begin(None).await?;
-    txn
-      .lock_keys(&[key.as_slice()], M::Exclusive, W::NoWait, None)
-      .await?;
-    let b = blk(&s, o, og, &t).await?;
-    assert_eq!(b, Some(ReclaimBlock::Busy));
+    let k = [key.as_slice()];
+    txn.lock_keys(&k, M::Exclusive, W::NoWait, None).await?;
+    assert_eq!(blk(&s, o, og, &t).await?, Some(ReclaimBlock::Busy));
     txn.rollback().await?;
     let c = ReclaimCfg::default();
     let z = OrgId::new(0);
@@ -655,11 +653,12 @@ fn reclaim_rejects_bad_scope_and_reports_busy() -> TestResult {
     }
     assert!(reclaim_generations(&s, z, &t, c).await.is_err());
     assert!(load_generation(&s, z, 1).await.is_err());
-    raw(&s, ctrl(o, b'l', 999), WriteOp::Put(vec![9])).await?;
     let out = reclaim_generations(&s, o, &t, c).await?;
     assert!(out.iter().any(|o| o.generation == og && o.is_done()));
-    let info = load_generation(&s, o, og).await?;
-    assert_eq!(info.map(|i| i.state), Some(GenerationState::Retired));
+    let st = load_generation(&s, o, og).await?.map(|i| i.state);
+    assert_eq!(st, Some(GenerationState::Retired));
+    raw(&s, ctrl(o, b'l', 999), WriteOp::Put(vec![9])).await?;
+    assert!(reclaim_generations(&s, o, &t, c).await.is_err());
     TestResult::Ok(())
   })
 }

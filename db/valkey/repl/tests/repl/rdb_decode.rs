@@ -422,8 +422,8 @@ fn valkey_81_consumes_every_annotation_opcode() {
   body.push(9);
   body.push(RDB_OPCODE_SLOT_INFO);
   body.extend_from_slice(&rdb_len(1));
-  body.extend_from_slice(&rdb_len(2));
   body.extend_from_slice(&rdb_len(3));
+  body.extend_from_slice(&rdb_len(2));
   body.push(RDB_OPCODE_UPDATE);
   body.extend_from_slice(b"*1\r\n$4\r\nPING\r\n");
   body.push(RDB_TYPE_STRING);

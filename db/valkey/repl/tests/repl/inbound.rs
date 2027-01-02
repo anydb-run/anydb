@@ -464,7 +464,10 @@ fn chunked_large_stream_frame_and_diskless_trailing_garbage_behavior() {
     }
     assert!(matches!(
       actions.as_slice(),
-      [ReplicaAction::Write(write)] if write.arg_li[0] == b"SET" && write.arg_li[2] == big
+      [ReplicaAction::Write(write), ReplicaAction::Ack]
+        if write.arg_li[0] == b"SET"
+          && write.arg_li[2] == big
+          && write.offset == Some(set.len() as u64)
     ));
   }
   assert_eq!(client.offset(), set.len() as u64);

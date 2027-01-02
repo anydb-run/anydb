@@ -3,7 +3,7 @@
 use core::{future::Future, str};
 use std::{error::Error, thread, time::Duration};
 
-use anydb_base::{DatabaseId, OrgId, UserId, now_ms};
+use anydb_base::{DatabaseId, OrgId, UserId, now_ms, update_wall_clock};
 use anydb_ddl::{SYS_VALKEY_DOMAIN_PREFIX, VALKEY_SPACE_IDENTITY, ValkeyDbHead};
 use anydb_mock_kv::{MemKvStore, MemKvTxn};
 use anydb_spi_kv::{
@@ -312,6 +312,7 @@ fn gv6_33_dump_skips_expired_hash_fields_and_returns_null_when_all_expired() -> 
       ":1\r\n:1\r\n:1\r\n"
     );
     thread::sleep(Duration::from_millis(35));
+    update_wall_clock();
 
     let dump_h = parse_bulk(&exec(&store, &mut s, &[b"DUMP", b"p:h"]).await?)?;
     assert_eq!(
@@ -497,6 +498,7 @@ fn gv7_15_and_fd2_45_stream_groups_xinfo_and_pathhash_snapshot() -> TestResult {
 
     let ckpt = rx.checkpoint().ok_or("missing checkpoint")?;
     let mut s = session(org, ckpt.generation);
+    s.access.replica = true;
     let summary = run(&store, &mut s, "XINFO STREAM p:s\r\n").await?;
     assert!(summary.contains("groups\r\n:1\r\n"));
     let full = run(&store, &mut s, "XINFO STREAM p:s FULL\r\n").await?;

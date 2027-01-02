@@ -203,14 +203,17 @@ fn fuzz_batch(seed: u64, cmd_cnt: usize) -> Vec<u8> {
 
 #[test]
 fn inline_nul_reaches_the_dispatcher() {
-  let mut decoder = RequestDecoder::new(b"SET key a\0b\r\n");
+  let mut bad = RequestDecoder::new(b"SET key a\0b\r\n");
+  assert!(matches!(bad.next_request(), Err(Error::Inline)));
+
+  let mut decoder = RequestDecoder::new(b"SET key \"a\\x00b\"\r\n");
   let Some(Request::Inline(arg_li)) = decoder.next_request().unwrap() else {
     panic!("expected one inline request");
   };
   assert_eq!(arg_li.len(), 3);
   assert_eq!(arg_li[1].as_bytes(), b"key");
   assert_eq!(arg_li[2].as_bytes(), b"a\0b");
-  assert_eq!(decoder.position(), 13);
+  assert_eq!(decoder.position(), 18);
 }
 
 #[test]

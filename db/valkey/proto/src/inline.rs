@@ -52,9 +52,9 @@ pub enum Request<'a> {
 /// Splits one inline command line into arguments.
 ///
 /// The line may include its trailing `\r\n` or `\n`; at most one terminator is
-/// stripped. Blank-only lines yield an empty argument list. Every other byte,
-/// including NUL, is payload, so binary arguments survive the split. Unbalanced
-/// quotes fail with [`Error::Inline`] and a line longer than
+/// stripped. Blank-only lines yield an empty argument list. Raw NUL bytes and
+/// unbalanced quotes fail with [`Error::Inline`] (binary NUL payloads are
+/// passed via `\x00` inside double quotes), and a line longer than
 /// [`INLINE_MAX_BYTES`] fails with [`Error::InlineTooLong`].
 pub fn parse_inline(line: &[u8]) -> Result<Vec<CmdArg<'_>>> {
   let mut arg_li = Vec::new();
