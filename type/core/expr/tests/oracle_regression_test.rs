@@ -563,4 +563,11 @@ fn gv7_93_oracle_to_number_rejects_undeclared_or_stacked_signs() {
   )
   .expect("$9,999.99");
   assert_eq!(numeric_text(&cur), "-1234.50");
+
+  let pr_cur = eval_args(
+    FuncId::OracleToNumber,
+    &[ExprNode::Text("<$123>"), ExprNode::Text("$999PR")],
+  )
+  .expect("$999PR");
+  assert_eq!(numeric_text(&pr_cur), "-123");
 }

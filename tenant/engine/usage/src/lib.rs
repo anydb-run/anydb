@@ -12,7 +12,6 @@ mod key;
 mod kv;
 mod meta;
 mod ops;
-mod progress;
 mod reconcile;
 mod sink;
 mod store;
@@ -20,8 +19,8 @@ mod summary;
 mod table;
 
 pub use bucket::{
-  DAY_MS, HOUR_MS, UsageRow, UsageTarget, delta_to_usage_row, meta_delta_from_row,
-  meta_delta_to_row, raw_delta_from_row,
+  DAY_MS, HOUR_MS, SETTLE_GRACE_MS, UsageRow, UsageTarget, delta_to_usage_row, meta_delta_from_row,
+  meta_delta_to_row, raw_delta_from_row, settleable_hour_from_ms,
 };
 pub use error::{Error, Result};
 pub use key::{
@@ -43,7 +42,6 @@ pub use ops::{
   UsageCtx, month_summary_from_rollups, normalize_quota_policies, try_org_space_from_rollups,
   try_user_space_from_rollups,
 };
-pub use progress::{SETTLE_GRACE_MS, settleable_hour_from_ms};
 pub use reconcile::{
   BottommostStockEntry, BottommostStockReport, BucketIncarnationReport, BucketReconcileOutcome,
   GRANULARITY_RECONCILE_WM, PrefixRecalcReport, PrefixRecalcReq, PrefixStockKind, ReconcileOutcome,

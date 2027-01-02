@@ -1,8 +1,8 @@
 //! Standalone multilingual segmentation and query tests for `fts_kernel`.
 
 use fts_kernel::{
-  TsConfig, TsError, TsQuery, TsVector, eval_tsvector_match, phraseto_tsquery, plainto_tsquery,
-  to_tsquery, to_tsvector, ts_rank,
+  MAX_QUERY_BYTES, TsConfig, TsError, TsQuery, TsVector, check_query_bytes, check_query_li_budget,
+  eval_tsvector_match, phraseto_tsquery, plainto_tsquery, to_tsquery, to_tsvector, ts_rank,
 };
 
 #[test]
@@ -54,4 +54,29 @@ fn gin_index_config_covers_only_matching_vector_config() {
   assert!(!TsConfig::Simple.covers_vector(TsConfig::Auto));
   assert!(!TsConfig::Auto.covers_vector(TsConfig::Simple));
   assert!(!TsConfig::English.covers_vector(TsConfig::German));
+}
+
+#[test]
+fn public_or_li_and_budget_helpers_enforce_flat_or_and_limits() -> Result<(), TsError> {
+  let item_li: Vec<TsQuery> = (0..2_000)
+    .map(|i| TsQuery::lexeme(&format!("k{i}")))
+    .collect();
+  let flat = TsQuery::or_li(item_li);
+  assert!(matches!(flat, TsQuery::Or(ref v) if v.len() == 2_000));
+  flat.check_budget()?;
+
+  let over_li: Vec<TsQuery> = (0..2_050)
+    .map(|i| TsQuery::lexeme(&format!("k{i}")))
+    .collect();
+  assert!(matches!(
+    check_query_li_budget(over_li.iter()),
+    Err(TsError::Syntax(_))
+  ));
+
+  let oversized = "a".repeat(MAX_QUERY_BYTES + 1);
+  assert!(matches!(
+    check_query_bytes(&oversized),
+    Err(TsError::Syntax(_))
+  ));
+  Ok(())
 }

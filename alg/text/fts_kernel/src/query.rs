@@ -181,7 +181,7 @@ impl TsQuery {
   }
 
   /// Combines operands with `OR`, flattening and collapsing trivial shapes.
-  pub(crate) fn or_li(mut item_li: Vec<Self>) -> Self {
+  pub fn or_li(mut item_li: Vec<Self>) -> Self {
     if let [item] = item_li.as_mut_slice()
       && !matches!(item, Self::And(_) | Self::Or(_))
     {

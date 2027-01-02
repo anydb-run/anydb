@@ -349,4 +349,14 @@ impl Scratch {
     let adopted = self.alloc_raw_owned(raw);
     TsQueryRef::from_wire(adopted).map_err(|_| Error::InvalidArgument("invalid tsquery wire"))
   }
+
+  /// Returns `(bytes_chunks, vector_chunks, numeric_chunks)` allocated in this arena.
+  pub(crate) fn chunk_counts(&self) -> (usize, usize, usize) {
+    let arena = self.arena.borrow();
+    (
+      arena.bytes.chunk_li.len(),
+      arena.vectors.chunk_li.len(),
+      arena.numerics.chunk_li.len(),
+    )
+  }
 }

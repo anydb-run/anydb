@@ -13,7 +13,7 @@ pub(crate) const MAX_QUERY_NODE: usize = 2_048;
 ///
 /// Rejects multi-megabyte whitespace or stop-word-only inputs in O(1) before
 /// language detection or tokenization runs.
-pub(crate) const MAX_QUERY_BYTES: usize = 65_536;
+pub const MAX_QUERY_BYTES: usize = 65_536;
 /// Error raised when [`MAX_QUERY_NODE`] is exceeded.
 pub(crate) const MAX_NODE_ERR: &str = "tsquery exceeds maximum node count";
 /// Error raised when [`MAX_QUERY_DEPTH`] is exceeded.
@@ -23,9 +23,20 @@ pub(crate) const MAX_BYTES_ERR: &str = "tsquery exceeds maximum byte length";
 
 /// Rejects oversized query strings before language detection or parsing.
 #[inline]
-pub(crate) const fn check_query_bytes(input: &str) -> Result<(), TsError> {
+pub const fn check_query_bytes(input: &str) -> Result<(), TsError> {
   if input.len() > MAX_QUERY_BYTES {
     return Err(TsError::Syntax(MAX_BYTES_ERR));
+  }
+  Ok(())
+}
+
+/// Validates that a sequence of parsed sub-queries fits inside the shared node and depth budgets.
+pub fn check_query_li_budget<'a>(
+  query_li: impl IntoIterator<Item = &'a TsQuery>,
+) -> Result<(), TsError> {
+  let mut budget = QueryBudget::new();
+  for query in query_li {
+    budget.charge_tree(query)?;
   }
   Ok(())
 }

@@ -18,6 +18,7 @@ mod rank;
 mod term;
 mod vector;
 
+pub use budget::{MAX_QUERY_BYTES, check_query_bytes, check_query_li_budget};
 pub use config::TsConfig;
 pub use error::TsError;
 pub use parser::{

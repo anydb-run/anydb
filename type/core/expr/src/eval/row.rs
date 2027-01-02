@@ -28,6 +28,8 @@ enum Task {
     to: SqlType,
     /// Type modifier such as `bit(8)`, or `-1` when unspecified.
     type_mod: i32,
+    /// Upstream catalog vector type when widening `int2vector`/`oidvector` to an array.
+    from_vector: Option<SqlType>,
   },
   /// Apply a built-in to the top `arg_len` values.
   Func {
@@ -116,14 +118,19 @@ pub fn eval_row<'a>(ir: &ExprIr<'_>, root: ExprId, ctx: &'a EvalCtx<'a>) -> Resu
           .ok_or(Error::InvalidArgument("missing operand"))?;
         val_li.push(normalize(ctx, op::eval_binary(op, left, right, ctx)?));
       }
-      Task::Cast { to, type_mod } => {
+      Task::Cast {
+        to,
+        type_mod,
+        from_vector,
+      } => {
         let value = val_li
           .pop()
           .ok_or(Error::InvalidArgument("missing operand"))?;
-        val_li.push(normalize(
-          ctx,
-          op::cast_value_mod(value, to, type_mod, ctx)?,
-        ));
+        let cast = match from_vector {
+          Some(vec_ty) => op::cast_catalog_vector_to_array(value, vec_ty, to, type_mod, ctx)?,
+          None => op::cast_value_mod(value, to, type_mod, ctx)?,
+        };
+        val_li.push(normalize(ctx, cast));
       }
       Task::Func { id, arg_len } => {
         let len = arg_len as usize;
@@ -490,9 +497,18 @@ fn eval_node<'a>(
         ));
         return Ok(());
       }
+      let from_vector = if to.is_array()
+        && let Some(ExprNode::Cast { to: vec_ty, .. }) = ir.node(*arg)
+        && matches!(vec_ty, SqlType::Int2Vector | SqlType::OidVector)
+      {
+        Some(*vec_ty)
+      } else {
+        None
+      };
       task_li.push(Task::Cast {
         to: *to,
         type_mod: *type_mod,
+        from_vector,
       });
       task_li.push(Task::Eval(*arg));
     }

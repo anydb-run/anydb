@@ -62,7 +62,8 @@ pub(crate) fn call<'a>(
       let step_i128 = i128::from(step);
       let mut value = i128::from(start);
       for _ in 0..count {
-        builder.push_datum(Datum::Int4(value as i32))?;
+        let item = i32::try_from(value).map_err(|_| Error::NumericOutOfRange("generate_series"))?;
+        builder.push_datum(Datum::Int4(item))?;
         value += step_i128;
       }
       let built = builder

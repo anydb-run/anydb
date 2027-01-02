@@ -82,11 +82,7 @@ pub(super) fn clean_number(source: &str, format: &str) -> Result<String> {
       }
       break;
     }
-  } else if has_currency
-    && !currency_seen
-    && let Some(rest) = body.strip_prefix('$')
-  {
-    currency_seen = true;
+  } else if has_currency && let Some(rest) = body.strip_prefix('$') {
     body = rest;
   }
   body = body.trim_start();

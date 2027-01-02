@@ -375,6 +375,11 @@ impl<'a> EvalCtx<'a> {
   ) -> Result<R> {
     regex_cache::with_store(self.ext_regex, pattern, flag, f)
   }
+
+  /// Returns `(bytes_chunks, vector_chunks, numeric_chunks)` allocated in the scratch arena.
+  pub fn scratch_chunk_counts(&self) -> (usize, usize, usize) {
+    self.scratch.chunk_counts()
+  }
 }
 
 /// Casts one borrowed datum into `to` using `ctx` for text/numeric arena outputs.

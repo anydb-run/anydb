@@ -11,10 +11,12 @@ use core::{
 
 use anydb_mock_kv::MemKvStore;
 use anydb_spi_tenant::{
-  AuthSession, CapMask, EngineAuthSpi, EngineLoginReq, LeaseRenewSpi, TriggerCtx,
+  AuthSession, CapMask, EngineAuthSpi, EngineHub, EngineLoginReq, LeaseRenewSpi, TenantDestroySpi,
+  TenantErr, TriggerCtx,
 };
-use anydb_spi_type::{EngineId, EngineMask, PrincipalId, TenantId};
+use anydb_spi_type::{DeadlineMs, EngineId, EngineMask, PrincipalId, TenantId};
 use anydb_tenant::TenantPlane;
+use hio_exec::CoreContext;
 use hio_sync::AbortSource;
 
 fn block_on<F: Future>(mut fut: Pin<Box<F>>) -> F::Output {
@@ -140,5 +142,86 @@ fn tenant_plane_tracks_pending_grace_deadline_retire_and_enqueue_wakeup() {
     assert_eq!(plane.pending_grace_cnt(), 0);
     assert_eq!(plane.lease_cnt(), 0);
     assert_eq!(plane.next_grace_delay(), None);
+  }));
+}
+
+#[test]
+fn gv8_36_lease_ttl_grace_and_retire_deadline_use_monotonic_clock() {
+  let ctx = CoreContext::with_now_ns(10_000_000_000);
+  let _guard = ctx.enter();
+
+  block_on(Box::pin(async {
+    let store = MemKvStore::new();
+    let plane = TenantPlane::new(store).expect("plane");
+    plane.bootstrap_root(EngineMask::ALL).await.expect("root");
+    plane.set_lease_ttl_ms(1_000);
+    plane.set_grace_ms(500);
+
+    // Wall-clock jumps (forward and backward) must not alter the monotonic lease clock.
+    plane.set_clock_ms(Some(9_999_999_999));
+    assert_eq!(plane.lease_now_ms(), 10_000);
+
+    let (tid, lookup) = setup_user(&plane, "mono-org").await;
+    let abort_src = AbortSource::new();
+    let abort = abort_src.token();
+    let lease = plane
+      .acquire_conn_lease(&lookup, None, &abort)
+      .await
+      .expect("acquire");
+    assert_eq!(plane.lease_cnt(), 1);
+
+    // Jump wall clock backward by orders of magnitude; active lease still renews before monotonic TTL.
+    plane.set_clock_ms(Some(1));
+    ctx.advance_time(10_500_000_000);
+    assert_eq!(plane.lease_now_ms(), 10_500);
+    assert_eq!(plane.renew_li(None, &abort).await.expect("renew"), 1);
+
+    // Release into disconnect grace at mono=10_500 -> grace expires at mono=11_000.
+    plane.release_conn_lease(lease).await.expect("release");
+    plane.set_clock_ms(Some(9_999_999_999));
+    assert_eq!(
+      plane.flush_grace(None, &abort).await.expect("before grace"),
+      0
+    );
+
+    // Advance monotonic clock past grace expiry even with wall clock rewound to 0.
+    plane.set_clock_ms(Some(0));
+    ctx.advance_time(11_000_000_000);
+    assert_eq!(
+      plane
+        .flush_grace(None, &abort)
+        .await
+        .expect("grace expired"),
+      1
+    );
+    assert_eq!(plane.lease_cnt(), 0);
+
+    // Retire deadlines also compare against monotonic clock rather than wall clock.
+    let expired_dl = Some(DeadlineMs::new(10_999));
+    assert_eq!(
+      plane.prepare_tenant_destroy(tid, expired_dl).await,
+      Err(TenantErr::Timeout)
+    );
+    let valid_dl = Some(DeadlineMs::new(11_500));
+    let token = plane
+      .prepare_tenant_destroy(tid, valid_dl)
+      .await
+      .expect("prepare within monotonic deadline");
+    ctx.advance_time(11_600_000_000);
+    assert_eq!(
+      plane
+        .finish_tenant_destroy_with_hub(&EngineHub::empty(), tid, token, valid_dl)
+        .await,
+      Err(TenantErr::Timeout)
+    );
+    plane
+      .finish_tenant_destroy_with_hub(
+        &EngineHub::empty(),
+        tid,
+        token,
+        Some(DeadlineMs::new(12_000)),
+      )
+      .await
+      .expect("finish within monotonic deadline");
   }));
 }

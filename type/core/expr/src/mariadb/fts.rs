@@ -8,7 +8,8 @@
 
 use anydb_base::Datum;
 use fts_kernel::{
-  TsConfig, TsQuery, TsVector, phraseto_tsquery, plainto_tsquery, to_tsvector, ts_rank,
+  TsConfig, TsQuery, TsVector, check_query_bytes, check_query_li_budget, phraseto_tsquery,
+  plainto_tsquery, to_tsvector, ts_rank,
 };
 
 use crate::{
@@ -54,17 +55,21 @@ pub fn evaluate(column_li: &[&str], query: &str, mode: &str) -> Result<f64> {
 /// share one `mcut` + `lexf` pipeline. Every token contributes independently,
 /// and a document matching more tokens ranks higher through [`ts_rank`].
 fn natural_score(query: &str, vector: &TsVector) -> Result<f64> {
+  check_query_bytes(query)?;
   if query.trim().is_empty() {
     return Ok(0.0);
   }
   let query_vector = to_tsvector(query, TsConfig::Auto);
-  let mut lexeme_li = Vec::with_capacity(query_vector.lexeme_li().len());
-  for lexeme in query_vector.lexeme_li() {
-    lexeme_li.push(TsQuery::lexeme(lexeme.text()));
-  }
-  let Some(query) = combine_or(lexeme_li) else {
+  let lexeme_li: Vec<TsQuery> = query_vector
+    .lexeme_li()
+    .iter()
+    .map(|lexeme| TsQuery::lexeme(lexeme.text()))
+    .collect();
+  if lexeme_li.is_empty() {
     return Ok(0.0);
-  };
+  }
+  let query = TsQuery::or_li(lexeme_li);
+  query.check_budget()?;
   Ok(f64::from(ts_rank(&query, vector)))
 }
 
@@ -87,7 +92,9 @@ struct BooleanItem {
 
 /// Boolean mode relevance.
 fn boolean_score(query: &str, vector: &TsVector) -> Result<f64> {
+  check_query_bytes(query)?;
   let item_li = parse_boolean(query)?;
+  check_query_li_budget(item_li.iter().map(|item| &item.query))?;
   let mut required_li = Vec::new();
   let mut optional_li = Vec::new();
   let mut excluded_li = Vec::new();
@@ -122,18 +129,6 @@ fn boolean_score(query: &str, vector: &TsVector) -> Result<f64> {
   Ok(f64::from(score))
 }
 
-/// Combines operands with `OR`, returning `None` for an empty list.
-fn combine_or(item_li: Vec<TsQuery>) -> Option<TsQuery> {
-  let mut combined: Option<TsQuery> = None;
-  for item in item_li {
-    combined = Some(match combined {
-      Some(previous) => previous | item,
-      None => item,
-    });
-  }
-  combined
-}
-
 /// Folds one closed group into a single operand carrying the group modifier.
 ///
 /// Required members gate the group and optional members only affect rank;
@@ -151,7 +146,10 @@ fn combine_group(kind: BooleanKind, child_li: Vec<BooleanItem>) -> Option<Boolea
     }
   }
   let mut query_li = if required_li.is_empty() {
-    vec![combine_or(optional_li)?]
+    if optional_li.is_empty() {
+      return None;
+    }
+    vec![TsQuery::or_li(optional_li)]
   } else {
     vec![TsQuery::and_li(required_li)]
   };

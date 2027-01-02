@@ -128,3 +128,45 @@ fn boolean_term_budget_overflow_is_reported() {
     Err(Error::Ts(_))
   ));
 }
+
+#[test]
+fn gv6_69_natural_and_boolean_enforce_budget_and_linear_or() -> Result<()> {
+  const ALPHA: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
+  const LEAD: &[u8] = b"qxz";
+  let word = |i: usize| {
+    String::from_utf8(vec![
+      LEAD[(i / 676) % 3],
+      ALPHA[(i / 26) % 26],
+      ALPHA[i % 26],
+    ])
+    .expect("ascii")
+  };
+  let two_thousand: String = (0..2_000).map(word).collect::<Vec<_>>().join(" ");
+  assert!(two_thousand.len() < 10_000);
+  let last = word(1_999);
+  assert!(score(&last, &two_thousand, MODE_NATURAL)? > 0.0);
+
+  let over_nodes: String = (0..2_050)
+    .map(|i| format!("w{i}"))
+    .collect::<Vec<_>>()
+    .join(" ");
+  assert!(matches!(
+    score("t0", &over_nodes, MODE_NATURAL),
+    Err(Error::Ts(_))
+  ));
+  assert!(matches!(
+    score("t0", &over_nodes, MODE_BOOLEAN),
+    Err(Error::Ts(_))
+  ));
+
+  let over_bytes = " ".repeat(70_000);
+  assert!(matches!(
+    score("t0", &over_bytes, MODE_NATURAL),
+    Err(Error::Ts(_))
+  ));
+  assert!(matches!(
+    score("t0", &over_bytes, MODE_BOOLEAN),
+    Err(Error::Ts(_))
+  ));
+  Ok(())
+}

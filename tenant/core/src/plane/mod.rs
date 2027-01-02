@@ -105,6 +105,7 @@ pub struct TenantPlane<S: KvStore> {
   pub(crate) lease_ttl_ms: Cell<u64>,
   pub(crate) grace_ms: Cell<u64>,
   pub(crate) lease_clock_override_ms: Cell<Option<u64>>,
+  pub(crate) lease_clock_anchor: Instant,
   pub(crate) clock_override_ms: Cell<Option<u64>>,
   pub(crate) lease_seq: Cell<u64>,
   pub(crate) cdc_cursor: Cell<CdcCursor>,
@@ -141,6 +142,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       lease_ttl_ms: Cell::new(30_000),
       grace_ms: Cell::new(0),
       lease_clock_override_ms: Cell::new(None),
+      lease_clock_anchor: now_instant(),
       clock_override_ms: Cell::new(None),
       lease_seq: Cell::new(1),
       cdc_cursor: Cell::new(CdcCursor::ZERO),
@@ -189,18 +191,25 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     self.clock_override_ms.get().unwrap_or_else(now_ms)
   }
 
-  /// Overrides the logical lease clock in milliseconds (`None` restores wall-clock time).
+  /// Overrides the logical lease clock in milliseconds (`None` restores the monotonic runtime clock).
   pub fn set_lease_clock_ms(&self, ms: Option<u64>) {
     self.lease_clock_override_ms.set(ms);
   }
 
-  /// Returns the current lease clock timestamp in milliseconds.
+  /// Returns the current monotonic lease clock timestamp in milliseconds.
   #[inline]
   pub fn lease_now_ms(&self) -> u64 {
-    self
-      .lease_clock_override_ms
-      .get()
-      .unwrap_or_else(|| self.current_ms())
+    if let Some(ms) = self.lease_clock_override_ms.get() {
+      return ms;
+    }
+    if let Ok(ms) = hio_exec::try_now_ms() {
+      return ms;
+    }
+    let elapsed = now_instant().saturating_duration_since(self.lease_clock_anchor);
+    elapsed
+      .as_secs()
+      .saturating_mul(1_000)
+      .saturating_add(u64::from(elapsed.subsec_millis()))
   }
 
   /// Returns the count of currently active (non-grace) connection leases.
